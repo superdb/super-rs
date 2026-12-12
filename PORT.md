@@ -122,8 +122,12 @@ Go as a bug to fix before cutover, not a merge blocker during the port.
 ## Divergences
 
 Record every intended difference from Go, and every Go bug found while
-porting, in `port/DIVERGENCES.md`.  While Go is still open, fix Go bugs
-in Go with a ztest, so both sides stay on one spec.
+porting, in `port/DIVERGENCES.md`, with a repro.  Don't fix Go bugs in
+Go: Go is headed for a freeze.  Fix them in Rust, so the port behaves
+correctly rather than copying Go's bug.  Where a ztest, a comparison
+harness or Go's own output encodes the bug, the Rust test lists that
+case as an expected difference, and a ztest goes on the skip list with
+a reason that points to its DIVERGENCES entry.
 
 ## Phases
 
