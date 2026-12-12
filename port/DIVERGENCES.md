@@ -44,18 +44,26 @@ an entry says when that hasn't happened yet.
 - Where: `crates/superdb-vector/src/bytes.rs` (`BytesTable::append`);
   Go's `vector/bytes.go`.
 
-## jsonio: sonic accepts some unterminated strings (Go bug)
+## jsonio: sonic misreads top-level strings on 64-byte boundaries (Go bug)
 
-- What: Go's JSON reader accepts a final string that has no closing
-  quote when the bytes after its opening quote are a multiple of 64
-  long, and drops the last byte: `"` followed by 64 `z`s, with no
-  newline, reads as a 63-byte string.  Rust reports `line 1: invalid
-  JSON value`, as Go does for every other length.
+- What: Go's JSON reader misreads a top-level string when the bytes
+  after its opening quote that are in the read buffer are a multiple
+  of 64 long.  Strings inside arrays and records are unaffected.
+  - Go rejects valid input when such a string crosses the 512 KiB
+    read buffer: a 524,220-byte string, a newline, `"` plus 64 `y`s
+    plus `tail"`, a newline, then `1` (so the second string's quote
+    and its 64 `y`s end at byte 524288) gives `line 2: invalid JSON
+    value` and no values in Go.  Rust reads all three values.
+  - Go accepts a final string with no closing quote and drops its
+    last byte: `"` followed by 64 `z`s, with no newline, reads as a
+    63-byte string.  Rust reports `line 1: invalid JSON value`, as Go
+    does for every other length.
 - Why: sonic's native `advance_string_default` reads an uninitialized
-  `ch` when the string ends on a 64-byte block boundary.  The Rust
-  port of the skip FSM doesn't have the bug.
+  `ch` when the buffer ends on a 64-byte block boundary inside the
+  string.  The Rust port of the skip FSM doesn't have the bug.
 - Where: `crates/superdb-sio/src/sonic/skip.rs`; Go's
-  `pkg/jsonskip` (vendored sonic native code).  Not yet fixed in Go.
+  `pkg/jsonskip` (vendored sonic native code).  The interop harness
+  generates both cases ("sonic bug: ...").  Not yet fixed in Go.
 
 ## jsonio: error line numbers off by one after the first batch (Go bug, reproduced)
 
@@ -89,9 +97,15 @@ an entry says when that hasn't happened yet.
   so the value differs from Go's (SUP shows a real U+FFFD).  JSON
   output is the same because Go's JSON writer makes the same
   replacement.
+  Object keys are converted the same way before the duplicate check,
+  so keys that differ only in invalid bytes (`{"\xff":1,"\xfe":2}`) are
+  an error in Rust (`duplicate field "\xfe"`), where Go keeps them as
+  distinct fields (or map keys with `-json.maps`).  Map entries are
+  sorted by the converted keys.
 - Why: `superdb::Value::String` holds a Rust `String`, which must be
-  valid UTF-8.
-- Where: `crates/superdb-sio/src/jsonio/builder.rs` (`to_string`).
+  valid UTF-8, and a record can't have two fields with one name.
+- Where: `crates/superdb-sio/src/jsonio/builder.rs` (`to_string`,
+  `on_object_key`).
 
 ## jsonio: Unicode tables for NFC and the duplicate field message
 

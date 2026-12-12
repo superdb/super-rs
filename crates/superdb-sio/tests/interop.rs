@@ -326,9 +326,27 @@ fn generated_cases() -> Vec<Input> {
         format!("[{}1]\n2\n", "1,".repeat(300 * 1024)).into_bytes(),
         &[],
     );
+    // sonic's string scan misreads a top-level string when the bytes of
+    // it that are in the buffer (after the quote) are a multiple of 64:
+    // it accepts an unterminated one and rejects a valid one that crosses
+    // the 512 KiB read buffer.
     add(
-        "unterminated string bigger than buffer",
+        "sonic bug: unterminated string bigger than buffer",
         format!("1\n\"{}", "z".repeat(600 * 1024)).into_bytes(),
+        &[],
+    );
+    let crossing = |pad: usize| {
+        format!("\"{}\"\n\"{}tail\"\n1\n", "x".repeat(pad), "y".repeat(64)).into_bytes()
+    };
+    // The second string's quote and 64 y's end at byte 524288.
+    add(
+        "sonic bug: string crossing the read buffer",
+        crossing(524_220),
+        &[],
+    );
+    add(
+        "string crossing the read buffer, one byte later",
+        crossing(524_221),
         &[],
     );
     // Nesting.
@@ -629,8 +647,12 @@ fn known_reader_mismatch(input: &Input) -> Option<&'static str> {
             "gzip, which Go's anyio decompresses",
         ),
         (
-            "unterminated string",
-            "sonic accepts an unterminated string whose length is a multiple of 64",
+            "invalid utf8 keys collide",
+            "invalid UTF-8 keys that collide as U+FFFD, an error in Rust",
+        ),
+        (
+            "sonic bug:",
+            "sonic misreads a top-level string with a multiple of 64 bytes in the buffer",
         ),
     ] {
         if input.name.contains(name) {
