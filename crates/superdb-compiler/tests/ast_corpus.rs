@@ -11,7 +11,12 @@
 //!
 //! It runs `$SUPER` on the queries in `$SUPER_SRC` (default
 //! `~/repo/super-pin`), the super source tree that `$SUPER` was built
-//! from.  Without `SUPER` it reports that it skipped and passes.
+//! from: the ztest and book queries, the lines of
+//! `compiler/parser/valid.spq`, and the lines of `data/extra.spq`, which
+//! produce node kinds the others don't.  A query that `super compile`
+//! rejects is excluded only if its source expects it to fail or skips it
+//! (see `corpus::Query::may_fail`); any other compile failure fails the
+//! test.  Without `SUPER` it reports that it skipped and passes.
 
 mod corpus;
 
@@ -46,8 +51,21 @@ fn corpus_round_trip() {
     );
     let ztests = corpus::ztest_queries(&src);
     let book = corpus::book_queries(&src);
-    let nztests = ztests.len();
-    let queries: Vec<corpus::Query> = ztests.into_iter().chain(book).collect();
+    let valid = corpus::line_queries(
+        &src.join("compiler/parser/valid.spq"),
+        "compiler/parser/valid.spq",
+    );
+    let extra = corpus::line_queries(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/extra.spq"),
+        "superdb-compiler/tests/data/extra.spq",
+    );
+    let (nztests, nbook, nvalid, nextra) = (ztests.len(), book.len(), valid.len(), extra.len());
+    let queries: Vec<corpus::Query> = ztests
+        .into_iter()
+        .chain(book)
+        .chain(valid)
+        .chain(extra)
+        .collect();
 
     let results = Mutex::new(vec![None; queries.len()]);
     let next = Mutex::new(0);
@@ -62,7 +80,7 @@ fn corpus_round_trip() {
                         *next - 1
                     };
                     let Some(q) = queries.get(i) else { break };
-                    let r = round_trip(sup.as_ref(), &q.text);
+                    let r = round_trip(sup.as_ref(), q);
                     results.lock().unwrap()[i] = Some(r);
                 }
             });
@@ -81,11 +99,13 @@ fn corpus_round_trip() {
     let identical = count(&|r| matches!(r, Outcome::Passed { identical: true }));
     let mut failures = Vec::new();
     report!(
-        "ast_corpus: {} queries ({} ztest, {} book), {} excluded, {} round-tripped \
-         ({} with identical BSUP), {} failed",
+        "ast_corpus: {} queries ({} ztest, {} book, {} valid.spq, {} extra.spq), \
+         {} excluded, {} round-tripped ({} with identical BSUP), {} failed",
         queries.len(),
         nztests,
-        queries.len() - nztests,
+        nbook,
+        nvalid,
+        nextra,
         excluded,
         passed,
         identical,
@@ -115,7 +135,7 @@ fn corpus_round_trip() {
 
 #[derive(Clone, Debug)]
 enum Outcome {
-    /// `super compile` rejected the query.
+    /// `super compile` rejected a query whose source expects it to fail.
     Excluded(String),
     Failed(String),
     Passed {
@@ -123,7 +143,8 @@ enum Outcome {
     },
 }
 
-fn round_trip(sup: &std::ffi::OsStr, query: &str) -> Outcome {
+fn round_trip(sup: &std::ffi::OsStr, q: &corpus::Query) -> Outcome {
+    let query = q.text.as_str();
     if query.starts_with('-') {
         return Outcome::Failed("query starts with '-' and would be read as a flag".into());
     }
@@ -133,7 +154,11 @@ fn round_trip(sup: &std::ffi::OsStr, query: &str) -> Outcome {
         .expect("running $SUPER");
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Outcome::Excluded(err.lines().next().unwrap_or("").to_string());
+        let err = format!("{}: {}", out.status, err.lines().next().unwrap_or(""));
+        return match &q.may_fail {
+            Some(why) => Outcome::Excluded(format!("{why}; {err}")),
+            None => Outcome::Failed(format!("super compile failed: {err}")),
+        };
     }
     let go_bsup = out.stdout;
     let mut r = superdb::bsup::Reader::new(&go_bsup[..]);

@@ -16,6 +16,10 @@ pub struct Query {
     /// document or `:line` for a book example.
     pub source: String,
     pub text: String,
+    /// Why the query's source expects it to fail or skips it (a ztest's
+    /// `error` or `skip` field or an mdtest example's `fails` word), if it
+    /// does.  Only such a query may fail to compile.
+    pub may_fail: Option<String>,
 }
 
 /// Returns the query of every `spq` field in the YAML files under the
@@ -32,9 +36,14 @@ pub fn ztest_queries(root: &Path) -> Vec<Query> {
         let rel = path.strip_prefix(root).unwrap().display().to_string();
         for (n, doc) in split_documents(&text).iter().enumerate() {
             if let Some(spq) = spq_field(doc, &rel) {
+                let may_fail = ["skip:", "error:"]
+                    .into_iter()
+                    .find(|k| doc.iter().any(|l| l.starts_with(k)))
+                    .map(|k| format!("ztest has {}", k.trim_end_matches(':')));
                 out.push(Query {
                     source: format!("{rel}#{n}"),
                     text: spq,
+                    may_fail,
                 });
             }
         }
@@ -85,9 +94,13 @@ pub fn book_queries(root: &Path) -> Vec<Query> {
                 i += 1;
             }
             i += 1;
-            if info.split_whitespace().next() != Some("mdtest-spq") {
+            let mut words = info.split_whitespace();
+            if words.next() != Some("mdtest-spq") {
                 continue;
             }
+            let may_fail = words
+                .any(|w| w == "fails")
+                .then(|| "mdtest-spq fails".to_string());
             // Sections are separated by runs of lines starting with '#'.
             let mut j = 0;
             while j < body.len() && body[j].starts_with('#') {
@@ -103,10 +116,27 @@ pub fn book_queries(root: &Path) -> Vec<Query> {
             out.push(Query {
                 source: format!("{rel}:{}", start + 1),
                 text: spq,
+                may_fail,
             });
         }
     }
     out
+}
+
+/// Returns a query for each line of `path` that isn't empty or a comment
+/// (starting with `#`), with `name` and the line number as its source.
+/// None of them may fail.
+pub fn line_queries(path: &Path, name: &str) -> Vec<Query> {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|(i, l)| Query {
+            source: format!("{name}:{}", i + 1),
+            text: l.to_string(),
+            may_fail: None,
+        })
+        .collect()
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>, want: &dyn Fn(&Path) -> bool) {
