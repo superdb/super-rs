@@ -148,10 +148,17 @@ an entry says when that hasn't happened yet.
   - `nano.Ts`: Go's is `int64`; Rust's (`Timestamp`) is `timestamp`.
   - `super.Value`: Go's is `{typ:null,base:uint8,len:uint64}`; Rust's
     is `super(all)`.
-  - `super.Type`: Go's is `null`, though `lookupType` means to give it
-    `super(all)`: it compares the interface's package path with
-    `"super"`, where the path is `github.com/superdb/super`, so the
-    check never matches (a Go bug).  Rust's is `type`.
+  - `super.Type` (Go bug, fixed in Rust): Go's is `null`, though
+    `lookupType` means to give it `super(all)`: it compares the
+    interface's package path with `"super"`, where the path is
+    `github.com/superdb/super`, so the check never matches.  Rust gives
+    it `type`, the type of the type values it marshals as.
+    - Repro: `super.Marshal(super.NewContext(), []super.Type{})` has
+      type `[null]` in Go; `marshal(&Context::new(), &Vec::<Type>::new())`
+      has type `[type]` in Rust (test `empty_slices_have_static_types`).
+    - Effect on comparisons with Go: none in the DAG corpus (no Go DAG
+      struct has a `super.Type` field; 1329 queries round-trip
+      identically in each of the three modes).
   Go's static type of a struct also includes its unexported fields and
   those tagged `json:"-"`, which it doesn't encode; a Rust type's
   `lookup_type` lists the fields it encodes.
