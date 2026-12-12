@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use superdb::Value;
+use superdb::{Context, Value};
 use superdb_sio::jsonio::{
     DEFAULT_BYTE_CAP, DEFAULT_INPUT_CAP, Reader, ReaderOpts, ValReader, Writer, WriterOpts,
 };
@@ -544,11 +544,18 @@ fn generated_cases() -> Vec<Input> {
 }
 
 fn decode_bsup(b: &[u8]) -> Result<Vec<Value>, String> {
-    Ok(decode_bsup_raw(b)?.iter().map(Value::defuse).collect())
+    let sctx = Context::new();
+    let vals = decode_bsup_in(b, &sctx)?;
+    Ok(vals.iter().map(|v| v.defuse(&sctx)).collect())
 }
 
 fn decode_bsup_raw(b: &[u8]) -> Result<Vec<Value>, String> {
-    let mut r = superdb::bsup::Reader::new(b);
+    decode_bsup_in(b, &Context::new())
+}
+
+/// Decodes BSUP `b` with its types in `sctx`.
+fn decode_bsup_in(b: &[u8], sctx: &Context) -> Result<Vec<Value>, String> {
+    let mut r = superdb::bsup::Reader::with_context(b, sctx.clone());
     let mut vals = Vec::new();
     loop {
         match r.next_value() {
@@ -957,9 +964,9 @@ fn compare_write(env: &Env, input: &Input) -> WriteOutcome {
     };
     if values.iter().any(has_super) {
         // Go's writer sees defused values.  superdb's `Value::defuse`
-        // doesn't defuse as Go does (and overflows the stack on recursive
-        // named types), so Go writes SUP, which its writer defuses, and
-        // reads that back.  (Go's SUP loses the sign of -0.0.)
+        // doesn't defuse as Go does (it keeps a field of subtype `missing`
+        // as `null`), so Go writes SUP, which its writer defuses, and reads
+        // that back.  (Go's SUP loses the sign of -0.0.)
         let mut args = in_flags.clone();
         args.extend(["-s", "-"]);
         let sup = run(&env.sup, &args, &input.data);

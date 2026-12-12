@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 
-use superdb::Value;
+use superdb::{Context, Value};
 
 use super::Error;
 use super::builder::Builder;
@@ -44,6 +44,9 @@ pub struct Reader<R> {
     /// The paths whose objects are maps if `opts.maps` is set.
     maps: Option<MapPaths>,
     pending: VecDeque<Value>,
+    /// The context the reader's types are created in (Go's reader owns a
+    /// `super.Context` too).
+    sctx: Context,
     /// An error to return after the values before it.
     err: Option<Error>,
 }
@@ -67,6 +70,7 @@ impl<R: Read> Reader<R> {
             stream: Stream::new(r, input_cap, byte_cap),
             maps: opts.maps.then(MapPaths::default),
             pending: VecDeque::new(),
+            sctx: Context::new(),
             err: None,
         }
     }
@@ -96,6 +100,11 @@ impl<R: Read> Reader<R> {
         Ok(Some(values))
     }
 
+    /// Returns the context of the types of the values read.
+    pub fn context(&self) -> &Context {
+        &self.sctx
+    }
+
     /// Returns the next value, or `None` at the end of the input.
     pub fn read(&mut self) -> Result<Option<Value>, Error> {
         while self.pending.is_empty() {
@@ -114,7 +123,7 @@ impl<R: Read> Reader<R> {
         let mut n = table.len();
         let mut err = None;
         loop {
-            let mut builder = Builder::new(self.maps.as_ref());
+            let mut builder = Builder::new(&self.sctx, self.maps.as_ref());
             let failed = (0..n).find_map(|i| {
                 preorder(table.get(i), &mut builder)
                     .err()
@@ -303,5 +312,29 @@ mod tests {
             read_all(input.as_bytes(), false),
             Err("line 1: invalid JSON value".to_string())
         );
+    }
+
+    // The reader creates its types in its own context, which interns them,
+    // so a long stream of values of a few types doesn't grow it.
+    #[test]
+    fn context_stays_flat() {
+        let shapes =
+            "{\"a\":[1,\"x\",{\"b\":null}],\"c\":{\"d\":1.5}}\n[1,2,3]\n[[],[{\"e\":true},2]]\n";
+        let input = shapes.repeat(10_000);
+        let mut r = Reader::new(input.as_bytes(), 7, ReaderOpts::default());
+        let mut n = 0;
+        let mut after_first = 0;
+        while let Some(v) = r.read().unwrap() {
+            if let Value::Array(t, _) = &v {
+                assert!(r.context().is_local(t), "array type of another context");
+            }
+            n += 1;
+            if n == 3 {
+                after_first = r.context().n_types();
+            }
+        }
+        assert_eq!(n, 30_000);
+        assert!(after_first > 0);
+        assert_eq!(r.context().n_types(), after_first);
     }
 }

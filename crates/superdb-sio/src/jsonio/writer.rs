@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use superdb::{Type, Value};
+use superdb::Value;
 
 use super::Error;
 
@@ -82,8 +82,8 @@ impl<W: Write> Writer<W> {
             Value::Record(fields) => self.write_record(tab, fields),
             Value::Array(_, vals) | Value::Set(_, vals) => self.write_array(tab, vals),
             Value::Map(_, _, entries) => self.write_map(tab, entries),
-            Value::Enum(symbols, k) => {
-                let s = convert_enum(symbols, *k);
+            e @ Value::Enum(..) => {
+                let s = convert_enum(e);
                 self.write_color(marshal_string(s).as_bytes(), STRING_COLOR);
                 Ok(())
             }
@@ -213,12 +213,10 @@ impl<W: Write> Writer<W> {
                 )
             }
             Value::Missing | Value::None => ("null".to_string(), STRING_COLOR),
-            v => {
-                return Err(Error::new(format!(
-                    "unsupported type: {}",
-                    type_string(&v.typ())
-                )));
+            Value::Reserved(t, _) => {
+                return Err(Error::new(format!("unsupported type: {t}")));
             }
+            v => unreachable!("not a primitive value: {v:?}"),
         };
         self.write_color(text.as_bytes(), color);
         Ok(())
@@ -268,8 +266,9 @@ fn is_none(val: &Value) -> bool {
     }
 }
 
-fn convert_enum(symbols: &[String], k: u32) -> &str {
-    symbols.get(k as usize).map_or("<bad enum>", String::as_str)
+/// The symbol of enum value `v`.
+fn convert_enum(v: &Value) -> &str {
+    v.enum_symbol().unwrap_or("<bad enum>")
 }
 
 /// Go's `mapKey`: the text of a map key, which is the string itself for a
@@ -284,7 +283,7 @@ fn map_key(key: &Value) -> String {
         // underlying value.
         Value::Named(_, v) if !is_complex_kind(v) => map_key(v),
         Value::Union(_, v) => superdb::sup::format_value(v),
-        Value::Enum(symbols, k) => convert_enum(symbols, *k).to_string(),
+        Value::Enum(..) => convert_enum(key).to_string(),
         Value::Named(..)
         | Value::Record(_)
         | Value::Array(..)
@@ -324,15 +323,41 @@ fn format_primitive(v: &Value) -> String {
         _ => {}
     }
     let s = superdb::sup::format_value(v);
-    let deco = format!("::{}", type_string(&v.typ()));
-    match s.strip_suffix(&deco) {
+    let Some(name) = primitive_type_name(v) else {
+        return s;
+    };
+    match s.strip_suffix(&format!("::{name}")) {
         Some(s) => s.to_string(),
         None => s,
     }
 }
 
-fn type_string(t: &Type) -> String {
-    t.to_string()
+/// The name of primitive value `v`'s type, which needs no `Context`.
+fn primitive_type_name(v: &Value) -> Option<&'static str> {
+    Some(match v {
+        Value::Uint8(_) => "uint8",
+        Value::Uint16(_) => "uint16",
+        Value::Uint32(_) => "uint32",
+        Value::Uint64(_) => "uint64",
+        Value::Int8(_) => "int8",
+        Value::Int16(_) => "int16",
+        Value::Int32(_) => "int32",
+        Value::Int64(_) => "int64",
+        Value::Duration(_) => "duration",
+        Value::Timestamp(_) => "time",
+        Value::Float16(_) => "float16",
+        Value::Float32(_) => "float32",
+        Value::Float64(_) => "float64",
+        Value::Bool(_) => "bool",
+        Value::Bytes(_) => "bytes",
+        Value::String(_) => "string",
+        Value::Ip(_) => "ip",
+        Value::Net(..) => "net",
+        Value::Uuid(_) => "uuid",
+        Value::Type(_) => "type",
+        Value::Null => "null",
+        _ => return None,
+    })
 }
 
 /// Go's `encoding/json` encoding of a string with HTML escaping off.

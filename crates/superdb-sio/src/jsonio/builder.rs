@@ -21,7 +21,7 @@
 
 use std::collections::HashSet;
 
-use superdb::{Type, Value};
+use superdb::{Context, Type, Value};
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use super::mappaths::{MapPaths, PathNode, Stats};
@@ -54,6 +54,8 @@ enum Frame<'m> {
 /// Builds the values of a batch.  It implements the visitor that the
 /// parser calls for each value.
 pub(crate) struct Builder<'m> {
+    /// The context the types of arrays and maps are created in.
+    sctx: &'m Context,
     maps: Option<&'m PathNode>,
     /// The detection statistics, kept only when reading maps.
     stats: Option<Stats>,
@@ -69,8 +71,9 @@ impl<'m> Builder<'m> {
     /// Returns a builder that builds the objects at the paths in `maps` as
     /// maps.  With `maps`, it also keeps the statistics for detecting more
     /// maps.
-    pub fn new(maps: Option<&'m MapPaths>) -> Builder<'m> {
+    pub fn new(sctx: &'m Context, maps: Option<&'m MapPaths>) -> Builder<'m> {
         Builder {
+            sctx,
             maps: maps.and_then(|m| m.root.as_ref()),
             stats: maps.map(|_| Stats::new()),
             stack: Vec::new(),
@@ -235,7 +238,7 @@ impl Visitor for Builder<'_> {
             let mut fields = fields;
             normalize_map(&mut fields);
             let (keys, vals): (Vec<String>, Vec<Value>) = fields.into_iter().unzip();
-            let (typ, vals) = elements(vals);
+            let (typ, vals) = elements(self.sctx, vals);
             let entries = keys.into_iter().map(Value::String).zip(vals).collect();
             Value::Map(Type::STRING, typ, entries)
         } else {
@@ -259,7 +262,7 @@ impl Visitor for Builder<'_> {
         let Some(Frame::Array { elems, .. }) = self.stack.pop() else {
             unreachable!("array end outside an array")
         };
-        let (typ, elems) = elements(elems);
+        let (typ, elems) = elements(self.sctx, elems);
         self.attach(Value::Array(typ, elems));
         Ok(())
     }
@@ -268,11 +271,13 @@ impl Visitor for Builder<'_> {
 /// Returns the element type of an array or map with values `vals` (the
 /// union of their types, or `none` for no values) and the values as
 /// elements of that type (in union values if it's a union).
-fn elements(vals: Vec<Value>) -> (Type, Vec<Value>) {
+fn elements(sctx: &Context, vals: Vec<Value>) -> (Type, Vec<Value>) {
     if vals.is_empty() {
         return (Type::NONE, vals);
     }
-    let typ = Type::union(vals.iter().map(Value::typ)).expect("union of value types");
+    let typ = sctx
+        .unique_union(vals.iter().map(|v| v.typ(sctx)))
+        .expect("union of value types");
     if !matches!(typ, Type::Union(_)) {
         return (typ, vals);
     }
