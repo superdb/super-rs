@@ -310,7 +310,11 @@ pub fn tags_from_rle(runlens: &[u32], n: u32) -> (Vec<u32>, u32) {
     let mut missing_len = 0;
     let mut runs = runlens.iter();
     while let Some(&none_run) = runs.next() {
-        tags[off..off + none_run as usize].fill(1);
+        // Index slot by slot as Go does, so a zero-length run never
+        // touches tags and only a nonzero run past n panics.
+        for k in 0..none_run as usize {
+            tags[off + k] = 1;
+        }
         off += none_run as usize;
         missing_len += none_run;
         match runs.next() {
@@ -424,6 +428,17 @@ mod tests {
     }
 
     // Not in Go.
+
+    #[test]
+    fn tags_from_rle_malformed_runs() {
+        // Go writes tags slot by slot, so zero-length none runs never
+        // index past n even when a values run overshoots it.
+        assert_eq!(tags_from_rle(&[0, 5, 0], 3), (vec![0, 0, 0], 0));
+        assert_eq!(tags_from_rle(&[0, 3, 0, 9, 0], 3), (vec![0, 0, 0], 0));
+        // A nonzero none run past n panics, as in Go.
+        assert!(std::panic::catch_unwind(|| tags_from_rle(&[0, 5, 1], 3)).is_err());
+        assert!(std::panic::catch_unwind(|| tags_from_rle(&[4], 3)).is_err());
+    }
 
     #[test]
     fn rle_round_trip() {

@@ -537,7 +537,7 @@ impl ValueBuilder for UuidValueBuilder {
 
 #[derive(Default)]
 struct IpValueBuilder {
-    values: Vec<std::net::IpAddr>,
+    values: Vec<scode::Addr>,
 }
 
 impl ValueBuilder for IpValueBuilder {

@@ -10,11 +10,21 @@ use std::borrow::Cow;
 use std::fmt;
 
 /// A vector of bits with a length.  A `Bits` of length zero is Go's `Zero`.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Bits {
     bits: Vec<u64>,
     length: u32,
 }
+
+/// Compares lengths and the bits below the length, ignoring any stale
+/// bits past it (Go has no equality on `Bits`).
+impl PartialEq for Bits {
+    fn eq(&self, other: &Bits) -> bool {
+        self.length == other.length && self.get_bits() == other.get_bits()
+    }
+}
+
+impl Eq for Bits {}
 
 /// Go's `bitvec.Zero`.
 pub const ZERO: Bits = Bits {
@@ -290,6 +300,21 @@ mod tests {
         assert_eq!(Bits::new(bits.clone(), 65).true_count(), 8);
         assert_eq!(Bits::new(bits.clone(), 127).true_count(), 15);
         assert_eq!(Bits::new(bits, 128).true_count(), 16);
+    }
+
+    #[test]
+    fn eq_ignores_bits_past_length() {
+        let mut b = Bits::new_true(70);
+        b.shorten(3);
+        assert_eq!(b, Bits::new_true(3));
+        assert_eq!(Bits::new_true(64), Bits::new_true(64));
+        assert_ne!(b, Bits::new_true(4));
+        assert_ne!(b, Bits::new_false(3));
+        assert_ne!(Bits::new_false(3), Bits::new_false(4));
+        let mut c = Bits::new_true(3);
+        c.clear(1);
+        assert_ne!(b, c);
+        assert_eq!(Bits::new_false(0), ZERO);
     }
 
     #[test]

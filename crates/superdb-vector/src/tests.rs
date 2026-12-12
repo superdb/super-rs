@@ -440,7 +440,7 @@ fn consts() {
         (Const::new_bytes(b"ab", 2), Value::Bytes(b"ab".to_vec())),
         (Const::new_string("ab", 2), Value::String("ab".into())),
         (
-            Const::new_ip("1.2.3.4".parse().unwrap(), 2),
+            Const::new_ip(Some("1.2.3.4".parse().unwrap()), 2),
             Value::Ip("1.2.3.4".parse().unwrap()),
         ),
         (Const::new_uuid([3; 16], 2), Value::Uuid([3; 16])),
@@ -537,7 +537,7 @@ fn value_accessors_see_through_forms() {
     assert_eq!(bytes_value(&Const::new_bytes(b"q", 1).into(), 0), b"q");
     assert_eq!(string_value(&pick(&strings(&["a", "b"]), &[1]), 0), "b");
     let ip: IpAddr = "::1".parse().unwrap();
-    assert_eq!(ip_value(&Ip::new(vec![ip]).into(), 0), ip);
+    assert_eq!(ip_value(&Ip::new(vec![Some(ip)]).into(), 0), Some(ip));
     assert_eq!(
         net_value(&Const::new_net((ip, 128), 1).into(), 0),
         (ip, 128)
@@ -692,6 +692,41 @@ fn dynamic_tag_maps() {
     assert_eq!(d.reverse_tag_map(), &[vec![1], vec![0, 2, 4], vec![3]]);
     assert_eq!(d.len(), 5);
     assert!(is_dynamic(&d.into()));
+}
+
+#[test]
+fn apply_zips_operand_lengths() {
+    // Unequal value lengths (2 and 3) so a zipped operand that keeps its
+    // full length (5) is caught.
+    let d: Any = Dynamic::new(
+        vec![0, 1, 1, 0, 1],
+        vec![ints(&[1, 2]), strings(&["a", "b", "c"])],
+    )
+    .into();
+    let mut lens = Vec::new();
+    let mut eval = |vecs: &[Any]| -> Option<Any> {
+        lens.push(
+            vecs.iter()
+                .map(|v| (v.go_type(), v.len()))
+                .collect::<Vec<_>>(),
+        );
+        Some(vecs[0].clone())
+    };
+    let operands = vec![
+        d,
+        Const::new_int(Type::INT64, 5, 5).into(),
+        Missing::new(5).into(),
+        Null::new(5).into(),
+        NoneVec::new(5).into(),
+        TypeOnly::new(Type::INT64, 5).into(),
+    ];
+    apply(APPLY_NONE, &mut eval, operands).unwrap();
+    assert_eq!(lens.len(), 2);
+    for (got, n) in lens.iter().zip([2, 3]) {
+        for (go_type, len) in got {
+            assert_eq!(*len, n, "{go_type}");
+        }
+    }
 }
 
 #[test]

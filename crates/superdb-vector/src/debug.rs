@@ -90,7 +90,13 @@ fn write(w: &mut String, vec: Option<&Any>, indent: &str, _prefix: &str) {
             );
         }
         Any::Ip(v) => {
-            let _ = write!(w, " values={}", slice(&v.values));
+            // Go prints its zero netip.Addr as "invalid IP".
+            let ips: Vec<String> = v
+                .values
+                .iter()
+                .map(|a| a.map_or("invalid IP".to_string(), |a| a.to_string()))
+                .collect();
+            let _ = write!(w, " values={}", slice(&ips));
         }
         Any::Uuid(v) => {
             let vals: Vec<String> = v.values.iter().map(|u| format!("{u:02x?}")).collect();

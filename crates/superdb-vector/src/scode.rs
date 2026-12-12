@@ -309,20 +309,39 @@ pub fn decode_float(b: &[u8]) -> f64 {
     }
 }
 
+/// An IP address as Go's `netip.Addr` holds it: `None` is Go's zero
+/// `Addr`, which encodes as an empty body.
+pub type Addr = Option<IpAddr>;
+
 /// Go's `super.EncodeIP`.
-pub fn encode_ip(a: &IpAddr) -> Small {
+pub fn encode_ip(a: &Addr) -> Small {
     match a {
-        IpAddr::V4(a) => Small::new(&a.octets()),
-        IpAddr::V6(a) => Small::new(&a.octets()),
+        Some(IpAddr::V4(a)) => Small::new(&a.octets()),
+        Some(IpAddr::V6(a)) => Small::new(&a.octets()),
+        None => Small::new(&[]),
     }
 }
 
 /// Go's `super.DecodeIP`.
-pub fn decode_ip(b: &[u8]) -> IpAddr {
+/// Like Go's `netip.Addr.UnmarshalBinary`, an empty body decodes to the
+/// zero `Addr` (`None`).
+pub fn decode_ip(b: &[u8]) -> Addr {
     match b.len() {
-        4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(b).unwrap())),
-        16 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(b).unwrap())),
-        n => panic!("failure trying to decode IP address: length {n}"),
+        0 => None,
+        _ => {
+            Some(ip_from_slice(b).unwrap_or_else(|| {
+                panic!("failure trying to decode IP address: length {}", b.len())
+            }))
+        }
+    }
+}
+
+/// Go's `netip.AddrFromSlice`.
+fn ip_from_slice(b: &[u8]) -> Option<IpAddr> {
+    match b.len() {
+        4 => Some(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(b).unwrap()))),
+        16 => Some(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(b).unwrap()))),
+        _ => None,
     }
 }
 
@@ -332,7 +351,7 @@ pub type Prefix = (IpAddr, u8);
 /// Go's `super.EncodeNet`: the masked address followed by the mask.
 pub fn encode_net(p: &Prefix) -> Vec<u8> {
     let (addr, bits) = *p;
-    let mut a = encode_ip(&addr).to_vec();
+    let mut a = encode_ip(&Some(addr)).to_vec();
     let mut mask = vec![0u8; a.len()];
     for i in 0..usize::from(bits).min(a.len() * 8) {
         mask[i / 8] |= 0x80 >> (i % 8);
@@ -354,7 +373,10 @@ pub fn decode_net(b: &[u8]) -> Prefix {
             break;
         }
     }
-    (decode_ip(addr), ones)
+    let addr = ip_from_slice(addr).unwrap_or_else(|| {
+        panic!("failure trying to decode IP subnet that is not 8 or 32 bytes long")
+    });
+    (addr, ones)
 }
 
 /// Go's `super.EncodeUUID`.
@@ -476,6 +498,24 @@ mod tests {
         }
         assert!(encode_uint(0).is_empty());
         assert_eq!(decode_uint(&encode_uint(u64::MAX)), u64::MAX);
+    }
+
+    #[test]
+    fn ip_zero_addr() {
+        // Go's DecodeIP returns the zero netip.Addr for an empty body, and
+        // EncodeIP encodes it as an empty body.
+        assert_eq!(decode_ip(&[]), None);
+        assert!(encode_ip(&None).is_empty());
+        let v4 = decode_ip(&[10, 0, 0, 1]);
+        assert_eq!(v4, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(&*encode_ip(&v4), &[10, 0, 0, 1]);
+        let mut vb = crate::new_value_builder(&superdb::Type::IP);
+        vb.write(&[]);
+        let vec = vb.build(&crate::types::Context::new());
+        let mut b = Builder::new();
+        vec.serialize(&mut b, 0);
+        assert_eq!(b.bytes(), &[0x00]);
+        assert_eq!(crate::format(&vec), "IP type=ip len=1 values=[invalid IP]");
     }
 
     #[test]

@@ -2,20 +2,19 @@
 //!
 //! Go source: `vector/ip.go`.
 
-use std::net::IpAddr;
-
+use crate::scode::Addr;
 use crate::{Any, format};
 
 /// A vector of IP addresses (Go's `IP`).
 #[derive(Clone, Debug, Default)]
 pub struct Ip {
     /// The values.
-    pub values: Vec<IpAddr>,
+    pub values: Vec<Addr>,
 }
 
 impl Ip {
     /// Go's `NewIP`.
-    pub fn new(values: Vec<IpAddr>) -> Ip {
+    pub fn new(values: Vec<Addr>) -> Ip {
         Ip { values }
     }
 
@@ -32,7 +31,7 @@ impl Ip {
 
 /// Go's `IPValue`: the value at `slot` of `val`, which must be of kind
 /// [`Kind::Ip`](crate::Kind::Ip).
-pub fn ip_value(val: &Any, slot: u32) -> IpAddr {
+pub fn ip_value(val: &Any, slot: u32) -> Addr {
     match val {
         Any::Ip(v) => v.values[slot as usize],
         Any::Const(v) => ip_value(&v.any, 0),

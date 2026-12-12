@@ -2,9 +2,7 @@
 //!
 //! Go source: `vector/const.go`.
 
-use std::net::IpAddr;
-
-use crate::scode::{Builder, Prefix};
+use crate::scode::{Addr, Builder, Prefix};
 use crate::types::{Context, Type};
 use crate::{
     Any, Bool, Bytes, BytesTable, Float, Int, Ip, Net, StringVec, TypeValue, Uint, Uuid,
@@ -68,7 +66,7 @@ impl Const {
     }
 
     /// Go's `NewConstIP`.
-    pub fn new_ip(v: IpAddr, length: u32) -> Const {
+    pub fn new_ip(v: Addr, length: u32) -> Const {
         Const::new(Ip::new(vec![v]).into(), length)
     }
 
