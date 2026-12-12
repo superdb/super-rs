@@ -340,7 +340,10 @@ impl ValueBuilder for UnionValueBuilder {
     fn build(self: Box<Self>, sctx: &Context) -> Any {
         let vecs = self.values.into_iter().map(|v| v.build(sctx)).collect();
         match self.rle {
-            Some(rle) => Union::from_rle(self.typ, rle.end(self.count), vecs).into(),
+            // The builder's runs cover its values.
+            Some(rle) => Union::from_rle(self.typ, rle.end(self.count), vecs)
+                .expect("union runs")
+                .into(),
             None => Union::new(self.typ, self.tags, vecs).into(),
         }
     }

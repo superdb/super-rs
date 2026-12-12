@@ -136,6 +136,42 @@ an entry says when that hasn't happened yet.
   `try_lookup_type_option`); test `option_of_none_type_value_is_an_error`.
   Go's `context.go`.  Not yet fixed in Go.
 
+## An empty IP body is malformed (Go bug)
+
+- What: Go decodes an `ip` value with an empty body as its zero
+  `netip.Addr` (`netip.Addr.UnmarshalBinary` accepts it), and Go's SUP
+  formatter prints that as `invalid IP`, which Go's own SUP reader
+  rejects.  Rust rejects the empty body when it decodes the value
+  ("malformed BSUP: bad ip body"), as it does any body that isn't 4 or 16
+  bytes, so `Value::Ip` holds an `IpAddr`.
+  - Repro: `super.Marshal(super.NewContext(), struct{ A netip.Addr }{})`
+    formats as `{A:invalid IP}`, and `echo '{A:invalid IP}' | super -i
+    sup -s -` fails with `syntax error at "invalid"`.
+  - Rust ports a Go `netip.Addr` that may be zero as an
+    `Option<IpAddr>` (`None` marshals as `null`).
+- Why: a value Rust accepts must print as SUP that reads back.
+- Where: `crates/superdb/src/value.rs` (`decode_ip`), test
+  `empty_ip_is_an_error`.  superdb-vector's `scode::decode_ip` still
+  decodes the zero `Addr` for Go's vector code, but its values become
+  `Value`s through `Value::decode`.  Not yet fixed in Go.
+
+## tags_from_rle fails on a run past its tags (Go bug)
+
+- What: Go's `TagsFromRLE` indexes past its slice of tags, and panics,
+  when a run of tag 1 extends past the `n` tags.  Rust's
+  `superdb_vector::tags_from_rle` returns an error, and
+  `Union::from_rle`, `Union::none_rle` and `OptionVec::from_rle` check
+  the runs and fail the same way.  (Go's `NewUnionFromRLE` defers the
+  panic until the tags are decoded.)  As in Go, a run of tag 0 past the
+  tags, or an empty run of tag 1 after them, is not an error.
+  - Repro: `vector.TagsFromRLE([]uint32{4}, 3)` panics with an index
+    out of range.
+- Why: malformed input shouldn't panic.
+- Where: `crates/superdb-vector/src/union.rs` (`tags_from_rle`,
+  `none_runs`), `crates/superdb-vector/src/option.rs`; test
+  `tags_from_rle_malformed_runs`.  Go's `vector/union.go`.  Not yet
+  fixed in Go.
+
 ## Marshal: the static types of leaf types
 
 - What: the static type Rust gives a leaf type (`Marshal::lookup_type`,

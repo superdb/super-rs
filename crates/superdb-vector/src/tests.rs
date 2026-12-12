@@ -149,11 +149,7 @@ fn corpus() -> Vec<(Kind, &'static str, Vec<Value>)> {
             "String",
             vec![Value::String("".into()), Value::String("héllo".into())],
         ),
-        (
-            Kind::Ip,
-            "IP",
-            vec![Value::Ip(Some(ip4)), Value::Ip(Some(ip6))],
-        ),
+        (Kind::Ip, "IP", vec![Value::Ip(ip4), Value::Ip(ip6)]),
         (
             Kind::Net,
             "Net",
@@ -457,7 +453,7 @@ fn consts() {
         (Const::new_string("ab", 2), Value::String("ab".into())),
         (
             Const::new_ip(Some("1.2.3.4".parse().unwrap()), 2),
-            Value::Ip(Some("1.2.3.4".parse().unwrap())),
+            Value::Ip("1.2.3.4".parse().unwrap()),
         ),
         (Const::new_uuid([3; 16], 2), Value::Uuid([3; 16])),
         (
@@ -648,7 +644,7 @@ fn union_constructors() {
     assert_eq!(u.values()[0].len(), 0);
     assert_eq!(u.values()[0].typ(), Type::INT64);
     // none_rle of a plain vector: runs of 1 missing, 2 values, 1 missing.
-    let u = Union::none_rle(&sctx, ints(&[1, 2]), 4, &[1, 2, 1]);
+    let u = Union::none_rle(&sctx, ints(&[1, 2]), 4, &[1, 2, 1]).unwrap();
     assert_eq!(u.typ.to_string(), "int64|missing");
     assert_eq!(u.tags(), &[1, 0, 0, 1]);
     assert!(!u.is_normalized_option());
@@ -663,7 +659,7 @@ fn union_constructors() {
     );
     // none_rle of a union adds missing to its types and keeps its tags.
     let inner = Union::new(utyp, vec![1, 0], vec![ints(&[7]), strings(&["s"])]);
-    let u = Union::none_rle(&sctx, inner.into(), 3, &[0, 1, 1]);
+    let u = Union::none_rle(&sctx, inner.into(), 3, &[0, 1, 1]).unwrap();
     assert_eq!(u.typ.to_string(), "int64|string|missing");
     assert_eq!(u.tags(), &[1, 2, 0]);
     assert_eq!(
@@ -891,7 +887,9 @@ fn apply_options() {
         ["-1", "\"hi\""]
     );
     // Defuse missings out of a union with missing.
-    let um: Any = Union::none_rle(&sctx, ints(&[1, 2]), 3, &[0, 1, 1]).into();
+    let um: Any = Union::none_rle(&sctx, ints(&[1, 2]), 3, &[0, 1, 1])
+        .unwrap()
+        .into();
     let mut eval = |vecs: &[Any]| {
         // The values are picked from the union, which gives a union.
         assert!(
@@ -1014,7 +1012,7 @@ fn options() {
     let o = under_option(&pick(&both, &[1]));
     assert_eq!(o.len(), 1);
     // from_rle: runs of 1 none, 2 somes, 1 none.
-    let o = OptionVec::from_rle(&sctx, ints(&[5, 6]), 4, &[1, 2, 1]);
+    let o = OptionVec::from_rle(&sctx, ints(&[5, 6]), 4, &[1, 2, 1]).unwrap();
     assert_eq!(o.typ, otyp);
     assert_eq!(
         sups(&o.into()),
