@@ -14,6 +14,18 @@
 //! [`SpqRunner`]; the only one so far, [`ExternalSuper`], runs a
 //! `super` binary out of process in a way that matches Go's in-process
 //! setup (see its docs).
+//!
+//! Known differences from Go that no test in the pinned corpus hits, left
+//! as is:
+//!
+//! * YAML scalars are decoded by saphyr-parser, not go-yaml, so the text
+//!   of unusual plain scalars (e.g. `0x10` or `1e3` in a string field)
+//!   may be normalized differently.
+//! * Regexps run on Rust's `regex`, whose `\s`, `\b` and `\w` are
+//!   Unicode-aware where Go's RE2 classes are ASCII-only.
+//! * A test with both `spq` and `script` runs as a script test.  Go
+//!   never runs one: its in-process run skips script tests and its script
+//!   run skips SPQ tests.
 
 pub mod shell;
 mod yaml;
@@ -301,6 +313,16 @@ pub trait SpqRunner: Sync {
 /// the newline `super` adds.  A zero exit with output on standard error
 /// is also reported as an error, so nothing `super` prints goes
 /// unchecked.
+///
+/// Known divergences from Go's in-process run, none of which occur in
+/// the pinned corpus and all of which go away with in-process execution:
+///
+/// * The `debug` operator's output: in process, Go's `vio.Copy` merges it
+///   into the main output; the CLI writes it to standard error.
+/// * `flags: -o <file>`: the CLI writes the output to that file, while in
+///   process the output always goes to the test's buffer.
+/// * CLI-only flags such as `-aggmem` or `-s` work here, but Go rejects
+///   them in process, since its flag set has only input and output flags.
 pub struct ExternalSuper {
     pub super_path: std::path::PathBuf,
     /// Extra environment variables for `super` (e.g. `SUPER_FUSEINPUT`).
@@ -312,12 +334,8 @@ impl ExternalSuper {
     pub fn args(z: &ZTest) -> Vec<String> {
         let mut args: Vec<String> = vec!["-f=sup".into(), "-pretty=0".into()];
         let flags: Vec<&str> = z.flags.split_whitespace().collect();
-        // Go's runInternal sets env.Static = !inflags.Dynamic.  Go's flag
-        // package accepts one or two leading dashes and "=true".
-        let dynamic = flags
-            .iter()
-            .any(|f| matches!(f.trim_start_matches('-'), "dynamic" | "dynamic=true"));
-        if !dynamic {
+        // Go's runInternal sets env.Static = !inflags.Dynamic.
+        if !is_dynamic(&flags) {
             args.push("-static".into());
         }
         args.extend(flags.iter().map(|s| s.to_string()));
@@ -330,12 +348,40 @@ impl ExternalSuper {
     }
 }
 
+/// Whether Go's flag package would leave `-dynamic` set after parsing
+/// `flags`: it takes `-dynamic` or `--dynamic`, or `-dynamic=<bool>`
+/// with the value parsed by `strconv.ParseBool`, and the last one wins.
+fn is_dynamic(flags: &[&str]) -> bool {
+    let mut dynamic = false;
+    for f in flags {
+        let Some(f) = f.strip_prefix("--").or_else(|| f.strip_prefix('-')) else {
+            continue;
+        };
+        match f.split_once('=') {
+            None if f == "dynamic" => dynamic = true,
+            Some(("dynamic", v)) => {
+                if let Some(b) = parse_bool(v) {
+                    dynamic = b;
+                }
+            }
+            _ => {}
+        }
+    }
+    dynamic
+}
+
+/// Go's `strconv.ParseBool`.
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
+    }
+}
+
 impl SpqRunner for ExternalSuper {
     fn run(&self, z: &ZTest, timeout: Duration) -> Result<SpqResult, String> {
-        let dir = tempfile::Builder::new()
-            .prefix("ztest-spq")
-            .tempdir()
-            .map_err(|e| e.to_string())?;
+        let dir = crate::cleanup::TempDir::new("ztest-spq").map_err(|e| e.to_string())?;
         let stdin = match &z.input {
             Some(input) => {
                 let path = dir.path().join(".ztest-stdin");
@@ -390,6 +436,16 @@ pub fn re2_compat(re: &str) -> String {
                     out.push(n);
                 }
                 i += 2;
+                // \p{..}, \P{..} and \x{..} take their braces with them.
+                if matches!(chars.get(i - 1), Some('p' | 'P' | 'x')) && chars.get(i) == Some(&'{') {
+                    while let Some(&b) = chars.get(i) {
+                        out.push(b);
+                        i += 1;
+                        if b == '}' {
+                            break;
+                        }
+                    }
+                }
                 continue;
             }
             '[' if !in_class => {
@@ -618,6 +674,51 @@ mod tests {
         assert_eq!(re2_compat(r"\{[{]x{,2}"), r"\{[{]x\{,2}");
         assert_eq!(re2_compat(r"[]{]{"), r"[]{]\{");
         assert!(Regex::new(&re2_compat("{\n  name: \"p1\"\n}")).is_ok());
+    }
+
+    #[test]
+    fn re2_escapes_with_braces() {
+        for re in [
+            r"^\p{Lu}",
+            r"\P{Greek}x{2}",
+            r"\x{41}",
+            r"\pL{2}",
+            r"[\p{Lu}]",
+        ] {
+            assert_eq!(re2_compat(re), re);
+            assert!(Regex::new(&re2_compat(re)).is_ok(), "{re}");
+        }
+        assert!(Regex::new(&re2_compat(r"^\p{Lu}")).unwrap().is_match("A"));
+        assert_eq!(re2_compat(r"\x41{"), r"\x41\{");
+    }
+
+    #[test]
+    fn dynamic_flag_values() {
+        for (flags, dynamic) in [
+            ("-dynamic", true),
+            ("--dynamic", true),
+            ("-dynamic=true", true),
+            ("-dynamic=1", true),
+            ("-dynamic=t", true),
+            ("-dynamic=T", true),
+            ("-dynamic=TRUE", true),
+            ("--dynamic=True", true),
+            ("-dynamic=false", false),
+            ("-dynamic=0", false),
+            ("-dynamic=F", false),
+            ("-dynamic -dynamic=False", false),
+            ("-dynamic=0 -dynamic", true),
+            ("-dynamicx", false),
+            ("-i json", false),
+        ] {
+            let z = ZTest {
+                spq: "x".into(),
+                flags: flags.into(),
+                ..Default::default()
+            };
+            let has_static = ExternalSuper::args(&z).iter().any(|a| a == "-static");
+            assert_eq!(has_static, !dynamic, "{flags}");
+        }
     }
 
     #[test]

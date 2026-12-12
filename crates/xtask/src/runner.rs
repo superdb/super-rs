@@ -188,7 +188,7 @@ pub fn run_case(case: &Case, cfg: &Config) -> Outcome {
     }
     let res = match z.style() {
         Style::Spq => z.run_spq(cfg.spq, cfg.timeout),
-        Style::Script => match tempfile::Builder::new().prefix("ztest").tempdir() {
+        Style::Script => match crate::cleanup::TempDir::new("ztest") {
             Err(e) => Err(e.to_string()),
             Ok(tmp) => {
                 let test_dir = case.path.parent().expect("file has a parent");
@@ -236,41 +236,219 @@ pub fn run_all(
         .collect()
 }
 
-/// Reads a pass list: one test id per line.  Blank lines and lines
-/// starting with `#` are ignored.  A missing file is an empty list.
-pub fn read_pass_list(path: &Path) -> Result<BTreeSet<String>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(format!("{}: {}", path.display(), e)),
-    };
-    let mut ids = BTreeSet::new();
-    for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.contains(char::is_whitespace) {
-            return Err(format!(
-                "{}:{}: a pass list line holds only a test id",
-                path.display(),
-                n + 1
-            ));
-        }
-        if !ids.insert(line.to_string()) {
-            return Err(format!(
-                "{}:{}: duplicate id {}",
-                path.display(),
-                n + 1,
-                line
-            ));
-        }
-    }
-    Ok(ids)
+/// The pass list: the tests the port passes, one per line as
+///
+/// ```text
+/// <test id>  <hash>
+/// ```
+///
+/// where the hash is [`test_hash`] of the test when it was last seen
+/// passing.  The hash ties an entry to the test's content, since a pin
+/// bump can change a test or move another test to its id.  Comment lines
+/// (starting with `#`) and blank lines are kept as they are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassList {
+    lines: Vec<PassLine>,
 }
 
-/// Reads a skip list: lines of the form `<id> # <reason>`.  Every entry
-/// needs a reason.  Blank lines and lines starting with `#` are ignored.
+#[derive(Debug, Clone, PartialEq)]
+enum PassLine {
+    Text(String),
+    Entry { id: String, hash: String },
+}
+
+/// What [`PassList::set`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetResult {
+    Added,
+    Refreshed,
+    Unchanged,
+}
+
+const PASS_LIST_HEADER: &str = "\
+# Ztests the Rust port passes, one per line as <test id>  <hash>, where
+# the hash is of the test's content when it last passed.
+# `cargo xtask ztest --check` fails if any of them fails, is skipped, or
+# has changed, and `cargo xtask ztest --update` adds tests that newly
+# pass and refreshes the hashes of changed tests that pass.
+";
+
+impl PassList {
+    /// Reads a pass list.  A missing file is an empty list with the
+    /// standard header.
+    pub fn read(path: &Path) -> Result<PassList, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => PassList::parse(&text).map_err(|e| format!("{}:{}", path.display(), e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok(PassList::parse(PASS_LIST_HEADER).expect("header parses"))
+            }
+            Err(e) => Err(format!("{}: {}", path.display(), e)),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<PassList, String> {
+        let mut lines = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (n, line) in text.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                lines.push(PassLine::Text(line.to_string()));
+                continue;
+            }
+            let fields: Vec<&str> = t.split_whitespace().collect();
+            let [id, hash] = fields[..] else {
+                return Err(format!("{}: want <test id> <hash>", n + 1));
+            };
+            if !is_hash(hash) {
+                return Err(format!("{}: malformed hash {hash:?}", n + 1));
+            }
+            if !seen.insert(id.to_string()) {
+                return Err(format!("{}: duplicate id {id}", n + 1));
+            }
+            lines.push(PassLine::Entry {
+                id: id.to_string(),
+                hash: hash.to_string(),
+            });
+        }
+        Ok(PassList { lines })
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.lines.iter().filter_map(|l| match l {
+            PassLine::Entry { id, hash } => Some((id.as_str(), hash.as_str())),
+            PassLine::Text(_) => None,
+        })
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.entries().map(|(id, _)| id)
+    }
+
+    /// The hash recorded for `id`, if it's on the list.
+    pub fn hash(&self, id: &str) -> Option<&str> {
+        self.entries().find(|(i, _)| *i == id).map(|(_, h)| h)
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.hash(id).is_some()
+    }
+
+    /// Records that `id` passes with content hash `hash`.  A new entry
+    /// goes before the first entry whose id sorts after it, so a sorted
+    /// list stays sorted.
+    pub fn set(&mut self, id: &str, hash: &str) -> SetResult {
+        for line in &mut self.lines {
+            if let PassLine::Entry { id: i, hash: h } = line
+                && i == id
+            {
+                if h == hash {
+                    return SetResult::Unchanged;
+                }
+                *h = hash.to_string();
+                return SetResult::Refreshed;
+            }
+        }
+        let entry = PassLine::Entry {
+            id: id.to_string(),
+            hash: hash.to_string(),
+        };
+        let at = self
+            .lines
+            .iter()
+            .position(|l| matches!(l, PassLine::Entry { id: i, .. } if i.as_str() > id))
+            .unwrap_or(self.lines.len());
+        self.lines.insert(at, entry);
+        SetResult::Added
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        for line in &self.lines {
+            match line {
+                PassLine::Text(t) => s.push_str(t),
+                PassLine::Entry { id, hash } => {
+                    s.push_str(id);
+                    s.push_str("  ");
+                    s.push_str(hash);
+                }
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        fs::write(path, self.to_text())
+    }
+}
+
+const HASH_LEN: usize = 8;
+
+fn is_hash(s: &str) -> bool {
+    s.len() == HASH_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A short hash of what a test does and expects: its query or script,
+/// flags, environment, inputs and expected outputs, including the files
+/// in the test's directory that they name.  Not its `skip` or `tag`,
+/// which `--check` handles separately.  `None` for a file that didn't
+/// load.
+pub fn test_hash(case: &Case) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let z = case.test.as_ref().ok()?;
+    let dir = case.path.parent()?;
+    let mut h = Sha256::new();
+    let mut put = |name: &str, b: Option<&[u8]>| {
+        h.update(name.as_bytes());
+        match b {
+            None => h.update([0]),
+            Some(b) => {
+                h.update([1]);
+                h.update((b.len() as u64).to_le_bytes());
+                h.update(b);
+            }
+        }
+    };
+    put("spq", Some(z.spq.as_bytes()));
+    put("flags", Some(z.flags.as_bytes()));
+    put("input", z.input.as_deref());
+    put("output", Some(&z.output));
+    put("error", Some(z.error.as_bytes()));
+    put("script", Some(z.script.as_bytes()));
+    for name in z.env.iter().flatten() {
+        put("env", Some(name.as_bytes()));
+    }
+    for (kind, files) in [("inputs", &z.inputs), ("outputs", &z.outputs)] {
+        put(kind, files.as_ref().map(|_| &b""[..]));
+        for f in files.iter().flatten() {
+            put("name", Some(f.name.as_bytes()));
+            put("data", f.data.as_deref());
+            put("source", Some(f.source.as_bytes()));
+            put("regexp", Some(f.re.as_bytes()));
+            if f.data.is_none() && f.re.is_empty() {
+                let path = dir.join(if f.source.is_empty() {
+                    &f.name
+                } else {
+                    &f.source
+                });
+                put("file", fs::read(path).ok().as_deref());
+            }
+        }
+    }
+    let digest = h.finalize();
+    Some(
+        digest
+            .iter()
+            .take(HASH_LEN / 2)
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// Reads a skip list: lines of the form `<id> # <reason>`, where white
+/// space precedes the `#`.  Every entry needs a reason.  Blank lines and lines starting with `#` are ignored.
 pub fn read_skip_list(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
@@ -284,8 +462,15 @@ pub fn read_skip_list(path: &Path) -> Result<BTreeMap<String, String>, String> {
             continue;
         }
         let err = |msg: &str| format!("{}:{}: {}", path.display(), n + 1, msg);
-        let Some((id, reason)) = line.split_once('#') else {
-            return Err(err("a skip list entry needs a reason after #"));
+        // The reason follows the first '#' preceded by white space, so an
+        // id may contain '#'.
+        let split = line
+            .char_indices()
+            .find(|&(i, c)| c == '#' && line[..i].ends_with(char::is_whitespace));
+        let Some((id, reason)) = split.map(|(i, _)| (&line[..i], &line[i + 1..])) else {
+            return Err(err(
+                "a skip list entry needs a reason after white space and #",
+            ));
         };
         let (id, reason) = (id.trim(), reason.trim());
         if id.is_empty() || id.contains(char::is_whitespace) {
@@ -299,22 +484,6 @@ pub fn read_skip_list(path: &Path) -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(skips)
-}
-
-const PASS_LIST_HEADER: &str = "\
-# Ztests the Rust port passes: one test id per line, sorted.
-# `cargo xtask ztest --check` fails if any of them fails, and
-# `cargo xtask ztest --update` adds the tests that newly pass.
-";
-
-/// Writes a pass list, sorted, with a header comment.
-pub fn write_pass_list(path: &Path, ids: &BTreeSet<String>) -> io::Result<()> {
-    let mut s = String::from(PASS_LIST_HEADER);
-    for id in ids {
-        s.push_str(id);
-        s.push('\n');
-    }
-    fs::write(path, s)
 }
 
 /// Pass counts by report group: group → (passed, total).
@@ -357,23 +526,80 @@ mod tests {
     }
 
     #[test]
-    fn lists() {
+    fn skip_list() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("skip");
-        fs::write(&p, "# header\n\na/ztests/x.yaml # flaky # really\n").unwrap();
+        fs::write(
+            &p,
+            "# header\n\na/ztests/x.yaml # flaky # really\na/ztests/x#y.yaml\t# odd name\n",
+        )
+        .unwrap();
         let skips = read_skip_list(&p).unwrap();
         assert_eq!(skips["a/ztests/x.yaml"], "flaky # really");
-        fs::write(&p, "a/ztests/x.yaml\n").unwrap();
-        assert!(read_skip_list(&p).is_err());
-        fs::write(&p, "a/ztests/x.yaml #   \n").unwrap();
-        assert!(read_skip_list(&p).is_err());
+        assert_eq!(skips["a/ztests/x#y.yaml"], "odd name");
+        for bad in [
+            "a/ztests/x.yaml\n",
+            "a/ztests/x.yaml #   \n",
+            "a/ztests/x.yaml#reason\n",
+        ] {
+            fs::write(&p, bad).unwrap();
+            assert!(read_skip_list(&p).is_err(), "{bad:?}");
+        }
+    }
 
-        let p = dir.path().join("pass");
-        assert!(read_pass_list(&p).unwrap().is_empty());
-        let ids: BTreeSet<String> = ["b".to_string(), "a".to_string()].into();
-        write_pass_list(&p, &ids).unwrap();
-        assert_eq!(read_pass_list(&p).unwrap(), ids);
-        fs::write(&p, "a\na\n").unwrap();
-        assert!(read_pass_list(&p).is_err());
+    #[test]
+    fn pass_list_keeps_lines() {
+        let text = "# header\n\nb  00000000\n# about d\nd  11111111\n";
+        let mut pl = PassList::parse(text).unwrap();
+        assert_eq!(pl.to_text(), text);
+        assert_eq!(pl.hash("d"), Some("11111111"));
+        assert_eq!(pl.set("d", "11111111"), SetResult::Unchanged);
+        assert_eq!(pl.set("d", "22222222"), SetResult::Refreshed);
+        assert_eq!(pl.set("a", "33333333"), SetResult::Added);
+        assert_eq!(pl.set("c", "44444444"), SetResult::Added);
+        assert_eq!(pl.set("e", "55555555"), SetResult::Added);
+        assert_eq!(
+            pl.to_text(),
+            "# header\n\na  33333333\nb  00000000\n# about d\nc  44444444\nd  22222222\ne  55555555\n"
+        );
+        assert_eq!(PassList::parse(&pl.to_text()).unwrap(), pl);
+        for bad in [
+            "a\n",
+            "a 1234567\n",
+            "a 1234567g\n",
+            "a 12345678 x\n",
+            "a 12345678\na 12345678\n",
+        ] {
+            assert!(PassList::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hash_tracks_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let zdir = dir.path().join("ztests");
+        fs::create_dir(&zdir).unwrap();
+        let hash = |yaml: &str| {
+            fs::write(zdir.join("t.yaml"), yaml).unwrap();
+            let cases = load(dir.path()).unwrap();
+            test_hash(&cases[0]).unwrap()
+        };
+        let base = hash("spq: a\ninput: x\noutput: y\n");
+        assert!(is_hash(&base));
+        assert_eq!(
+            hash("# comment\nspq: a\ninput: x\noutput: y\nskip: later\n"),
+            base
+        );
+        assert_ne!(hash("spq: b\ninput: x\noutput: y\n"), base);
+        assert_ne!(hash("spq: a\ninput: z\noutput: y\n"), base);
+        assert_ne!(hash("spq: a\noutput: y\n"), base);
+        assert_ne!(hash("spq: a\ninput: x\noutput: z\n"), base);
+        assert_ne!(hash("spq: a\ninput: x\noutput: y\nflags: -dynamic\n"), base);
+        // A data file the test names is part of its content.
+        let script = "script: cat f\ninputs:\n  - name: f\noutputs:\n  - name: stdout\n";
+        fs::write(zdir.join("f"), "1").unwrap();
+        let h1 = hash(script);
+        fs::write(zdir.join("f"), "2").unwrap();
+        assert_ne!(hash(script), h1);
     }
 }

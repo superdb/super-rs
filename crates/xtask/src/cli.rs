@@ -34,8 +34,9 @@ struct ZtestArgs {
     /// ~/repo/super-pin]
     #[arg(long, value_name = "DIR")]
     super_src: Option<PathBuf>,
-    /// The super binary to test.  Script tests run with its directory
-    /// first on PATH.  [default: $SUPER]
+    /// The super binary to test.  Script tests run with its directory,
+    /// as given (symlinks not resolved), first on PATH, so that directory
+    /// must hold it as `super`.  [default: $SUPER]
     #[arg(long = "super", value_name = "PATH")]
     super_bin: Option<PathBuf>,
     /// More directories for script tests' PATH, after the super binary's
@@ -48,13 +49,19 @@ struct ZtestArgs {
     /// Per-test timeout in seconds.
     #[arg(long, default_value_t = 60)]
     timeout: u64,
-    /// Fail if any test on the pass list fails (or no longer exists).
+    /// Exit nonzero only if a pass-listed test fails, is skipped by its
+    /// own skip or tag field, has changed since it was listed, or (with
+    /// no filters) no longer exists.  Without --check, --update or
+    /// --report, any failing test makes the exit nonzero.
     #[arg(long)]
     check: bool,
-    /// Add tests that pass and aren't on the pass list to it.
+    /// Add tests that pass to the pass list, and refresh the hashes of
+    /// listed tests that changed and pass.  Exits zero even if tests
+    /// fail (unless --check fails).
     #[arg(long)]
     update: bool,
-    /// Print pass counts by ztests directory.
+    /// Print pass counts by ztests directory.  Exits zero even if tests
+    /// fail (unless --check fails).
     #[arg(long)]
     report: bool,
     /// List the selected test ids without running them.
@@ -81,6 +88,10 @@ struct ZtestArgs {
 
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Err(e) = crate::cleanup::install_handler() {
+        eprintln!("xtask: can't install signal handler: {e}");
+        return ExitCode::from(2);
+    }
     let res = match cli.cmd {
         Cmd::Ztest(args) => ztest(args),
     };
@@ -142,9 +153,9 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
         .skip_list
         .clone()
         .unwrap_or_else(|| port_dir().join("ztests.skip"));
-    let pass = runner::read_pass_list(&pass_path)?;
+    let pass = runner::PassList::read(&pass_path)?;
     let skip = runner::read_skip_list(&skip_path)?;
-    if let Some(id) = pass.iter().find(|id| skip.contains_key(*id)) {
+    if let Some(id) = pass.ids().find(|id| skip.contains_key(*id)) {
         return Err(format!("{id} is on both the pass and skip lists"));
     }
     let all_ids: BTreeSet<&str> = cases.iter().map(|c| c.id.as_str()).collect();
@@ -166,15 +177,7 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
         Some(p) => p,
         None => return Err("no super binary: use --super or set SUPER".into()),
     };
-    let super_bin = super_bin
-        .canonicalize()
-        .map_err(|e| format!("{}: {}", super_bin.display(), e))?;
-    if super_bin.file_name().is_some_and(|n| n != "super") {
-        eprintln!(
-            "warning: script tests run `super` from PATH, but the binary is named {}",
-            super_bin.display()
-        );
-    }
+    let super_bin = script_super(&super_bin)?;
     let mut script_path = super_bin
         .parent()
         .expect("binary has a parent")
@@ -255,21 +258,39 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
 
     if args.check {
         let mut bad = Vec::new();
+        let mut checked = 0;
         for (case, outcome) in selected.iter().zip(&outcomes) {
-            if pass.contains(&case.id) && matches!(outcome, Outcome::Fail(_)) {
-                bad.push(format!("{} (failed)", case.id));
+            let Some(listed_hash) = pass.hash(&case.id) else {
+                continue;
+            };
+            checked += 1;
+            let mut why = Vec::new();
+            match outcome {
+                Outcome::Pass => {}
+                Outcome::Fail(_) => why.push("failed".to_string()),
+                Outcome::Skip(reason) => why.push(format!(
+                    "skipped by the test ({reason}), so it no longer runs"
+                )),
+                Outcome::SkipListed(_) => unreachable!("not on both lists"),
+            }
+            if runner::test_hash(case).as_deref() != Some(listed_hash) {
+                why.push(
+                    "changed since it was pass-listed: re-verify it, then run --update".to_string(),
+                );
+            }
+            if !why.is_empty() {
+                bad.push(format!("{}: {}", case.id, why.join("; ")));
             }
         }
         if args.filters.is_empty() {
-            for id in pass.iter().filter(|id| !all_ids.contains(id.as_str())) {
-                bad.push(format!("{id} (not a test in the super tree)"));
+            for id in pass.ids().filter(|id| !all_ids.contains(id)) {
+                bad.push(format!("{id}: not a test in the super tree"));
             }
         }
-        let checked = selected.iter().filter(|c| pass.contains(&c.id)).count();
         if bad.is_empty() {
             println!("check: all {checked} pass-listed tests passed");
         } else {
-            println!("check: {} pass-listed tests failed:", bad.len());
+            println!("check: {} pass-listed tests are not passing:", bad.len());
             for b in &bad {
                 println!("  {b}");
             }
@@ -279,16 +300,23 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
 
     if args.update {
         let mut new_pass = pass.clone();
-        let mut added = Vec::new();
+        let (mut added, mut refreshed) = (Vec::new(), Vec::new());
         for (case, outcome) in selected.iter().zip(&outcomes) {
-            if *outcome == Outcome::Pass && new_pass.insert(case.id.clone()) {
-                added.push(case.id.as_str());
+            if *outcome != Outcome::Pass {
+                continue;
+            }
+            let hash = runner::test_hash(case).expect("a passing test loaded");
+            match new_pass.set(&case.id, &hash) {
+                runner::SetResult::Added => added.push(case.id.as_str()),
+                runner::SetResult::Refreshed => refreshed.push(case.id.as_str()),
+                runner::SetResult::Unchanged => {}
             }
         }
-        if added.is_empty() {
+        if added.is_empty() && refreshed.is_empty() {
             println!("update: no new passing tests");
         } else {
-            runner::write_pass_list(&pass_path, &new_pass)
+            new_pass
+                .write(&pass_path)
                 .map_err(|e| format!("{}: {}", pass_path.display(), e))?;
             println!(
                 "update: added {} tests to {}",
@@ -298,9 +326,39 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
             for id in added {
                 println!("  {id}");
             }
+            if !refreshed.is_empty() {
+                println!(
+                    "update: refreshed the hashes of {} changed tests",
+                    refreshed.len()
+                );
+                for id in refreshed {
+                    println!("  {id}");
+                }
+            }
         }
     }
     Ok(code)
+}
+
+/// The super binary for script tests to find on PATH: `path` made
+/// absolute but with symlinks unresolved, since scripts look up `super`
+/// in its directory.  That directory must hold it as `super`: if `path`
+/// has another name, `<dir>/super` must be the same file.
+fn script_super(path: &Path) -> Result<PathBuf, String> {
+    let abs = std::path::absolute(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let real = abs
+        .canonicalize()
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+    let dir = abs.parent().ok_or("super binary has no directory")?;
+    let sibling = dir.join("super");
+    if sibling.canonicalize().ok().as_ref() != Some(&real) {
+        return Err(format!(
+            "script tests run `super` from {}, which doesn't hold {} as `super`",
+            dir.display(),
+            path.display()
+        ));
+    }
+    Ok(abs)
 }
 
 /// Warns if the super tree isn't at the pinned commit.
@@ -312,14 +370,29 @@ fn check_pin(root: &Path, pin_path: &Path) {
             return;
         }
     };
-    let head = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
-        .output();
-    match head {
-        Ok(out) if out.status.success() => {
-            let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    // rev-parse in a subdirectory names the enclosing repo's commit.
+    let top =
+        git(&["rev-parse", "--show-toplevel"]).and_then(|t| Path::new(&t).canonicalize().ok());
+    if top.is_none() || top != root.canonicalize().ok() {
+        eprintln!(
+            "warning: {} is not the top level of a git repository, so it can't be checked against the pin {}",
+            root.display(),
+            pin
+        );
+        return;
+    }
+    match git(&["rev-parse", "HEAD"]) {
+        Some(head) => {
             if head != pin {
                 eprintln!(
                     "warning: {} is at {}, not the pinned commit {}",
@@ -329,7 +402,7 @@ fn check_pin(root: &Path, pin_path: &Path) {
                 );
             }
         }
-        _ => eprintln!(
+        None => eprintln!(
             "warning: can't get the commit of {} to check it against the pin {}",
             root.display(),
             pin

@@ -114,9 +114,7 @@ pub fn run_command(
             stdin_bytes = Some(b);
         }
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{:?}: {}", cmd.get_program(), e))?;
+    let mut child = crate::cleanup::spawn_group(&mut cmd)?;
     let pgid = Pid::from_raw(child.id() as i32);
     if let Some(b) = stdin_bytes {
         let mut w = child.stdin.take().expect("piped stdin");
@@ -168,6 +166,7 @@ pub fn run_command(
     // Kill the group: the script on timeout, and any stragglers it left
     // either way.  ESRCH (no such group) is fine.
     let _ = killpg(pgid, Signal::SIGKILL);
+    crate::cleanup::forget_group(pgid.as_raw());
     if status.is_none() {
         status = Some(child.wait().map_err(|e| e.to_string())?);
     }
