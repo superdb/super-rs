@@ -18,7 +18,9 @@
 //! `~/repo/super-pin`), the tree it was built from.  Without `SUPER` it
 //! reports that it skipped and passes.  Known mismatches (each recorded in
 //! port/DIVERGENCES.md) are counted by category and don't fail the test;
-//! any other mismatch does.
+//! any other mismatch does.  Where Rust fixes a Go reader bug that the
+//! harness can model (error line numbers, values discarded with an error),
+//! it computes Go's output from Rust's and expects exactly that.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -27,7 +29,9 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use superdb::Value;
-use superdb_sio::jsonio::{Reader, ReaderOpts, Writer, WriterOpts};
+use superdb_sio::jsonio::{
+    DEFAULT_BYTE_CAP, DEFAULT_INPUT_CAP, Reader, ReaderOpts, ValReader, Writer, WriterOpts,
+};
 
 /// Writes to stderr past the test harness's capture, so it's seen even
 /// when the test passes.
@@ -275,7 +279,7 @@ fn generated_cases() -> Vec<Input> {
     };
     let seq =
         |n: usize, suffix: &str| -> String { (1..=n).map(|i| format!("{i}{suffix}\n")).collect() };
-    // Batches and errors: an error discards the values of its batch.
+    // Batches and errors: Go discards the values of an error's batch.
     add("10241 values", seq(10241, "").into_bytes(), &[]);
     add(
         "error in second batch",
@@ -349,6 +353,54 @@ fn generated_cases() -> Vec<Input> {
         crossing(524_221),
         &[],
     );
+    // Error line numbers: Go counts the newlines before a batch's first
+    // value twice (except in the first batch).
+    let dup = "{\"a\":1,\"a\":2}";
+    for (name, data, flags) in [
+        (
+            "first value of second batch",
+            format!("1\n\n\n{dup}\n"),
+            &["-inputcap", "1"][..],
+        ),
+        (
+            "second value of second batch",
+            format!("1\n\n\n2\n\n{dup}\n"),
+            &["-inputcap", "1"],
+        ),
+        (
+            "second batch, no blank lines",
+            format!("1\n2\n{dup}\n"),
+            &["-inputcap", "1"],
+        ),
+        (
+            "third batch",
+            format!("1\n2\n\n3\n\n\n4\n5\n{dup}\n"),
+            &["-inputcap", "2"],
+        ),
+        ("first batch", format!("\n\n\n{dup}\n"), &["-inputcap", "1"]),
+        (
+            "invalid value in second batch",
+            "1\n\n\nx\n".to_string(),
+            &["-inputcap", "1"],
+        ),
+        (
+            "byte cap",
+            format!("\"aaaa\"\n\n\n{dup}\n"),
+            &["-json.inputcapbytes", "4"],
+        ),
+        (
+            "bad escape",
+            "1\n\n[1,\n\"\\x\"]\n".to_string(),
+            &["-inputcap", "1"],
+        ),
+        (
+            "spaces and tabs",
+            format!("1\n \t\n\t{dup}\n"),
+            &["-inputcap", "1"],
+        ),
+    ] {
+        add(&format!("error line: {name}"), data.into_bytes(), flags);
+    }
     // Nesting.
     let deep = |n: usize, inner: &str| "[".repeat(n) + inner + &"]".repeat(n) + "\n";
     add("depth 100", deep(100, "1").into_bytes(), &[]);
@@ -511,10 +563,11 @@ fn debug_values(vals: &[Value]) -> Vec<String> {
     vals.iter().map(|v| format!("{v:?}")).collect()
 }
 
-fn rust_read(input: &Input) -> (Vec<Value>, Option<String>) {
-    let flags = reader_flags(&input.flags);
+/// The input cap and reader options that `input`'s flags select.
+fn reader_opts(input: &Input) -> (usize, ReaderOpts) {
     let mut opts = ReaderOpts::default();
     let mut input_cap = 0;
+    let flags = reader_flags(&input.flags);
     let mut it = flags.iter();
     while let Some(f) = it.next() {
         match f.as_str() {
@@ -524,6 +577,11 @@ fn rust_read(input: &Input) -> (Vec<Value>, Option<String>) {
             _ => {}
         }
     }
+    (input_cap, opts)
+}
+
+fn rust_read(input: &Input) -> (Vec<Value>, Option<String>) {
+    let (input_cap, opts) = reader_opts(input);
     let mut r = Reader::new(&input.data[..], input_cap, opts);
     let mut values = Vec::new();
     loop {
@@ -533,6 +591,108 @@ fn rust_read(input: &Input) -> (Vec<Value>, Option<String>) {
             Err(e) => return (values, Some(e.to_string())),
         }
     }
+}
+
+/// The batches Go's reader splits `input` into, as Go's `readBatch` does:
+/// for each, the index of its first value and the number of newlines in
+/// the whitespace before that value.  The last batch may be one an error
+/// ends before any value.  Also the number of values before the value
+/// reader's error, if it has one.
+fn batches(input: &Input) -> (Vec<(usize, usize)>, Option<usize>) {
+    let (input_cap, opts) = reader_opts(input);
+    let input_cap = if input_cap == 0 {
+        DEFAULT_INPUT_CAP
+    } else {
+        input_cap
+    };
+    let byte_cap = match opts.input_cap_bytes {
+        0 => DEFAULT_BYTE_CAP,
+        n => n,
+    };
+    let mut r = ValReader::new(&input.data[..]);
+    let mut out = Vec::new();
+    let mut idx = 0;
+    loop {
+        let mut bytes = 0;
+        for n in 0..input_cap {
+            match r.next() {
+                Ok(Some(b)) => {
+                    if n == 0 {
+                        let ws = b.iter().take_while(|c| b" \t\r\n".contains(c));
+                        out.push((idx, ws.filter(|&&c| c == b'\n').count()));
+                    }
+                    idx += 1;
+                    bytes += b.len();
+                    if bytes >= byte_cap {
+                        break;
+                    }
+                }
+                Ok(None) => return (out, None),
+                Err(_) => {
+                    if n == 0 {
+                        out.push((idx, 0));
+                    }
+                    return (out, Some(idx));
+                }
+            }
+        }
+    }
+}
+
+/// A Go reader bug that Rust fixes, so Go's output differs as computed by
+/// `go_expected` (see port/DIVERGENCES.md).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum GoBug {
+    /// Go discards the values of an error's batch that precede the error.
+    DiscardedValues,
+    /// Go counts the newlines before a batch's first value twice in the
+    /// line number of an error found while parsing a value of the batch,
+    /// in batches after the first (whose read buffer is empty when the
+    /// batch starts).
+    ErrorLine,
+}
+
+/// Go's output for `input` computed from Rust's (`n` values and `err`):
+/// how many of the values Go returns, Go's error, and the Go bugs that make
+/// them differ.  Fails if Rust doesn't return every value before an error
+/// that the value reader finds.
+fn go_expected(
+    input: &Input,
+    n: usize,
+    err: &Option<String>,
+) -> Result<(usize, Option<String>, Vec<GoBug>), String> {
+    let Some(err) = err else {
+        return Ok((n, None, Vec::new()));
+    };
+    let (batches, before_err) = batches(input);
+    let (i, &(first, newlines)) = batches
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (first, _))| *first <= n)
+        .expect("a batch with the error");
+    let mut bugs = Vec::new();
+    if first < n {
+        bugs.push(GoBug::DiscardedValues);
+    }
+    // Errors the value reader finds (rather than the parser) have the right
+    // line in Go.
+    let from_parser = !err.ends_with(": invalid JSON value")
+        && !err.ends_with(": value exceeded max buffer size");
+    if !from_parser && before_err != Some(n) {
+        return Err(format!(
+            "  Rust returned {n} values before a value reader error after {before_err:?}"
+        ));
+    }
+    let mut go_err = err.clone();
+    if from_parser && i > 0 && newlines > 0 {
+        let rest = err.strip_prefix("line ").unwrap();
+        let (line, msg) = rest.split_once(": ").unwrap();
+        let line: usize = line.parse().unwrap();
+        go_err = format!("line {}: {msg}", line + newlines);
+        bugs.push(GoBug::ErrorLine);
+    }
+    Ok((first, Some(go_err), bugs))
 }
 
 /// Inputs with the same bytes and flags are read once.
@@ -546,15 +706,17 @@ fn dedup(inputs: Vec<Input>) -> Vec<Input> {
 
 /// How a reader comparison came out.
 enum ReadOutcome {
-    /// The values and error match Go's; the string says how the values
-    /// were compared.
-    Match(&'static str, bool),
+    /// The values and error match Go's, or differ from them only by the
+    /// Go bugs listed; the string says how the values were compared, and
+    /// the bool whether there was an error.
+    Match(&'static str, bool, Vec<GoBug>),
     Mismatch(String),
 }
 
 /// Compares reading `input` with Go and Rust.
 ///
-/// The errors must be equal, and so must the values in one of these
+/// Go's error and values must be those `go_expected` computes from Rust's
+/// (usually the same), with the values equal in one of these
 /// representations of Go's:
 ///
 /// * Go's BSUP (`-f bsup -rows`) decoded and defused by superdb.  superdb's
@@ -562,14 +724,17 @@ enum ReadOutcome {
 ///   `missing` as a `missing` value, and picks the wrong member of some
 ///   unions), so this misses some values that match.
 /// * Go's SUP (`-s`), which Go's writer defuses, read back by Go as BSUP.
-///   Go's SUP loses the sign of -0.0, so this misses others.  (Go's
-///   `defuse` function, the other way to defuse, empties maps read with
-///   `-json.maps`.)
+///   Go's SUP loses the sign of -0.0, so this misses others.
 /// * When superdb can't decode either (e.g., values nested too deeply),
 ///   Go's `-j` output compared with the Rust writer's for the Rust values.
 fn compare_read(env: &Env, input: &Input) -> ReadOutcome {
     let (rust_values, rust_error) = rust_read(input);
-    let rust = debug_values(&rust_values);
+    let (keep, want_error, bugs) = match go_expected(input, rust_values.len(), &rust_error) {
+        Ok(expected) => expected,
+        Err(e) => return ReadOutcome::Mismatch(e),
+    };
+    let rust_values = &rust_values[..keep];
+    let rust = debug_values(rust_values);
     let flags = reader_flags(&input.flags);
     let go_args = |out: &[&'static str]| {
         let mut args: Vec<&str> = vec!["-i", "json"];
@@ -583,15 +748,15 @@ fn compare_read(env: &Env, input: &Input) -> ReadOutcome {
         let msg = direct.stderr.trim_end();
         msg.strip_prefix("stdio:stdin: ").unwrap_or(msg).to_string()
     });
-    if go_error != rust_error {
+    if go_error != want_error {
         return ReadOutcome::Mismatch(format!(
-            "  go error:   {go_error:?}\n  rust error: {rust_error:?}"
+            "  go error:   {go_error:?}\n  rust error: {rust_error:?} (Go's expected: {want_error:?})"
         ));
     }
     let is_err = go_error.is_some();
     let mut decoded = Vec::new();
     match decode_bsup(&direct.stdout) {
-        Ok(v) if debug_values(&v) == rust => return ReadOutcome::Match("BSUP", is_err),
+        Ok(v) if debug_values(&v) == rust => return ReadOutcome::Match("BSUP", is_err, bugs),
         Ok(v) => decoded.push(debug_values(&v)),
         Err(_) => {}
     }
@@ -603,7 +768,7 @@ fn compare_read(env: &Env, input: &Input) -> ReadOutcome {
     );
     match decode_bsup(&bsup.stdout) {
         Ok(v) if bsup.ok && debug_values(&v) == rust => {
-            return ReadOutcome::Match("SUP round trip", is_err);
+            return ReadOutcome::Match("SUP round trip", is_err, bugs);
         }
         Ok(v) if bsup.ok => decoded.push(debug_values(&v)),
         _ => {}
@@ -611,11 +776,15 @@ fn compare_read(env: &Env, input: &Input) -> ReadOutcome {
     if decoded.is_empty() {
         let json = go_args(&["-j"]);
         let mut w = Writer::new(Vec::new(), WriterOpts::default());
-        for v in &rust_values {
+        for v in rust_values {
             w.write(v).unwrap();
         }
         if json.stdout == w.into_inner() {
-            return ReadOutcome::Match("JSON text (superdb can't decode Go's values)", is_err);
+            return ReadOutcome::Match(
+                "JSON text (superdb can't decode Go's values)",
+                is_err,
+                bugs,
+            );
         }
         return ReadOutcome::Mismatch(
             "  superdb can't decode Go's values and the JSON text differs".into(),
@@ -705,13 +874,17 @@ fn reader_matches_go() {
     let mut matched: BTreeMap<&str, usize> = BTreeMap::new();
     let mut with_errors = 0;
     let mut known: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut expected: BTreeMap<&Vec<GoBug>, usize> = BTreeMap::new();
     let mut failures = Vec::new();
     for (input, r) in inputs.iter().zip(&results) {
         match r {
-            ReadOutcome::Match(how, is_err) => {
+            ReadOutcome::Match(how, is_err, bugs) => {
                 *matched.entry(how).or_default() += 1;
                 if *is_err {
                     with_errors += 1;
+                }
+                if !bugs.is_empty() {
+                    *expected.entry(bugs).or_default() += 1;
                 }
             }
             ReadOutcome::Mismatch(diff) => match known_reader_mismatch(input) {
@@ -722,14 +895,19 @@ fn reader_matches_go() {
     }
     report!(
         "reader_matches_go: {} inputs ({counts}; deduplicated), {} match Go \
-         ({with_errors} of them with an error), {} known mismatches, {} unexplained",
+         ({with_errors} of them with an error; {} of them only as expected from \
+         Go bugs Rust fixes), {} known mismatches, {} unexplained",
         inputs.len(),
         matched.values().sum::<usize>(),
+        expected.values().sum::<usize>(),
         known.values().map(Vec::len).sum::<usize>(),
         failures.len()
     );
     for (how, n) in &matched {
         report!("  matched by {how}: {n}");
+    }
+    for (bugs, n) in &expected {
+        report!("  expected difference, {bugs:?}: {n}");
     }
     for (why, names) in &known {
         report!("  known: {why}: {}", names.len());

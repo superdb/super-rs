@@ -44,7 +44,7 @@ an entry says when that hasn't happened yet.
 - Where: `crates/superdb-vector/src/bytes.rs` (`BytesTable::append`);
   Go's `vector/bytes.go`.
 
-## jsonio: sonic misreads top-level strings on 64-byte boundaries (Go bug)
+## jsonio: sonic misreads top-level strings on 64-byte boundaries (Go bug, fixed in Rust)
 
 - What: Go's JSON reader misreads a top-level string when the bytes
   after its opening quote that are in the read buffer are a multiple
@@ -65,29 +65,39 @@ an entry says when that hasn't happened yet.
   `pkg/jsonskip` (vendored sonic native code).  The interop harness
   generates both cases ("sonic bug: ...").  Not yet fixed in Go.
 
-## jsonio: error line numbers off by one after the first batch (Go bug, reproduced)
+## jsonio: error line numbers count blank lines twice (Go bug, fixed in Rust)
 
-- What: for an error the parser finds inside a value (a duplicate
-  field, a bad escape, an out-of-range number), Go reports one line too
-  many when the value is in a batch other than the first and is the
-  batch's first value: with `-inputcap 10000`, a duplicate field on
-  line 20001 is reported as `line 20002`.  Rust reproduces this.
-- Why: Go's `preorderErr` counts the newline before the batch's first
-  value twice.  Rust keeps Go's error text so the outputs match; fix
-  both together.
-- Where: `crates/superdb-sio/src/jsonio/reader.rs` (`preorder_err`);
-  Go's `sio/jsonio/reader.go`.  Not yet fixed in Go.
+- What: for an error the parser finds in a value (a duplicate field, a
+  bad escape, an out-of-range number), Go reports a line too far by the
+  number of newlines before the first value of the value's batch, in
+  every batch but the first.  `printf '1\n\n\n{"a":1,"a":2}\n' | super
+  -i json -inputcap 1 -s -` says `line 7: duplicate field "a"` (the
+  value is on line 4, after three newlines); with the default batch size, where it's in the
+  first batch, Go says `line 4`.  Rust reports the value's line.
+- Why: Go's `preorderErr` adds the newlines in the batch's bytes to the
+  batch's start line, which already counts the newlines before the
+  first value when they're in the read buffer (always, after the first
+  batch).  Rust starts from the line of the start of the batch's bytes.
+- Where: `crates/superdb-sio/src/jsonio/reader.rs` (`preorder_err`) and
+  `stream.rs`; Go's `sio/jsonio/reader.go`.  The interop harness
+  computes Go's line from Rust's and its own split of the input into
+  batches, and expects exactly that ("error line" cases).  Not yet
+  fixed in Go.
 
-## jsonio: an error discards its batch's earlier values (Go behavior, reproduced)
+## jsonio: an error discards its batch's earlier values (Go bug, fixed in Rust)
 
 - What: when a value fails to parse, Go's reader returns the error and
   none of the values before it in the same batch (up to 10240 values
-  or 16 MiB), so `1 2 {"a":1,"a":2}` outputs nothing but the error.
-  Rust reproduces this.
-- Why: Go parses a whole batch before returning any of it.  Arguably a
-  bug: other readers return the values before an error.
-- Where: `crates/superdb-sio/src/jsonio/reader.rs`; Go's
-  `sio/jsonio/reader.go`.
+  or 16 MiB): `printf '1 2 {"a":1,"a":2}' | super -i json -s -` prints
+  only the error.  Rust returns the values before the error, then the
+  error.  With `-json.maps`, the values before the error are a batch of
+  their own for map detection.
+- Why: Go parses a whole batch before returning any of it.  Other
+  readers return the values before an error.
+- Where: `crates/superdb-sio/src/jsonio/reader.rs` (`pull`, `build`)
+  and `stream.rs`; Go's `sio/jsonio/reader.go` and `stream.go`.  The
+  interop harness expects Go to return only the values before the
+  error's batch.  Not yet fixed in Go.
 
 ## jsonio: invalid UTF-8 in strings becomes U+FFFD when read
 
@@ -121,7 +131,7 @@ an entry says when that hasn't happened yet.
 - Where: `crates/superdb-sio/src/jsonio/builder.rs`,
   `crates/superdb-sio/src/jsonio/mod.rs` (`go_quote`).
 
-## jsonio: named map keys panic in Go's JSON writer (Go bug)
+## jsonio: named map keys panic in Go's JSON writer (Go bug, fixed in Rust)
 
 - What: Go's JSON writer panics on a map key whose type is a named
   primitive other than string (`map{1::myint:1}`), a named enum or a
@@ -136,5 +146,7 @@ an entry says when that hasn't happened yet.
 ## SUP formats -0.0 as `0.` (Go bug)
 
 - What: `echo -0.0 | super -s -i json -` prints `0.`; `-j` prints
-  `-0`.  Found while comparing the JSON reader through SUP.
+  `-0`.  Found while comparing the JSON reader through SUP.  The Rust
+  JSON reader keeps -0.0 and its writer writes `-0`; Rust's SUP
+  formatter is superdb's, outside this port.
 - Where: Go's `sup` float formatting.  Not yet fixed in Go.

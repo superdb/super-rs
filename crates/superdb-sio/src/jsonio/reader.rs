@@ -34,15 +34,18 @@ pub struct ReaderOpts {
 /// Reads a stream of JSON values (see [`super::ValReader`]) as
 /// super-structured values.
 ///
-/// The reader works in batches, as Go's does, which shows in two ways: an
-/// error discards the values of its batch that precede it, and map
-/// detection looks at a whole batch.  Go's reader also takes a projection
-/// pushdown and parallel readers, which wait for the runtime.
+/// The reader works in batches, as Go's does, so map detection looks at a
+/// whole batch.  The values before an error are returned before it, where
+/// Go discards the values of the error's batch (see port/DIVERGENCES.md).
+/// Go's reader also takes a projection pushdown and parallel readers,
+/// which wait for the runtime.
 pub struct Reader<R> {
     stream: Stream<R>,
     /// The paths whose objects are maps if `opts.maps` is set.
     maps: Option<MapPaths>,
     pending: VecDeque<Value>,
+    /// An error to return after the values before it.
+    err: Option<Error>,
 }
 
 impl<R: Read> Reader<R> {
@@ -64,19 +67,33 @@ impl<R: Read> Reader<R> {
             stream: Stream::new(r, input_cap, byte_cap),
             maps: opts.maps.then(MapPaths::default),
             pending: VecDeque::new(),
+            err: None,
         }
     }
 
     /// Returns the next batch of values, or `None` at the end of the input
-    /// (Go's `Pull`).
+    /// (Go's `Pull`).  A batch with an error returns the values before the
+    /// error, then the error on the next call.
     pub fn pull(&mut self) -> Result<Option<Vec<Value>>, Error> {
         if !self.pending.is_empty() {
             return Ok(Some(self.pending.drain(..).collect()));
         }
-        let Some((table, start)) = self.stream.next()? else {
+        if let Some(err) = self.err.take() {
+            return Err(err);
+        }
+        let Some(batch) = self.stream.next() else {
             return Ok(None);
         };
-        self.build(&table, start).map(Some)
+        let (values, err) = self.build(&batch.table, batch.start);
+        // A parse error comes before the error that ended the batch.
+        self.err = err.or(batch.err.map(Error::from));
+        if values.is_empty() {
+            return match self.err.take() {
+                Some(err) => Err(err),
+                None => Ok(Some(values)),
+            };
+        }
+        Ok(Some(values))
     }
 
     /// Returns the next value, or `None` at the end of the input.
@@ -90,40 +107,108 @@ impl<R: Read> Reader<R> {
         Ok(self.pending.pop_front())
     }
 
-    fn build(&mut self, table: &BytesTable, start: usize) -> Result<Vec<Value>, Error> {
+    /// Builds the values of `table` and returns them and the error, if
+    /// any, in the value after them.  The values before an error are built
+    /// as a batch of their own (so map detection ignores the bad value).
+    fn build(&mut self, table: &BytesTable, start: usize) -> (Vec<Value>, Option<Error>) {
+        let mut n = table.len();
+        let mut err = None;
         loop {
             let mut builder = Builder::new(self.maps.as_ref());
-            for i in 0..table.len() {
+            let failed = (0..n).find_map(|i| {
                 preorder(table.get(i), &mut builder)
-                    .map_err(|err| preorder_err(i, start, table, err))?;
+                    .err()
+                    .map(|e| (i, preorder_err(i, start, table, e)))
+            });
+            if let Some((i, e)) = failed {
+                err = Some(e);
+                n = i;
+                continue;
             }
             let Some(maps) = &self.maps else {
-                return Ok(builder.into_values());
+                return (builder.into_values(), err);
             };
             // If more objects look like maps, build the batch again with
             // them as maps.
             let mut maps = maps.clone();
             if !maps.detect(builder.stats().unwrap()) {
-                return Ok(builder.into_values());
+                return (builder.into_values(), err);
             }
             self.maps = Some(maps);
         }
     }
 }
 
+/// Returns `err`, an error in value `idx` of `table`, with the line number
+/// of the value.  `start` is the line number of the start of `table`.  (Go's
+/// `preorderErr` can count the newlines before the batch's first value
+/// twice; see port/DIVERGENCES.md.)
 fn preorder_err(idx: usize, start: usize, table: &BytesTable, err: Error) -> Error {
     let b = &table.bytes;
     let off = table.offsets[idx];
-    let mut line_num = start + count_newlines(&b[..off]);
-    if let Some(i) = first_non_whitespace_character(&b[off..]) {
-        line_num += count_newlines(&b[off..off + i]);
-    }
+    let value = off + first_non_whitespace_character(&b[off..]).unwrap_or(0);
+    let line_num = start + count_newlines(&b[..value]);
     Error::new(format!("line {line_num}: {err}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The values and the error, if any, of reading `input` in batches of
+    /// `input_cap` values.
+    fn read_with_cap(input: &[u8], input_cap: usize) -> (Vec<Value>, Option<String>) {
+        let mut r = Reader::new(input, input_cap, ReaderOpts::default());
+        let mut vals = Vec::new();
+        loop {
+            match r.read() {
+                Ok(Some(v)) => vals.push(v),
+                Ok(None) => return (vals, None),
+                Err(e) => return (vals, Some(e.to_string())),
+            }
+        }
+    }
+
+    // Go discards the values of the error's batch that precede the error;
+    // see port/DIVERGENCES.md.
+    #[test]
+    fn values_before_error() {
+        let dup = Some("line 3: duplicate field \"a\"".to_string());
+        let ints = |n: i64| (1..=n).map(Value::Int64).collect::<Vec<_>>();
+        assert_eq!(
+            read_with_cap(b"1\n2\n{\"a\":1,\"a\":2}\n4\n", 0),
+            (ints(2), dup.clone())
+        );
+        assert_eq!(
+            read_with_cap(b"1\n2\n{\"a\":1,\"a\":2}\n4\n", 2),
+            (ints(2), dup)
+        );
+        assert_eq!(
+            read_with_cap(b"1\n2\n3\nx\n", 0),
+            (ints(3), Some("line 4: invalid JSON value".to_string()))
+        );
+        assert_eq!(
+            read_with_cap(b"1\n2\n3\nx\n", 2),
+            (ints(3), Some("line 4: invalid JSON value".to_string()))
+        );
+    }
+
+    // Go counts the newlines before a batch's first value twice; see
+    // port/DIVERGENCES.md.
+    #[test]
+    fn error_line_numbers() {
+        let input = b"\n\n1\n\n2\n\n{\"a\":1,\"a\":2}\n";
+        let want = Some("line 7: duplicate field \"a\"".to_string());
+        for cap in [0, 1, 2, 3] {
+            assert_eq!(read_with_cap(input, cap).1, want, "input cap {cap}");
+        }
+        let input = b"1\n\n\n2\n\n[1,\n\"\\x\"]\n";
+        // The line where the value starts, as in Go.
+        let want = Some("line 6: json: error when parsing input: invalid escape char".to_string());
+        for cap in [0, 1, 2] {
+            assert_eq!(read_with_cap(input, cap).1, want, "input cap {cap}");
+        }
+    }
 
     fn read_all(input: &[u8], maps: bool) -> Result<Vec<Value>, String> {
         let opts = ReaderOpts {
