@@ -25,12 +25,21 @@ pub enum Input {
 }
 
 impl Input {
+    /// Returns the input's text.  An error reading a file names it, as
+    /// Go's (from `os.ReadFile`) does.
     fn load(&self) -> std::io::Result<String> {
         match self {
             Input::Plain { text, .. } => Ok(text.clone()),
-            // Go reads bytes; a Rust string must be UTF-8, so a file that
-            // isn't is an error here (see port/DIVERGENCES.md).
-            Input::File { name } => std::fs::read_to_string(name),
+            Input::File { name } => {
+                let named = |kind, msg: &dyn fmt::Display| {
+                    std::io::Error::new(kind, format!("{name}: {msg}"))
+                };
+                let bytes = std::fs::read(name).map_err(|e| named(e.kind(), &e))?;
+                // Go reads bytes; a Rust string must be UTF-8, so a file
+                // that isn't is an error here (see port/DIVERGENCES.md).
+                String::from_utf8(bytes)
+                    .map_err(|e| named(std::io::ErrorKind::InvalidData, &e.utf8_error()))
+            }
         }
     }
 
@@ -103,11 +112,13 @@ pub fn concat(inputs: &[Input]) -> std::io::Result<List> {
         let bytes = input.load()?;
         // Skip over any empties.
         if !bytes.is_empty() {
-            files.push(File::new(input.name(), b.len(), bytes.as_bytes()));
             // Separate file content with a newline but only when needed.
+            // Go records the file's start before the newline, so positions
+            // in it are off by one (see port/DIVERGENCES.md).
             if need_sep {
                 b.push('\n');
             }
+            files.push(File::new(input.name(), b.len(), bytes.as_bytes()));
             b.push_str(&bytes);
             // Go's unicode.IsSpace(rune(last byte)).
             need_sep = !is_space(*bytes.as_bytes().last().unwrap() as char);
@@ -341,9 +352,10 @@ mod tests {
 
     /// When Concat separates two inputs with a newline, Go records the
     /// second file as starting at the newline, so positions in it are off
-    /// by one (a Go bug; see port/DIVERGENCES.md).  This is Go's output.
+    /// by one (a Go bug; see port/DIVERGENCES.md).  Go reports this error
+    /// at column 4 of a blank line.
     #[test]
-    fn separator_offsets_file() {
+    fn separator_doesnt_offset_file() {
         let inputs = vec![
             Input::Plain {
                 name: "a.spq".into(),
@@ -359,7 +371,36 @@ mod tests {
         l.add_error("parse error", 11, -1);
         assert_eq!(
             l.error().unwrap_err().to_string(),
-            "parse error in b.spq at line 1, column 4:\n\n| \n== ^ ==="
+            "parse error in b.spq at line 1, column 3:\n| ,\n= ^ ==="
         );
+        // An error at the end of the first file, at the newline.
+        let mut l = concat(&inputs).unwrap();
+        l.add_error("parse error", 8, -1);
+        assert_eq!(
+            l.error().unwrap_err().to_string(),
+            "parse error in a.spq at line 1, column 9:\nvalues 1\n    === ^ ==="
+        );
+    }
+
+    #[test]
+    fn file_errors_name_the_file() {
+        let dir = std::env::temp_dir().join(format!("srcfiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("nosuch.spq").display().to_string();
+        let err = concat(&[Input::File {
+            name: missing.clone(),
+        }])
+        .unwrap_err();
+        assert!(
+            err.to_string().starts_with(&format!("{missing}: ")),
+            "{err}"
+        );
+        let latin1 = dir.join("latin1.spq");
+        std::fs::write(&latin1, b"values '\xe9'").unwrap();
+        let name = latin1.display().to_string();
+        let err = concat(&[Input::File { name: name.clone() }]).unwrap_err();
+        assert!(err.to_string().starts_with(&format!("{name}: ")), "{err}");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
