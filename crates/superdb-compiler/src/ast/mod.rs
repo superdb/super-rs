@@ -36,13 +36,15 @@ macro_rules! name_or {
 
 /// Defines an AST struct, its serde `Deserialize` impl and its [`Marshal`]
 /// impl, which writes the struct as a record with a field for each Rust
-/// field in order, named by its `#[serde(rename)]` if it has one.
+/// field in order, named by its `#[serde(rename)]` if it has one.  The
+/// `Deserialize` impl rejects a record with a field the struct doesn't
+/// have, so a field missing from a port is an error when the AST is read.
 ///
 /// `node! { kind struct X {...} }` is for a Go struct whose first field is
 /// `Kind string` (holding the struct's name, which `as "..."` overrides),
 /// which isn't a Rust field: it's written as the record's first field, and
 /// enums read it to choose a variant.  (A field whose type is the struct
-/// itself ignores `kind` when it's read, as Go's JSON decoding does.)
+/// itself reads `kind` if it's there and checks that it names the struct.)
 /// `node! { struct X {...} }` is for other Go structs.
 macro_rules! node {
     (
@@ -56,8 +58,7 @@ macro_rules! node {
         }
     ) => {
         node!(@define [$(#[$attr])*] $name
-            [("kind", ::superdb::Value::String(name_or!($name $(, $kind)?).to_string()),
-              ::superdb::Type::STRING)]
+            [("kind", name_or!($name $(, $kind)?))]
             $( [$(#[doc = $doc])*] [$($rename)?] $field $ty )*);
     };
     (
@@ -73,30 +74,61 @@ macro_rules! node {
         node!(@define [$(#[$attr])*] $name []
             $( [$(#[doc = $doc])*] [$($rename)?] $field $ty )*);
     };
-    (@define [$($attr:tt)*] $name:ident [$(($kname:literal, $kval:expr, $ktype:expr))?]
+    (@define [$($attr:tt)*] $name:ident [$(($kname:literal, $kval:expr))?]
         $( [$($doc:tt)*] [$($rename:literal)?] $field:ident $ty:ty )*
     ) => {
         $($attr)*
-        #[derive(Clone, Debug, PartialEq, ::serde::Deserialize)]
+        #[derive(Clone, Debug, PartialEq)]
         pub struct $name {
             $(
                 $($doc)*
-                $(#[serde(rename = $rename)])?
                 pub $field: $ty,
             )*
+        }
+
+        // Reads a record with exactly the struct's fields (and its `kind`,
+        // if it has one), so a field missing from the Rust struct is an
+        // error rather than silently dropped.
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                #[derive(::serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    $(
+                        #[serde(rename = $kname, default)]
+                        kind: Option<String>,
+                    )?
+                    $(
+                        $(#[serde(rename = $rename)])?
+                        $field: $ty,
+                    )*
+                }
+                let f = <Fields as ::serde::Deserialize>::deserialize(d)?;
+                $(
+                    if let Some(k) = &f.kind {
+                        let want = $kval;
+                        if k != want {
+                            return Err(<D::Error as ::serde::de::Error>::custom(format!(
+                                "kind {k:?} is not {want:?}"
+                            )));
+                        }
+                    }
+                )?
+                Ok($name { $($field: f.$field),* })
+            }
         }
 
         impl $crate::ast::Marshal for $name {
             fn marshal(&self) -> ::superdb::Value {
                 ::superdb::Value::Record(vec![
-                    $(($kname.to_string(), $kval),)?
+                    $(($kname.to_string(), ::superdb::Value::String($kval.to_string())),)?
                     $((name_or!($field $(, $rename)?).to_string(),
                        $crate::ast::Marshal::marshal(&self.$field)),)*
                 ])
             }
             fn static_type() -> ::superdb::Type {
                 $crate::ast::marshal::record_type(vec![
-                    $(($kname, $ktype),)?
+                    $(($kname, ::superdb::Type::STRING),)?
                     $((name_or!($field $(, $rename)?),
                        <$ty as $crate::ast::Marshal>::static_type()),)*
                 ])

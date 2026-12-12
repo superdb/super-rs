@@ -17,3 +17,53 @@ pub fn unmarshal(v: &superdb::Value) -> superdb::Result<Seq> {
 pub fn marshal(seq: &Seq) -> superdb::Value {
     seq.marshal()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{marshal, unmarshal};
+    use crate::ast::{Loc, PassOp, Seq};
+    use superdb::Value;
+
+    fn pass() -> Value {
+        let seq: Seq = vec![
+            PassOp {
+                loc: Loc::new(1, 2),
+            }
+            .into(),
+        ];
+        marshal(&seq)
+    }
+
+    /// Calls `f` on the record of the `PassOp` in `v` (leaving the array's
+    /// element type as it was, which `unmarshal` doesn't look at).
+    fn edit(v: &mut Value, f: impl FnOnce(&mut Vec<(String, Value)>)) {
+        let Value::Array(_, ops) = v else {
+            panic!("{v}")
+        };
+        let Value::Record(fields) = &mut ops[0] else {
+            panic!("{v}")
+        };
+        f(fields);
+    }
+
+    #[test]
+    fn reads_written_ast() {
+        let v = pass();
+        assert_eq!(marshal(&unmarshal(&v).unwrap()), v);
+    }
+
+    #[test]
+    fn rejects_unknown_field() {
+        let mut v = pass();
+        edit(&mut v, |r| r.push(("extra".into(), Value::Bool(true))));
+        let err = unmarshal(&v).unwrap_err().to_string();
+        assert!(err.contains("extra"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unknown_kind() {
+        let mut v = pass();
+        edit(&mut v, |r| r[0].1 = Value::String("NoSuchOp".into()));
+        assert!(unmarshal(&v).is_err());
+    }
+}
