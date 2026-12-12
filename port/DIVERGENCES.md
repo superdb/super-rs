@@ -43,3 +43,61 @@ an entry says when that hasn't happened yet.
 - Why: a `Default` Rust table must be usable.
 - Where: `crates/superdb-vector/src/bytes.rs` (`BytesTable::append`);
   Go's `vector/bytes.go`.
+
+## parser: queries that panic Go's parser are parse errors
+
+- What: Go's generated parser panics on these inputs (a failed type
+  assertion in an action), and `super compile` crashes.  Rust reports a
+  parse error at the start of the offending action.
+  - `sort -r -r` and `top -r -r`: `makeArgMap` returns an error, the
+    action returns nil, and `SortOp`/`TopOp` assert it to a map.
+  - `? f"x"`: the f-string isn't an `ast.Value`.
+  - `values date "2020"`: a double-quoted string isn't `*ast.Primitive`.
+  - `? \+foo`, `? \+*`, `? \\foo`: the head of `KeyWord` or
+    `GlobPattern` is a `[]byte`, not a `string`.
+  - `with -limit 99999999999999999999 ...`: the limit doesn't fit an
+    int, so `UInt` is nil and the action asserts it.
+- Why: crashing is never right, and the rejected inputs are all
+  malformed or unsupported.  The corpus test counts these as "Go
+  panics" rather than mismatches.
+- Where: `crates/superdb-compiler/src/parser/grammar.rs` (calls to
+  `go_panic`); Go's `compiler/parser/parser.peg`.  Not yet fixed in Go.
+
+## parser: input must be UTF-8
+
+- What: Go's parser checks for invalid UTF-8 and reports
+  `errInvalidEncoding`.  The Rust parser takes `&str`, so invalid UTF-8
+  is rejected when the file is read, before the parser runs.
+- Why: Rust strings are UTF-8 by construction.
+- Where: `crates/superdb-compiler/src/srcfiles.rs` and `parser/mod.rs`.
+
+## parser: nesting depth is bounded by the stack
+
+- What: the parser recurses on nested expressions.  A release build on
+  an 8 MB stack parses 2,000 nested parentheses or arrays and overflows
+  the stack at 4,000.  A debug build on a 2 MB test thread overflows at
+  about 1,000.  Go grows its goroutine stacks and has no such limit.
+- Why: a hand-written recursive-descent port of pigeon's runtime.  A
+  depth limit with a parse error, or running the parser on a thread
+  with a larger stack, would fix it if real queries ever hit it.
+- Where: `crates/superdb-compiler/src/parser/`.
+
+## parser: expected-token lists aren't tracked
+
+- What: pigeon records the set of expected tokens at the farthest
+  failure.  Go's `parser.ParseFiles` discards them and reports only the
+  position, so Rust tracks only the position.
+- Why: nothing reads them.
+- Where: `crates/superdb-compiler/src/parser/peg.rs`.
+
+## srcfiles: second file's positions are off by one (Go bug)
+
+- What: when `Concat` inserts a newline between files, it records the
+  next file's start at the newline rather than after it.  Errors in
+  that file then report a column one too high and a blank source line,
+  e.g. `super compile -I a.spq -I b.spq` where `a.spq` lacks a final
+  newline.  Rust reproduces this so errors match Go.
+- Why: faithful port; the fix belongs in both at once.
+- Where: `crates/superdb-compiler/src/srcfiles.rs` (`concat`, test
+  `separator_offsets_file`); Go's `compiler/srcfiles/list.go`.  Not
+  yet fixed in Go.
