@@ -54,13 +54,17 @@ impl Main {
         superdb::from_value(value)
     }
 
-    /// Reads the DAG in the first value of the BSUP in `bytes`, as
-    /// `super compile -dag -f bsup` writes it.
+    /// Reads the DAG in the BSUP in `bytes`, which must hold exactly one
+    /// value, as `super compile -dag -f bsup` writes it.
     pub fn from_bsup(bytes: &[u8]) -> Result<Main> {
-        match Reader::new(bytes).next_value()? {
-            Some(v) => Main::from_value(&v),
-            None => Err(Error::Message("no DAG value in BSUP input".into())),
+        let mut r = Reader::new(bytes);
+        let Some(v) = r.next_value()? else {
+            return Err(Error::Message("no DAG value in BSUP input".into()));
+        };
+        if r.next_value()?.is_some() {
+            return Err(Error::Message("more than one value in BSUP DAG".into()));
         }
+        Main::from_value(&v)
     }
 
     /// Returns the DAG as the value Go's marshaler gives it.
@@ -73,5 +77,110 @@ impl Main {
         let mut w = Writer::new(Vec::new());
         w.write_value(&self.to_value())?;
         w.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> Main {
+        Main {
+            types: TypeDefs(Vec::new()),
+            funcs: Vec::new(),
+            materialized_defs: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn from_bsup_one_value() {
+        let bsup = empty().to_bsup().unwrap();
+        assert_eq!(Main::from_bsup(&bsup).unwrap(), empty());
+    }
+
+    #[test]
+    fn from_bsup_rejects_extra_values() {
+        let v = empty().to_value();
+        let mut w = Writer::new(Vec::new());
+        w.write_value(&v).unwrap();
+        w.write_value(&v).unwrap();
+        let bsup = w.finish().unwrap();
+        let err = Main::from_bsup(&bsup).unwrap_err();
+        assert!(err.to_string().contains("more than one value"), "{err}");
+    }
+
+    #[test]
+    fn from_bsup_rejects_no_value() {
+        assert!(Main::from_bsup(&[]).is_err());
+    }
+
+    fn rec(fields: &[(&str, Value)]) -> Value {
+        Value::Record(
+            fields
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn s(v: &str) -> Value {
+        Value::String(v.into())
+    }
+
+    #[test]
+    fn unknown_field_in_enum_variant() {
+        let ok = rec(&[("kind", s("HeadOp")), ("count", Value::Int64(1))]);
+        assert!(superdb::from_value::<Op>(&ok).is_ok());
+        let bad = rec(&[
+            ("kind", s("HeadOp")),
+            ("count", Value::Int64(1)),
+            ("bogus", s("x")),
+        ]);
+        let err = superdb::from_value::<Op>(&bad).unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn unknown_field_in_kind_struct() {
+        let ok = rec(&[
+            ("kind", s("Assignment")),
+            ("lhs", Value::Null),
+            ("rhs", Value::Null),
+        ]);
+        assert!(superdb::from_value::<Assignment>(&ok).is_ok());
+        let bad = rec(&[
+            ("kind", s("Assignment")),
+            ("lhs", Value::Null),
+            ("rhs", Value::Null),
+            ("bogus", s("x")),
+        ]);
+        let err = superdb::from_value::<Assignment>(&bad).unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{err}");
+        let wrong = rec(&[
+            ("kind", s("HeadOp")),
+            ("lhs", Value::Null),
+            ("rhs", Value::Null),
+        ]);
+        let err = superdb::from_value::<Assignment>(&wrong).unwrap_err();
+        assert!(err.to_string().contains("HeadOp"), "{err}");
+    }
+
+    #[test]
+    fn unknown_field_in_plain_struct() {
+        let ok = rec(&[
+            ("ID", s("x")),
+            ("Noneish", Value::Bool(false)),
+            ("Nullish", Value::Bool(false)),
+        ]);
+        assert!(superdb::from_value::<ChainElem>(&ok).is_ok());
+        let bad = rec(&[
+            ("ID", s("x")),
+            ("Noneish", Value::Bool(false)),
+            ("Nullish", Value::Bool(false)),
+            ("bogus", s("x")),
+        ]);
+        let err = superdb::from_value::<ChainElem>(&bad).unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{err}");
     }
 }

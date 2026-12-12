@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 
 use common::{count_kinds, round_trip, super_cmd};
 use superdb::bsup::Reader;
-use superdb_dag::{Main, Op};
+use superdb_dag::{Expr, Main, MainExpr, Marshal, Op};
 
 /// Runs `super` with `args`.  For a `super db` subcommand, `db` is the
 /// database, passed with `-attach` so the attached database (see
@@ -99,6 +99,49 @@ fn without_database() {
     );
 }
 
+/// Go sorts a map's entries by each key's encoding, which starts with its
+/// length, so shorter keys come first.
+#[test]
+fn map_order() {
+    let Some(cmd) = super_cmd("the DAG map order test") else {
+        return;
+    };
+    check(
+        &cmd,
+        None,
+        &[
+            "from 'http://h/x' (headers {zz:['1'],a:['2'],mmm:['3']})",
+            "from 'http://h/x' (headers {aa:['x'],b:['y']})",
+        ],
+    );
+    let go = run(
+        &cmd,
+        &[
+            "compile",
+            "-dynamic",
+            "-dag",
+            "-f",
+            "bsup",
+            "from 'http://h/x' (headers {zz:['1'],a:['2'],mmm:['3']})",
+        ],
+        None,
+        b"",
+    );
+    let dag = Main::from_bsup(&go).unwrap();
+    let Op::HTTPScan(scan) = &dag.body[0] else {
+        panic!("{:?}", dag.body[0])
+    };
+    let headers = Op::HTTPScan(scan.clone()).marshal();
+    let Some(superdb::Value::Map(_, _, entries)) = headers.field("headers") else {
+        panic!("{headers:?}")
+    };
+    let keys: Vec<String> = entries.iter().map(|(k, _)| format!("{k:?}")).collect();
+    assert_eq!(
+        keys,
+        [r#"String("a")"#, r#"String("zz")"#, r#"String("mmm")"#]
+    );
+}
+
 #[test]
 fn with_database() {
     let Some(cmd) = super_cmd("the DAG database kinds test") else {
@@ -174,4 +217,30 @@ fn delete_scans() {
         panic!()
     };
     assert_eq!(d.table.to_string(), "01a26afc-9441-70d0-a133-c970d073c0c1");
+}
+
+/// The value Go's marshaler would write for a `MainExpr`, which Go builds
+/// (for `super.Eval` and the like) but never serializes.  Its parts are
+/// taken from the DAG of `fn f(x): x+1 values f(1)`.
+const MAIN_EXPR: &str = r#"{
+    types: 0x,
+    funcs: [{kind:"FuncDef",tag:"0",name:"f",params:["x"],expr:{kind:"BinaryExpr",op:"+",lhs:{kind:"ThisExpr",chain:[{ID:"x",Noneish:false,Nullish:false}]},rhs:{kind:"PrimitiveExpr",value:"1"}}}],
+    materialized_defs: []::[{kind:string,name:string,body:[null]}],
+    expr: {kind:"CallExpr",tag:"0",args:[{kind:"PrimitiveExpr",value:"1"}]}
+}"#;
+
+#[test]
+fn main_expr() {
+    let Some(cmd) = super_cmd("the DAG MainExpr test") else {
+        return;
+    };
+    let go = run(&cmd, &["-f", "bsup", "-"], None, MAIN_EXPR.as_bytes());
+    let go = Reader::new(go.as_slice()).next_value().unwrap().unwrap();
+    let e: MainExpr = superdb::from_value(&go).unwrap();
+    assert_eq!(e.marshal(), go);
+    let Some(Expr::CallExpr(call)) = &e.expr else {
+        panic!("{:?}", e.expr)
+    };
+    assert_eq!(call.tag, "0");
+    assert_eq!(e.funcs[0].name, "f");
 }

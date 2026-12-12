@@ -114,24 +114,44 @@ impl<T: Marshal> Marshal for Vec<T> {
     }
 }
 
-/// A Go map.  Go: `Marshaler.encodeMap`, whose entries are sorted by key
-/// (`NormalizeMap`), as a `BTreeMap` of strings is.  Go fails on a map whose
-/// keys or values have different types, which the DAG's maps can't have.
+/// A Go map.  Go: `Marshaler.encodeMap`, whose entries `NormalizeMap` sorts
+/// by the bytes of each key's encoding, tag included.  The tag is the body's
+/// length, so shorter string keys come first: `a`, `zz`, `mmm`, not the
+/// lexical order of a `BTreeMap`.  Go fails on a map whose keys or values
+/// have different types, which the DAG's maps can't have.
 impl<K: Marshal, V: Marshal> Marshal for BTreeMap<K, V> {
     fn static_type() -> Type {
         Type::map(K::static_type(), V::static_type())
     }
     fn marshal(&self) -> Value {
-        let entries: Vec<(Value, Value)> = self
+        let mut entries: Vec<(Value, Value)> = self
             .iter()
             .map(|(k, v)| (k.marshal(), v.marshal()))
             .collect();
+        entries.sort_by_cached_key(|(k, _)| tag_and_body(k));
         let (kt, vt) = match entries.first() {
             Some((k, v)) => (k.typ(), v.typ()),
             None => (K::static_type(), V::static_type()),
         };
         Value::Map(kt, vt, entries)
     }
+}
+
+/// Returns a value's encoding as scode's `NextTagAndBody` gives it: the
+/// body's length as a uvarint tag, then the body.  Go: `scode.Append`.
+fn tag_and_body(v: &Value) -> Vec<u8> {
+    let mut body = Vec::new();
+    v.encode_body(&mut body)
+        .expect("a map key of the DAG encodes");
+    let mut out = Vec::with_capacity(body.len() + 2);
+    let mut n = body.len() as u64;
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+    out.extend_from_slice(&body);
+    out
 }
 
 /// Go's `UniqueTypes`: sorts types in canonical order and removes
@@ -165,6 +185,55 @@ pub(crate) fn record_type(fields: Vec<(&str, Type)>) -> Type {
 macro_rules! go_struct {
     (@kind $name:ident) => { None };
     (@kind $name:ident kind) => { Some(stringify!($name)) };
+    // A struct's fields must all be known, so a Go field the struct lacks
+    // fails the read.
+    (@def [] $(#[$meta:meta])* $name:ident {
+        $( $(#[$fmeta:meta])* pub $field:ident : $ty:ty => $go:literal ),*
+    }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            $( $(#[$fmeta])* #[serde(rename = $go)] pub $field: $ty, )*
+        }
+    };
+    // A `[kind]` struct also has a `kind` field, except where an enum read
+    // it as the tag, so it reads through a struct that has one and checks
+    // it names the struct.
+    (@def [kind] $(#[$meta:meta])* $name:ident {
+        $( $(#[$fmeta:meta])* pub $field:ident : $ty:ty => $go:literal ),*
+    }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $name {
+            $( $(#[$fmeta])* pub $field: $ty, )*
+        }
+
+        const _: () = {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Shadow {
+                #[serde(rename = "kind")]
+                __kind: Option<String>,
+                $( #[serde(rename = $go)] $field: $ty, )*
+            }
+
+            impl<'de> serde::Deserialize<'de> for $name {
+                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    let s = Shadow::deserialize(d)?;
+                    if let Some(kind) = &s.__kind {
+                        if kind != stringify!($name) {
+                            return Err(<D::Error as serde::de::Error>::custom(format!(
+                                "kind {kind:?} where {} was expected",
+                                stringify!($name)
+                            )));
+                        }
+                    }
+                    Ok($name { $( $field: s.$field, )* })
+                }
+            }
+        };
+    };
     (
         $(#[$meta:meta])*
         pub struct $name:ident $([$kind:ident])? {
@@ -174,15 +243,9 @@ macro_rules! go_struct {
             ),* $(,)?
         }
     ) => {
-        $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
-        pub struct $name {
-            $(
-                $(#[$fmeta])*
-                #[serde(rename = $go)]
-                pub $field: $ty,
-            )*
-        }
+        go_struct!(@def [$($kind)?] $(#[$meta])* $name {
+            $( $(#[$fmeta])* pub $field: $ty => $go ),*
+        });
 
         impl $name {
             /// The Go struct's `Kind`, if it has one.
@@ -300,5 +363,22 @@ mod tests {
             m.marshal().typ(),
             Type::map(Type::STRING, Type::array(Type::STRING))
         );
+    }
+
+    #[test]
+    fn map_entries_in_encoded_key_order() {
+        let m: BTreeMap<String, bool> = ["zz", "a", "mmm", "b"]
+            .into_iter()
+            .map(|k| (k.to_string(), true))
+            .collect();
+        let Value::Map(_, _, entries) = m.marshal() else {
+            panic!()
+        };
+        let keys: Vec<Value> = entries.into_iter().map(|(k, _)| k).collect();
+        let want: Vec<Value> = ["a", "b", "zz", "mmm"]
+            .into_iter()
+            .map(|k| Value::String(k.into()))
+            .collect();
+        assert_eq!(keys, want);
     }
 }
