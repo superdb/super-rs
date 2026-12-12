@@ -167,11 +167,14 @@ one owner per row:
   regexp/grep/grok, network, type functions, JSON parse, …).
 * **Runtime operators:** by group in `runtime/op` (sort/top, aggregate,
   joins, fuse/infer, unnest, subquery, switch/fork/merge, …).
-* **Compiler, parser:** port `parser.peg` (2,790 lines; pigeon with left
-  recursion) to a Rust PEG generator, probably rust-peg.  The grammar is
-  one file, so it has one owner.  Done when `--diff-ast` is clean across
-  the corpus.  Started early, during P0 (active: claude), since it
-  needs only the AST types.
+* **Compiler, parser:** port `parser.peg` (2,827 lines; pigeon with left
+  recursion).  The grammar is one file, so it has one owner.  Done when
+  `--diff-ast` is clean across the corpus, error positions and messages
+  included.  Started early, during P0 (active: claude), since it needs
+  only the AST types.  It runs on a small Rust copy of pigeon's runtime
+  rather than rust-peg, because Go's error positions depend on pigeon
+  tracking failures inside `&`/`!` predicates, which rust-peg doesn't
+  (see After parity).
 * **Compiler, semantic and optimizer:** after the parser.  Done when
   `--diff-dag` and the optimized `--diff-dag` are clean.
 * **I/O formats:** csv, parquet, arrow, zeek, line, BSUP/SUP I/O
@@ -196,6 +199,18 @@ ztests pass and superlens and super-ts work against the Rust service.
 
 See the end-state criteria.  Rename the Go repo to super-go and this
 repo to super (see the end of this file).
+
+### After parity
+
+Once the port matches Go, human review resumes and the work turns to
+performance, redesigns that take advantage of Rust, and new features.
+Work deliberately put off until then, so the port can match Go
+exactly:
+
+* **Parser on rust-peg.**  Replace the hand-written pigeon runtime with
+  rust-peg, so the parser stands on a maintained generator instead of
+  a one-off runtime that carries pigeon's quirks.  Expect some error
+  positions to differ from Go's.
 
 ## How a task runs
 
