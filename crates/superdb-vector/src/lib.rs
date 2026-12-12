@@ -60,6 +60,8 @@ mod uuid;
 mod valuebuilder;
 mod view;
 
+#[cfg(test)]
+mod tests;
 
 pub use any::{Any, from_values, to_value, to_values, value_at};
 pub(crate) use apply::stitch;
