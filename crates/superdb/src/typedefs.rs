@@ -446,6 +446,14 @@ impl TypeDefsBuilder {
         Some((self.lookup(at), patch))
     }
 
+    /// Forgets that `name` is declared, so declaring it again enters a new
+    /// named typedef.  (Its typedef stays in the table.)
+    pub(crate) fn forget_name(&mut self, name: &str) {
+        let mut key = vec![TYPEDEF_NAMED];
+        put_name(&mut key, name);
+        self.lut.remove(&key);
+    }
+
     /// Go's `BindTypeNamed`: sets the inner type ID of the named type
     /// declared with `patch`.
     pub fn bind_type_named(&mut self, patch: usize, inner: u32) {
@@ -733,6 +741,10 @@ impl TypeDefsMapper {
 
     fn lookup_named(&mut self, id: u32, c: &mut Cursor) -> Option<Type> {
         let name = c.name().ok()?;
+        // Hold the binder while looking up and defining named types (see
+        // Context).
+        let sctx = self.sctx.clone();
+        let _scope = sctx.binder_scope();
         // If a call frame up the stack is resolving a loop with this name,
         // it binds the type, so it's returned as is.
         if let Some(p) = self.patches.get(&name) {
@@ -783,7 +795,14 @@ impl TypeDefsMapper {
         // not yet bound.  That frame binds it, so it's left out here as
         // declare_block would wait for it to be bound.
         comps.retain(|cid| !self.patches.contains_key(&cid.name));
-        let patches = self.sctx.declare_block(&comps).ok()?;
+        let mark = sctx.declared_mark();
+        let patches = match sctx.declare_block(&comps) {
+            Ok(patches) => patches,
+            Err(_) => {
+                sctx.retract_from(mark);
+                return None;
+            }
+        };
         let names: Vec<String> = patches.iter().map(|p| p.named.name().to_string()).collect();
         for p in patches {
             self.patches.insert(p.named.name().to_string(), p);
@@ -793,29 +812,29 @@ impl TypeDefsMapper {
         let inner = self.lookup_type(inner_id);
         let mut ok = inner.is_some();
         for name in &names {
+            if !ok {
+                break;
+            }
             let p = self.patches.get(name).expect("patch");
             let (off, named, pinner) = (p.off, p.named.clone(), p.inner);
-            let pinner = match self.lookup_type(pinner) {
-                Some(t) => t,
-                None => {
-                    ok = false;
-                    // Release waiters; this lookup fails below.
-                    Type::MISSING
-                }
+            ok = match self.lookup_type(pinner) {
+                Some(pinner) => sctx.bind_type_named(off, &named, &pinner).is_ok(),
+                None => false,
             };
-            if self.sctx.bind_type_named(off, &named, &pinner).is_err() {
-                ok = false;
-            }
         }
         // Go leaves the patches in place.  Remove them, since the types are
-        // bound and the context now has their names.
+        // bound (or forgotten) and the context now has their names.
         for name in &names {
             self.patches.remove(name);
         }
         if !ok {
+            // Forget the names of the loop (Go binds them to missing), and
+            // the cached types that may refer to them.
+            sctx.retract_from(mark);
+            self.cache.clear();
             return None;
         }
-        self.sctx.lookup_type_named(&name, &inner?).ok()
+        sctx.lookup_type_named(&name, &inner?).ok()
     }
 }
 
@@ -1023,6 +1042,52 @@ mod tests {
         assert_eq!(foo.type_id(), 48);
     }
 
+    #[test]
+    fn failed_mapping_forgets_its_names() {
+        // The loop A={b:B|null} and B={a:A|null}, where B's record is
+        // malformed if `dup` (it has field a twice), so mapping it fails
+        // after A and B are declared.  Go binds A and B to missing, so a
+        // later valid table of them fails as a redefinition.
+        let loop_table = |dup: bool| {
+            let union = |id: u64| {
+                let mut b = vec![TYPEDEF_UNION];
+                put_uvarint(&mut b, 2);
+                put_uvarint(&mut b, id);
+                put_uvarint(&mut b, u64::from(Primitive::Null.id()));
+                b
+            };
+            let rec = |field: &str, id: u64, n: u64| {
+                let mut b = vec![TYPEDEF_RECORD];
+                put_uvarint(&mut b, n);
+                for _ in 0..n {
+                    put_name(&mut b, field);
+                    put_uvarint(&mut b, id);
+                }
+                b
+            };
+            let buf = table(&[
+                named("A", 51),
+                named("B", 53),
+                union(49),
+                rec("b", 50, 1),
+                union(48),
+                rec("a", 52, if dup { 2 } else { 1 }),
+            ]);
+            Arc::new(TypeDefs::from_bytes(&buf).unwrap())
+        };
+        let sctx = Context::new();
+        assert!(TypeDefsMapper::new(&sctx, loop_table(true))
+            .lookup_type(48)
+            .is_none());
+        assert!(sctx.lookup_by_name("A").is_none());
+        assert!(sctx.lookup_by_name("B").is_none());
+        let a = TypeDefsMapper::new(&sctx, loop_table(false))
+            .lookup_type(48)
+            .unwrap();
+        assert_eq!(a.to_string(), "A");
+        assert_eq!(format!("{a:?}"), "A={b:(B={a:A|null})|null}");
+    }
+
     /// The table of `A={b:B|null}` and `B={a:A|null}`, and the ID of `A`
     /// in it, with `A` first or `B` first.
     fn mutual(a_first: bool) -> (Arc<TypeDefs>, u32) {
@@ -1040,12 +1105,13 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_mutually_recursive_mappers_dont_deadlock() {
-        // Each thread declares the name of its root and waits for the other
-        // to bind the other name.  Go deadlocks here; Rust fails both
-        // lookups (see port/DIVERGENCES.md).
+    fn concurrent_mutually_recursive_mappers_succeed() {
+        // Each thread maps the loop from a different root.  In Go, each
+        // declares its root and waits for the other to bind the other name,
+        // and they deadlock.  Here both succeed, and the context stays
+        // usable (see port/DIVERGENCES.md).
         let tables = [mutual(true), mutual(false)];
-        for _ in 0..500 {
+        for _ in 0..1000 {
             let sctx = Context::new();
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1065,15 +1131,10 @@ mod tests {
                 );
             }
             got.sort();
-            assert!(
-                got == [None, None] || got == [Some("A".into()), Some("B".into())],
-                "{got:?}"
-            );
-        }
-        // One at a time, both succeed.
-        let sctx = Context::new();
-        for (defs, id) in tables {
-            assert!(TypeDefsMapper::new(&sctx, defs).lookup_type(id).is_some());
+            assert_eq!(got, [Some("A".into()), Some("B".into())]);
+            for (defs, id) in tables.iter().cloned() {
+                assert!(TypeDefsMapper::new(&sctx, defs).lookup_type(id).is_some());
+            }
         }
     }
 }

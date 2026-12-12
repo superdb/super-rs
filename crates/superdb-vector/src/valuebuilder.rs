@@ -18,7 +18,12 @@ use crate::{
 /// Builds a vector of one type from the bodies of its values (Go's
 /// `ValueBuilder`).
 pub trait ValueBuilder: Send {
-    /// Appends a value given its body.
+    /// Appends a value given its body, which must be well-formed (e.g., the
+    /// body of a valid `superdb` value).
+    ///
+    /// # Panics
+    ///
+    /// May panic if the body is malformed.
     fn write(&mut self, bytes: &[u8]);
     /// Returns the vector of the values written.
     fn build(self: Box<Self>, sctx: &Context) -> Any;
@@ -545,7 +550,8 @@ struct IpValueBuilder {
 
 impl ValueBuilder for IpValueBuilder {
     fn write(&mut self, bytes: &[u8]) {
-        self.values.push(scode::decode_ip(bytes));
+        let addr = scode::decode_ip(bytes).unwrap_or_else(|err| panic!("{err}"));
+        self.values.push(Some(addr));
     }
 
     fn build(self: Box<Self>, _: &Context) -> Any {

@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 
-use crate::context::Context;
 use crate::types::{format_field_name, format_type_name, Primitive, Type};
 use crate::value::{quote_string, Value};
 
@@ -15,9 +14,6 @@ use crate::value::{quote_string, Value};
 /// type.
 #[derive(Default)]
 pub struct Formatter {
-    /// The context of the types of values of super types shown as values
-    /// of their subtypes.
-    sctx: Context,
     declared: HashSet<String>,
 }
 
@@ -39,7 +35,7 @@ impl Formatter {
             s.push_str(&d);
             s.push('\n');
         }
-        fmt_value(Some(&self.sctx), &mut s, v, Deco::Yes);
+        fmt_value(false, &mut s, v, Deco::Yes);
         s
     }
 }
@@ -105,7 +101,7 @@ fn collect_type_value_decls(v: &Value, seen: &mut HashSet<String>, out: &mut Vec
 /// Returns the SUP text of `v` without type declarations.
 pub fn format_value(v: &Value) -> String {
     let mut s = String::new();
-    fmt_value(None, &mut s, v, Deco::Yes);
+    fmt_value(false, &mut s, v, Deco::Yes);
     s
 }
 
@@ -171,8 +167,10 @@ fn decorate(s: &mut String, t: &Type) {
 /// container's values: the type of every value if they have the same type,
 /// the union of their types if they don't, and `none` if there are none.
 /// (Go's formatter compares the types; this checks the values against the
-/// type so no types are created.)
-fn implied_elem_type(t: &Type, vals: &mut dyn Iterator<Item = &Value>) -> bool {
+/// type so no types are created.)  In a `defused` value, an element type
+/// with a super type in it stands for the union of the values' types (see
+/// [`Value::defuse_for_display`]), so it's implied.
+fn implied_elem_type(defused: bool, t: &Type, vals: &mut dyn Iterator<Item = &Value>) -> bool {
     let mut vals = vals
         .map(|v| match v {
             Value::Union(_, inner) => &**inner,
@@ -181,6 +179,9 @@ fn implied_elem_type(t: &Type, vals: &mut dyn Iterator<Item = &Value>) -> bool {
         .peekable();
     if vals.peek().is_none() {
         return *t == Type::NONE;
+    }
+    if defused && crate::value::has_super(t) {
+        return true;
     }
     match t {
         Type::Union(members) if members.len() > 1 => {
@@ -200,9 +201,10 @@ fn implied_elem_type(t: &Type, vals: &mut dyn Iterator<Item = &Value>) -> bool {
 }
 
 /// Formats `v`.  A value of a super type is shown as a value of its
-/// subtype, whose types are created in `sctx` or, if it's `None`, a new
-/// context.
-fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
+/// subtype (see [`Value::defuse_for_display`]), and `defused` is true for
+/// the values in it, where an element type with a super type in it is
+/// implied by the values.
+fn fmt_value(defused: bool, s: &mut String, v: &Value, deco: Deco) {
     // The decoration of the values in this one.
     let inner = if deco == Deco::Implied {
         Deco::Implied
@@ -276,7 +278,7 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
                     Value::Option(t, opt) => {
                         s.push_str("?:");
                         match opt {
-                            Some(v) => fmt_value(sctx, s, v, inner),
+                            Some(v) => fmt_value(defused, s, v, inner),
                             None => {
                                 s.push_str("none");
                                 decorate(s, t);
@@ -285,21 +287,21 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
                     }
                     v => {
                         s.push(':');
-                        fmt_value(sctx, s, v, inner);
+                        fmt_value(defused, s, v, inner);
                     }
                 }
             }
             s.push('}');
         }
         Value::Array(elem, vals) => {
-            container(sctx, s, "[", "]", vals.iter(), inner);
-            if deco == Deco::Yes && !implied_elem_type(elem, &mut vals.iter()) {
+            container(defused, s, "[", "]", vals.iter(), inner);
+            if deco == Deco::Yes && !implied_elem_type(defused, elem, &mut vals.iter()) {
                 decorate_container(s, "[", &[elem], "]");
             }
         }
         Value::Set(elem, vals) => {
-            container(sctx, s, "set[", "]", vals.iter(), inner);
-            if deco == Deco::Yes && !implied_elem_type(elem, &mut vals.iter()) {
+            container(defused, s, "set[", "]", vals.iter(), inner);
+            if deco == Deco::Yes && !implied_elem_type(defused, elem, &mut vals.iter()) {
                 decorate_container(s, "set[", &[elem], "]");
             }
         }
@@ -309,24 +311,24 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
                 if i > 0 {
                     s.push(',');
                 }
-                elem(sctx, s, key, inner);
+                elem(defused, s, key, inner);
                 if matches!(key.under(), Value::Ip(std::net::IpAddr::V6(_))) {
                     s.push(' ');
                 }
                 s.push(':');
-                elem(sctx, s, v, inner);
+                elem(defused, s, v, inner);
             }
             s.push('}');
             if deco == Deco::Yes
-                && !(implied_elem_type(k, &mut entries.iter().map(|(k, _)| k))
-                    && implied_elem_type(val, &mut entries.iter().map(|(_, v)| v)))
+                && !(implied_elem_type(defused, k, &mut entries.iter().map(|(k, _)| k))
+                    && implied_elem_type(defused, val, &mut entries.iter().map(|(_, v)| v)))
             {
                 decorate_container(s, "map{", &[k, val], "}");
             }
         }
         Value::Union(t, v) => {
             // A union's value is decorated even if the union is implied.
-            fmt_value(sctx, s, v, Deco::Yes);
+            fmt_value(defused, s, v, Deco::Yes);
             if deco == Deco::Yes {
                 decorate(s, t);
             }
@@ -339,11 +341,11 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
         }
         Value::Error(v) => {
             s.push_str("error(");
-            fmt_value(sctx, s, v, inner);
+            fmt_value(defused, s, v, inner);
             s.push(')');
         }
         Value::Named(n, v) => {
-            fmt_value(sctx, s, v, Deco::Implied);
+            fmt_value(defused, s, v, Deco::Implied);
             if deco == Deco::Yes {
                 s.push_str("::");
                 format_type_name(s, n.name());
@@ -352,7 +354,7 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
         Value::Option(t, v) => match v {
             Some(v) => {
                 s.push_str("some(");
-                fmt_value(sctx, s, v, inner);
+                fmt_value(defused, s, v, inner);
                 s.push(')');
             }
             None => {
@@ -362,13 +364,7 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
                 }
             }
         },
-        Value::Super(..) => {
-            let v = match sctx {
-                Some(sctx) => v.defuse(sctx),
-                None => v.defuse(&Context::new()),
-            };
-            fmt_value(sctx, s, &v, deco)
-        }
+        Value::Super(..) => fmt_value(true, s, &v.defuse_for_display(), deco),
         Value::Reserved(t, b) => {
             s.push_str("0x");
             for byte in b {
@@ -380,7 +376,7 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
 }
 
 fn container<'a>(
-    sctx: Option<&Context>,
+    defused: bool,
     s: &mut String,
     open: &str,
     close: &str,
@@ -392,17 +388,17 @@ fn container<'a>(
         if i > 0 {
             s.push(',');
         }
-        elem(sctx, s, v, deco);
+        elem(defused, s, v, deco);
     }
     s.push_str(close);
 }
 
 /// Formats an element of a container.  The union type of a union element
 /// is implied by the container's type.
-fn elem(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
+fn elem(defused: bool, s: &mut String, v: &Value, deco: Deco) {
     match v {
-        Value::Union(_, inner) => fmt_value(sctx, s, inner, Deco::Yes),
-        v => fmt_value(sctx, s, v, deco),
+        Value::Union(_, inner) => fmt_value(defused, s, inner, Deco::Yes),
+        v => fmt_value(defused, s, v, deco),
     }
 }
 
@@ -561,6 +557,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Context;
     use crate::types::Field;
 
     #[test]
@@ -649,6 +646,111 @@ mod tests {
         assert_eq!(format_value(&arr), "[{next:null}::list]");
         assert_eq!(arr.to_string(), "[{next:null}::list]");
         assert_eq!(crate::context::contexts_created(), before);
+    }
+
+    /// Returns the type list={next:list|null} in `c` and the value
+    /// {next:null}::list.
+    fn list(c: &Context) -> (Type, Value) {
+        let (list, patch) = c.declare_type_named("list").unwrap();
+        let next = c.nullable(&Type::Named(list.clone()));
+        let rec = c.must_lookup_type_record(vec![Field::new("next", next)]);
+        c.bind_type_named(patch.unwrap(), &list, &rec).unwrap();
+        let v = Value::Named(
+            list.clone(),
+            Box::new(Value::record([("next", Value::Null)])),
+        );
+        (Type::Named(list), v)
+    }
+
+    /// Returns super(all) value v of subtype `sub` in an array of super(all)
+    /// that's itself in a super(all) value, so defusing it computes the
+    /// array's element type from v's.
+    fn super_in_super(c: &Context, v: Value, sub: Type) -> Value {
+        let all = c.super_all();
+        let inner = Value::Super(Type::ALL, Box::new(v), sub);
+        let arr = Value::Array(all.clone(), vec![inner]);
+        Value::Super(Type::ALL, Box::new(arr), c.lookup_type_array(&all))
+    }
+
+    #[test]
+    fn formatting_super_values_creates_no_context() {
+        let c = Context::new();
+        let (list, v) = list(&c);
+        let top = super_in_super(&c, v, list);
+        let before = crate::context::contexts_created();
+        assert_eq!(top.to_string(), "[{next:null}::list]");
+        let mut f = Formatter::new();
+        assert_eq!(
+            f.format(&top),
+            "type list={next:list|null}\n[{next:null}::list]"
+        );
+        assert_eq!(crate::context::contexts_created(), before);
+    }
+
+    #[test]
+    fn super_values_defuse_for_display_as_in_a_context() {
+        // Display defusing gives the SUP text that defusing in a context
+        // does.
+        let c = Context::new();
+        let all = c.super_all();
+        let int_str = c.must_lookup_type_union(&[Type::INT64, Type::STRING]);
+        let sup = |v: Value, t: &Type| Value::Super(Type::ALL, Box::new(v), t.clone());
+        let mixed = Value::Array(
+            all.clone(),
+            vec![
+                sup(Value::Int64(1), &Type::INT64),
+                sup(Value::String("a".into()), &Type::STRING),
+            ],
+        );
+        let empty = Value::Array(all.clone(), vec![]);
+        let one = Value::Array(all.clone(), vec![sup(Value::Int64(1), &Type::INT64)]);
+        let opt = c.lookup_type_option(&all);
+        let some = Value::Option(
+            opt.clone(),
+            Some(Box::new(sup(Value::Int64(2), &Type::INT64))),
+        );
+        let cases = [
+            sup(mixed, &c.lookup_type_array(&all)),
+            sup(empty, &c.lookup_type_array(&all)),
+            sup(one.clone(), &c.lookup_type_array(&all)),
+            sup(
+                Value::record([("a", one), ("b", some)]),
+                &c.must_lookup_type_record(vec![
+                    Field::new("a", c.lookup_type_array(&all)),
+                    Field::new("b", opt),
+                ]),
+            ),
+            sup(
+                Value::Union(int_str.clone(), Box::new(Value::Int64(3))),
+                &int_str,
+            ),
+        ];
+        for v in cases {
+            assert_eq!(
+                v.to_string(),
+                format_value(&v.defuse(&Context::new())),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_bindings_in_super_values_dont_panic() {
+        let (c1, c2) = (Context::new(), Context::new());
+        let Type::Named(f1) = c1.lookup_type_named("foo", &Type::INT64).unwrap() else {
+            unreachable!()
+        };
+        let Type::Named(f2) = c2.lookup_type_named("foo", &Type::STRING).unwrap() else {
+            unreachable!()
+        };
+        let rec = Value::record([
+            ("a", Value::Named(f1, Box::new(Value::Int64(1)))),
+            ("b", Value::Named(f2, Box::new(Value::String("x".into())))),
+        ]);
+        let top = super_in_super(&c1, rec, Type::NULL);
+        assert_eq!(top.to_string(), r#"[{a:1::foo,b:"x"::foo}]"#);
+        let mut f = Formatter::new();
+        assert_eq!(f.format(&top), "type foo=int64\n[{a:1::foo,b:\"x\"::foo}]");
     }
 
     #[test]

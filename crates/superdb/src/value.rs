@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::context::Context;
 use crate::error::{Error, Result};
-use crate::types::{Field, NamedType, Primitive, Type};
+use crate::types::{Field, Kind, NamedType, Primitive, Type};
 use crate::typevalue::{decode_type_value, encode_type_value};
 use crate::varint::{decode_int, decode_uint, put_body, put_int, put_uint, Cursor};
 
@@ -254,56 +254,36 @@ impl Value {
     /// value of its subtype (the value's actual type), as SuperDB's defuse
     /// does.  New types are created in `sctx`.
     pub fn defuse(&self, sctx: &Context) -> Value {
+        defuse(Some(sctx), self)
+    }
+
+    /// Like [`Value::defuse`] but creates no types: a container whose
+    /// element type would be computed from its defused values (the union of
+    /// their types) keeps its fused element type, which has a super type in
+    /// it, and an option value keeps its fused type.  SUP formatting uses
+    /// it, treating such an element type as implied by the values, since
+    /// creating types per value in a throwaway context leaks recursive
+    /// named types and can fail on values that mix contexts' bindings.
+    pub(crate) fn defuse_for_display(&self) -> Value {
+        defuse(None, self)
+    }
+
+    /// Returns the kind of the value's type (that of a named type's
+    /// underlying type), which needs no context.
+    fn kind(&self) -> Kind {
         match self {
-            Value::Super(_, v, sub) => defuse_to(sctx, v, sub),
-            Value::Record(fields) => Value::Record(
-                fields
-                    .iter()
-                    .map(|(n, v)| (n.clone(), v.defuse(sctx)))
-                    .collect(),
-            ),
-            Value::Array(t, vals) => {
-                let vals: Vec<Value> = vals.iter().map(|v| v.defuse(sctx)).collect();
-                Value::Array(defused_elem(sctx, t, &vals), vals)
-            }
-            Value::Set(t, vals) => {
-                let vals: Vec<Value> = vals.iter().map(|v| v.defuse(sctx)).collect();
-                Value::Set(defused_elem(sctx, t, &vals), vals)
-            }
-            Value::Map(k, v, entries) => {
-                let entries: Vec<(Value, Value)> = entries
-                    .iter()
-                    .map(|(k, v)| (k.defuse(sctx), v.defuse(sctx)))
-                    .collect();
-                let keys: Vec<Value> = entries.iter().map(|(k, _)| k.clone()).collect();
-                let vals: Vec<Value> = entries.iter().map(|(_, v)| v.clone()).collect();
-                Value::Map(
-                    defused_elem(sctx, k, &keys),
-                    defused_elem(sctx, v, &vals),
-                    entries,
-                )
-            }
-            Value::Union(t, v) => {
-                let v = v.defuse(sctx);
-                let member = match t {
-                    Type::Union(members) => members.iter().any(|m| v.has_type(m)),
-                    _ => false,
-                };
-                if member {
-                    Value::Union(t.clone(), Box::new(v))
-                } else {
-                    v
-                }
-            }
-            Value::Error(v) => Value::Error(Box::new(v.defuse(sctx))),
-            Value::Option(t, Some(v)) => {
-                let v = v.defuse(sctx);
-                Value::Option(
-                    if has_super(t) { v.typ(sctx) } else { t.clone() },
-                    Some(Box::new(v)),
-                )
-            }
-            v => v.clone(),
+            Value::Record(_) => Kind::Record,
+            Value::Array(..) => Kind::Array,
+            Value::Set(..) => Kind::Set,
+            Value::Map(..) => Kind::Map,
+            Value::Union(..) => Kind::Union,
+            Value::Enum(..) => Kind::Enum,
+            Value::Error(_) => Kind::Error,
+            Value::Named(n, _) => n.inner().kind(),
+            Value::Option(..) => Kind::Option,
+            Value::Super(..) => Kind::Super,
+            Value::Reserved(t, _) => t.kind(),
+            _ => Kind::Primitive,
         }
     }
 
@@ -431,7 +411,7 @@ impl Value {
 }
 
 /// Returns true if `t` has a super type outside the body of a named type.
-fn has_super(t: &Type) -> bool {
+pub(crate) fn has_super(t: &Type) -> bool {
     match t {
         Type::Super(_) => true,
         Type::Record(fields) => fields.iter().any(|f| has_super(&f.ty)),
@@ -442,15 +422,77 @@ fn has_super(t: &Type) -> bool {
     }
 }
 
+/// [`Value::defuse`] in `sctx`, or [`Value::defuse_for_display`] if it's
+/// `None`.
+fn defuse(sctx: Option<&Context>, val: &Value) -> Value {
+    match val {
+        Value::Super(_, v, sub) => defuse_to(sctx, v, sub),
+        Value::Record(fields) => Value::Record(
+            fields
+                .iter()
+                .map(|(n, v)| (n.clone(), defuse(sctx, v)))
+                .collect(),
+        ),
+        Value::Array(t, vals) => {
+            let vals: Vec<Value> = vals.iter().map(|v| defuse(sctx, v)).collect();
+            Value::Array(defused_elem(sctx, t, &vals), vals)
+        }
+        Value::Set(t, vals) => {
+            let vals: Vec<Value> = vals.iter().map(|v| defuse(sctx, v)).collect();
+            Value::Set(defused_elem(sctx, t, &vals), vals)
+        }
+        Value::Map(k, v, entries) => {
+            let entries: Vec<(Value, Value)> = entries
+                .iter()
+                .map(|(k, v)| (defuse(sctx, k), defuse(sctx, v)))
+                .collect();
+            let keys: Vec<Value> = entries.iter().map(|(k, _)| k.clone()).collect();
+            let vals: Vec<Value> = entries.iter().map(|(_, v)| v.clone()).collect();
+            Value::Map(
+                defused_elem(sctx, k, &keys),
+                defused_elem(sctx, v, &vals),
+                entries,
+            )
+        }
+        Value::Union(t, v) => {
+            let v = defuse(sctx, v);
+            let member = match t {
+                Type::Union(members) => members.iter().any(|m| v.has_type(m)),
+                _ => false,
+            };
+            if member {
+                Value::Union(t.clone(), Box::new(v))
+            } else {
+                v
+            }
+        }
+        Value::Error(v) => Value::Error(Box::new(defuse(sctx, v))),
+        Value::Option(t, Some(v)) => {
+            let v = defuse(sctx, v);
+            Value::Option(
+                match sctx {
+                    Some(sctx) if has_super(t) => v.typ(sctx),
+                    _ => t.clone(),
+                },
+                Some(Box::new(v)),
+            )
+        }
+        v => v.clone(),
+    }
+}
+
 /// Returns the element type of a container whose element type was `t` and
 /// whose elements, now defused, are `vals`.
-fn defused_elem(sctx: &Context, t: &Type, vals: &[Value]) -> Type {
+fn defused_elem(sctx: Option<&Context>, t: &Type, vals: &[Value]) -> Type {
     if !has_super(t) {
         return t.clone();
     }
     if vals.is_empty() {
         return Type::NONE;
     }
+    let Some(sctx) = sctx else {
+        return t.clone();
+    };
     sctx.unique_union(vals.iter().map(|v| match v {
         Value::Union(_, inner) => inner.typ(sctx),
         v => v.typ(sctx),
@@ -460,9 +502,9 @@ fn defused_elem(sctx: &Context, t: &Type, vals: &[Value]) -> Type {
 
 /// Converts `v`, a value of a super type's fused type, to a value of its subtype
 /// `sub`.
-fn defuse_to(sctx: &Context, v: &Value, sub: &Type) -> Value {
+fn defuse_to(sctx: Option<&Context>, v: &Value, sub: &Type) -> Value {
     if v.has_type(sub) {
-        return v.defuse(sctx);
+        return defuse(sctx, v);
     }
     match (v, sub) {
         (Value::Super(_, inner, s), _) => defuse_to(sctx, &defuse_to(sctx, inner, s), sub),
@@ -475,15 +517,12 @@ fn defuse_to(sctx: &Context, v: &Value, sub: &Type) -> Value {
                 v => v,
             };
             if members.iter().any(|m| inner.has_type(m)) {
-                return Value::Union(sub.clone(), Box::new(inner.defuse(sctx)));
+                return Value::Union(sub.clone(), Box::new(defuse(sctx, inner)));
             }
-            let vt = inner.typ(sctx);
-            match members
-                .iter()
-                .find(|m| m.kind() == vt.kind() && !m.is_named())
-            {
+            let kind = inner.kind();
+            match members.iter().find(|m| m.kind() == kind && !m.is_named()) {
                 Some(m) => Value::Union(sub.clone(), Box::new(defuse_to(sctx, inner, m))),
-                None => inner.defuse(sctx),
+                None => defuse(sctx, inner),
             }
         }
         (Value::Record(fields), Type::Record(sf)) => Value::Record(
@@ -525,7 +564,7 @@ fn defuse_to(sctx: &Context, v: &Value, sub: &Type) -> Value {
                 None => v.clone(),
             }
         }
-        _ => v.defuse(sctx),
+        _ => defuse(sctx, v),
     }
 }
 

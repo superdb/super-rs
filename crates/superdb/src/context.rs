@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use std::thread::ThreadId;
 
 use crate::error::{Error, Result};
 use crate::typedefs::{
@@ -69,6 +70,19 @@ fn next_serial() -> u64 {
 ///
 /// Cloning a context clones a reference to it (Go's `*super.Context`).  A
 /// context is safe for concurrent use.  Types outlive their context.
+///
+/// A thread declares and binds named types while it holds the context's
+/// *binder*, a reentrant lock that other threads defining or looking up
+/// named types wait for, so a thread never sees another thread's unbound
+/// named type.  A thread holds the binder from when it declares a named
+/// type (see [`Context::declare_type_named`]) until it binds it, so the
+/// thread that declares a named type must bind it.  If defining a named
+/// type fails (e.g., decoding a malformed or conflicting type value), the
+/// names declared for it are forgotten, so a later valid definition of
+/// the same names succeeds.  (Go lets threads interleave, so concurrent
+/// definitions of mutually recursive types from different roots can fail
+/// spuriously or deadlock, and binds the names of a failed definition to
+/// `missing` for good; see port/DIVERGENCES.md.)
 #[derive(Clone)]
 pub struct Context(Arc<Inner>);
 
@@ -76,6 +90,46 @@ struct Inner {
     /// The serial number of the types of the context since its last reset.
     serial: AtomicU64,
     state: RwLock<State>,
+    binder: Mutex<Binder>,
+    binder_free: Condvar,
+}
+
+/// The state of a context's binder (see [`Context`]).
+#[derive(Default)]
+struct Binder {
+    /// The thread holding the binder.
+    owner: Option<ThreadId>,
+    /// The number of scopes the owner has entered plus the number of named
+    /// types it has declared and not bound.
+    depth: usize,
+    /// The named types the owner has declared, and the positions of their
+    /// typedefs' inner type IDs, since it took the binder.
+    declared: Vec<(Arc<NamedType>, usize)>,
+}
+
+/// A scope in which the calling thread holds its context's binder (see
+/// [`Context::binder_scope`]).
+pub(crate) struct BinderScope<'a> {
+    sctx: &'a Context,
+}
+
+impl Drop for BinderScope<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Forget the names declared since the binder was taken and free
+            // it, so other threads don't wait forever.  (An outer scope of
+            // the same panic finds it freed already.)
+            if self.sctx.binder().owner != Some(std::thread::current().id()) {
+                return;
+            }
+            self.sctx.retract_from(0);
+            let mut b = self.sctx.binder();
+            *b = Binder::default();
+            self.sctx.0.binder_free.notify_all();
+        } else {
+            self.sctx.leave_binder();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -198,7 +252,103 @@ impl Context {
         Context(Arc::new(Inner {
             serial: AtomicU64::new(next_serial()),
             state: RwLock::new(State::default()),
+            binder: Mutex::new(Binder::default()),
+            binder_free: Condvar::new(),
         }))
+    }
+
+    fn binder(&self) -> MutexGuard<'_, Binder> {
+        self.0.binder.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes the binder for the calling thread, waiting for another thread
+    /// to free it, or enters another scope of it.
+    fn enter_binder(&self) {
+        let me = std::thread::current().id();
+        let mut b = self.binder();
+        loop {
+            match b.owner {
+                None => {
+                    b.owner = Some(me);
+                    b.depth = 1;
+                    return;
+                }
+                Some(owner) if owner == me => {
+                    b.depth += 1;
+                    return;
+                }
+                Some(_) => {
+                    b = self
+                        .0
+                        .binder_free
+                        .wait(b)
+                        .unwrap_or_else(|e| e.into_inner())
+                }
+            }
+        }
+    }
+
+    /// Leaves a scope of the binder, freeing it after the last one.
+    fn leave_binder(&self) {
+        let mut b = self.binder();
+        if b.owner != Some(std::thread::current().id()) {
+            panic!("type binding protocol violation: a named type is bound by another thread than the one that declared it");
+        }
+        b.depth -= 1;
+        if b.depth == 0 {
+            *b = Binder::default();
+            self.0.binder_free.notify_all();
+        }
+    }
+
+    /// Returns a scope in which the calling thread holds the binder.
+    pub(crate) fn binder_scope(&self) -> BinderScope<'_> {
+        self.enter_binder();
+        BinderScope { sctx: self }
+    }
+
+    /// Returns the number of named types the calling thread, which holds
+    /// the binder, has declared since it took it, for
+    /// [`Context::retract_from`].
+    pub(crate) fn declared_mark(&self) -> usize {
+        self.binder().declared.len()
+    }
+
+    /// Forgets the names of the named types the calling thread, which holds
+    /// the binder, declared after `mark` (see [`Context::declared_mark`]),
+    /// since defining them failed.  A named type that isn't bound is bound
+    /// to `missing` (so its typedef and anything that refers to it stay
+    /// well-formed), but the names are no longer bound in the context.
+    pub(crate) fn retract_from(&self, mark: usize) {
+        let retracted: Vec<(Arc<NamedType>, usize)> = {
+            let mut b = self.binder();
+            if mark >= b.declared.len() {
+                return;
+            }
+            b.declared.drain(mark..).collect()
+        };
+        let mut unbound = 0;
+        {
+            let mut st = self.write();
+            for (named, off) in &retracted {
+                if st
+                    .named
+                    .get(named.name())
+                    .is_some_and(|n| Arc::ptr_eq(n, named))
+                {
+                    st.named.remove(named.name());
+                    st.typedefs.forget_name(named.name());
+                }
+                if named.try_inner().is_none() {
+                    st.typedefs.bind_type_named(*off, Type::MISSING.type_id());
+                    named.bind(Type::MISSING);
+                    unbound += 1;
+                }
+            }
+        }
+        for _ in 0..unbound {
+            self.leave_binder();
+        }
     }
 
     /// Returns true if `a` and `b` are the same context.
@@ -220,7 +370,18 @@ impl Context {
 
     /// Go's `Reset`: empties the context.  Its types become types of
     /// another context.
+    ///
+    /// It waits for any thread binding named types to finish (see
+    /// [`Context`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the calling thread is binding named types.
     pub fn reset(&self) {
+        if self.binder().owner == Some(std::thread::current().id()) {
+            panic!("context reset while binding named types");
+        }
+        let _scope = self.binder_scope();
         let mut st = self.write();
         *st = State::default();
         self.0.serial.store(next_serial(), Ordering::Release);
@@ -533,6 +694,7 @@ impl Context {
     /// which binds the name in the context.  It fails if the name is a
     /// primitive type's or is bound to another type.
     pub fn lookup_type_named(&self, name: &str, inner: &Type) -> Result<Type> {
+        let _scope = self.binder_scope();
         // Any in the body of a named type is super(all), and a type of
         // another context is translated so it can be compared with an
         // existing binding.
@@ -552,12 +714,19 @@ impl Context {
     /// Go's `DeclareTypeNamed`: the named type with `name` and, if it's new,
     /// the patch with which [`Context::bind_type_named`] binds it.  A new
     /// named type can be referred to but not used until it's bound.  If the
-    /// name is already declared, this waits until it's bound.
+    /// name is bound, this returns its named type.
+    ///
+    /// The calling thread holds the context's binder (see [`Context`]) from
+    /// declaring a new named type until it binds it, so it must bind it, and
+    /// other threads defining named types wait until it does.  It fails if
+    /// the calling thread declared the name and hasn't bound it.
     pub fn declare_type_named(&self, name: &str) -> Result<(Arc<NamedType>, Option<usize>)> {
         check_type_name(name)?;
+        self.enter_binder();
         let mut st = self.write();
         if let Some(named) = st.named.get(name).cloned() {
             drop(st);
+            self.leave_binder();
             named.wait()?;
             return Ok((named, None));
         }
@@ -568,86 +737,80 @@ impl Context {
         let named = NamedType::declare(id, self.serial(), name.to_string());
         st.put(id, Type::Named(named.clone()));
         st.named.insert(name.to_string(), named.clone());
+        drop(st);
+        self.binder().declared.push((named.clone(), patch));
         Ok((named, Some(patch)))
     }
 
     /// Go's `declareBlock`: declares the named types of a block of mutually
-    /// recursive types, waiting for those another thread declared to be
-    /// bound.  As in Go, two threads mapping the same mutually recursive
-    /// types from different roots can deadlock; see port/DIVERGENCES.md.
+    /// recursive types that aren't declared yet.  The caller holds the
+    /// binder (see [`Context`]), so no other thread is binding the others.
     pub(crate) fn declare_block(&self, comps: &[CompId]) -> Result<Vec<Patch>> {
         let mut patches = Vec::new();
         for comp in comps {
-            let mut st = self.write();
-            if let Some(named) = st.named.get(&comp.name).cloned() {
-                drop(st);
-                if let Err(err) = named.wait() {
-                    // Release the waiters for the names declared so far.
-                    for p in &patches {
-                        self.release(p);
-                    }
-                    return Err(err);
-                }
-                continue;
+            let (named, patch) = self.declare_type_named(&comp.name)?;
+            if let Some(off) = patch {
+                patches.push(Patch {
+                    named,
+                    off,
+                    inner: comp.inner,
+                });
             }
-            let (id, off) = st
-                .typedefs
-                .declare_type_named(&comp.name)
-                .expect("name isn't declared");
-            let named = NamedType::declare(id, self.serial(), comp.name.clone());
-            st.put(id, Type::Named(named.clone()));
-            st.named.insert(comp.name.clone(), named.clone());
-            patches.push(Patch {
-                named,
-                off,
-                inner: comp.inner,
-            });
         }
         Ok(patches)
     }
 
-    /// Binds the named type of `patch` to `missing`, releasing its waiters.
-    fn release(&self, patch: &Patch) {
-        let _ = self.bind_type_named(patch.off, &patch.named, &Type::MISSING);
-    }
-
     /// Go's `BindTypeNamed`: binds the named type declared with `patch` to
-    /// `inner`.  It fails (binding the type to `missing` so waiters are
-    /// released) if the binding makes a cycle of named types, and fails if
-    /// `inner` contains a super type other than `super(all)`.
+    /// `inner`.  It fails if the binding makes a cycle of named types or if
+    /// `inner` contains a super type other than `super(all)`; then the
+    /// named type, and those the calling thread declared after it, are
+    /// forgotten (see [`Context`]).  (Go binds the named type to `missing`.)
+    ///
+    /// # Panics
+    ///
+    /// Panics if the calling thread didn't declare the named type, or if it's
+    /// bound.
     pub fn bind_type_named(&self, patch: usize, named: &NamedType, inner: &Type) -> Result<()> {
-        let (inner, err) = match self.translate_type(&self.any_to_super(inner)) {
-            Ok(t) => (t, None),
-            // Bind to missing so waiters are released and fail below.
-            Err(err) => (Type::MISSING, Some(err)),
+        let checked = self
+            .translate_type(&self.any_to_super(inner))
+            .and_then(|inner| {
+                if named_cycle(named, &inner) {
+                    return Err(Error::msg(format!(
+                        "named type {:?} is bound to itself",
+                        named.name()
+                    )));
+                }
+                if contains_super(&inner) {
+                    return Err(Error::msg(format!(
+                        "named type {:?} cannot contain a super type",
+                        named.name()
+                    )));
+                }
+                Ok(inner)
+            });
+        let at = {
+            let b = self.binder();
+            let mine = b.owner == Some(std::thread::current().id());
+            match b.declared.iter().position(|(n, _)| std::ptr::eq(&**n, named)) {
+                Some(at) if mine => at,
+                _ => panic!("type binding protocol violation: a named type is bound by another thread than the one that declared it"),
+            }
+        };
+        let inner = match checked {
+            Ok(inner) => inner,
+            Err(err) => {
+                self.retract_from(at);
+                return Err(err);
+            }
         };
         let mut st = self.write();
-        if named.try_inner().is_some() {
-            panic!("type binding protocol violation");
-        }
-        let cycle = named_cycle(named, &inner);
-        let inner = if cycle { Type::MISSING } else { inner };
-        if !self.is_local(&inner) {
+        if named.try_inner().is_some() || !self.is_local(&inner) {
             panic!("type binding protocol violation");
         }
         st.typedefs.bind_type_named(patch, inner.type_id());
-        named.bind(inner.clone());
+        named.bind(inner);
         drop(st);
-        if let Some(err) = err {
-            return Err(err);
-        }
-        if cycle {
-            return Err(Error::msg(format!(
-                "named type {:?} is bound to itself",
-                named.name()
-            )));
-        }
-        if contains_super(&inner) {
-            return Err(Error::msg(format!(
-                "named type {:?} cannot contain a super type",
-                named.name()
-            )));
-        }
+        self.leave_binder();
         Ok(())
     }
 
@@ -792,6 +955,10 @@ impl Context {
         // cache is bounded, since a type from a context that's gone is never
         // translated again but its entry would stay.
         if self.is_local(&t) {
+            // The whole cache is cleared when it's full, so a workload that
+            // keeps translating more than MAX_TRANSLATED distinct types
+            // thrashes (each translation is redone, which is correct but
+            // slower).  An LRU would fix that if it matters.
             if st.translated.len() >= MAX_TRANSLATED {
                 st.translated.clear();
             }
@@ -825,11 +992,18 @@ impl Context {
     /// it fails if the context binds the name to another type.
     pub fn decode_type_value<'a>(&self, tv: &'a [u8]) -> Result<(Type, &'a [u8])> {
         let mut c = Cursor::new(tv);
-        let t = self.decode(&mut c, 0)?;
+        // The binder is taken at the first named type, if any (see Context).
+        let mut scope = None;
+        let t = self.decode(&mut c, 0, &mut scope)?;
         Ok((t, c.buf))
     }
 
-    fn decode(&self, c: &mut Cursor, depth: usize) -> Result<Type> {
+    fn decode<'s>(
+        &'s self,
+        c: &mut Cursor,
+        depth: usize,
+        scope: &mut Option<BinderScope<'s>>,
+    ) -> Result<Type> {
         let bad = || Error::malformed("bad type value encoding");
         if depth > MAX_TYPE_DEPTH {
             return Err(Error::malformed("type value nested too deeply"));
@@ -839,43 +1013,44 @@ impl Context {
         let t = match code {
             TV_NAME_DEF => {
                 let name = c.name()?;
+                if scope.is_none() {
+                    *scope = Some(self.binder_scope());
+                }
                 if let Some(named) = self.lookup_by_name(&name) {
                     // The name exists in the context, so the inner type must
-                    // be the one it's bound to.  Go compares with the inner
-                    // type without waiting for another thread to bind it, so
-                    // it fails spuriously; see port/DIVERGENCES.md.
+                    // be the one it's bound to.  (No other thread is binding
+                    // it, since this thread holds the binder.)
                     let Type::Named(n) = &named else {
                         unreachable!()
                     };
                     n.wait()?;
-                    let inner = self.decode(c, depth)?;
+                    let inner = self.decode(c, depth, scope)?;
                     if inner != *n.inner() {
                         return Err(Error::Redefined(name));
                     }
                     return Ok(named);
                 }
+                let mark = self.declared_mark();
                 let (named, patch) = self.declare_type_named(&name)?;
-                let inner = self.decode(c, depth);
-                match patch {
-                    None => {
-                        // Another thread defined it first.
-                        if inner? != *named.inner() {
-                            return Err(Error::Redefined(name));
-                        }
+                let Some(patch) = patch else {
+                    unreachable!("the name isn't declared")
+                };
+                match self.decode(c, depth, scope) {
+                    Ok(inner) => self.bind_type_named(patch, &named, &inner)?,
+                    Err(err) => {
+                        // Forget this name and those defined in its
+                        // definition (see Context).
+                        self.retract_from(mark);
+                        return Err(err);
                     }
-                    Some(patch) => match inner {
-                        Err(err) => {
-                            // Release waiters.
-                            let _ = self.bind_type_named(patch, &named, &Type::MISSING);
-                            return Err(err);
-                        }
-                        Ok(inner) => self.bind_type_named(patch, &named, &inner)?,
-                    },
                 }
                 Type::Named(named)
             }
             TV_NAME_REF => {
                 let name = c.name()?;
+                if scope.is_none() {
+                    *scope = Some(self.binder_scope());
+                }
                 self.lookup_by_name(&name).ok_or_else(|| {
                     Error::malformed(format!("reference to undefined type name {name:?}"))
                 })?
@@ -888,16 +1063,16 @@ impl Context {
                 let mut fields = Vec::with_capacity(n.min(1024));
                 for _ in 0..n {
                     let name = c.name()?;
-                    fields.push(Field::new(name, self.decode(c, depth)?));
+                    fields.push(Field::new(name, self.decode(c, depth, scope)?));
                 }
                 self.lookup_type_record(fields)
                     .map_err(|e| Error::malformed(e.to_string()))?
             }
-            TV_ARRAY => self.lookup_type_array(&self.decode(c, depth)?),
-            TV_SET => self.lookup_type_set(&self.decode(c, depth)?),
+            TV_ARRAY => self.lookup_type_array(&self.decode(c, depth, scope)?),
+            TV_SET => self.lookup_type_set(&self.decode(c, depth, scope)?),
             TV_MAP => {
-                let key = self.decode(c, depth)?;
-                let val = self.decode(c, depth)?;
+                let key = self.decode(c, depth, scope)?;
+                let val = self.decode(c, depth, scope)?;
                 self.lookup_type_map(&key, &val)
             }
             TV_UNION => {
@@ -907,7 +1082,7 @@ impl Context {
                 }
                 let mut types = Vec::with_capacity(n.min(1024));
                 for _ in 0..n {
-                    types.push(self.decode(c, depth)?);
+                    types.push(self.decode(c, depth, scope)?);
                 }
                 self.lookup_type_union(&types)
                     .ok_or_else(|| Error::malformed("union member is a union"))?
@@ -929,14 +1104,14 @@ impl Context {
                 check_decimal(precision, scale).map_err(|_| bad())?;
                 self.lookup_type_decimal(precision as u32, scale as u32)
             }
-            TV_ERROR => self.lookup_type_error(&self.decode(c, depth)?),
+            TV_ERROR => self.lookup_type_error(&self.decode(c, depth, scope)?),
             TV_SUPER => self
-                .lookup_type_super(&self.decode(c, depth)?)
+                .lookup_type_super(&self.decode(c, depth, scope)?)
                 .map_err(|_| bad())?,
             // Go's LookupTypeOption panics on a bad inner type; see
             // port/DIVERGENCES.md.
             TV_OPTION => self
-                .try_lookup_type_option(&self.decode(c, depth)?)
+                .try_lookup_type_option(&self.decode(c, depth, scope)?)
                 .map_err(|e| Error::malformed(e.to_string()))?,
             id => Type::Primitive(
                 Primitive::from_id(u32::from(id))

@@ -252,11 +252,9 @@ fn translation_cache_is_bounded() {
     }
 }
 
-#[test]
-fn concurrent_mutually_recursive_decodes_dont_deadlock() {
-    // A={b:B={a:A|null}|null} and B={a:A={b:B|null}|null}: each thread
-    // declares its root and finds the other name declared by the other
-    // thread.  Rust fails one or both decodes instead of deadlocking.
+/// Returns the type values of A={b:B|null} and B={a:A|null} rooted at A
+/// and at B, and the type A in its own context.
+fn mutual_type_values() -> ([Vec<u8>; 2], Type) {
     let c = Context::new();
     let (a, pa) = c.declare_type_named("A").unwrap();
     let (b, pb) = c.declare_type_named("B").unwrap();
@@ -269,7 +267,31 @@ fn concurrent_mutually_recursive_decodes_dont_deadlock() {
         encode_type_value(&ta).unwrap(),
         encode_type_value(&tb).unwrap(),
     ];
-    for _ in 0..500 {
+    (tvs, ta)
+}
+
+/// Returns `tv`, the type value of A or B (see mutual_type_values), made
+/// malformed after both names are defined: the innermost record gets a
+/// second field whose type code is bad.
+fn malformed(tv: &[u8]) -> Vec<u8> {
+    // The innermost record is `1 <len> <name> <union of the outer name and
+    // null>`, where the union's members are a name reference and null.
+    // Make it 2 fields and append a field "z" of type code 200.
+    let mut out = tv.to_vec();
+    let inner = out.iter().rposition(|&b| b == TV_RECORD).expect("record");
+    assert_eq!(out[inner + 1], 1);
+    out[inner + 1] = 2;
+    out.extend_from_slice(&[1, b'z', 200]);
+    out
+}
+
+#[test]
+fn concurrent_mutually_recursive_decodes_succeed() {
+    // A={b:B={a:A|null}|null} and B={a:A={b:B|null}|null} decoded at
+    // once: each would declare its root and find the other's name declared
+    // by the other thread.  Both succeed, and the context stays usable.
+    let (tvs, ta) = mutual_type_values();
+    for _ in 0..1000 {
         let c = Context::new();
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -281,9 +303,125 @@ fn concurrent_mutually_recursive_decodes_dont_deadlock() {
                     .unwrap();
             });
         }
+        let mut got = Vec::new();
         for _ in 0..2 {
-            rx.recv_timeout(std::time::Duration::from_secs(10))
-                .expect("deadlock");
+            got.push(
+                rx.recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("deadlock"),
+            );
         }
+        got.sort();
+        assert_eq!(got, [Some("A".into()), Some("B".into())]);
+        assert_eq!(c.translate_type(&ta).unwrap().to_string(), "A");
     }
+}
+
+#[test]
+fn failed_definitions_forget_their_names() {
+    // A definition that fails after declaring its names leaves none of
+    // them bound (Go binds them to missing for good).
+    let c = Context::new();
+    assert!(c.decode_type_value(FOO_IN_FOO).is_err());
+    assert!(c.lookup_by_name("foo").is_none());
+    let foo = c
+        .decode_type_value(&[55, 3, b'f', b'o', b'o', 8])
+        .unwrap()
+        .0;
+    assert_eq!(format!("{foo:?}"), "foo=int64");
+    // A nested definition that succeeded is forgotten with the outer one.
+    let (tvs, ta) = mutual_type_values();
+    for tv in &tvs {
+        assert!(c.decode_type_value(&malformed(tv)).is_err());
+        assert!(c.lookup_by_name("A").is_none());
+        assert!(c.lookup_by_name("B").is_none());
+    }
+    assert_eq!(c.decode_type_value(&tvs[1]).unwrap().0.to_string(), "B");
+    assert_eq!(c.translate_type(&ta).unwrap().to_string(), "A");
+    // A binding that fails is forgotten too.
+    let (bar, patch) = c.declare_type_named("bar").unwrap();
+    let all = c.super_all();
+    let bad = c.lookup_type_super(&c.lookup_type_array(&all)).unwrap();
+    assert!(c.bind_type_named(patch.unwrap(), &bar, &bad).is_err());
+    assert!(c.lookup_by_name("bar").is_none());
+    assert_eq!(
+        c.lookup_type_named("bar", &Type::STRING)
+            .unwrap()
+            .to_string(),
+        "bar"
+    );
+}
+
+#[test]
+fn stress_concurrent_definitions() {
+    // Threads decode valid and malformed type values of the same names
+    // into one context at once.  The valid ones always succeed, the
+    // malformed ones always fail, and afterwards the names are bound as the
+    // valid type values bind them.
+    let (tvs, ta) = mutual_type_values();
+    let inputs: Vec<(Vec<u8>, bool)> = vec![
+        (tvs[0].clone(), true),
+        (tvs[1].clone(), true),
+        (malformed(&tvs[0]), false),
+        (malformed(&tvs[1]), false),
+        (FOO_IN_FOO.to_vec(), false),
+        (vec![55, 3, b'f', b'o', b'o', 8], true),
+    ];
+    let inputs = Arc::new(inputs);
+    for round in 0..300 {
+        let c = Context::new();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for k in 0..8 {
+            let (c, barrier, tx, inputs) = (c.clone(), barrier.clone(), tx.clone(), inputs.clone());
+            std::thread::spawn(move || {
+                let (tv, valid) = &inputs[(k + round) % inputs.len()];
+                barrier.wait();
+                tx.send((c.decode_type_value(tv).is_ok(), *valid)).unwrap();
+            });
+        }
+        for _ in 0..8 {
+            let (ok, valid) = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("deadlock");
+            assert_eq!(ok, valid, "round {round}");
+        }
+        assert_eq!(c.translate_type(&ta).unwrap().to_string(), "A");
+        assert_eq!(c.decode_type_value(&tvs[1]).unwrap().0.to_string(), "B");
+        let foo = c
+            .decode_type_value(&[55, 3, b'f', b'o', b'o', 8])
+            .unwrap()
+            .0;
+        assert_eq!(format!("{foo:?}"), "foo=int64");
+    }
+}
+
+#[test]
+fn panicking_binder_frees_the_binder() {
+    // A thread that panics while binding named types (here, in nested
+    // binder scopes) frees the binder and forgets the names it declared,
+    // so other threads neither wait forever nor find the names unbound.
+    let c = Context::new();
+    let c2 = c.clone();
+    let res = std::thread::spawn(move || {
+        let _outer = c2.binder_scope();
+        let _ = c2.declare_type_named("x").unwrap();
+        let _inner = c2.binder_scope();
+        panic!("binder panics");
+    })
+    .join();
+    assert!(res.is_err());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c3 = c.clone();
+    std::thread::spawn(move || {
+        tx.send(
+            c3.lookup_type_named("x", &Type::STRING)
+                .map(|t| t.to_string()),
+        )
+        .unwrap();
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("binder never freed");
+    assert_eq!(got.unwrap(), "x");
+    c.reset();
 }

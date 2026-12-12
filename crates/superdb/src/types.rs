@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::error::{Error, Result};
 
@@ -302,10 +302,6 @@ pub struct NamedType {
     ctx: u64,
     name: String,
     inner: OnceLock<Type>,
-    mu: Mutex<()>,
-    cond: Condvar,
-    /// The thread that declared the type, which binds it.
-    declarer: std::thread::ThreadId,
 }
 
 impl NamedType {
@@ -315,9 +311,6 @@ impl NamedType {
             ctx,
             name,
             inner: OnceLock::new(),
-            mu: Mutex::new(()),
-            cond: Condvar::new(),
-            declarer: std::thread::current().id(),
         })
     }
 
@@ -347,74 +340,28 @@ impl NamedType {
         self.inner.get()
     }
 
-    /// Binds the named type to `inner` and wakes the threads waiting for
-    /// it (see [`NamedType::wait`]).
+    /// Binds the named type to `inner`.
     pub(crate) fn bind(&self, inner: Type) {
-        let _guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.inner.set(inner);
-        self.cond.notify_all();
     }
 
-    /// Go's `TypeNamed.Wait`: waits until the named type is bound.
-    ///
-    /// It fails instead of waiting forever: if the calling thread declared
-    /// the type and hasn't bound it (e.g., for a type value that defines a
-    /// name again inside its own definition), or if the thread that declared
-    /// it is waiting, directly or through other threads, for a type the
-    /// calling thread declared (e.g., two threads decoding the same mutually
-    /// recursive types from different roots).  Go doesn't wait in the first
-    /// case, fails spuriously instead of waiting when decoding a type value,
-    /// and deadlocks in the second case when mapping typedefs.
-    pub(crate) fn wait(self: &Arc<Self>) -> crate::Result<()> {
-        if self.inner.get().is_some() {
-            return Ok(());
-        }
-        let me = std::thread::current().id();
-        if self.declarer == me {
-            return Err(crate::Error::malformed(format!(
+    /// Go's `TypeNamed.Wait`, which waits until the named type is bound.
+    /// A thread declares and binds named types while it holds its
+    /// context's binder (see [`Context`](crate::Context)), and so does a
+    /// thread that looks one up to compare its binding, so an unbound named
+    /// type it finds is one it declared itself and hasn't bound: e.g., for
+    /// a type value that defines a name again inside its own definition.
+    /// That's an error.  (Go doesn't wait in that case and returns an
+    /// unbound type or fails.)
+    pub(crate) fn wait(&self) -> crate::Result<()> {
+        match self.inner.get() {
+            Some(_) => Ok(()),
+            None => Err(crate::Error::malformed(format!(
                 "named type {:?} is used in its own definition",
                 self.name
-            )));
+            ))),
         }
-        {
-            let mut waits = waits().lock().unwrap_or_else(|e| e.into_inner());
-            // Follow the threads that the declarer waits for, ignoring waits
-            // that are over.
-            let mut t = self.declarer;
-            for _ in 0..=waits.len() {
-                match waits.get(&t) {
-                    Some(w) if w.try_inner().is_none() => {
-                        if w.declarer == me {
-                            return Err(crate::Error::msg(format!(
-                                "named type {:?} is being bound by a thread that waits for this one",
-                                self.name
-                            )));
-                        }
-                        t = w.declarer;
-                    }
-                    _ => break,
-                }
-            }
-            waits.insert(me, self.clone());
-        }
-        let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        while self.inner.get().is_none() {
-            guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(guard);
-        waits()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&me);
-        Ok(())
     }
-}
-
-/// The named type each thread waiting for one waits for (see
-/// [`NamedType::wait`]).
-fn waits() -> &'static Mutex<HashMap<std::thread::ThreadId, Arc<NamedType>>> {
-    static WAITS: OnceLock<Mutex<HashMap<std::thread::ThreadId, Arc<NamedType>>>> = OnceLock::new();
-    WAITS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl PartialEq for NamedType {

@@ -906,23 +906,27 @@ impl Builder<'_> {
         if let Some(t) = self.named.get(&name) {
             return Ok(t.clone());
         }
-        let (named, patch) = self.sctx.declare_type_named(&name)?;
+        // Hold the binder while defining the type (see Context).
+        let sctx = self.sctx.clone();
+        let _scope = sctx.binder_scope();
+        let mark = sctx.declared_mark();
+        let (named, patch) = sctx.declare_type_named(&name)?;
         let t = Type::Named(named.clone());
         self.named.insert(name.clone(), t.clone());
         let Some(patch) = patch else {
             // The name was bound in the context before, so this type must be
             // the type it's bound to.
             let inner = build(self)?;
-            if self.sctx.any_to_super(&inner) != *named.inner() {
+            if sctx.any_to_super(&inner) != *named.inner() {
                 return Err(Error::Redefined(name));
             }
             return Ok(t);
         };
         match build(self) {
-            Ok(inner) => self.sctx.bind_type_named(patch, &named, &inner)?,
+            Ok(inner) => sctx.bind_type_named(patch, &named, &inner)?,
             Err(err) => {
-                // Release waiters.
-                let _ = self.sctx.bind_type_named(patch, &named, &Type::MISSING);
+                // Forget the names defined for this type (see Context).
+                sctx.retract_from(mark);
                 return Err(err);
             }
         }

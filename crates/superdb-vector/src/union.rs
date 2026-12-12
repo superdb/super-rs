@@ -136,6 +136,7 @@ impl Union {
         }
         // XXX we should use the RLEs only when substantially smaller than
         // tags
+        none_runs(runlens, length)?;
         let vecs = vec![vec, Missing::new(missing_length(runlens)).into()];
         Union::from_rle(union_missing, runlens.to_vec(), vecs)
     }
@@ -490,6 +491,17 @@ mod tests {
         let some: Any = Int::new(Type::INT64, vec![1]).into();
         assert!(crate::OptionVec::from_rle(&sctx, some.clone(), 2, &[3]).is_err());
         assert!(crate::OptionVec::from_rle(&sctx, some, 2, &[1]).is_ok());
+        // none_rle fails on runs past its length, even when they're within
+        // the length of its vector plus the missings.
+        let five: Any = Int::new(Type::INT64, vec![1, 2, 3, 4, 5]).into();
+        let Err(err) = Union::none_rle(&sctx, five.clone(), 3, &[0, 2, 2]) else {
+            panic!("runs past length")
+        };
+        assert_eq!(
+            err.to_string(),
+            "malformed BSUP: run-length encoded tags run past 3 tags"
+        );
+        assert!(Union::none_rle(&sctx, five, 7, &[0, 2, 2]).is_ok());
     }
 
     #[test]

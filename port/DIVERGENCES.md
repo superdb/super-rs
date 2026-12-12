@@ -81,9 +81,9 @@ an entry says when that hasn't happened yet.
   references would cost every type access.  Contexts are few and
   long-lived, as in Go.  So code that runs per value mustn't translate
   types into a fresh context: SUP formatting checks a container's
-  values against its type instead of creating their types.  Formatting a value of a super type still defuses it
-  in a fresh context (`sup::format_value`, `Value`'s `Display`), which
-  leaks if its types include a recursive named type.
+  values against its type instead of creating their types, and defuses
+  a value of a super type without creating types
+  (`Value::defuse_for_display`), where Go defuses it in a fresh context.
 - Where: `crates/superdb/src/types.rs` (`NamedType`),
   `crates/superdb/src/sup.rs`.
 
@@ -151,9 +151,9 @@ an entry says when that hasn't happened yet.
     `Option<IpAddr>` (`None` marshals as `null`).
 - Why: a value Rust accepts must print as SUP that reads back.
 - Where: `crates/superdb/src/value.rs` (`decode_ip`), test
-  `empty_ip_is_an_error`.  superdb-vector's `scode::decode_ip` still
-  decodes the zero `Addr` for Go's vector code, but its values become
-  `Value`s through `Value::decode`.  Not yet fixed in Go.
+  `empty_ip_is_an_error`.  superdb-vector's `scode::decode_ip` fails
+  the same way (Go's `DecodeIP` panics on a body of another bad length);
+  test `bad_ip_bodies_are_errors`.  Not yet fixed in Go.
 
 ## tags_from_rle fails on a run past its tags (Go bug)
 
@@ -161,7 +161,8 @@ an entry says when that hasn't happened yet.
   when a run of tag 1 extends past the `n` tags.  Rust's
   `superdb_vector::tags_from_rle` returns an error, and
   `Union::from_rle`, `Union::none_rle` and `OptionVec::from_rle` check
-  the runs and fail the same way.  (Go's `NewUnionFromRLE` defers the
+  the runs and fail the same way.  `Union::none_rle` checks them against
+  its `length`.  (Go's `NewUnionFromRLE` defers the
   panic until the tags are decoded.)  As in Go, a run of tag 0 past the
   tags, or an empty run of tag 1 after them, is not an error.
   - Repro: `vector.TagsFromRLE([]uint32{4}, 3)` panics with an index
@@ -203,35 +204,60 @@ an entry says when that hasn't happened yet.
 - Where: `crates/superdb/src/marshal.rs`; Go's `marshal.go`.  The
   package-path bug isn't fixed in Go yet.
 
-## Waiting for a named type to be bound (Go bugs)
+## Defining named types concurrently (Go bugs)
 
-- What: when `Context::decode_type_value` (and so `translate_type`)
-  finds a name that another thread has declared but not yet bound, Rust
-  waits for the binding and then checks it.  Go compares the inner type
-  with the still-unbound named type's, so concurrent decodes of a valid
-  type value fail spuriously ("bad type value encoding").
-  - Repro: 4 threads decoding the type value of `foo` (a record of 200
-    fields) into a shared fresh context, 2000 times: Go fails some
-    decodes; Rust fails none.
-- What: a thread doesn't wait for a name it declared and hasn't bound
-  (e.g., the type value `foo={x:foo=int64}`, which defines `foo` inside
-  its own definition, or a name declared with `declare_type_named` and
-  not bound): that's an error.  Go returns an error for the type value.
-- What: a thread doesn't wait for a name whose declaring thread waits,
-  directly or through other threads, for a name the waiting thread
-  declared; that's an error.  This happens when two threads map the same
-  mutually recursive types from different roots into one context, e.g.,
-  `A={b:B|null}` and `B={a:A|null}` from typedefs tables that list `A`
-  first and `B` first, since `declareBlock` declares only the names a
-  root's loop revisits, so each thread declares its root and then waits
-  for the other's.  Go deadlocks there (reproduced with two
-  TypeDefsMappers).  Rust fails both lookups instead (about 1 time in
-  25), and the names stay bound to `missing` in that context.  A fix
-  would declare a loop's whole strongly connected component at once,
-  which changes the order of the type IDs from Go's.
-- Where: `crates/superdb/src/types.rs` (`NamedType::wait`),
-  `crates/superdb/src/context.rs` (`decode`, `declare_block`); Go's
-  `context.go`.  Not yet fixed in Go.
+- What: a thread declares and binds named types while it holds its
+  context's binder, a reentrant lock that other threads defining or
+  looking up named types (`decode_type_value`, `translate_type`,
+  `TypeDefsMapper`, `lookup_type_named`, marshal's schema tracer) wait
+  for.  So a thread never sees a name another thread declared and hasn't
+  bound.  Go lets them interleave, which has three bugs:
+  - Go compares an inner type with a still-unbound named type's, so
+    concurrent decodes of a valid type value fail spuriously ("bad type
+    value encoding").  Repro: 4 threads decoding the type value of `foo`
+    (a record of 200 fields) into a shared fresh context, 2000 times:
+    Go fails some decodes; Rust fails none.
+  - Two threads mapping the same mutually recursive types from
+    different roots (`A={b:B|null}` and `B={a:A|null}` from typedefs
+    tables that list `A` first and `B` first) each declare their root,
+    since `declareBlock` declares only the names a root's loop revisits,
+    and wait for the other's: Go deadlocks (reproduced with two
+    TypeDefsMappers).  In Rust both succeed: 0 failures in 1000 rounds
+    each of two mappers and two type-value decodes, test
+    `concurrent_mutually_recursive_mappers_succeed` and
+    `concurrent_mutually_recursive_decodes_succeed`.
+  - When defining a named type fails (a malformed or conflicting type
+    value or table, or a binding that's a cycle or contains a super
+    type), Go binds its name, and those declared for it, to `missing`
+    for good, so later valid definitions of them fail as
+    redefinitions.  Rust forgets those names (their typedefs stay in the
+    table, bound to `missing`, so IDs already handed out stay valid), so
+    a later valid definition succeeds.  Test
+    `failed_definitions_forget_their_names`,
+    `failed_mapping_forgets_its_names` and `stress_concurrent_definitions`
+    (8 threads decoding valid and malformed type values of the same
+    names, 300 rounds, then sequential lookups).
+- What: a thread looking up a name it declared and hasn't bound (e.g.,
+  the type value `foo={x:foo=int64}`, which defines `foo` inside its own
+  definition) fails.  Go returns an error for that type value too.
+- What: the thread that declares a named type with `declare_type_named`
+  must bind it, since it holds the binder until then; binding it from
+  another thread panics.  Go allows it.
+- What: `Context::reset` waits for a thread binding named types and
+  panics if called by one.  In Go, a reset during a binding corrupts the
+  typedefs (Rust panicked with "type binding protocol violation" or
+  wrote past the reset table).  A panicking binder frees the binder and
+  forgets the names it declared, so other threads don't wait forever.
+- Why: concurrent valid inputs must succeed, and a bad input mustn't
+  break a shared context.  Holding a context-wide lock while defining
+  named types serializes those definitions, which are rare (a named type
+  is defined once per context).  Looking up types without names, and
+  cached translations, don't take it.
+- Where: `crates/superdb/src/context.rs` (`Binder`, `declare_type_named`,
+  `bind_type_named`, `retract_from`, `decode`, `reset`),
+  `crates/superdb/src/typedefs.rs` (`lookup_named`),
+  `crates/superdb/src/schema.rs`; Go's `context.go`.  Not yet fixed in
+  Go.
 
 ## Marshal of Vec<u8>
 
@@ -249,6 +275,5 @@ an entry says when that hasn't happened yet.
   differs from Go in places, e.g., Go writes an array of a named union
   as `[1.5,{w:2.,h:3.}]::[Shape]` where Rust writes
   `[1.5::Shape_Circle,{w:2.,h:3.}::Shape_Rect]`.  Both parse to the same
-  value.  A zero IP (an empty body) formats as `invalid IP`, as Go's
-  does.
+  value.
 - Where: `crates/superdb/src/sup.rs`.
