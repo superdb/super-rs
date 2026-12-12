@@ -221,9 +221,7 @@ pub fn parse_files(inputs: &[Input]) -> Result<AST, Error> {
 /// none and the text didn't match, a "no match" error at the position of
 /// the farthest failure.
 pub fn parse(text: &str) -> Result<Seq, Vec<ActionError>> {
-    // The parser and its memo tables, which may hold deep trees, are
-    // dropped inside, with the stack to do it.
-    peg::with_stack(text.len(), || parse_with(peg::Parser::new(text)))
+    parse_with(peg::Parser::new(text))
 }
 
 fn parse_with(mut p: peg::Parser) -> Result<Seq, Vec<ActionError>> {

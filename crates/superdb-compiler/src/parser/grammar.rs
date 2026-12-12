@@ -19,7 +19,7 @@
 
 use crate::ast::*;
 
-use super::peg::{DEPTH_ERROR, DerefEntry, MAX_DEPTH, Parser, Rule, choice, deep, lower};
+use super::peg::{DEPTH_ERROR, DerefEntry, MAX_DEPTH, Parser, Rule, choice, lower};
 use super::support::{
     make_arg_map, make_unicode_char, new_script, parse_int, sql_body_loc, sql_table_expr_loc,
 };
@@ -939,10 +939,12 @@ impl Parser<'_> {
                         p.Glob()
                     })
                 )?;
-                let value = match v {
-                    Expr::Primitive(x) => Value::Primitive(x),
-                    Expr::DoubleQuoteExpr(x) => Value::DoubleQuoteExpr(x),
-                    Expr::TypeValue(x) => Value::TypeValue(x),
+                // The AST's enums implement Drop (see ast/deep.rs), so
+                // nothing moves out of them: the value is cloned.
+                let value = match &v {
+                    Expr::Primitive(x) => Value::Primitive(x.clone()),
+                    Expr::DoubleQuoteExpr(x) => Value::DoubleQuoteExpr(x.clone()),
+                    Expr::TypeValue(x) => Value::TypeValue(x.clone()),
                     _ => {
                         p.go_panic(c, "search value is not an ast.Value");
                         return Some(p.new_primitive(c, "string", "").into());
@@ -3102,7 +3104,7 @@ impl Parser<'_> {
                 return None;
             }
             let v = match &self.deref_memo[&start].val {
-                Some(v) => deep(depth, || v.clone()),
+                Some(v) => v.clone(),
                 None => {
                     // The first use took the value, as Go would share its
                     // pointer.  Parse it again, quietly, and keep a copy.
@@ -3110,7 +3112,7 @@ impl Parser<'_> {
                         p.deref_memo.remove(&start);
                         p.grow_deref()
                     })?;
-                    let copy = deep(depth, || v.clone());
+                    let copy = v.clone();
                     self.deref_memo.get_mut(&start).unwrap().val = Some(copy);
                     v
                 }
@@ -4059,8 +4061,8 @@ impl Parser<'_> {
             let typ = choice!(p.DATE(), p.TIMESTAMP())?;
             p.ws()?;
             let s = p.StringLiteral()?;
-            let value = match s {
-                Expr::Primitive(x) => *x,
+            let value = match &s {
+                Expr::Primitive(x) => (**x).clone(),
                 _ => {
                     p.go_panic(c, "SQLTimeExpr value is not *ast.Primitive");
                     Primitive {

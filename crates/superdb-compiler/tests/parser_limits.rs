@@ -2,51 +2,52 @@
 //! port/DIVERGENCES.md): it must never overflow the stack, whatever
 //! thread it runs on, it must stop at [`parser::MAX_DEPTH`] levels of
 //! nesting with an error, and its time must not grow exponentially, or
-//! quadratically, with the nesting.
+//! quadratically, with the nesting.  And an AST as deep as it returns
+//! must clone and drop on any thread.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use superdb_compiler::parser;
 
+/// The parts of a query that nests `shape`: a prefix, then the opening
+/// text of each level, the innermost text, and the closing text of each
+/// level.  For a chain, which nests in the AST, the opening text is empty.
+fn parts(shape: &str) -> (&str, &str, &str, &str) {
+    match shape {
+        "parens" => ("values ", "(", "1", ")"),
+        "arrays" => ("values ", "[", "1", "]"),
+        "parenthesized arrays" => ("values ", "([", "1", "])"),
+        "records" => ("values ", "{a:", "1", "}"),
+        "calls" => ("values ", "f(", "1", ")"),
+        "subqueries" => ("values ", "(select ", "1", ")"),
+        "from" => ("", "from (", "values 1", ")"),
+        "not" => ("values ", "!", "x", ""),
+        "minus" => ("values ", "- ", "x", ""),
+        "fstrings" => ("values ", "f\"{", "1", "}\""),
+        "pipes" => ("values 1 | ", "(", "pass", ")"),
+        "array types" => ("values <", "[", "int64", "]"),
+        "record types" => ("values <", "{a:", "int64", "}"),
+        "derefs" => ("values ", "", "a", ".b"),
+        "sums" => ("values ", "", "1", "+1"),
+        "ors" => ("values ", "", "x", " or x"),
+        "joins" => ("", "", "select * from t", " join t on x"),
+        "unions" => ("", "", "select 1", " union select 1"),
+        _ => panic!("unknown shape {shape}"),
+    }
+}
+
 /// The text of a query nesting `shape` `n` times.
 fn nested(shape: &str, n: usize) -> String {
-    let (open, mid, close) = match shape {
-        "parens" => ("(", "1", ")"),
-        "arrays" => ("[", "1", "]"),
-        "parenthesized arrays" => ("([", "1", "])"),
-        "records" => ("{a:", "1", "}"),
-        "calls" => ("f(", "1", ")"),
-        "subqueries" => ("(select ", "1", ")"),
-        "from" => ("from (", "values 1", ")"),
-        "not" => ("!", "x", ""),
-        "minus" => ("- ", "x", ""),
-        "fstrings" => ("f\"{", "1", "}\""),
-        "pipes" => ("(", "pass", ")"),
-        "array types" => ("[", "int64", "]"),
-        "record types" => ("{a:", "int64", "}"),
-        "derefs" => ("", "a", ".b"),
-        "sums" => ("", "1", "+1"),
-        "ors" => ("", "x", " or x"),
-        _ => panic!("unknown shape {shape}"),
-    };
-    let body = format!("{}{mid}{}", open.repeat(n), close.repeat(n));
-    match shape {
-        "from" => body,
-        "pipes" => format!("values 1 | {body}"),
-        "array types" | "record types" => format!("values <{body}>"),
-        "derefs" | "sums" | "ors" => format!("values {mid}{}", close.repeat(n)),
-        _ => format!("values {body}"),
-    }
+    let (prefix, open, mid, close) = parts(shape);
+    let suffix = if prefix.ends_with('<') { ">" } else { "" };
+    format!("{prefix}{}{mid}{}{suffix}", open.repeat(n), close.repeat(n))
 }
 
 /// Parses `text` on a new thread with a 2 MB stack (the default of
 /// `std::thread::spawn` and of tokio's workers) and returns the error, if
-/// any, or panics after `limit`.
-///
-/// The AST is leaked: its `Drop`, derived over boxed nodes, recurses,
-/// and a few thousand levels of some shapes overflow a 2 MB stack in a
-/// debug build.  That's the AST's to fix (see port/DIVERGENCES.md).
+/// any, or panics after `limit`.  The thread also clones, compares,
+/// prints and drops the AST, which recurse through the tree.
 fn parse_on_small_stack(text: String, limit: Duration) -> Option<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -54,7 +55,12 @@ fn parse_on_small_stack(text: String, limit: Duration) -> Option<String> {
         .spawn(move || {
             let r = match parser::parse_text(&text) {
                 Ok(ast) => {
-                    std::mem::forget(ast);
+                    let seq = ast.parsed();
+                    let copy = seq.clone();
+                    assert!(*seq == copy);
+                    assert!(!format!("{seq:?}").is_empty());
+                    drop(copy);
+                    drop(ast);
                     None
                 }
                 Err(e) => Some(e.to_string()),
@@ -81,7 +87,23 @@ const SHAPES: &[&str] = &[
     "derefs",
     "sums",
     "ors",
+    "joins",
+    "unions",
 ];
+
+/// The column of the depth error for `text`.
+fn depth_error_column(shape: &str, text: &str) -> usize {
+    let err = parse_on_small_stack(text.to_string(), Duration::from_secs(60))
+        .unwrap_or_else(|| panic!("{shape}: no error"));
+    let first = err.lines().next().unwrap();
+    let prefix = format!("{} at line 1, column ", parser::DEPTH_ERROR);
+    first
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(':'))
+        .unwrap_or_else(|| panic!("{shape}: {first}"))
+        .parse()
+        .unwrap()
+}
 
 #[test]
 fn deep_nesting_parses_on_a_small_stack() {
@@ -100,24 +122,63 @@ fn deep_nesting_parses_on_a_small_stack() {
 #[test]
 fn nesting_beyond_the_limit_is_an_error() {
     for shape in SHAPES {
-        let n = 2 * parser::MAX_DEPTH;
-        let text = nested(shape, n);
-        let err = parse_on_small_stack(text.clone(), Duration::from_secs(60))
-            .unwrap_or_else(|| panic!("{shape}: no error"));
-        let first = err.lines().next().unwrap();
-        let prefix = format!("{} at line 1, column ", parser::DEPTH_ERROR);
-        let col: usize = first
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(':'))
-            .unwrap_or_else(|| panic!("{shape}: {first}"))
-            .parse()
-            .unwrap();
+        let text = nested(shape, 2 * parser::MAX_DEPTH);
+        let col = depth_error_column(shape, &text);
         // The error is where the limit was exceeded, part way into the
         // nesting.
         assert!(
             col > parser::MAX_DEPTH && col < text.len(),
-            "{shape}: {first}"
+            "{shape}: {col}"
         );
+    }
+}
+
+#[test]
+fn deepest_asts_clone_and_drop_on_a_small_stack() {
+    // The AST's derived `Clone` and `Drop` would recurse through the
+    // tree: in a debug build, a few thousand levels of most shapes
+    // overflow a 2 MB stack.  Find the deepest nesting of each shape the
+    // parser accepts, from where it reports the depth error, and parse
+    // it (which clones and drops it) on a 2 MB stack.
+    let shapes = SHAPES.iter().filter(|s| **s != "from").chain(&[
+        "parenthesized arrays",
+        "pipes",
+        "array types",
+        "record types",
+    ]);
+    for shape in shapes {
+        let text = nested(shape, parser::MAX_DEPTH + 1);
+        let col = depth_error_column(shape, &text);
+        // The levels before the error.
+        let (prefix, open, mid, close) = parts(shape);
+        let deepest = match open {
+            "" => (col - 1 - prefix.len() - mid.len()) / close.len(),
+            _ => (col - 1 - prefix.len()) / open.len(),
+        };
+        // A parse that backtracks may nest deeper than the one that
+        // reached the error (a subquery, which is an expression holding a
+        // query, nests twice on one path and once on another): if so,
+        // bisect for the deepest nesting that parses.
+        let parses = |n| {
+            let err = parse_on_small_stack(nested(shape, n), Duration::from_secs(60));
+            match err {
+                Some(e) if e.starts_with(parser::DEPTH_ERROR) => false,
+                err => {
+                    assert_eq!(err, None, "{shape}: {n} levels");
+                    true
+                }
+            }
+        };
+        let (mut lo, mut hi) = (deepest / 4, deepest - 1);
+        if !parses(hi) {
+            assert!(parses(lo), "{shape}: {lo} levels");
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if parses(mid) { lo = mid } else { hi = mid }
+            }
+            hi = lo;
+        }
+        assert!(hi > parser::MAX_DEPTH / 3, "{shape}: only {hi} levels");
     }
 }
 

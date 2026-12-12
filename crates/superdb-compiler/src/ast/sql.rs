@@ -103,12 +103,14 @@ node! {
 /// `SQLPipe`, so it can't be read as an internally tagged enum: a value
 /// with `kind` "SQLPipe" is a `SQLPipe` and any other value is a
 /// `FromItem`.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Deserialize)]
 #[serde(from = "SQLTableInputDe")]
 pub enum SQLTableInput {
     FromItem(Box<FromItem>),
     SQLPipe(Box<SQLPipe>),
 }
+
+stack_safe!(SQLTableInput { FromItem, SQLPipe });
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -138,10 +140,10 @@ impl From<SQLTableInputDe> for SQLTableInput {
 
 impl Marshal for SQLTableInput {
     fn marshal(&self) -> superdb::Value {
-        match self {
+        super::deep::grow(|| match self {
             SQLTableInput::FromItem(x) => x.marshal(),
             SQLTableInput::SQLPipe(x) => x.marshal(),
-        }
+        })
     }
     fn static_type() -> superdb::Type {
         superdb::Type::NULL

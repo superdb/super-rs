@@ -55,36 +55,16 @@ pub const MAX_DEPTH: usize = 10_000;
 /// The message of the error for nesting beyond [`MAX_DEPTH`].
 pub const DEPTH_ERROR: &str = "query nested too deeply (over 10000 levels)";
 
-/// The stack the parser keeps in reserve for its own frames.
+/// The stack the parser keeps for the frames between two levels of
+/// nesting.  (The AST's `Clone` and `Drop` look after their own stack.)
 const RED_ZONE: usize = 1 << 20;
 /// The size of a new stack segment.
-const STACK_SEGMENT: usize = 64 << 20;
-/// The stack to reserve for each level of nesting a tree may have below
-/// the current one, so that the AST's recursive `Drop` never overflows
-/// when a parse that failed drops what it built.  A level of nesting can
-/// hold a few AST nodes, each of which takes a few frames to drop.  A
-/// tree is no deeper than the length of its text, nor than `MAX_DEPTH`.
-const DROP_PER_LEVEL: usize = 4 << 10;
-/// The same for the AST's recursive `Clone`, whose frames are bigger.
-const CLONE_PER_LEVEL: usize = 4 << 10;
+const STACK_SEGMENT: usize = 8 << 20;
 
-/// Runs `f` with stack enough for `depth` more levels of nesting: if it
-/// isn't there, on a new segment.
-fn with_stack_for<R>(depth: usize, per_level: usize, f: impl FnOnce() -> R) -> R {
-    let need = depth.saturating_mul(per_level).saturating_add(RED_ZONE);
-    stacker::maybe_grow(need, need.max(STACK_SEGMENT), f)
-}
-
-/// Runs the parse `f` of a text of `len` bytes, with stack enough for its
-/// nesting.
-pub fn with_stack<R>(len: usize, f: impl FnOnce() -> R) -> R {
-    with_stack_for(len.min(MAX_DEPTH), DROP_PER_LEVEL, f)
-}
-
-/// Runs `f`, which clones a result nested `depth` levels, with stack
-/// enough for it.
-pub(super) fn deep<R>(depth: usize, f: impl FnOnce() -> R) -> R {
-    with_stack_for(depth, CLONE_PER_LEVEL, f)
+/// Runs `f` with at least [`RED_ZONE`] of stack: if it isn't there, on a
+/// new segment.
+fn grow<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(RED_ZONE, STACK_SEGMENT, f)
 }
 
 /// The memoized rules (see [`Parser::memo`]).
@@ -233,8 +213,7 @@ impl<'a> Parser<'a> {
         }
         self.depth += 1;
         self.high = self.high.max(self.depth);
-        let levels = (MAX_DEPTH - self.depth).min(self.text.len() - self.pos);
-        let r = with_stack_for(levels, DROP_PER_LEVEL, || f(self));
+        let r = grow(|| f(self));
         self.depth -= 1;
         r
     }
@@ -294,7 +273,7 @@ impl<'a> Parser<'a> {
             let val = e
                 .val
                 .as_ref()
-                .map(|v| deep(depth, || v.downcast_ref::<T>().expect("memo type").clone()));
+                .map(|v| v.downcast_ref::<T>().expect("memo type").clone());
             if fail[0] > self.max_fail_pos {
                 self.max_fail_pos = fail[0];
             }
@@ -312,7 +291,7 @@ impl<'a> Parser<'a> {
                 None => {
                     let v = self.quietly(&mut f)?;
                     let e = self.memo.get_mut(&key).unwrap();
-                    e.val = Some(Box::new(deep(depth, || v.clone())));
+                    e.val = Some(Box::new(v.clone()));
                     v
                 }
             };

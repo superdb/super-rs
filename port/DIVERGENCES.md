@@ -92,16 +92,18 @@ differences.
     where the limit was exceeded.  A level is a recursive rule (an
     expression, type, pipeline or query inside another) or a link of a
     left-deep chain (`a.b.c`, `1+2+3`, `x or y or z`, joins, UNION),
-    which nests in the AST.  Go accepts these.
+    which nests in the AST.  A parenthesized subquery, a query inside
+    an expression, takes two, so 4,999 of them nest.  Go accepts these.
+  - The AST's `Clone`, `Drop`, `PartialEq` and `Debug`, which recurse
+    through a tree, grow the stack too
+    (`crates/superdb-compiler/src/ast/deep.rs`), so the deepest tree
+    the parser returns can be handled on a 2 MB thread.  `Marshal`
+    does too, but the `superdb::Value` it builds doesn't yet:
+    `Value::typ` recurses, and overflows a 2 MB thread in a debug build
+    when marshaling 1,000 chained ORs.
 - Why: a query must never crash the process, and the limit bounds the
   memory and time a query can take.  It's far above any real query's
   nesting; a chain of 10,000 ORs is the likeliest to reach it.
-- Not fixed here: the AST's `Drop` and `Clone`, derived over boxed
-  nodes, recurse too.  A debug build on a 2 MB thread overflows
-  dropping about 3,000 nested `(select` or 25,000 chained ORs, and
-  cloning about 3,000 chained ORs.  The parser drops and clones only
-  with stack to spare, but a caller that drops or clones a deep AST
-  on a small stack can still overflow.
 - Where: `Parser::nest`, `Parser::chain` and `Parser::link` in
   `crates/superdb-compiler/src/parser/peg.rs`; tests in
   `tests/parser_limits.rs`.
