@@ -26,13 +26,15 @@
 //!   and it stops the parse with an error once the nesting (counting the
 //!   length of left-deep chains such as `a.b.c` and `1+2+3`, which nest
 //!   in the AST) exceeds [`MAX_DEPTH`].
-//! - [`Parser::memo`] memoizes a rule that Go's grammar parses again and
-//!   again over the same text, which takes time quadratic in the nesting.
-//!   A memoized result replays the farthest failure and the errors that
-//!   reparsing it would record, so errors stay as Go reports them.  (Where
-//!   Go's time is exponential, `grammar.rs` parses a shared prefix once.)
-//! - `DerefExpr`'s memo gives its value to the first use rather than
-//!   copying it, which would take time quadratic in the nesting.
+//! - [`Parser::memo`] memoizes rules that Go's grammar parses again and
+//!   again over the same text, which takes time polynomial in the
+//!   nesting.  A memoized result replays the farthest failure and the
+//!   errors that reparsing it would record, so errors stay as Go reports
+//!   them.  (Where Go's time is exponential, `grammar.rs` parses a shared
+//!   prefix once.)
+//! - Its memo, and `DerefExpr`'s, give a value to one use rather than
+//!   copying it, and a placeholder to a predicate, which discards it, so
+//!   that time stays linear in the nesting.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -71,6 +73,8 @@ fn grow<R>(f: impl FnOnce() -> R) -> R {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Rule {
     LambdaExpr,
+    /// `Literal` in a not-predicate, whose value isn't used.
+    NotLiteral,
 }
 
 /// The effects of parsing that a memoized result replays: the farthest
@@ -86,9 +90,10 @@ struct Effects {
 struct MemoEntry {
     /// The end of the match, or `None` if the rule failed.
     end: Option<usize>,
-    /// The value, once a second use asked for it: the first use takes the
-    /// value it computed, so an unshared value is never cloned.
+    /// The value, if it's held (see [`Parser::memo`]).
     val: Option<Box<dyn Any>>,
+    /// Whether a use outside predicates took the value.
+    taken: bool,
     /// The inversion when the rule ran, for [`Effects::fail`].
     invert: bool,
     effects: Effects,
@@ -98,8 +103,11 @@ struct MemoEntry {
 
 /// The memo entry of `DerefExpr` at an offset.
 pub(super) struct DerefEntry {
-    /// The value, while the seed grows or once a second use asked for it.
+    /// The value, while the seed grows, and then if it's held (see
+    /// [`Parser::memo`]).
     pub(super) val: Option<Expr>,
+    /// Whether a use outside predicates took the value.
+    pub(super) taken: bool,
     pub(super) end: usize,
     /// Whether `DerefExpr` matched (so far).
     pub(super) ok: bool,
@@ -116,6 +124,12 @@ pub struct Parser<'a> {
     max_fail_pos: usize,
     /// pigeon's `maxFailInvertExpected`, toggled by each not-predicate.
     invert: bool,
+    /// The number of predicates (not and and) the parse is in, whose
+    /// values are discarded.
+    preds: usize,
+    /// The number of placeholders given out in predicates (see
+    /// [`Parser::placeholder`]).
+    placeholders: usize,
     /// Errors from actions (pigeon's `errs`).
     pub(super) errs: Vec<ActionError>,
     /// pigeon's memo table, which only the left-recursive rule
@@ -143,6 +157,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             max_fail_pos: 0,
             invert: false,
+            preds: 0,
+            placeholders: 0,
             errs: Vec::new(),
             deref_memo: HashMap::new(),
             memo: HashMap::new(),
@@ -253,11 +269,21 @@ impl<'a> Parser<'a> {
     /// [`Parser::deref_effects`]), as Go's reparse finds `DerefExpr` in its
     /// memo.
     ///
-    /// The first use takes the value; one after that parses the rule again
-    /// (with no effect) to get it, and then keeps a copy.
+    /// The value goes to one use, which saves copying it, as Go shares a
+    /// pointer instead.  An entry holds its value or not, and a use
+    /// outside predicates has taken it or not:
+    ///
+    /// - In a predicate, which discards values, a use gets a placeholder
+    ///   (see [`Parser::placeholder`]).  If the rule was parsed there, the
+    ///   entry holds the value, unless it holds placeholders itself.
+    /// - The first use outside predicates takes the value, or, if the
+    ///   entry doesn't hold it, parses the rule again (with no effect).
+    /// - A second use parses the rule again and keeps a copy, which later
+    ///   uses clone.
     pub(super) fn memo<T: Clone + 'static>(
         &mut self,
         rule: Rule,
+        placeholder: fn() -> T,
         mut f: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<T> {
         if self.fatal.is_some() {
@@ -270,10 +296,6 @@ impl<'a> Parser<'a> {
             let fail = [e.effects.fail[swap], e.effects.fail[1 - swap]];
             let errs = e.effects.errs.clone();
             let (end, depth) = (e.end, e.depth);
-            let val = e
-                .val
-                .as_ref()
-                .map(|v| v.downcast_ref::<T>().expect("memo type").clone());
             if fail[0] > self.max_fail_pos {
                 self.max_fail_pos = fail[0];
             }
@@ -286,13 +308,29 @@ impl<'a> Parser<'a> {
             if !self.reuse(depth) {
                 return None;
             }
-            let v = match val {
-                Some(v) => v,
-                None => {
-                    let v = self.quietly(&mut f)?;
-                    let e = self.memo.get_mut(&key).unwrap();
-                    e.val = Some(Box::new(v.clone()));
-                    v
+            let v = if self.preds > 0 {
+                self.placeholder(placeholder)
+            } else {
+                let e = self.memo.get_mut(&key).unwrap();
+                match (e.taken, e.val.take()) {
+                    (false, Some(v)) => {
+                        e.taken = true;
+                        *v.downcast::<T>().expect("memo type")
+                    }
+                    (true, Some(v)) => {
+                        let copy = v.downcast_ref::<T>().expect("memo type").clone();
+                        e.val = Some(v);
+                        copy
+                    }
+                    (taken, None) => {
+                        let v = self.quietly(&mut f)?;
+                        let e = self.memo.get_mut(&key).unwrap();
+                        if taken {
+                            e.val = Some(Box::new(v.clone()));
+                        }
+                        e.taken = true;
+                        v
+                    }
                 }
             };
             self.pos = end;
@@ -302,6 +340,7 @@ impl<'a> Parser<'a> {
         let saved_high = self.high;
         self.high = self.depth;
         let invert = self.invert;
+        let placeholders = self.placeholders;
         let r = f(self);
         let effects = std::mem::replace(&mut self.effects, saved);
         let depth = self.high - self.depth;
@@ -313,17 +352,44 @@ impl<'a> Parser<'a> {
         if self.fatal.is_some() {
             return None;
         }
+        let (r, val, taken) = match r {
+            Some(v) if self.preds > 0 => {
+                let pure = self.placeholders == placeholders;
+                let val = pure.then(|| Box::new(v) as Box<dyn Any>);
+                (Some(self.placeholder(placeholder)), val, false)
+            }
+            r => (r, None, true),
+        };
         self.memo.insert(
             key,
             MemoEntry {
                 end: r.as_ref().map(|_| self.pos),
-                val: None,
+                val,
+                taken,
                 invert,
                 effects,
                 depth,
             },
         );
         r
+    }
+
+    /// Returns a placeholder for a memoized value to a predicate, which
+    /// discards it, and counts it: a value parsed in a predicate is kept
+    /// for a later use only if it holds no placeholders.
+    pub(super) fn placeholder<T>(&mut self, placeholder: impl FnOnce() -> T) -> T {
+        self.placeholders += 1;
+        placeholder()
+    }
+
+    /// Whether the parse is in a predicate, which discards values.
+    pub(super) fn in_predicate(&self) -> bool {
+        self.preds > 0
+    }
+
+    /// The number of placeholders given out so far.
+    pub(super) fn placeholders(&self) -> usize {
+        self.placeholders
     }
 
     /// Parses with `f` from the current position to get a value whose
@@ -439,7 +505,9 @@ impl<'a> Parser<'a> {
     pub(super) fn not<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<()> {
         let pt = self.pos;
         self.invert = !self.invert;
+        self.preds += 1;
         let r = f(self);
+        self.preds -= 1;
         self.invert = !self.invert;
         self.pos = pt;
         match r {
@@ -451,7 +519,9 @@ impl<'a> Parser<'a> {
     /// The and-predicate `&e`.
     pub(super) fn and<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<()> {
         let pt = self.pos;
+        self.preds += 1;
         let r = f(self);
+        self.preds -= 1;
         self.pos = pt;
         r.map(|_| ())
     }

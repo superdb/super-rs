@@ -240,7 +240,7 @@ macro_rules! variant_type {
 
 // The modules follow the macros, which are in scope for them.
 mod decl;
-mod deep;
+pub(crate) mod deep;
 mod expr;
 mod loc;
 mod marshal;

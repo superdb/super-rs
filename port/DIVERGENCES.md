@@ -108,7 +108,7 @@ differences.
   `crates/superdb-compiler/src/parser/peg.rs`; tests in
   `tests/parser_limits.rs`.
 
-## parser: backtracking takes polynomial time, not exponential (Go bug)
+## parser: time is linear in the nesting, not exponential (Go bug)
 
 - What: where alternatives of Go's grammar begin with the same rule,
   pigeon parses it again for each alternative, so some nestings take
@@ -117,17 +117,22 @@ differences.
   inside it (10 levels take 166 s in Go), and parenthesized pipelines
   (`values 1 | ((((pass))))`), array types (`<[[[int64]]]>`) and
   record types (`<{a:{a:int64}}>`) each about 2 to 2.7 times.  Rust
-  parses each of these, 30 levels deep, in milliseconds.
+  parses each in time linear in its depth: 6,400 nested f-strings in
+  about 30 ms in a release build.
 - How: the Rust grammar parses a shared prefix once in `BetweenExpr`
   and `ComparisonExpr` (the f-strings), `Type` (folding in
   `TypeUnion` and `TypeList`) and `Tuple` (with the next alternative
   of `Primary`), drops the dead second alternative of
   `SQLQueryOrSetExpr`, and memoizes `LambdaExpr`, which reads ahead
-  through all nested parentheses at each level.  Each change is
-  commented in `grammar.rs`.  Reparsing gives the same match and
-  records the same failures, so ASTs and error positions are Go's;
-  the memo replays the failures and errors that Go's reparse would
-  record.
+  through all nested parentheses at each level, and the `!Literal`
+  of `UnaryPlusOrMinus`, which parses a whole nested f-string at each
+  level.  Each change is commented in `grammar.rs`.  Reparsing gives
+  the same match and records the same failures, so ASTs and error
+  positions are Go's; the memo replays the failures and errors that
+  Go's reparse would record.  A memoized value goes to one use rather
+  than being copied, and a predicate, which discards values, gets a
+  placeholder (see `Parser::memo`), so no level copies or reparses
+  the levels inside it more than a few times.
 - Where: `crates/superdb-compiler/src/parser/grammar.rs`,
   `Parser::memo` in `peg.rs`; tests in `tests/parser_limits.rs`.
 

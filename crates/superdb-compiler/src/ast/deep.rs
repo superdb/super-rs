@@ -39,8 +39,9 @@ pub(super) fn drop_on_new_stack<T>(v: T) {
 }
 
 /// A cheap value of an enum, which `Drop` leaves in place of the value it
-/// moves to a new stack.
-pub(super) trait Placeholder {
+/// moves to a new stack.  (The parser also uses it for values it
+/// discards.)
+pub(crate) trait Placeholder {
     fn placeholder() -> Self;
 }
 

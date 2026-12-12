@@ -142,6 +142,7 @@ fn deepest_asts_clone_and_drop_on_a_small_stack() {
     // it (which clones and drops it) on a 2 MB stack.
     let shapes = SHAPES.iter().filter(|s| **s != "from").chain(&[
         "parenthesized arrays",
+        "fstrings",
         "pipes",
         "array types",
         "record types",
@@ -217,6 +218,10 @@ fn time_is_linear_in_nesting() {
         "calls",
         "subqueries",
         "derefs",
+        "fstrings",
+        "pipes",
+        "array types",
+        "record types",
     ] {
         let small = time(shape, 500);
         let big = time(shape, 4000);
