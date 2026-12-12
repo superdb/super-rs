@@ -633,7 +633,7 @@ mod tests {
         let (list, patch) = c.declare_type_named("list").unwrap();
         let next = c.nullable(&Type::Named(list.clone()));
         let rec = c.must_lookup_type_record(vec![Field::new("next", next)]);
-        c.bind_type_named(patch.unwrap(), &list, &rec).unwrap();
+        c.bind_type_named(patch.unwrap(), &rec).unwrap();
         let v = Value::Named(list, Box::new(Value::record([("next", Value::Null)])));
         let arr = Value::Array(
             Type::Named(match &c.lookup_by_name("list").unwrap() {
@@ -654,7 +654,7 @@ mod tests {
         let (list, patch) = c.declare_type_named("list").unwrap();
         let next = c.nullable(&Type::Named(list.clone()));
         let rec = c.must_lookup_type_record(vec![Field::new("next", next)]);
-        c.bind_type_named(patch.unwrap(), &list, &rec).unwrap();
+        c.bind_type_named(patch.unwrap(), &rec).unwrap();
         let v = Value::Named(
             list.clone(),
             Box::new(Value::record([("next", Value::Null)])),
@@ -732,6 +732,101 @@ mod tests {
                 "{v:?}"
             );
         }
+    }
+
+    /// Checks that `super -i sup -s` (with `$SUPER` set) reads each of
+    /// `texts`, so that it's SUP Go accepts.
+    fn go_reads(texts: &[String]) {
+        let Ok(bin) = std::env::var("SUPER") else {
+            return;
+        };
+        for text in texts {
+            let out = std::process::Command::new(&bin)
+                .args(["-i", "sup", "-s", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child.stdin.take().unwrap().write_all(text.as_bytes())?;
+                    child.wait_with_output()
+                })
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{text}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn unions_of_super_typed_members_defuse_for_display_as_in_a_context() {
+        // A union with a member of a super type (e.g., string|[super(all)])
+        // holding a container of super values: defused in a context, the
+        // container gets its values' types, so it's a member only if the
+        // union has that type too.
+        let c = Context::new();
+        let all = c.super_all();
+        let sup = |v: Value, t: &Type| Value::Super(Type::ALL, Box::new(v), t.clone());
+        let one = || sup(Value::Int64(1), &Type::INT64);
+        let a = || sup(Value::String("a".into()), &Type::STRING);
+        let int_str = c.must_lookup_type_union(&[Type::INT64, Type::STRING]);
+        let rec_of = |t: &Type| c.must_lookup_type_record(vec![Field::new("a", t.clone())]);
+        // Each kind: its type with element type t, and a value with
+        // elements `vals` (of type super(all)).
+        type Make<'a> = Box<dyn Fn(&Type) -> Type + 'a>;
+        type Build<'a> = Box<dyn Fn(Vec<Value>) -> Value + 'a>;
+        let kinds: Vec<(Make, Build)> = vec![
+            (
+                Box::new(|t| c.lookup_type_array(t)),
+                Box::new(|vals| Value::Array(c.super_all(), vals)),
+            ),
+            (
+                Box::new(|t| c.lookup_type_set(t)),
+                Box::new(|vals| Value::Set(c.super_all(), vals)),
+            ),
+            (
+                Box::new(|t| c.lookup_type_map(&Type::STRING, t)),
+                Box::new(|vals| {
+                    let entries = vals
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, v)| (Value::String(format!("k{k}")), v))
+                        .collect();
+                    Value::Map(Type::STRING, c.super_all(), entries)
+                }),
+            ),
+            (
+                Box::new(|t| rec_of(t)),
+                Box::new(|mut vals| Value::record([("a", vals.remove(0))])),
+            ),
+        ];
+        let mut texts = Vec::new();
+        for (make, build) in &kinds {
+            let fused = make(&all);
+            let members = [
+                vec![fused.clone(), Type::STRING],
+                vec![fused.clone(), make(&Type::INT64)],
+                vec![fused.clone(), make(&Type::INT64), Type::STRING],
+                vec![fused.clone(), make(&int_str)],
+            ];
+            for members in members {
+                let u = c.must_lookup_type_union(&members);
+                for vals in [vec![one()], vec![one(), a()], vec![]] {
+                    if vals.is_empty() && !matches!(fused, Type::Array(_) | Type::Set(_)) {
+                        continue;
+                    }
+                    let inner = Value::Union(u.clone(), Box::new(build(vals)));
+                    let v = sup(Value::record([("a", inner)]), &rec_of(&u));
+                    let want = format_value(&v.defuse(&Context::new()));
+                    assert_eq!(v.to_string(), want, "{v:?}");
+                    texts.push(want);
+                }
+            }
+        }
+        go_reads(&texts);
     }
 
     #[test]

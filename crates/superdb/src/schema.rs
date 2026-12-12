@@ -923,7 +923,7 @@ impl Builder<'_> {
             return Ok(t);
         };
         match build(self) {
-            Ok(inner) => sctx.bind_type_named(patch, &named, &inner)?,
+            Ok(inner) => sctx.bind_type_named(patch, &inner)?,
             Err(err) => {
                 // Forget the names defined for this type (see Context).
                 sctx.retract_from(mark);

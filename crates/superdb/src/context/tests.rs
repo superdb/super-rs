@@ -102,7 +102,7 @@ fn recursive_named_types() {
     let (list, patch) = c.declare_type_named("list").unwrap();
     let named = Type::Named(list.clone());
     let rec = c.must_lookup_type_record(vec![field("next", &c.nullable(&named))]);
-    c.bind_type_named(patch.unwrap(), &list, &rec).unwrap();
+    c.bind_type_named(patch.unwrap(), &rec).unwrap();
     assert_eq!(named.type_id(), 48);
     assert_eq!(rec.type_id(), 50);
     assert_eq!(rec.to_string(), "{next:list|null}");
@@ -141,7 +141,7 @@ fn bad_named_cycle() {
     let c = Context::new();
     let (n, patch) = c.declare_type_named("loop").unwrap();
     let t = Type::Named(n.clone());
-    assert!(c.bind_type_named(patch.unwrap(), &n, &t).is_err());
+    assert!(c.bind_type_named(patch.unwrap(), &t).is_err());
 }
 
 #[test]
@@ -261,8 +261,8 @@ fn mutual_type_values() -> ([Vec<u8>; 2], Type) {
     let (ta, tb) = (Type::Named(a.clone()), Type::Named(b.clone()));
     let ra = c.must_lookup_type_record(vec![field("b", &c.nullable(&tb))]);
     let rb = c.must_lookup_type_record(vec![field("a", &c.nullable(&ta))]);
-    c.bind_type_named(pa.unwrap(), &a, &ra).unwrap();
-    c.bind_type_named(pb.unwrap(), &b, &rb).unwrap();
+    c.bind_type_named(pa.unwrap(), &ra).unwrap();
+    c.bind_type_named(pb.unwrap(), &rb).unwrap();
     let tvs = [
         encode_type_value(&ta).unwrap(),
         encode_type_value(&tb).unwrap(),
@@ -338,10 +338,10 @@ fn failed_definitions_forget_their_names() {
     assert_eq!(c.decode_type_value(&tvs[1]).unwrap().0.to_string(), "B");
     assert_eq!(c.translate_type(&ta).unwrap().to_string(), "A");
     // A binding that fails is forgotten too.
-    let (bar, patch) = c.declare_type_named("bar").unwrap();
+    let (_, patch) = c.declare_type_named("bar").unwrap();
     let all = c.super_all();
     let bad = c.lookup_type_super(&c.lookup_type_array(&all)).unwrap();
-    assert!(c.bind_type_named(patch.unwrap(), &bar, &bad).is_err());
+    assert!(c.bind_type_named(patch.unwrap(), &bad).is_err());
     assert!(c.lookup_by_name("bar").is_none());
     assert_eq!(
         c.lookup_type_named("bar", &Type::STRING)
@@ -404,7 +404,7 @@ fn panicking_binder_frees_the_binder() {
     let c2 = c.clone();
     let res = std::thread::spawn(move || {
         let _outer = c2.binder_scope();
-        let _ = c2.declare_type_named("x").unwrap();
+        let _x = c2.declare_type_named("x").unwrap();
         let _inner = c2.binder_scope();
         panic!("binder panics");
     })
@@ -424,4 +424,69 @@ fn panicking_binder_frees_the_binder() {
         .expect("binder never freed");
     assert_eq!(got.unwrap(), "x");
     c.reset();
+}
+
+#[test]
+fn failed_binding_leaves_no_type_of_forgotten_names() {
+    // Binding `outer` to {a:N,b:super(int64)} from another context fails
+    // and forgets N, which translating the record defined.  No type the
+    // context hands out afterwards refers to the forgotten N.
+    let other = Context::new();
+    let n = other.lookup_type_named("N", &Type::INT64).unwrap();
+    let int_super = other.lookup_type_super(&Type::INT64).unwrap();
+    let bad = other.must_lookup_type_record(vec![field("a", &n), field("b", &int_super)]);
+    let c = Context::new();
+    let (_, patch) = c.declare_type_named("outer").unwrap();
+    assert!(c.bind_type_named(patch.unwrap(), &bad).is_err());
+    assert!(c.lookup_by_name("N").is_none());
+    let n2 = c.lookup_type_named("N", &Type::INT64).unwrap();
+    let Type::Record(fields) = c.translate_type(&bad).unwrap() else {
+        panic!("not a record")
+    };
+    assert_eq!(fields[0].ty, n2);
+}
+
+#[test]
+fn dropped_declarations_free_the_binder() {
+    // A thread that declares a named type and panics, or drops its patch
+    // unbound, doesn't keep holding the binder, so other threads' named
+    // types (here, an unrelated name) don't wait forever, and the name is
+    // forgotten.
+    let c = Context::new();
+    let c2 = c.clone();
+    let res = std::thread::spawn(move || {
+        let _patch = c2.declare_type_named("x").unwrap();
+        panic!("declarer panics");
+    })
+    .join();
+    assert!(res.is_err());
+    let c3 = c.clone();
+    std::thread::spawn(move || {
+        let (_, patch) = c3.declare_type_named("z").unwrap();
+        drop(patch);
+    })
+    .join()
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c4 = c.clone();
+    std::thread::spawn(move || {
+        let names = ["y", "x", "z"].map(|n| {
+            c4.lookup_type_named(n, &Type::STRING)
+                .map(|t| t.to_string())
+                .unwrap()
+        });
+        tx.send(names).unwrap();
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("binder never freed");
+    assert_eq!(got, ["y", "x", "z"]);
+    // A patch dropped unbound in this thread forgets its name too.
+    let (_, patch) = c.declare_type_named("w").unwrap();
+    drop(patch);
+    assert!(c.lookup_by_name("w").is_none());
+    assert_eq!(
+        c.lookup_type_named("w", &Type::INT64).unwrap().to_string(),
+        "w"
+    );
 }

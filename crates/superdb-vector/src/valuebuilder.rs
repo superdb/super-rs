@@ -550,6 +550,8 @@ struct IpValueBuilder {
 
 impl ValueBuilder for IpValueBuilder {
     fn write(&mut self, bytes: &[u8]) {
+        // The bodies come from valid superdb values today.  Once a BSUP
+        // vector loader lands, its super bodies must be validated first.
         let addr = scode::decode_ip(bytes).unwrap_or_else(|err| panic!("{err}"));
         self.values.push(Some(addr));
     }

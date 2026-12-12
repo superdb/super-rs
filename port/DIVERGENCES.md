@@ -232,22 +232,27 @@ an entry says when that hasn't happened yet.
     for good, so later valid definitions of them fail as
     redefinitions.  Rust forgets those names (their typedefs stay in the
     table, bound to `missing`, so IDs already handed out stay valid), so
-    a later valid definition succeeds.  Test
-    `failed_definitions_forget_their_names`,
+    a later valid definition succeeds.  Translations made while a
+    thread holds the binder aren't cached, so no cached type refers to
+    a forgotten name.  Test `failed_definitions_forget_their_names`,
+    `failed_binding_leaves_no_type_of_forgotten_names`,
     `failed_mapping_forgets_its_names` and `stress_concurrent_definitions`
     (8 threads decoding valid and malformed type values of the same
     names, 300 rounds, then sequential lookups).
 - What: a thread looking up a name it declared and hasn't bound (e.g.,
   the type value `foo={x:foo=int64}`, which defines `foo` inside its own
   definition) fails.  Go returns an error for that type value too.
-- What: the thread that declares a named type with `declare_type_named`
-  must bind it, since it holds the binder until then; binding it from
-  another thread panics.  Go allows it.
+- What: `declare_type_named` returns a `NamedPatch` guard, which
+  `bind_type_named` consumes.  The declaring thread holds the binder
+  until it binds the type or drops the guard, which forgets the name
+  (and those declared after it) and frees the binder, as a panic does.
+  The guard isn't `Send`, so a named type can't be bound by another
+  thread than the one that declared it.  Go allows that, and a Go
+  declarer that never binds leaves waiters blocked.
 - What: `Context::reset` waits for a thread binding named types and
   panics if called by one.  In Go, a reset during a binding corrupts the
   typedefs (Rust panicked with "type binding protocol violation" or
-  wrote past the reset table).  A panicking binder frees the binder and
-  forgets the names it declared, so other threads don't wait forever.
+  wrote past the reset table).
 - Why: concurrent valid inputs must succeed, and a bad input mustn't
   break a shared context.  Holding a context-wide lock while defining
   named types serializes those definitions, which are rare (a named type
@@ -258,6 +263,20 @@ an entry says when that hasn't happened yet.
   `crates/superdb/src/typedefs.rs` (`lookup_named`),
   `crates/superdb/src/schema.rs`; Go's `context.go`.  Not yet fixed in
   Go.
+
+## An option of a named option type (same as Go)
+
+- What: as in Go, an option type's inner type can't be an option type
+  itself, but the check doesn't look through names, so `option(foo)`
+  with `foo=option(int64)` is accepted, and so is the type value
+  `list=option(list)` (an option whose inner type is the named type
+  bound to it).  Go's `LookupTypeOption` checks only the inner type's
+  own kind; `Context::try_lookup_type_option` does the same.
+  - Repro: Go's `DecodeTypeValue` of `list=option(list)` succeeds, and
+    `LookupTypeOption` of `foo=option(int64)` gives `option(foo)`.
+- Why: left as Go has it; rejecting these would mean checking through
+  names (after binding, for a recursive one), which Go doesn't do.
+- Where: `crates/superdb/src/context.rs` (`try_lookup_type_option`).
 
 ## Marshal of Vec<u8>
 

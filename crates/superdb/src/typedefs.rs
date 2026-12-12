@@ -570,11 +570,11 @@ impl TypeDefsEncoder {
 }
 
 /// A named type a [`TypeDefsMapper`] has declared in its context and will
-/// bind (Go's `patch`).
-pub(crate) struct Patch {
-    pub(crate) named: Arc<NamedType>,
-    pub(crate) off: usize,
-    pub(crate) inner: u32,
+/// bind (Go's `patch`).  Its [`NamedPatch`](crate::context::NamedPatch)
+/// is held by the call frame that binds it.
+struct Patch {
+    named: Arc<NamedType>,
+    inner: u32,
 }
 
 /// Creates the types of a [`TypeDefs`] table in a [`Context`] as their IDs
@@ -803,22 +803,29 @@ impl TypeDefsMapper {
                 return None;
             }
         };
-        let names: Vec<String> = patches.iter().map(|p| p.named.name().to_string()).collect();
-        for p in patches {
-            self.patches.insert(p.named.name().to_string(), p);
+        let names: Vec<String> = patches
+            .iter()
+            .map(|(p, _)| p.named().name().to_string())
+            .collect();
+        let mut guards = Vec::new();
+        for (p, inner) in patches {
+            let named = p.named().clone();
+            self.patches
+                .insert(named.name().to_string(), Patch { named, inner });
+            guards.push(p);
         }
         // With the patches pending, every named type of the loop resolves to
         // at least a placeholder.
         let inner = self.lookup_type(inner_id);
         let mut ok = inner.is_some();
-        for name in &names {
+        for (name, guard) in names.iter().zip(guards) {
             if !ok {
+                // Dropping the rest of the guards forgets their names.
                 break;
             }
-            let p = self.patches.get(name).expect("patch");
-            let (off, named, pinner) = (p.off, p.named.clone(), p.inner);
+            let pinner = self.patches.get(name).expect("patch").inner;
             ok = match self.lookup_type(pinner) {
-                Some(pinner) => sctx.bind_type_named(off, &named, &pinner).is_ok(),
+                Some(pinner) => sctx.bind_type_named(guard, &pinner).is_ok(),
                 None => false,
             };
         }
@@ -1097,8 +1104,8 @@ mod tests {
         let (ta, tb) = (Type::Named(a.clone()), Type::Named(b.clone()));
         let ra = c.must_lookup_type_record(vec![Field::new("b", c.nullable(&tb))]);
         let rb = c.must_lookup_type_record(vec![Field::new("a", c.nullable(&ta))]);
-        c.bind_type_named(pa.unwrap(), &a, &ra).unwrap();
-        c.bind_type_named(pb.unwrap(), &b, &rb).unwrap();
+        c.bind_type_named(pa.unwrap(), &ra).unwrap();
+        c.bind_type_named(pb.unwrap(), &rb).unwrap();
         let mut enc = TypeDefsEncoder::new();
         let id = enc.lookup_type(if a_first { &ta } else { &tb }).unwrap();
         (Arc::new(TypeDefs::from_bytes(&enc.bytes()).unwrap()), id)

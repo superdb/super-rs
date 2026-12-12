@@ -13,7 +13,7 @@ use std::thread::ThreadId;
 
 use crate::error::{Error, Result};
 use crate::typedefs::{
-    CompId, Patch, TypeDefs, TypeDefsBuilder, MAX_ENUM_SYMBOLS, MAX_RECORD_FIELDS, MAX_TYPE_DEPTH,
+    CompId, TypeDefs, TypeDefsBuilder, MAX_ENUM_SYMBOLS, MAX_RECORD_FIELDS, MAX_TYPE_DEPTH,
     MAX_UNION_TYPES, TYPEDEF_ARRAY, TYPEDEF_ERROR, TYPEDEF_OPTION, TYPEDEF_RECORD, TYPEDEF_SET,
     TYPEDEF_SUPER,
 };
@@ -75,11 +75,10 @@ fn next_serial() -> u64 {
 /// *binder*, a reentrant lock that other threads defining or looking up
 /// named types wait for, so a thread never sees another thread's unbound
 /// named type.  A thread holds the binder from when it declares a named
-/// type (see [`Context::declare_type_named`]) until it binds it, so the
-/// thread that declares a named type must bind it.  If defining a named
-/// type fails (e.g., decoding a malformed or conflicting type value), the
-/// names declared for it are forgotten, so a later valid definition of
-/// the same names succeeds.  (Go lets threads interleave, so concurrent
+/// type (see [`Context::declare_type_named`]) until it binds it or drops
+/// its [`NamedPatch`].  If defining a named type fails (e.g., decoding a
+/// malformed or conflicting type value), the names declared for it are
+/// forgotten, so a later valid definition of the same names succeeds.  (Go lets threads interleave, so concurrent
 /// definitions of mutually recursive types from different roots can fail
 /// spuriously or deadlock, and binds the names of a failed definition to
 /// `missing` for good; see port/DIVERGENCES.md.)
@@ -105,6 +104,46 @@ struct Binder {
     /// The named types the owner has declared, and the positions of their
     /// typedefs' inner type IDs, since it took the binder.
     declared: Vec<(Arc<NamedType>, usize)>,
+}
+
+/// A named type declared with [`Context::declare_type_named`] and not yet
+/// bound, which [`Context::bind_type_named`] binds.  The thread that
+/// declared it holds its context's binder until it's bound (see
+/// [`Context`]), so it can't be sent to another thread.  Dropping it
+/// unbound forgets the name, and those declared after it, and frees the
+/// binder.
+pub struct NamedPatch {
+    sctx: Context,
+    named: Arc<NamedType>,
+    off: usize,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl NamedPatch {
+    /// Returns the declared named type.
+    pub fn named(&self) -> &Arc<NamedType> {
+        &self.named
+    }
+}
+
+impl fmt::Debug for NamedPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NamedPatch")
+            .field("name", &self.named.name())
+            .finish()
+    }
+}
+
+impl Drop for NamedPatch {
+    fn drop(&mut self) {
+        if self.named.try_inner().is_some() {
+            // Bound, or forgotten already.
+            return;
+        }
+        if let Some(at) = self.sctx.declared_at(&self.named) {
+            self.sctx.retract_from(at);
+        }
+    }
 }
 
 /// A scope in which the calling thread holds its context's binder (see
@@ -305,6 +344,19 @@ impl Context {
     pub(crate) fn binder_scope(&self) -> BinderScope<'_> {
         self.enter_binder();
         BinderScope { sctx: self }
+    }
+
+    /// Returns the position of `named` among the named types the calling
+    /// thread has declared since it took the binder, or `None` if it isn't
+    /// one of them.
+    fn declared_at(&self, named: &NamedType) -> Option<usize> {
+        let b = self.binder();
+        if b.owner != Some(std::thread::current().id()) {
+            return None;
+        }
+        b.declared
+            .iter()
+            .position(|(n, _)| std::ptr::eq(&**n, named))
     }
 
     /// Returns the number of named types the calling thread, which holds
@@ -706,7 +758,7 @@ impl Context {
                     return Err(Error::Redefined(name.to_string()));
                 }
             }
-            Some(patch) => self.bind_type_named(patch, &named, &inner)?,
+            Some(patch) => self.bind_type_named(patch, &inner)?,
         }
         Ok(Type::Named(named))
     }
@@ -717,10 +769,10 @@ impl Context {
     /// name is bound, this returns its named type.
     ///
     /// The calling thread holds the context's binder (see [`Context`]) from
-    /// declaring a new named type until it binds it, so it must bind it, and
+    /// declaring a new named type until it binds it or drops its patch, and
     /// other threads defining named types wait until it does.  It fails if
     /// the calling thread declared the name and hasn't bound it.
-    pub fn declare_type_named(&self, name: &str) -> Result<(Arc<NamedType>, Option<usize>)> {
+    pub fn declare_type_named(&self, name: &str) -> Result<(Arc<NamedType>, Option<NamedPatch>)> {
         check_type_name(name)?;
         self.enter_binder();
         let mut st = self.write();
@@ -739,22 +791,25 @@ impl Context {
         st.named.insert(name.to_string(), named.clone());
         drop(st);
         self.binder().declared.push((named.clone(), patch));
+        let patch = NamedPatch {
+            sctx: self.clone(),
+            named: named.clone(),
+            off: patch,
+            _not_send: std::marker::PhantomData,
+        };
         Ok((named, Some(patch)))
     }
 
     /// Go's `declareBlock`: declares the named types of a block of mutually
-    /// recursive types that aren't declared yet.  The caller holds the
-    /// binder (see [`Context`]), so no other thread is binding the others.
-    pub(crate) fn declare_block(&self, comps: &[CompId]) -> Result<Vec<Patch>> {
+    /// recursive types that aren't declared yet, returning their patches
+    /// and the IDs of their inner types.  The caller holds the binder (see
+    /// [`Context`]), so no other thread is binding the others.
+    pub(crate) fn declare_block(&self, comps: &[CompId]) -> Result<Vec<(NamedPatch, u32)>> {
         let mut patches = Vec::new();
         for comp in comps {
-            let (named, patch) = self.declare_type_named(&comp.name)?;
-            if let Some(off) = patch {
-                patches.push(Patch {
-                    named,
-                    off,
-                    inner: comp.inner,
-                });
+            let (_, patch) = self.declare_type_named(&comp.name)?;
+            if let Some(patch) = patch {
+                patches.push((patch, comp.inner));
             }
         }
         Ok(patches)
@@ -765,16 +820,14 @@ impl Context {
     /// `inner` contains a super type other than `super(all)`; then the
     /// named type, and those the calling thread declared after it, are
     /// forgotten (see [`Context`]).  (Go binds the named type to `missing`.)
-    ///
-    /// # Panics
-    ///
-    /// Panics if the calling thread didn't declare the named type, or if it's
-    /// bound.
-    pub fn bind_type_named(&self, patch: usize, named: &NamedType, inner: &Type) -> Result<()> {
+    /// It fails too if the named type was forgotten already, since a
+    /// definition it's part of failed.
+    pub fn bind_type_named(&self, patch: NamedPatch, inner: &Type) -> Result<()> {
+        let named = patch.named.clone();
         let checked = self
             .translate_type(&self.any_to_super(inner))
             .and_then(|inner| {
-                if named_cycle(named, &inner) {
+                if named_cycle(&named, &inner) {
                     return Err(Error::msg(format!(
                         "named type {:?} is bound to itself",
                         named.name()
@@ -788,13 +841,12 @@ impl Context {
                 }
                 Ok(inner)
             });
-        let at = {
-            let b = self.binder();
-            let mine = b.owner == Some(std::thread::current().id());
-            match b.declared.iter().position(|(n, _)| std::ptr::eq(&**n, named)) {
-                Some(at) if mine => at,
-                _ => panic!("type binding protocol violation: a named type is bound by another thread than the one that declared it"),
-            }
+        let Some(at) = self.declared_at(&named) else {
+            // A failed definition forgot it (and bound it to missing).
+            return Err(Error::msg(format!(
+                "named type {:?} was forgotten since its definition failed",
+                named.name()
+            )));
         };
         let inner = match checked {
             Ok(inner) => inner,
@@ -807,7 +859,7 @@ impl Context {
         if named.try_inner().is_some() || !self.is_local(&inner) {
             panic!("type binding protocol violation");
         }
-        st.typedefs.bind_type_named(patch, inner.type_id());
+        st.typedefs.bind_type_named(patch.off, inner.type_id());
         named.bind(inner);
         drop(st);
         self.leave_binder();
@@ -950,11 +1002,16 @@ impl Context {
         }
         let tv = encode_type_value(ext)?;
         let t = self.lookup_by_value(&tv)?;
+        // A translation made while this thread holds the binder isn't
+        // cached: it may refer to named types the thread declared, which
+        // are forgotten if their definition fails (see Context), and other
+        // threads mustn't see them before they're bound.
+        let binding = self.binder().owner == Some(std::thread::current().id());
         let mut st = self.write();
         // Cache the translation unless the context was reset meanwhile.  The
         // cache is bounded, since a type from a context that's gone is never
         // translated again but its entry would stay.
-        if self.is_local(&t) {
+        if !binding && self.is_local(&t) {
             // The whole cache is cleared when it's full, so a workload that
             // keeps translating more than MAX_TRANSLATED distinct types
             // thrashes (each translation is redone, which is correct but
@@ -1036,7 +1093,7 @@ impl Context {
                     unreachable!("the name isn't declared")
                 };
                 match self.decode(c, depth, scope) {
-                    Ok(inner) => self.bind_type_named(patch, &named, &inner)?,
+                    Ok(inner) => self.bind_type_named(patch, &inner)?,
                     Err(err) => {
                         // Forget this name and those defined in its
                         // definition (see Context).

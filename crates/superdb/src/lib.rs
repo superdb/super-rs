@@ -67,7 +67,7 @@ mod typevalue;
 mod value;
 mod varint;
 
-pub use context::{check_decimal, has_any, Context, TypeCache, MAX_DECIMAL_PRECISION};
+pub use context::{check_decimal, has_any, Context, NamedPatch, TypeCache, MAX_DECIMAL_PRECISION};
 pub use error::{Error, Result};
 pub use fuser::Fuser;
 pub use marshal::{marshal, Marshal, Marshaler};

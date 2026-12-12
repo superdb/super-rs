@@ -457,7 +457,10 @@ fn defuse(sctx: Option<&Context>, val: &Value) -> Value {
         Value::Union(t, v) => {
             let v = defuse(sctx, v);
             let member = match t {
-                Type::Union(members) => members.iter().any(|m| v.has_type(m)),
+                Type::Union(members) => members.iter().any(|m| match sctx {
+                    Some(_) => v.has_type(m),
+                    None => defused_has_type(&v, m),
+                }),
                 _ => false,
             };
             if member {
@@ -478,6 +481,70 @@ fn defuse(sctx: Option<&Context>, val: &Value) -> Value {
             )
         }
         v => v.clone(),
+    }
+}
+
+/// Returns true if `v`, defused for display (see
+/// [`Value::defuse_for_display`]), would have type `t` if it were defused
+/// in a context, where a container whose element type it keeps fused gets
+/// the unique union of its values' types and an option gets its value's
+/// type.
+fn defused_has_type(v: &Value, t: &Type) -> bool {
+    match (v, t) {
+        (Value::Array(e, vals), Type::Array(te)) => defused_elem_is(e, vals, te),
+        (Value::Set(e, vals), Type::Set(te)) => defused_elem_is(e, vals, te),
+        (Value::Map(k, e, entries), Type::Map(kv)) => {
+            let keys: Vec<Value> = entries.iter().map(|(k, _)| k.clone()).collect();
+            let vals: Vec<Value> = entries.iter().map(|(_, v)| v.clone()).collect();
+            defused_elem_is(k, &keys, &kv.0) && defused_elem_is(e, &vals, &kv.1)
+        }
+        (Value::Array(..) | Value::Set(..) | Value::Map(..), _) => false,
+        (Value::Record(fields), Type::Record(tf)) => {
+            fields.len() == tf.len()
+                && fields
+                    .iter()
+                    .zip(tf.iter())
+                    .all(|((n, v), f)| *n == f.name && defused_has_type(v, &f.ty))
+        }
+        (Value::Record(_), _) => false,
+        (Value::Option(e, Some(x)), Type::Option(te)) if has_super(e) => defused_has_type(x, te),
+        (Value::Option(e, Some(_)), _) if has_super(e) => false,
+        (Value::Error(x), Type::Error(te)) => defused_has_type(x, te),
+        (Value::Error(_), _) => false,
+        _ => v.has_type(t),
+    }
+}
+
+/// Returns true if a container whose element type was `e` and whose
+/// elements, defused for display, are `vals` would have element type `t`
+/// if defused in a context (see [`defused_elem`]).
+fn defused_elem_is(e: &Type, vals: &[Value], t: &Type) -> bool {
+    if !has_super(e) {
+        return e == t;
+    }
+    if vals.is_empty() {
+        return *t == Type::NONE;
+    }
+    let unwrap = |v: &Value| match v {
+        Value::Union(_, inner) => (**inner).clone(),
+        v => v.clone(),
+    };
+    let vals: Vec<Value> = vals.iter().map(unwrap).collect();
+    if vals.iter().all(|v| defused_has_type(v, t)) {
+        return true;
+    }
+    // The values have more than one type, so the element type is the union
+    // of them: each value has one member's type and each member is some
+    // value's type.
+    match t {
+        Type::Union(members) => {
+            vals.iter()
+                .all(|v| members.iter().any(|m| defused_has_type(v, m)))
+                && members
+                    .iter()
+                    .all(|m| vals.iter().any(|v| defused_has_type(v, m)))
+        }
+        _ => false,
     }
 }
 
