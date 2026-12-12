@@ -75,12 +75,13 @@ for thing in superdb::bsup::Reader::new(file).deserialize::<Thing>() {
 
 ## Testing
 
-`cargo test` checks the crate against files in `tests/data` that `super`
-wrote (see `tests/data/README.md`).  The tests in `tests/super.rs` also
-have `super` read what the crate writes and check what it writes back.
-They run `$SUPER`, or `super` on your path, which must read and write the
-same BSUP version as the crate, and they pass without checking anything if
-`SUPER` isn't set and there's no `super` to run.
+`cargo test -p superdb` checks the crate against files in `tests/data`
+that `super` wrote (see `tests/data/README.md`).  The tests in
+`tests/super.rs` also have `super` read what the crate writes and check
+what it writes back.  They run `$SUPER`, or `super` on your path, which
+must read and write the same BSUP version as the crate, and they pass
+without checking anything if `SUPER` isn't set and there's no `super` to
+run.
 
 CI runs the tests with Rust 1.75, the oldest the crate supports, on each
 pull request and merge, nightly, and after each pull request merged in
@@ -112,4 +113,5 @@ commit SHA works too.
 * The SUP formatter writes super types as `super(...)`, as `super` does since
   superdb/super#7743, which came after v0.5.0. v0.5.0 writes `fusion(...)`.
 
-`cargo run --example bsupcat -- -s FILE.bsup` prints a BSUP file as SUP.
+`cargo run -p superdb --example bsupcat -- -s FILE.bsup` prints a BSUP
+file as SUP.
