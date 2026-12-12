@@ -32,8 +32,6 @@ const KIND_NONE: u8 = 3;
 /// byte.
 const MAX_DICT: usize = 256;
 
-/// The smallest segment that's worth trying to compress.
-const MIN_COMPRESS: usize = 64;
 
 /// Returns true if values of type `ty` can be in a column frame.  (The
 /// values of some primitive types, like `int128` and `decimal`, have no
@@ -505,9 +503,8 @@ impl Encoder {
     /// Appends a segment and its locator.  The segment is compressed if
     /// `compress` is set and that makes it smaller.
     fn segment(&mut self, bytes: &[u8], compress: bool) {
-        if compress && bytes.len() >= MIN_COMPRESS {
-            let compressed = lz4::compress(bytes);
-            if compressed.len() < bytes.len() - bytes.len() / 16 {
+        if compress {
+            if let Some(compressed) = lz4::compress(bytes) {
                 self.loc.push(1);
                 put_uvarint(&mut self.loc, bytes.len() as u64);
                 put_uvarint(&mut self.loc, compressed.len() as u64);
@@ -615,7 +612,8 @@ impl Encoder {
                     words[i / 64] |= 1 << (i % 64);
                 }
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                self.segment(&bytes, false);
+                // Go compresses the bits (bsup/bool.go).
+                self.segment(&bytes, true);
             }
             Column::Bytes { ty, bytes, offsets } => {
                 let n = offsets.len() - 1;

@@ -25,3 +25,6 @@ values have more than one type.
 other types), so the zone maps in its super footer have the bounds of each
 field of the records, which `tests/interop.rs` compares with the zone maps
 that the crate writes for the same values.
+
+`bools.cols.bsup` has a column of bools long enough that SuperDB
+compresses its bits.

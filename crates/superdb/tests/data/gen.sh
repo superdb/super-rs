@@ -32,6 +32,10 @@ run python3 gen_mixed.py 600 records > zones.sup
 run "$SUPER" -f bsup -o zones.cols.bsup zones.sup
 rm -f zones.sup
 
+python3 -c 'for i in range(5000): print("{b:%s,n:%d}" % ("true" if i % 3 == 0 else "false", i % 5))' > bools.sup
+run "$SUPER" -f bsup -o bools.cols.bsup bools.sup
+rm -f bools.sup
+
 if [ $failed -ne 0 ]; then
   echo "super couldn't make some of the test data" >&2
   exit 1
