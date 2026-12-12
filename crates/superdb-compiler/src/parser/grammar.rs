@@ -19,7 +19,7 @@
 
 use crate::ast::*;
 
-use super::peg::{Parser, choice, lower};
+use super::peg::{DEPTH_ERROR, DerefEntry, MAX_DEPTH, Parser, Rule, choice, deep, lower};
 use super::support::{
     make_arg_map, make_unicode_char, new_script, parse_int, sql_body_loc, sql_table_expr_loc,
 };
@@ -346,7 +346,7 @@ impl Parser<'_> {
     //   = scope:Scope
     //   / Seq
     fn Query(&mut self) -> Option<Seq> {
-        choice!(self.Scope().map(|s| vec![s.into()]), self.Seq())
+        self.nest(|p| choice!(p.Scope().map(|s| vec![s.into()]), p.Seq()))
     }
 
     // Scope
@@ -488,7 +488,15 @@ impl Parser<'_> {
     // LambdaExpr
     //   = LAMBDA params:(_ ids:Identifiers)? __ ":" __ expr:Expr
     //   / "(" __ lambda:LambdaExpr __ ")"
+    //
+    // Memoized: Function tries it at each parenthesis of nested ones, where
+    // it reads ahead through all of them, which takes time quadratic in the
+    // nesting (as in Go).
     fn LambdaExpr(&mut self) -> Option<LambdaExpr> {
+        self.memo(Rule::LambdaExpr, |p| p.lambda_expr())
+    }
+
+    fn lambda_expr(&mut self) -> Option<LambdaExpr> {
         choice!(
             self.act(|p, c| {
                 p.LAMBDA()?;
@@ -509,7 +517,7 @@ impl Parser<'_> {
             self.seq(|p| {
                 p.lit("(")?;
                 p.__()?;
-                let lambda = p.LambdaExpr()?;
+                let lambda = p.nest(|p| p.LambdaExpr())?;
                 p.__()?;
                 p.lit(")")?;
                 Some(lambda)
@@ -572,7 +580,7 @@ impl Parser<'_> {
             self.seq(|p| {
                 p.lit("(")?;
                 p.__()?;
-                let scope = p.Scope()?;
+                let scope = p.nest(|p| p.Scope())?;
                 p.__()?;
                 p.lit(")")?;
                 Some(vec![scope.into()])
@@ -580,7 +588,7 @@ impl Parser<'_> {
             self.seq(|p| {
                 p.lit("(")?;
                 p.__()?;
-                let seq = p.Seq()?;
+                let seq = p.nest(|p| p.Seq())?;
                 p.__()?;
                 p.lit(")")?;
                 Some(seq)
@@ -672,7 +680,7 @@ impl Parser<'_> {
             self.seq(|p| {
                 p.lit("(")?;
                 p.__()?;
-                let scope = p.Scope()?;
+                let scope = p.nest(|p| p.Scope())?;
                 p.__()?;
                 p.lit(")")?;
                 Some(scope.into())
@@ -822,9 +830,16 @@ impl Parser<'_> {
     //   = first:SearchAnd rest:SearchOrTerm*
     fn SearchBoolean(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.SearchAnd()?;
-            let rest = p.star(|p| p.SearchOrTerm());
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.SearchAnd()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    let term = p.SearchOrTerm()?;
+                    p.link(link)?;
+                    Some(term)
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -844,18 +859,22 @@ impl Parser<'_> {
     //     rest:((_ AND)? _ !OR expr:SearchFactor)*
     fn SearchAnd(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.SearchFactor()?;
-            let rest = p.star(|p| {
-                p.seq(|p| {
+            p.chain(|p| {
+                let first = p.SearchFactor()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.seq(|p| {
+                        p.ws()?;
+                        p.AND()
+                    });
                     p.ws()?;
-                    p.AND()
+                    p.not(|p| p.OR())?;
+                    let expr = p.SearchFactor()?;
+                    p.link(link)?;
+                    Some(("and".to_string(), expr))
                 });
-                p.ws()?;
-                p.not(|p| p.OR())?;
-                let expr = p.SearchFactor()?;
-                Some(("and".to_string(), expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -876,7 +895,7 @@ impl Parser<'_> {
                         p.__()
                     })
                 )?;
-                let operand = p.SearchFactor()?;
+                let operand = p.nest(|p| p.SearchFactor())?;
                 Some(
                     UnaryExpr {
                         op: "!".into(),
@@ -889,7 +908,7 @@ impl Parser<'_> {
             self.seq(|p| {
                 p.lit("(")?;
                 p.__()?;
-                let expr = p.SearchBoolean()?;
+                let expr = p.nest(|p| p.SearchBoolean())?;
                 p.__()?;
                 p.lit(")")?;
                 Some(expr)
@@ -1178,6 +1197,9 @@ impl Parser<'_> {
                 p.__()?;
                 p.lit("(")?;
                 p.__()?;
+                // Go tests the matched text with strings.EqualFold, which
+                // doesn't fold U+0130 as the keyword's match does, so Go
+                // takes "dİstinct" as false (see port/DIVERGENCES.md).
                 let distinct = choice!(p.ALL().map(|_| false), p.DISTINCT().map(|_| true))?;
                 p.ws()?;
                 let expr = p.Expr()?;
@@ -2012,7 +2034,7 @@ impl Parser<'_> {
                 p.__()?;
                 p.lit("(")?;
                 p.__()?;
-                let s = p.Seq()?;
+                let s = p.nest(|p| p.Seq())?;
                 p.__()?;
                 p.lit(")")?;
                 Some(s)
@@ -2157,41 +2179,50 @@ impl Parser<'_> {
     // JoinedTable
     //   = first:SQLTableExpr rest:(JoinOperation)*
     fn JoinedTable(&mut self) -> Option<SQLTableExpr> {
-        self.seq(|p| {
-            let first = p.SQLTableExpr()?;
-            let rest = p.star(|p| p.JoinOperation());
-            let mut out = first;
-            for join in rest {
-                let first = sql_table_expr_loc(&out).pos();
-                out = match join {
-                    JoinOperation::Cross { right, mut loc } => {
-                        loc.first = first;
-                        SQLCrossJoin {
-                            left: out,
-                            right,
-                            loc,
-                        }
-                        .into()
+        self.nest(|p| {
+            p.seq(|p| {
+                p.chain(|p| {
+                    let first = p.SQLTableExpr()?;
+                    let rest = p.star(|p| {
+                        let link = p.pos;
+                        let join = p.JoinOperation()?;
+                        p.link(link)?;
+                        Some(join)
+                    });
+                    let mut out = first;
+                    for join in rest {
+                        let first = sql_table_expr_loc(&out).pos();
+                        out = match join {
+                            JoinOperation::Cross { right, mut loc } => {
+                                loc.first = first;
+                                SQLCrossJoin {
+                                    left: out,
+                                    right,
+                                    loc,
+                                }
+                                .into()
+                            }
+                            JoinOperation::Cond {
+                                style,
+                                right,
+                                cond,
+                                mut loc,
+                            } => {
+                                loc.first = first;
+                                SQLJoin {
+                                    style,
+                                    left: out,
+                                    right,
+                                    cond,
+                                    loc,
+                                }
+                                .into()
+                            }
+                        };
                     }
-                    JoinOperation::Cond {
-                        style,
-                        right,
-                        cond,
-                        mut loc,
-                    } => {
-                        loc.first = first;
-                        SQLJoin {
-                            style,
-                            left: out,
-                            right,
-                            cond,
-                            loc,
-                        }
-                        .into()
-                    }
-                };
-            }
-            Some(out)
+                    Some(out)
+                })
+            })
         })
     }
 
@@ -2637,7 +2668,7 @@ impl Parser<'_> {
 
     // Lval = DerefExpr
     fn Lval(&mut self) -> Option<Expr> {
-        self.DerefExpr()
+        self.nest(|p| p.DerefExpr())
     }
 
     // Lvals
@@ -2692,7 +2723,7 @@ impl Parser<'_> {
 
     // Expr = CondExpr
     pub(super) fn Expr(&mut self) -> Option<Expr> {
-        self.CondExpr()
+        self.nest(|p| p.CondExpr())
     }
 
     // CondExpr
@@ -2730,15 +2761,19 @@ impl Parser<'_> {
     //     rest:(__ "??" __ expr:LogicalOrExpr)*
     fn NoneishExpr(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.LogicalOrExpr()?;
-            let rest = p.star(|p| {
-                p.__()?;
-                p.lit("??")?;
-                p.__()?;
-                let expr = p.LogicalOrExpr()?;
-                Some(("??".to_string(), expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.LogicalOrExpr()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.__()?;
+                    p.lit("??")?;
+                    p.__()?;
+                    let expr = p.LogicalOrExpr()?;
+                    p.link(link)?;
+                    Some(("??".to_string(), expr))
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -2747,15 +2782,19 @@ impl Parser<'_> {
     //     rest:(__ op:OR __ expr:LogicalAndExpr)*
     fn LogicalOrExpr(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.LogicalAndExpr()?;
-            let rest = p.star(|p| {
-                p.__()?;
-                let op = p.OR()?;
-                p.__()?;
-                let expr = p.LogicalAndExpr()?;
-                Some((op.to_string(), expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.LogicalAndExpr()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.__()?;
+                    let op = p.OR()?;
+                    p.__()?;
+                    let expr = p.LogicalAndExpr()?;
+                    p.link(link)?;
+                    Some((op.to_string(), expr))
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -2764,15 +2803,19 @@ impl Parser<'_> {
     //     rest:(__ op:AND __ expr:NotExpr)*
     fn LogicalAndExpr(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.NotExpr()?;
-            let rest = p.star(|p| {
-                p.__()?;
-                let op = p.AND()?;
-                p.__()?;
-                let expr = p.NotExpr()?;
-                Some((op.to_string(), expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.NotExpr()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.__()?;
+                    let op = p.AND()?;
+                    p.__()?;
+                    let expr = p.NotExpr()?;
+                    p.link(link)?;
+                    Some((op.to_string(), expr))
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -2792,7 +2835,7 @@ impl Parser<'_> {
                         p.__()
                     })
                 )?;
-                let operand = p.NotExpr()?;
+                let operand = p.nest(|p| p.NotExpr())?;
                 Some(
                     UnaryExpr {
                         op: "!".into(),
@@ -2809,10 +2852,16 @@ impl Parser<'_> {
     // BetweenExpr
     //   = expr:ComparisonExpr _ not:(NOT _)? BETWEEN _ lower:BetweenExpr _ AND _ upper:BetweenExpr
     //   / ComparisonExpr
+    //
+    // Both alternatives begin with ComparisonExpr, which Go parses again
+    // when the first fails after it: the same match with the same failures
+    // (and the same errors, which pigeon dedupes), but deeply nested
+    // expressions take time exponential in their nesting.  So
+    // ComparisonExpr is parsed once.
     fn BetweenExpr(&mut self) -> Option<Expr> {
-        choice!(
-            self.act(|p, c| {
-                let expr = p.ComparisonExpr()?;
+        self.act(|p, c| {
+            let expr = p.ComparisonExpr()?;
+            let between = p.seq(|p| {
                 p.ws()?;
                 let not = p.seq(|p| {
                     p.NOT()?;
@@ -2820,33 +2869,36 @@ impl Parser<'_> {
                 });
                 p.BETWEEN()?;
                 p.ws()?;
-                let lower = p.BetweenExpr()?;
+                let lower = p.nest(|p| p.BetweenExpr())?;
                 p.ws()?;
                 p.AND()?;
                 p.ws()?;
-                let upper = p.BetweenExpr()?;
-                Some(
-                    BetweenExpr {
-                        not: not.is_some(),
-                        expr,
-                        lower,
-                        upper,
-                        loc: p.loc(c),
-                    }
-                    .into(),
-                )
-            }),
-            self.ComparisonExpr()
-        )
+                let upper = p.nest(|p| p.BetweenExpr())?;
+                Some((not, lower, upper))
+            });
+            Some(match between {
+                Some((not, lower, upper)) => BetweenExpr {
+                    not: not.is_some(),
+                    expr,
+                    lower,
+                    upper,
+                    loc: p.loc(c),
+                }
+                .into(),
+                None => expr,
+            })
+        })
     }
 
     // ComparisonExpr
     //   = expr:AdditiveExpr _ IS not:(_ NOT)? _ NULL
     //   / lhs:AdditiveExpr opAndRHS:(__ Comparator __ AdditiveExpr / __ ("~") __ AdditiveExpr)?
+    //
+    // AdditiveExpr is parsed once, as in BetweenExpr.
     fn ComparisonExpr(&mut self) -> Option<Expr> {
-        choice!(
-            self.act(|p, c| {
-                let expr = p.AdditiveExpr()?;
+        self.act(|p, c| {
+            let lhs = p.AdditiveExpr()?;
+            let is_null = p.seq(|p| {
                 p.ws()?;
                 p.IS()?;
                 let not = p.seq(|p| {
@@ -2855,45 +2907,45 @@ impl Parser<'_> {
                 });
                 p.ws()?;
                 p.NULL()?;
-                Some(
+                Some(not)
+            });
+            if let Some(not) = is_null {
+                return Some(
                     IsNullExpr {
-                        expr,
+                        expr: lhs,
                         not: not.is_some(),
                         loc: p.loc(c),
                     }
                     .into(),
-                )
-            }),
-            self.act(|p, c| {
-                let lhs = p.AdditiveExpr()?;
-                let op_and_rhs = choice!(
-                    p.seq(|p| {
-                        p.__()?;
-                        let op = p.Comparator()?;
-                        p.__()?;
-                        let rhs = p.AdditiveExpr()?;
-                        Some((op, rhs))
-                    }),
-                    p.seq(|p| {
-                        p.__()?;
-                        p.lit("~")?;
-                        p.__()?;
-                        let rhs = p.AdditiveExpr()?;
-                        Some(("~".to_string(), rhs))
-                    })
                 );
-                Some(match op_and_rhs {
-                    None => lhs,
-                    Some((op, rhs)) => BinaryExpr {
-                        op,
-                        lhs,
-                        rhs,
-                        loc: p.loc(c),
-                    }
-                    .into(),
+            }
+            let op_and_rhs = choice!(
+                p.seq(|p| {
+                    p.__()?;
+                    let op = p.Comparator()?;
+                    p.__()?;
+                    let rhs = p.AdditiveExpr()?;
+                    Some((op, rhs))
+                }),
+                p.seq(|p| {
+                    p.__()?;
+                    p.lit("~")?;
+                    p.__()?;
+                    let rhs = p.AdditiveExpr()?;
+                    Some(("~".to_string(), rhs))
                 })
+            );
+            Some(match op_and_rhs {
+                None => lhs,
+                Some((op, rhs)) => BinaryExpr {
+                    op,
+                    lhs,
+                    rhs,
+                    loc: p.loc(c),
+                }
+                .into(),
             })
-        )
+        })
     }
 
     // AdditiveExpr
@@ -2901,15 +2953,19 @@ impl Parser<'_> {
     //     rest:(__ op:AdditiveOperator __ expr:MultiplicativeExpr)*
     fn AdditiveExpr(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.MultiplicativeExpr()?;
-            let rest = p.star(|p| {
-                p.__()?;
-                let op = p.AdditiveOperator()?;
-                p.__()?;
-                let expr = p.MultiplicativeExpr()?;
-                Some((op, expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.MultiplicativeExpr()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.__()?;
+                    let op = p.AdditiveOperator()?;
+                    p.__()?;
+                    let expr = p.MultiplicativeExpr()?;
+                    p.link(link)?;
+                    Some((op, expr))
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -2926,15 +2982,19 @@ impl Parser<'_> {
     //     rest:(__ op:MultiplicativeOperator __ expr:ConcatExpr)*
     fn MultiplicativeExpr(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.ConcatExpr()?;
-            let rest = p.star(|p| {
-                p.__()?;
-                let op = p.MultiplicativeOperator()?;
-                p.__()?;
-                let expr = p.ConcatExpr()?;
-                Some((op, expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.ConcatExpr()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.__()?;
+                    let op = p.MultiplicativeOperator()?;
+                    p.__()?;
+                    let expr = p.ConcatExpr()?;
+                    p.link(link)?;
+                    Some((op, expr))
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -2951,15 +3011,19 @@ impl Parser<'_> {
     //     rest:(__ "||" __ expr:UnaryPlusOrMinus)*
     fn ConcatExpr(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.UnaryPlusOrMinus()?;
-            let rest = p.star(|p| {
-                p.__()?;
-                p.lit("||")?;
-                p.__()?;
-                let expr = p.UnaryPlusOrMinus()?;
-                Some(("||".to_string(), expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.UnaryPlusOrMinus()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.__()?;
+                    p.lit("||")?;
+                    p.__()?;
+                    let expr = p.UnaryPlusOrMinus()?;
+                    p.link(link)?;
+                    Some(("||".to_string(), expr))
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -2972,7 +3036,7 @@ impl Parser<'_> {
                 p.not(|p| p.Literal())?;
                 let op = p.PlusOrMinusOp()?;
                 p.__()?;
-                let operand = p.UnaryPlusOrMinus()?;
+                let operand = p.nest(|p| p.UnaryPlusOrMinus())?;
                 Some(
                     UnaryExpr {
                         op,
@@ -2999,15 +3063,19 @@ impl Parser<'_> {
     //     rest:(__ "::" __ expr:(TypeAsValue / IDExpr))*
     fn ColonCast(&mut self) -> Option<Expr> {
         self.act(|p, c| {
-            let first = p.DerefExpr()?;
-            let rest = p.star(|p| {
-                p.__()?;
-                p.lit("::")?;
-                p.__()?;
-                let expr = choice!(p.TypeAsValue().map(Expr::from), p.IDExpr())?;
-                Some(("::".to_string(), expr))
-            });
-            Some(p.make_binary_expr_chain(first, rest, c))
+            p.chain(|p| {
+                let first = p.DerefExpr()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    p.__()?;
+                    p.lit("::")?;
+                    p.__()?;
+                    let expr = choice!(p.TypeAsValue().map(Expr::from), p.IDExpr())?;
+                    p.link(link)?;
+                    Some(("::".to_string(), expr))
+                });
+                Some(p.make_binary_expr_chain(first, rest, c))
+            })
         })
     }
 
@@ -3021,36 +3089,92 @@ impl Parser<'_> {
     // its result at each offset for the rest of the parse
     // (parseRuleRecursiveLeader).
     fn DerefExpr(&mut self) -> Option<Expr> {
-        if let Some((v, end)) = self.deref_memo.get(&self.pos) {
-            let v = v.clone();
-            self.pos = *end;
-            return v;
+        if self.fatal.is_some() {
+            return None;
         }
         let start = self.pos;
+        if let Some(e) = self.deref_memo.get(&start) {
+            if !e.ok {
+                return None;
+            }
+            let (end, depth) = (e.end, e.depth);
+            if !self.reuse(depth) {
+                return None;
+            }
+            let v = match &self.deref_memo[&start].val {
+                Some(v) => deep(depth, || v.clone()),
+                None => {
+                    // The first use took the value, as Go would share its
+                    // pointer.  Parse it again, quietly, and keep a copy.
+                    let v = self.quietly(|p| {
+                        p.deref_memo.remove(&start);
+                        p.grow_deref()
+                    })?;
+                    let copy = deep(depth, || v.clone());
+                    self.deref_memo.get_mut(&start).unwrap().val = Some(copy);
+                    v
+                }
+            };
+            self.pos = end;
+            return Some(v);
+        }
+        self.deref_effects(|p| p.grow_deref())
+    }
+
+    /// Parses `DerefExpr` at the current position, growing the seed.  The
+    /// memo entry keeps the end but not the value, which goes to the
+    /// caller: a second use parses it again (see `DerefExpr`), so a value
+    /// used once is never copied.
+    fn grow_deref(&mut self) -> Option<Expr> {
+        let start = self.pos;
+        let saved_high = self.high;
+        self.high = self.depth;
         let mut last_end = start;
         let mut last_errs = self.errs.len();
-        let mut depth = 0;
+        let mut iter = 0;
         // The memo entry holds the last result.  Rather than clone it into
         // each iteration's parse, as Go shares its pointer, the
         // left-recursive alternatives take it (deref_left and take_deref),
         // and only when they succeed, which ends the iteration.
-        self.deref_memo.insert(start, (None, start));
+        self.deref_memo.insert(
+            start,
+            DerefEntry {
+                val: None,
+                end: start,
+                ok: false,
+                depth: 0,
+            },
+        );
         loop {
-            let v = self.deref_expr(depth);
+            let v = self.deref_expr(iter);
             let end = self.pos;
-            if v.is_none() || (end <= last_end && depth != 0) {
+            if v.is_none() || (end <= last_end && iter != 0) {
                 self.errs.truncate(last_errs);
                 break;
             }
+            // Each iteration after the first nests the result a level
+            // deeper, as a link of a chain (see Parser::link).
+            if iter > 0 && self.high + iter > MAX_DEPTH {
+                self.pos = last_end;
+                self.stop(DEPTH_ERROR);
+                return None;
+            }
             last_end = end;
             last_errs = self.errs.len();
-            self.deref_memo.insert(start, (v, end));
+            let e = self.deref_memo.get_mut(&start).unwrap();
+            e.val = v;
+            e.end = end;
+            e.ok = true;
             self.pos = start;
-            depth += 1;
+            iter += 1;
         }
-        let (v, end) = self.deref_memo[&start].clone();
-        self.pos = end;
-        v
+        let high = self.high + iter.saturating_sub(1);
+        self.high = saved_high.max(high);
+        let depth = self.depth;
+        let e = self.deref_memo.get_mut(&start).unwrap();
+        e.depth = high - depth;
+        self.pos = e.end;
+        e.val.take()
     }
 
     /// The left-recursive reference to `DerefExpr` that begins the first
@@ -3059,16 +3183,16 @@ impl Parser<'_> {
     /// [`Parser::take_deref`].
     fn deref_left(&mut self) -> Option<usize> {
         let start = self.pos;
-        let (v, end) = &self.deref_memo[&start];
-        v.as_ref()?;
-        self.pos = *end;
+        let e = &self.deref_memo[&start];
+        e.val.as_ref()?;
+        self.pos = e.end;
         Some(start)
     }
 
     /// Takes the value of the memo entry from [`Parser::deref_left`] for
     /// an alternative that has matched.
     fn take_deref(&mut self, key: usize) -> Expr {
-        self.deref_memo.get_mut(&key).unwrap().0.take().unwrap()
+        self.deref_memo.get_mut(&key).unwrap().val.take().unwrap()
     }
 
     // DerefExpr
@@ -3097,11 +3221,11 @@ impl Parser<'_> {
                 let left = p.deref_left()?;
                 p.lit("[")?;
                 p.__()?;
-                let from = p.AdditiveExpr()?;
+                let from = p.nest(|p| p.AdditiveExpr())?;
                 p.__()?;
                 p.lit(":")?;
                 p.__()?;
-                let to = p.AdditiveExpr();
+                let to = p.nest(|p| p.AdditiveExpr());
                 p.__()?;
                 p.lit("]")?;
                 Some(
@@ -3120,7 +3244,7 @@ impl Parser<'_> {
                 p.__()?;
                 p.lit(":")?;
                 p.__()?;
-                let to = p.AdditiveExpr()?;
+                let to = p.nest(|p| p.AdditiveExpr())?;
                 p.lit("]")?;
                 Some(
                     SliceExpr {
@@ -3281,7 +3405,7 @@ impl Parser<'_> {
                 p.__()?;
                 p.lit("(")?;
                 p.__()?;
-                let body = p.Seq()?;
+                let body = p.nest(|p| p.Seq())?;
                 p.__()?;
                 p.lit(")")?;
                 Some(
@@ -3471,15 +3595,8 @@ impl Parser<'_> {
             self.Map(),
             self.SQLTimeExpr(),
             self.Literal(),
+            // Tuple and the next alternative, '"(" __ expr:Expr __ ")"'.
             self.Tuple(),
-            self.seq(|p| {
-                p.lit("(")?;
-                p.__()?;
-                let expr = p.Expr()?;
-                p.__()?;
-                p.lit(")")?;
-                Some(expr)
-            }),
             self.seq(|p| {
                 let m = p.seq(|p| {
                     p.MATERIALIZED()?;
@@ -3898,26 +4015,40 @@ impl Parser<'_> {
 
     // Tuple
     //   = "(" __ first:Expr rest:(__ "," __ e:Expr)+ __ ")"
+    //
+    // This also parses the alternative of Primary that follows Tuple,
+    //   / "(" __ expr:Expr __ ")"
+    // which begins as Tuple does.  Go parses the Expr again when Tuple
+    // fails (the same match with the same failures), which takes time
+    // quadratic in the nesting of parentheses.  So it's parsed once.
     fn Tuple(&mut self) -> Option<Expr> {
         self.act(|p, c| {
             p.lit("(")?;
             p.__()?;
             let first = p.Expr()?;
-            let rest = p.plus(|p| {
+            let rest = p.seq(|p| {
+                let rest = p.plus(|p| {
+                    p.__()?;
+                    p.lit(",")?;
+                    p.__()?;
+                    p.Expr()
+                })?;
                 p.__()?;
-                p.lit(",")?;
-                p.__()?;
-                p.Expr()
-            })?;
+                p.lit(")")?;
+                Some(rest)
+            });
+            if let Some(rest) = rest {
+                return Some(
+                    TupleExpr {
+                        elems: prepend(first, rest),
+                        loc: p.loc(c),
+                    }
+                    .into(),
+                );
+            }
             p.__()?;
             p.lit(")")?;
-            Some(
-                TupleExpr {
-                    elems: prepend(first, rest),
-                    loc: p.loc(c),
-                }
-                .into(),
-            )
+            Some(first)
         })
     }
 
@@ -4154,27 +4285,45 @@ impl Parser<'_> {
     // Type
     //   = TypeUnion
     //   / ComponentType
+    //
+    // TypeUnion (types:TypeList) and TypeList (first:ComponentType
+    // rest:TypeListTail+) are folded in here.  Both alternatives begin
+    // with ComponentType, which Go parses again when TypeListTail+ fails:
+    // the same match with the same failures, but nested types take time
+    // exponential in their nesting.  So ComponentType is parsed once.
     fn Type(&mut self) -> Option<Type> {
-        choice!(self.TypeUnion(), self.ComponentType())
+        self.act(|p, c| {
+            let first = p.ComponentType()?;
+            Some(match p.plus(|p| p.TypeListTail()) {
+                Some(rest) => TypeUnion {
+                    types: prepend(first, rest),
+                    loc: p.loc(c),
+                }
+                .into(),
+                None => first,
+            })
+        })
     }
 
     // ComponentType
     //   = EasyType
     //   / name:Name
     fn ComponentType(&mut self) -> Option<Type> {
-        choice!(
-            self.EasyType(),
-            self.act(|p, c| {
-                let name = p.Name()?;
-                Some(
-                    TypeRef {
-                        name: name.text,
-                        loc: p.loc(c),
-                    }
-                    .into(),
-                )
-            })
-        )
+        self.nest(|p| {
+            choice!(
+                p.EasyType(),
+                p.act(|p, c| {
+                    let name = p.Name()?;
+                    Some(
+                        TypeRef {
+                            name: name.text,
+                            loc: p.loc(c),
+                        }
+                        .into(),
+                    )
+                })
+            )
+        })
     }
 
     // EasyType
@@ -4334,31 +4483,6 @@ impl Parser<'_> {
             p.__()?;
             p.lit(")")?;
             Some(t)
-        })
-    }
-
-    // TypeUnion
-    //   = types:TypeList
-    fn TypeUnion(&mut self) -> Option<Type> {
-        self.act(|p, c| {
-            let types = p.TypeList()?;
-            Some(
-                TypeUnion {
-                    types,
-                    loc: p.loc(c),
-                }
-                .into(),
-            )
-        })
-    }
-
-    // TypeList
-    //   = first:ComponentType rest:TypeListTail+
-    fn TypeList(&mut self) -> Option<Vec<Type>> {
-        self.seq(|p| {
-            let first = p.ComponentType()?;
-            let rest = p.plus(|p| p.TypeListTail())?;
-            Some(prepend(first, rest))
         })
     }
 
@@ -5754,7 +5878,7 @@ impl Parser<'_> {
     //   = s:Seq
     fn SQLPipe(&mut self) -> Option<SQLPipe> {
         self.act(|p, c| {
-            let body = p.Seq()?;
+            let body = p.nest(|p| p.Seq())?;
             Some(SQLPipe {
                 body,
                 loc: p.loc(c),
@@ -5802,25 +5926,29 @@ impl Parser<'_> {
     //   = first:SQLQueryBody rest:(SetOp _ SQLQueryBody)*
     fn SQLBodySetOp(&mut self) -> Option<SQLQueryBody> {
         self.seq(|p| {
-            let first = p.SQLQueryBody()?;
-            let rest = p.star(|p| {
-                let distinct = p.SetOp()?;
-                p.ws()?;
-                let right = p.SQLQueryBody()?;
-                Some((distinct, right))
-            });
-            let mut out = first;
-            for (distinct, right) in rest {
-                let loc = Loc::new(sql_body_loc(&out).pos(), sql_body_loc(&right).end());
-                out = SQLUnion {
-                    distinct,
-                    left: out,
-                    right,
-                    loc,
+            p.chain(|p| {
+                let first = p.SQLQueryBody()?;
+                let rest = p.star(|p| {
+                    let link = p.pos;
+                    let distinct = p.SetOp()?;
+                    p.ws()?;
+                    let right = p.SQLQueryBody()?;
+                    p.link(link)?;
+                    Some((distinct, right))
+                });
+                let mut out = first;
+                for (distinct, right) in rest {
+                    let loc = Loc::new(sql_body_loc(&out).pos(), sql_body_loc(&right).end());
+                    out = SQLUnion {
+                        distinct,
+                        left: out,
+                        right,
+                        loc,
+                    }
+                    .into();
                 }
-                .into();
-            }
-            Some(out)
+                Some(out)
+            })
         })
     }
 
@@ -5846,8 +5974,15 @@ impl Parser<'_> {
     }
 
     // SQLQueryOrSetExpr = SQLQuery / SQLBodySetOp
+    //
+    // The second alternative is dead: SQLQuery is an optional WITH clause,
+    // SQLBodySetOp and optional clauses, so when SQLQuery fails, either
+    // SQLBodySetOp fails here too, or the text begins with WITH, where it
+    // fails at once.  Reparsing it records no failure that SQLQuery didn't
+    // and runs no action, so it's left out: it made parenthesized queries
+    // take time exponential in their nesting, as they do in Go.
     fn SQLQueryOrSetExpr(&mut self) -> Option<SQLQueryBody> {
-        choice!(self.SQLQuery().map(SQLQueryBody::from), self.SQLBodySetOp())
+        self.nest(|p| p.SQLQuery().map(SQLQueryBody::from))
     }
 
     // Select

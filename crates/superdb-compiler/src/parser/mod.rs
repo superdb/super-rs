@@ -24,7 +24,7 @@ use crate::ast::{
 };
 use crate::srcfiles::{self, ErrorList, Input, List};
 
-pub use peg::ActionError;
+pub use peg::{ActionError, DEPTH_ERROR, MAX_DEPTH};
 
 /// A parsed program and the source files it came from.
 #[derive(Clone, Debug)]
@@ -202,9 +202,14 @@ pub fn parse_files(inputs: &[Input]) -> Result<AST, Error> {
         Ok(seq) => Ok(AST { seq, files }),
         Err(errs) => {
             // Go's convertParseErrs: each error is a "parse error" at its
-            // position.
+            // position.  The nesting limit, which Go doesn't have, says so.
             for e in errs {
-                files.add_error("parse error", e.pos as i64, -1);
+                let msg = if e.msg == peg::DEPTH_ERROR {
+                    peg::DEPTH_ERROR
+                } else {
+                    "parse error"
+                };
+                files.add_error(msg, e.pos as i64, -1);
             }
             Err(Error::Parse(files.error().unwrap_err()))
         }
@@ -216,8 +221,16 @@ pub fn parse_files(inputs: &[Input]) -> Result<AST, Error> {
 /// none and the text didn't match, a "no match" error at the position of
 /// the farthest failure.
 pub fn parse(text: &str) -> Result<Seq, Vec<ActionError>> {
-    let mut p = peg::Parser::new(text);
+    // The parser and its memo tables, which may hold deep trees, are
+    // dropped inside, with the stack to do it.
+    peg::with_stack(text.len(), || parse_with(peg::Parser::new(text)))
+}
+
+fn parse_with(mut p: peg::Parser) -> Result<Seq, Vec<ActionError>> {
     let seq = p.start();
+    if let Some(e) = p.fatal.take() {
+        return Err(vec![e]);
+    }
     if !p.errs.is_empty() {
         // pigeon's errList.dedupe drops errors whose messages (which
         // include the position, the rule and the action's error) repeat,
@@ -253,6 +266,18 @@ mod tests {
         let want = r#"[{kind:"ValuesOp",exprs:[{kind:"BinaryExpr",op:"+",lhs:{kind:"BinaryExpr",op:"+",lhs:{kind:"Primitive",type:"int64",text:"1",loc:{first:7,last:7}},rhs:{kind:"Primitive",type:"int64",text:"2",loc:{first:9,last:9}},loc:{first:7,last:11}},rhs:{kind:"Primitive",type:"int64",text:"3",loc:{first:11,last:11}},loc:{first:7,last:11}}],loc:{first:0,last:11}}]"#;
         let ast = parse_text("values 1+2+3").unwrap();
         assert_eq!(ast::marshal(ast.parsed()).to_string(), want);
+    }
+
+    /// Go's DISTINCT keyword matches "dİstinct" (U+0130), and so does
+    /// Rust's, but Go's action then sets distinct:false (see
+    /// port/DIVERGENCES.md).
+    #[test]
+    fn dotted_capital_i_distinct() {
+        for q in ["aggregate count(dİstinct x)", "aggregate count(distinct x)"] {
+            let ast = parse_text(q).unwrap();
+            let sup = ast::marshal(ast.parsed()).to_string();
+            assert!(sup.contains("distinct:true"), "{q}: {sup}");
+        }
     }
 
     #[test]
@@ -298,6 +323,9 @@ mod tests {
             "values date \"2020\"",
             "? \\+foo",
             "? \\+*",
+            "? \\\\foo",
+            "? \\'foo",
+            "? \\-foo",
             "aggregate count() with -limit 99999999999999999999",
         ] {
             assert!(parse(q).is_err(), "{q}");
