@@ -1,14 +1,16 @@
 //! The Rust parser against Go's on every query in super's test corpus
 //! (PORT.md's `--diff-ast`): the ztest and book queries, the lines of
-//! `compiler/parser/valid.spq` and `invalid.spq`, and the lines of
-//! `data/extra.spq` (see `ast_corpus.rs`).
+//! `compiler/parser/valid.spq` and `invalid.spq`, the lines of
+//! `data/extra.spq` (see `ast_corpus.rs`) and of `data/parser_edges.spq`,
+//! and query files included with `-I`.
 //!
 //! For a query that Go's `super compile -f bsup` parses, the Rust parser
 //! must produce the same AST, compared as `superdb::Value`s through
 //! `ast::marshal`, locations included.  For one that Go rejects, the Rust
 //! parser must reject it with the same error message (which includes its
-//! position), except where Go panics (see port/DIVERGENCES.md), where it
-//! must only reject it.
+//! position), except where Go panics, where it must only reject it, and
+//! except for the Go bugs that Rust fixes (see port/DIVERGENCES.md),
+//! which are listed here as expected differences.
 //!
 //! It runs `$SUPER` on the queries in `$SUPER_SRC` (default
 //! `~/repo/super-pin`).  Without `SUPER` it reports that it skipped and
@@ -39,6 +41,8 @@ enum Outcome {
     SameError,
     /// Go panics; Rust rejects it.
     GoPanics(String),
+    /// A difference listed in port/DIVERGENCES.md.
+    Expected(&'static str),
     /// Anything else, with its category and details.
     Mismatch(&'static str, String),
 }
@@ -119,6 +123,10 @@ fn setup(test: &str) -> Option<(std::ffi::OsString, Vec<corpus::Query>)> {
         &src.join("compiler/parser/invalid.spq"),
         "compiler/parser/invalid.spq",
     ));
+    queries.extend(corpus::line_queries(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/parser_edges.spq"),
+        "superdb-compiler/tests/data/parser_edges.spq",
+    ));
     Some((sup, queries))
 }
 
@@ -159,11 +167,13 @@ fn check(sup: &std::ffi::OsStr, texts: &[&str], sources: &[&str], name: &str) {
     let same_ast = count(&|r| matches!(r, Outcome::SameAst));
     let same_err = count(&|r| matches!(r, Outcome::SameError));
     let panics = count(&|r| matches!(r, Outcome::GoPanics(_)));
+    let expected = count(&|r| matches!(r, Outcome::Expected(_)));
     let mut mismatches = Vec::new();
     let mut by_category = std::collections::BTreeMap::<&str, usize>::new();
     for ((text, source), r) in texts.iter().zip(sources).zip(&results) {
         match r {
             Outcome::GoPanics(why) => report!("  go panics {source}: {why}"),
+            Outcome::Expected(why) => report!("  expected difference {source}: {why}"),
             Outcome::Mismatch(cat, why) => {
                 *by_category.entry(cat).or_default() += 1;
                 mismatches.push(format!("{source} [{cat}]: {why}\n  query: {text:?}"));
@@ -173,11 +183,12 @@ fn check(sup: &std::ffi::OsStr, texts: &[&str], sources: &[&str], name: &str) {
     }
     report!(
         "{name}: {} queries: {} same AST, {} same error, {} Go panics \
-         (Rust rejects), {} mismatches {:?}",
+         (Rust rejects), {} expected differences, {} mismatches {:?}",
         texts.len(),
         same_ast,
         same_err,
         panics,
+        expected,
         mismatches.len(),
         by_category
     );
@@ -238,6 +249,9 @@ fn compare(sup: &std::ffi::OsStr, query: &str) -> Outcome {
         return Outcome::SameAst;
     }
     let (path, g, r) = first_difference(&go_val, &rust_val, String::new());
+    if let Some(why) = expected_ast_difference(query, &path, &g, &r) {
+        return Outcome::Expected(why);
+    }
     Outcome::Mismatch(
         "different ASTs",
         format!("at {path}:\n  go:   {g}\n  rust: {r}"),
@@ -246,6 +260,119 @@ fn compare(sup: &std::ffi::OsStr, query: &str) -> Outcome {
 
 /// Returns the path to the first place where `a` and `b` differ and the
 /// values there.
+/// The differences from Go's ASTs that port/DIVERGENCES.md lists.
+fn expected_ast_difference(query: &str, path: &str, go: &str, rust: &str) -> Option<&'static str> {
+    // Go's DISTINCT keyword matches "dİstinct" (with U+0130), but its
+    // action tests the text with strings.EqualFold, which doesn't fold
+    // U+0130, and sets distinct:false.
+    if query.contains('\u{130}') && path.ends_with(".distinct") && go == "false" && rust == "true" {
+        return Some("U+0130 in DISTINCT");
+    }
+    None
+}
+
+/// What Go does with query files included with `-I`: whether it parses
+/// them as Rust does, or reports an error in a file that follows one
+/// without a final newline at the wrong position (a Go bug; see
+/// port/DIVERGENCES.md), as this message (with `{dir}` for the files'
+/// directory).
+enum Files {
+    Same,
+    GoOffByOne(&'static str),
+}
+
+#[test]
+fn files_match_go() {
+    let Some(sup) = std::env::var_os("SUPER") else {
+        report!("SKIPPED parser_corpus::files_match_go: SUPER is not set");
+        return;
+    };
+    // The files to include and the query text (which, empty, is left
+    // out), and what Go does.
+    let cases: &[(&[&str], &str, Files)] = &[
+        (
+            &["values 1", "| ,"],
+            "",
+            Files::GoOffByOne("parse error in {dir}/f1.spq at line 1, column 4:\n\n| \n== ^ ==="),
+        ),
+        (&["values 1\n", "| ,"], "", Files::Same),
+        (
+            &["op f: (pass)"],
+            "f|,",
+            Files::GoOffByOne("parse error at line 1, column 4:\n\nf|\n== ^ ==="),
+        ),
+        (&["op f: (pass)\n"], "f|,", Files::Same),
+        (
+            &["values 1 +", "| x"],
+            "",
+            Files::GoOffByOne("parse error in {dir}/f1.spq at line 1, column 2:\n\n| \n ^ ==="),
+        ),
+        (&["values ,", "| x"], "", Files::Same),
+        (&["const x = 1", "values x"], "", Files::Same),
+        (&["const x = 1\n", "values x"], "", Files::Same),
+        (
+            &["const x = 1", "\n\nvalues x |", "sort ,"],
+            "",
+            Files::GoOffByOne(
+                "parse error in {dir}/f2.spq at line 1, column 7:\n\nsort \n  === ^ ===",
+            ),
+        ),
+        (
+            &["values 1"],
+            ",",
+            Files::GoOffByOne("parse error at line 1, column 3:\n\n= ^ ==="),
+        ),
+    ];
+    let dir = std::env::temp_dir().join(format!("parser-files-{}", std::process::id()));
+    let mut mismatches = Vec::new();
+    for (i, (files, query, want)) in cases.iter().enumerate() {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = Command::new(&sup);
+        cmd.args(["compile", "-f", "bsup"]);
+        let mut inputs = Vec::new();
+        for (j, text) in files.iter().enumerate() {
+            let path = dir.join(format!("f{j}.spq"));
+            std::fs::write(&path, text).unwrap();
+            cmd.arg("-I").arg(&path);
+            inputs.push(superdb_compiler::srcfiles::Input::File {
+                name: path.display().to_string(),
+            });
+        }
+        if !query.is_empty() {
+            cmd.arg(query);
+            inputs.push(superdb_compiler::srcfiles::Input::Plain {
+                name: String::new(),
+                text: query.to_string(),
+            });
+        }
+        let out = cmd.output().expect("running $SUPER");
+        let go = if out.status.success() {
+            let mut r = superdb::bsup::Reader::new(&out.stdout[..]);
+            Ok(r.next_value().unwrap().unwrap())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim_end().to_string())
+        };
+        let rust = parser::parse_files(&inputs)
+            .map(|ast| ast::marshal(ast.parsed()))
+            .map_err(|e| e.to_string());
+        let ok = match want {
+            Files::Same => go == rust,
+            Files::GoOffByOne(msg) => {
+                let msg = msg.replace("{dir}", &dir.display().to_string());
+                go == Err(msg) && rust.is_err() && go != rust
+            }
+        };
+        if !ok {
+            mismatches.push(format!(
+                "case {i} {files:?} {query:?}:\n  go:   {go:?}\n  rust: {rust:?}"
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 fn first_difference(a: &Value, b: &Value, path: String) -> (String, String, String) {
     match (a, b) {
         (Value::Record(fa), Value::Record(fb))
