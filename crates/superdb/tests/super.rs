@@ -288,9 +288,7 @@ fn zone_maps() {
             ("ratio", Value::Float64(i as f64 / 8.0)),
             (
                 "addr",
-                Value::Ip(Some(
-                    format!("10.0.{}.{}", i / 250, i % 250).parse().unwrap(),
-                )),
+                Value::Ip(format!("10.0.{}.{}", i / 250, i % 250).parse().unwrap()),
             ),
         ];
         if (300..600).contains(&i) {

@@ -189,7 +189,7 @@ fn bsup_roundtrip() {
 fn std_types() {
     let ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
     let v = to_value(&ip).unwrap();
-    assert_eq!(v, Value::Ip(Some(ip)));
+    assert_eq!(v, Value::Ip(ip));
     assert_eq!(from_value::<std::net::IpAddr>(&v).unwrap(), ip);
     let pair = (1i32, "x".to_string());
     let v = to_value(&pair).unwrap();

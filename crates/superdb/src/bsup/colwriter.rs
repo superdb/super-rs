@@ -765,7 +765,7 @@ fn ip(bytes: &[u8]) -> Option<Value> {
 fn net(bytes: &[u8]) -> Option<Value> {
     let (prefix, addr) = bytes.split_last()?;
     match ip(addr)? {
-        Value::Ip(Some(ip)) => Some(Value::Net(ip, *prefix)),
+        Value::Ip(ip) => Some(Value::Net(ip, *prefix)),
         _ => None,
     }
 }

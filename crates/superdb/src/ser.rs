@@ -343,7 +343,7 @@ impl<'a> ser::Serializer for Serializer<'a> {
         // that aren't human readable.
         if name == "IpAddr" && (variant == "V4" || variant == "V6") {
             if let Some(ip) = ip_from_octets(&v) {
-                return Ok(Value::Ip(Some(ip)));
+                return Ok(Value::Ip(ip));
             }
         }
         Ok(Value::record([(variant, v)]))

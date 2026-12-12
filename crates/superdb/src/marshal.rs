@@ -270,7 +270,7 @@ impl Marshaler {
             let v = self.encode_value(v)?;
             let vt = v.try_typ(&self.sctx)?;
             if last_val.as_ref().is_some_and(|t| *t != vt) {
-                return Err(Error::msg("map has mixed values types"));
+                return Err(Error::msg("map has mixed value types"));
             }
             last_val = Some(vt);
             out.push((tag_and_body(&k)?, k, v));
@@ -384,7 +384,7 @@ primitive! {
     Timestamp => TIMESTAMP, |v: &Timestamp| Value::Timestamp(v.0);
     // Go's netip.Addr (and net.IP).  (Go's static type of netip.Addr is a
     // record of its unexported fields.)
-    IpAddr => IP, |v: &IpAddr| Value::Ip(Some(*v));
+    IpAddr => IP, |v: &IpAddr| Value::Ip(*v);
 }
 
 /// Go's `super.Type`, an interface whose values are type values.  Its

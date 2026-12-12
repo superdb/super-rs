@@ -315,7 +315,7 @@ impl<'a> Decoder<'a> {
                         P::Net if b.len() == 5 || b.len() == 17 => {
                             let (addr, prefix) = b.split_at(b.len() - 1);
                             let ip = match Value::decode(self.sctx, &Type::IP, addr)? {
-                                Value::Ip(Some(ip)) => ip,
+                                Value::Ip(ip) => ip,
                                 _ => return Err(Error::malformed("bad net address")),
                             };
                             if usize::from(prefix[0]) > addr.len() * 8 {

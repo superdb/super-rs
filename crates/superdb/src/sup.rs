@@ -241,9 +241,7 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
             }
         }
         Value::String(x) => quote_string(s, x),
-        Value::Ip(Some(ip)) => s.push_str(&ip.to_string()),
-        // Go formats its zero netip.Addr (an empty body) this way.
-        Value::Ip(None) => s.push_str("invalid IP"),
+        Value::Ip(ip) => s.push_str(&ip.to_string()),
         Value::Net(ip, n) => s.push_str(&format!("{ip}/{n}")),
         Value::Uuid(u) => {
             for (i, b) in u.iter().enumerate() {
@@ -312,7 +310,7 @@ fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
                     s.push(',');
                 }
                 elem(sctx, s, key, inner);
-                if matches!(key.under(), Value::Ip(Some(std::net::IpAddr::V6(_)))) {
+                if matches!(key.under(), Value::Ip(std::net::IpAddr::V6(_))) {
                     s.push(' ');
                 }
                 s.push(':');

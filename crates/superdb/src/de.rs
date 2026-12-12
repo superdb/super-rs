@@ -310,7 +310,7 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
                         other => return Err(de::Error::invalid_type(unexpected(other), &visitor)),
                     }
                 }
-                Value::Ip(Some(ip)) if name == "IpAddr" => {
+                Value::Ip(ip) if name == "IpAddr" => {
                     return visitor.visit_enum(IpAccess { ip: *ip });
                 }
                 other => return Err(de::Error::invalid_type(unexpected(other), &visitor)),

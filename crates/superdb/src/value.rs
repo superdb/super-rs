@@ -53,7 +53,7 @@ pub enum Value {
     String(String),
     /// An IP address.  `None` is Go's zero `netip.Addr`, whose body is
     /// empty.
-    Ip(Option<IpAddr>),
+    Ip(IpAddr),
     /// A network: an address, masked by the prefix, and the prefix length.
     Net(IpAddr, u8),
     #[allow(missing_docs)]
@@ -340,8 +340,7 @@ impl Value {
             Value::Bool(v) => buf.push(u8::from(*v)),
             Value::Bytes(b) => buf.extend_from_slice(b),
             Value::String(s) => buf.extend_from_slice(s.as_bytes()),
-            Value::Ip(Some(ip)) => put_ip(buf, ip),
-            Value::Ip(None) => {}
+            Value::Ip(ip) => put_ip(buf, ip),
             Value::Net(ip, prefix) => {
                 let (addr, mask) = net_bytes(ip, *prefix)?;
                 buf.extend_from_slice(&addr);
@@ -734,7 +733,7 @@ fn decode_primitive(sctx: &Context, p: Primitive, body: &[u8]) -> Result<Value> 
                     break;
                 }
             }
-            Value::Net(decode_ip(addr)?.expect("net address"), prefix as u8)
+            Value::Net(decode_ip(addr)?, prefix as u8)
         }
         P::Uuid => {
             let mut u = [0u8; 16];
@@ -754,16 +753,17 @@ fn decode_primitive(sctx: &Context, p: Primitive, body: &[u8]) -> Result<Value> 
     })
 }
 
-/// Decodes an IP address as Go's `netip.Addr.UnmarshalBinary` does: an
-/// empty body is the zero `Addr` (`None`).
-pub(crate) fn decode_ip(b: &[u8]) -> Result<Option<IpAddr>> {
+/// Decodes an IP address as Go's `netip.Addr.UnmarshalBinary` does, except
+/// that an empty body, which Go decodes as its zero `Addr`, is an error:
+/// Go formats the zero `Addr` as `invalid IP`, which no reader accepts
+/// (see port/DIVERGENCES.md).
+pub(crate) fn decode_ip(b: &[u8]) -> Result<IpAddr> {
     match b.len() {
-        0 => Ok(None),
-        4 => Ok(Some(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))),
+        4 => Ok(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))),
         16 => {
             let mut a = [0u8; 16];
             a.copy_from_slice(b);
-            Ok(Some(IpAddr::V6(Ipv6Addr::from(a))))
+            Ok(IpAddr::V6(Ipv6Addr::from(a)))
         }
         _ => Err(Error::malformed("bad ip body")),
     }
@@ -886,9 +886,8 @@ mod tests {
             Value::Bool(true),
             Value::Bytes(vec![]),
             Value::String("héllo".into()),
-            Value::Ip(Some("10.0.0.1".parse().unwrap())),
-            Value::Ip(Some("::1".parse().unwrap())),
-            Value::Ip(None),
+            Value::Ip("10.0.0.1".parse().unwrap()),
+            Value::Ip("::1".parse().unwrap()),
             Value::Net("10.1.0.0".parse().unwrap(), 16),
             Value::Uuid([7; 16]),
             Value::Type(u.clone()),
@@ -926,19 +925,18 @@ mod tests {
         }
     }
 
-    /// Go decodes an empty IP body as its zero netip.Addr.
+    /// Go decodes an empty IP body as its zero netip.Addr, which it
+    /// formats as `invalid IP`; Rust rejects it.
     #[test]
-    fn empty_ip() {
+    fn empty_ip_is_an_error() {
         let sctx = Context::new();
-        assert_eq!(
-            Value::decode(&sctx, &Type::IP, &[]).unwrap(),
-            Value::Ip(None)
-        );
-        let mut body = vec![1];
-        Value::Ip(None).encode_body(&mut body).unwrap();
-        assert_eq!(body, [1]);
-        assert!(Value::decode(&sctx, &Type::IP, &[1, 2, 3]).is_err());
-        assert_eq!(Value::Ip(None).to_string(), "invalid IP");
+        for body in [&[][..], &[1, 2, 3]] {
+            let err = Value::decode(&sctx, &Type::IP, body).unwrap_err();
+            assert_eq!(err.to_string(), "malformed BSUP: bad ip body");
+        }
+        // Nor is an empty address a network's.
+        assert!(Value::decode(&sctx, &Type::NET, &[]).is_err());
+        assert!(Value::decode(&sctx, &Type::NET, &[24]).is_err());
     }
 
     #[test]

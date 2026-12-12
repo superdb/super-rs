@@ -280,10 +280,7 @@ fn compare_values(sctx: &Context, a: &Value, b: &Value) -> Ordering {
         (Value::String(x), Value::String(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         // IPv4 addresses are before IPv6 addresses.
-        (Value::Ip(x), Value::Ip(y)) => {
-            let v6 = |ip: &Option<std::net::IpAddr>| ip.map(|ip| ip.is_ipv6());
-            v6(x).cmp(&v6(y)).then_with(|| x.cmp(y))
-        }
+        (Value::Ip(x), Value::Ip(y)) => x.is_ipv6().cmp(&y.is_ipv6()).then_with(|| x.cmp(y)),
         _ => {
             let (mut x, mut y) = (Vec::new(), Vec::new());
             let _ = (a.encode_body(&mut x), b.encode_body(&mut y));
@@ -451,13 +448,10 @@ mod tests {
             cmp(&Value::String("b".into()), &Value::String("a\u{ff}".into())),
             Greater
         );
-        let v4 = Value::Ip(Some("200.0.0.1".parse().unwrap()));
-        let v6 = Value::Ip(Some("::1".parse().unwrap()));
+        let v4 = Value::Ip("200.0.0.1".parse().unwrap());
+        let v6 = Value::Ip("::1".parse().unwrap());
         assert_eq!(cmp(&v4, &v6), Less);
-        assert_eq!(
-            cmp(&v4, &Value::Ip(Some("10.0.0.1".parse().unwrap()))),
-            Greater
-        );
+        assert_eq!(cmp(&v4, &Value::Ip("10.0.0.1".parse().unwrap())), Greater);
     }
 
     #[test]

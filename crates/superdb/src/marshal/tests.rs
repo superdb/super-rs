@@ -56,7 +56,10 @@ impl Marshal for Iface {
     }
 }
 
-/// Go's `netip.Addr`, whose zero value has an empty body.
+/// Go's `netip.Addr`.  Go marshals its zero value as an `ip` value with an
+/// empty body, which Rust rejects as malformed (see port/DIVERGENCES.md),
+/// so Rust ports a netip.Addr that may be zero as an `Option<IpAddr>`, whose
+/// `None` is `null`.
 struct Addr(Option<IpAddr>);
 
 impl Marshal for Addr {
@@ -64,7 +67,7 @@ impl Marshal for Addr {
         Ok(Type::IP)
     }
     fn encode_any(&self, _: &Marshaler) -> Result<Value> {
-        Ok(Value::Ip(self.0))
+        Ok(self.0.map_or(Value::Null, Value::Ip))
     }
 }
 
@@ -205,11 +208,11 @@ fn zero_struct() {
     let v = marshal(&sctx, &Pair::default()).unwrap();
     assert_eq!(
         v.typ(&sctx).to_string(),
-        "{a:int8,b:[null],c:null,d:null,Plain:bool,E:[null],T:null,V:super(all),F:float32,Addr:ip,Arr:[int16]}"
+        "{a:int8,b:[null],c:null,d:null,Plain:bool,E:[null],T:null,V:super(all),F:float32,Addr:null,Arr:[int16]}"
     );
     let Value::Record(fields) = &v else { panic!() };
-    assert_eq!(fields[9].1, Value::Ip(None));
-    assert_eq!(fields[9].1.to_string(), "invalid IP");
+    // Go's zero netip.Addr is an ip value with an empty body (see Addr).
+    assert_eq!(fields[9].1, Value::Null);
     assert_eq!(fields[1].1.to_string(), "[]::[null]");
     // Pair's static type by Rust's rules, not Go's: Pair's lookup_type
     // leaves out the fields it doesn't encode, and a leaf type's static
@@ -303,7 +306,7 @@ fn mixed_map_is_an_error() {
     m.insert("a".to_string(), Iface::Int(1));
     m.insert("b".to_string(), Iface::Str("x".into()));
     let err = marshal(&sctx, &m).unwrap_err();
-    assert_eq!(err.to_string(), "map has mixed values types");
+    assert_eq!(err.to_string(), "map has mixed value types");
 }
 
 #[test]
