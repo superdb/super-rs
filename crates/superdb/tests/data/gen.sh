@@ -4,9 +4,9 @@
 # README.md).  VERSION records which super made it.  If super can't make a
 # file, the script goes on to the next one, and at the end it exits nonzero.
 #
-# Usage, from the workspace root:
-#   sh crates/superdb/tests/data/gen.sh
-#   SUPER=/path/to/super sh crates/superdb/tests/data/gen.sh
+# Usage, from any directory (e.g., from the crate directory):
+#   sh tests/data/gen.sh
+#   SUPER=/path/to/super sh tests/data/gen.sh
 
 set -u
 SUPER=${SUPER:-super}

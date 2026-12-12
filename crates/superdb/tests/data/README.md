@@ -5,11 +5,11 @@ check that this crate reads what SuperDB writes and writes what SuperDB
 reads.  `types.sup` writes a super value as `super(...)`
 (superdb/super#7743), and the crate reads BSUP 0.32 (superdb/super#7749),
 so they need a `super` built from `main` at or after #7749.  To regenerate
-them with `super` on your path (or `SUPER=/path/to/super`), run this from
-the workspace root:
+them with `super` on your path (or `SUPER=/path/to/super`), run `gen.sh`.
+It works from any directory, e.g., from the crate directory:
 
 ```sh
-sh crates/superdb/tests/data/gen.sh
+sh tests/data/gen.sh
 ```
 
 It exits nonzero if `super` can't make all of them, and `VERSION` records
