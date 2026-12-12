@@ -120,3 +120,103 @@ fn preorder_err(idx: usize, start: usize, table: &BytesTable, err: Error) -> Err
     }
     Error::new(format!("line {line_num}: {err}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_all(input: &[u8], maps: bool) -> Result<Vec<Value>, String> {
+        let opts = ReaderOpts {
+            maps,
+            ..Default::default()
+        };
+        let mut r = Reader::new(input, 0, opts);
+        let mut vals = Vec::new();
+        while let Some(v) = r.read().map_err(|e| e.to_string())? {
+            vals.push(v);
+        }
+        Ok(vals)
+    }
+
+    /// An object with keys `prefix0` to `prefix63` and then `extra`.
+    fn object(prefix: &str, extra: &[&[u8]]) -> Vec<u8> {
+        let mut b = b"{".to_vec();
+        for i in 0..64 {
+            b.extend_from_slice(format!("\"{prefix}{i}\":{i},").as_bytes());
+        }
+        for k in extra {
+            b.push(b'"');
+            b.extend_from_slice(k);
+            b.extend_from_slice(b"\":0,");
+        }
+        b.pop();
+        b.extend_from_slice(b"}\n");
+        b
+    }
+
+    // Keys that differ only in invalid UTF-8 are distinct in Go, but both
+    // become U+FFFD here, so they're duplicates.
+    #[test]
+    fn invalid_utf8_keys_collide() {
+        assert_eq!(
+            read_all(b"{\"\xff\":1,\"\xfe\":2}", false),
+            Err("line 1: duplicate field \"\\xfe\"".to_string())
+        );
+        assert_eq!(
+            read_all(b"{\"a\xff\":1,\"a\xef\xbf\xbd\":2}", false),
+            Err("line 1: duplicate field \"a\u{fffd}\"".to_string())
+        );
+        let mut input = object("a", &[]);
+        input.extend(object("b", &[b"\xfe", b"\xfd"]));
+        assert_eq!(
+            read_all(&input, true),
+            Err("line 2: duplicate field \"\\xfd\"".to_string())
+        );
+    }
+
+    // Map entries are sorted by their keys as converted: U+FFFD (three
+    // bytes) after the two-byte "ab", where the raw "\xff" (one byte) would
+    // sort first.
+    #[test]
+    fn map_sorted_by_converted_keys() {
+        let mut input = object("a", &[b"\xff", b"ab"]);
+        input.extend(object("b", &[]));
+        let vals = read_all(&input, true).unwrap();
+        let Value::Map(_, _, entries) = &vals[0] else {
+            panic!("not a map: {:?}", vals[0]);
+        };
+        let keys: Vec<&str> = entries
+            .iter()
+            .map(|(k, _)| match k {
+                Value::String(s) => s.as_str(),
+                k => panic!("key {k:?}"),
+            })
+            .collect();
+        assert_eq!(keys.len(), 66);
+        assert_eq!(&keys[..2], ["a0", "a1"]);
+        assert_eq!(keys[10], "ab");
+        assert_eq!(keys[65], "\u{fffd}");
+    }
+
+    // Go (sonic) misreads these top-level strings; see port/DIVERGENCES.md.
+    #[test]
+    fn strings_on_64_byte_boundaries() {
+        // The second string's quote and 64 y's end the 512 KiB buffer.
+        let first = "x".repeat(524_220);
+        let second = "y".repeat(64) + "tail";
+        let input = format!("\"{first}\"\n\"{second}\"\n1\n");
+        assert_eq!(
+            read_all(input.as_bytes(), false),
+            Ok(vec![
+                Value::String(first),
+                Value::String(second),
+                Value::Int64(1)
+            ])
+        );
+        let input = format!("\"{}", "z".repeat(64));
+        assert_eq!(
+            read_all(input.as_bytes(), false),
+            Err("line 1: invalid JSON value".to_string())
+        );
+    }
+}

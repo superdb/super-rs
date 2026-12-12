@@ -38,10 +38,14 @@ enum Frame<'m> {
     /// A record or (`is_map`) a map.
     Object {
         is_map: bool,
-        fields: Vec<(Vec<u8>, Value)>,
+        /// The fields, with keys converted by `to_string`.
+        fields: Vec<(String, Value)>,
         /// The keys, once there are enough of them to be worth hashing.
-        seen: Option<HashSet<Vec<u8>>>,
+        seen: Option<HashSet<String>>,
+        /// The current key as read, for map detection.
         key: Vec<u8>,
+        /// The current key converted by `to_string`.
+        name: String,
         node: Option<&'m PathNode>,
         stats: usize,
     },
@@ -117,7 +121,7 @@ impl<'m> Builder<'m> {
         match self.stack.last_mut() {
             None => self.values.push(v),
             Some(Frame::Array { elems, .. }) => elems.push(v),
-            Some(Frame::Object { fields, key, .. }) => fields.push((std::mem::take(key), v)),
+            Some(Frame::Object { fields, name, .. }) => fields.push((std::mem::take(name), v)),
         }
     }
 }
@@ -167,6 +171,7 @@ impl Visitor for Builder<'_> {
             fields: Vec::new(),
             seen: None,
             key: Vec::new(),
+            name: String::new(),
             node,
             stats,
         });
@@ -179,19 +184,24 @@ impl Visitor for Builder<'_> {
             fields,
             seen,
             key,
+            name: converted,
             stats,
             ..
         }) = self.stack.last_mut()
         else {
             unreachable!("key outside an object")
         };
+        // Duplicates are checked after conversion: Go keeps invalid UTF-8,
+        // so "\xff" and "\xfe" are distinct keys in Go but both become
+        // U+FFFD here (see port/DIVERGENCES.md).
+        let conv = to_string(name);
         let dup = match seen {
-            Some(seen) => !seen.insert(name.to_vec()),
+            Some(seen) => !seen.insert(conv.clone()),
             None => {
-                let dup = fields.iter().any(|(k, _)| k == name);
+                let dup = fields.iter().any(|(k, _)| *k == conv);
                 if !dup && fields.len() + 1 >= SEEN_MIN {
-                    let mut set: HashSet<Vec<u8>> = fields.iter().map(|(k, _)| k.clone()).collect();
-                    set.insert(name.to_vec());
+                    let mut set: HashSet<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+                    set.insert(conv.clone());
                     *seen = Some(set);
                 }
                 dup
@@ -213,6 +223,7 @@ impl Visitor for Builder<'_> {
             s.nodes[*stats].present += 1;
         }
         *key = name.to_vec();
+        *converted = conv;
         Ok(())
     }
 
@@ -223,21 +234,12 @@ impl Visitor for Builder<'_> {
         let v = if is_map {
             let mut fields = fields;
             normalize_map(&mut fields);
-            let (keys, vals): (Vec<Vec<u8>>, Vec<Value>) = fields.into_iter().unzip();
+            let (keys, vals): (Vec<String>, Vec<Value>) = fields.into_iter().unzip();
             let (typ, vals) = elements(vals);
-            let entries = keys
-                .into_iter()
-                .map(|k| Value::String(to_string(&k)))
-                .zip(vals)
-                .collect();
+            let entries = keys.into_iter().map(Value::String).zip(vals).collect();
             Value::Map(Type::STRING, typ, entries)
         } else {
-            Value::Record(
-                fields
-                    .into_iter()
-                    .map(|(k, v)| (to_string(&k), v))
-                    .collect(),
-            )
+            Value::Record(fields.into_iter().collect())
         };
         self.attach(v);
         Ok(())
@@ -284,8 +286,9 @@ fn elements(vals: Vec<Value>) -> (Type, Vec<Value>) {
 /// Sorts the entries of a map as Go's `super.NormalizeMap` does when it
 /// serializes a map vector: by the bytes of each key's encoding (its
 /// length as a uvarint, then its bytes).  Keys are unique.
-fn normalize_map(entries: &mut [(Vec<u8>, Value)]) {
-    fn encoding(k: &[u8]) -> Vec<u8> {
+fn normalize_map(entries: &mut [(String, Value)]) {
+    fn encoding(k: &str) -> Vec<u8> {
+        let k = k.as_bytes();
         let mut b = Vec::with_capacity(k.len() + 2);
         let mut n = k.len() as u64;
         while n >= 0x80 {
