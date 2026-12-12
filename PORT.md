@@ -122,8 +122,12 @@ Go as a bug to fix before cutover, not a merge blocker during the port.
 ## Divergences
 
 Record every intended difference from Go, and every Go bug found while
-porting, in `port/DIVERGENCES.md`.  While Go is still open, fix Go bugs
-in Go with a ztest, so both sides stay on one spec.
+porting, in `port/DIVERGENCES.md`, with a repro.  Don't fix Go bugs in
+Go: Go is headed for a freeze.  Fix them in Rust, so the port behaves
+correctly rather than copying Go's bug.  Where a ztest, a comparison
+harness or Go's own output encodes the bug, the Rust test lists that
+case as an expected difference, and a ztest goes on the skip list with
+a reason that points to its DIVERGENCES entry.
 
 ## Phases
 
@@ -157,6 +161,52 @@ operator protocol before the work fans out.
 Done when: a chosen set of ~50 basic `runtime/ztests` passes with Go
 compilation.
 
+#### Runtime design
+
+Proposed; needs sign-off from Steve and Noah before P1 starts.
+
+Go's runtime is already pull-based and batched.  An operator is a
+`vio.Puller`, `Pull(done bool) (vector.Any, error)`, and a batch is a
+vector, not a set of records.  Operators run synchronously inside
+`Pull`.  Goroutines appear only at a few boundaries: fan-out
+(`runtime/op/router.go`, for fork and switch), fan-in (`combine.go`,
+`merge.go`) and parallel scans (`filescan.go`).  The port keeps that
+structure:
+
+* **Operators** implement a synchronous `Puller` trait that mirrors
+  Go's: a `done` flag that tells upstream to stop early (how `head`
+  works), and end of stream that isn't final, since subqueries reuse
+  one pipeline for several streams.  No async in operators or
+  expression evaluation.
+* **Concurrency** uses a plain thread where Go starts a goroutine,
+  connected by bounded channels (crossbeam).  There are few such
+  places per query, so one thread each is fine.
+* **I/O** that is truly asynchronous (S3, HTTP, the service) uses
+  tokio at the edges and hands batches to the operators through
+  channels.
+* **Batches** are immutable vectors from `superdb-vector`, shared
+  across fork and switch branches with `Arc` rather than copied.
+* **Buffering, not scheduling, prevents diamond deadlocks.**  When
+  fork feeds two branches that meet again (a join, say) and one side
+  is drained before the other, the other edge needs enough buffering
+  (unbounded or spilling) for the fork to keep going; no scheduler can
+  fix that.  P1 checks what Go does on such DAGs and ports it.
+
+This keeps each operator a straight translation of Go's, which is what
+lets many sessions port operators in parallel.  P1 proves the trait,
+the thread-and-channel plumbing and the EOS/done protocol on simple
+pipelines before the operators fan out in P2.
+
+Considered and deferred: a morsel-driven scheduler, where a fixed pool
+of workers advances operators written as resumable state machines that
+return `Pending` instead of blocking.  It's a reasonable design for a
+mature engine, but not for the port.  Without a waker it busy-polls,
+and with one it is a hand-built async runtime.  Every operator would
+have to keep its progress (a join's build loop, a sort) outside the
+stack, which is hardest for subqueries that run nested pipelines from
+inside expression evaluation.  And it would make the operator code
+differ from Go's, everywhere.  See After parity.
+
 ### P2: Fan-out
 
 After P1, these streams are independent and can run in parallel, with
@@ -167,11 +217,14 @@ one owner per row:
   regexp/grep/grok, network, type functions, JSON parse, …).
 * **Runtime operators:** by group in `runtime/op` (sort/top, aggregate,
   joins, fuse/infer, unnest, subquery, switch/fork/merge, …).
-* **Compiler, parser:** port `parser.peg` (2,790 lines; pigeon with left
-  recursion) to a Rust PEG generator, probably rust-peg.  The grammar is
-  one file, so it has one owner.  Done when `--diff-ast` is clean across
-  the corpus.  Started early, during P0 (active: claude), since it
-  needs only the AST types.
+* **Compiler, parser:** port `parser.peg` (2,827 lines; pigeon with left
+  recursion).  The grammar is one file, so it has one owner.  Done when
+  `--diff-ast` is clean across the corpus, error positions and messages
+  included.  Started early, during P0 (active: claude), since it needs
+  only the AST types.  It runs on a small Rust copy of pigeon's runtime
+  rather than rust-peg, because Go's error positions depend on pigeon
+  tracking failures inside `&`/`!` predicates, which rust-peg doesn't
+  (see After parity).
 * **Compiler, semantic and optimizer:** after the parser.  Done when
   `--diff-dag` and the optimized `--diff-dag` are clean.
 * **I/O formats:** csv, parquet, arrow, zeek, line, BSUP/SUP I/O
@@ -196,6 +249,24 @@ ztests pass and superlens and super-ts work against the Rust service.
 
 See the end-state criteria.  Rename the Go repo to super-go and this
 repo to super (see the end of this file).
+
+### After parity
+
+Once the port matches Go, human review resumes and the work turns to
+performance, redesigns that take advantage of Rust, and new features.
+Work deliberately put off until then, so the port can match Go
+exactly:
+
+* **Parser on rust-peg.**  Replace the hand-written pigeon runtime with
+  rust-peg, so the parser stands on a maintained generator instead of
+  a one-off runtime that carries pigeon's quirks.  Expect some error
+  positions to differ from Go's.
+* **Morsel-driven parallelism.**  If profiling, or a service running
+  many queries at once, shows too many threads or too little use of
+  the cores, consider a morsel scheduler behind the same `Puller`
+  trait: a fixed worker pool, pipelines split into partitions that
+  run on all cores, and an exchange between them (as in HyPer or
+  DataFusion).
 
 ## How a task runs
 
