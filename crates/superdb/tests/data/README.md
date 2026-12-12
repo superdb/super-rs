@@ -28,3 +28,7 @@ that the crate writes for the same values.
 
 `bools.cols.bsup` has a column of bools long enough that SuperDB
 compresses its bits.
+
+`rec.*` have values and type values of the recursive named type
+`type list={next:list|null}`, which a reader decodes into copies that must
+compare equal without recursing forever.

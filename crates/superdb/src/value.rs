@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
+use crate::context::Context;
 use crate::error::{Error, Result};
 use crate::types::{Field, NamedType, Primitive, Type};
 use crate::typevalue::{decode_type_value, encode_type_value};
@@ -13,7 +14,9 @@ use crate::varint::{decode_int, decode_uint, put_body, put_int, put_uint, Cursor
 ///
 /// A value knows its type (see [`Value::typ`]).  Where the type of a value
 /// can't be derived from its parts (e.g., the element type of an empty array
-/// or the union type of a union value), the value holds that type.
+/// or the union type of a union value), the value holds that type.  (Go's
+/// `super.Value` is a type and a body; this is a tree whose complex types
+/// are created in a [`Context`] when they're asked for.)
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     #[allow(missing_docs)]
@@ -48,8 +51,9 @@ pub enum Value {
     Bytes(Vec<u8>),
     #[allow(missing_docs)]
     String(String),
-    #[allow(missing_docs)]
-    Ip(IpAddr),
+    /// An IP address.  `None` is Go's zero `netip.Addr`, whose body is
+    /// empty.
+    Ip(Option<IpAddr>),
     /// A network: an address, masked by the prefix, and the prefix length.
     Net(IpAddr, u8),
     #[allow(missing_docs)]
@@ -73,8 +77,8 @@ pub enum Value {
     /// A union value with the union type, whose members include the type of
     /// the value.
     Union(Type, Box<Value>),
-    /// An enum value with the enum's symbols and the index of its symbol.
-    Enum(Arc<[String]>, u32),
+    /// An enum value with its enum type and the index of its symbol.
+    Enum(Type, u32),
     /// An error value.
     Error(Box<Value>),
     /// A value of a named type, whose underlying type is the type of the
@@ -101,9 +105,20 @@ impl Value {
         Value::Record(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 
-    /// Returns the type of the value.
-    pub fn typ(&self) -> Type {
-        match self {
+    /// Returns the type of the value in `sctx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value has no type in `sctx` (see [`Value::try_typ`]).
+    pub fn typ(&self, sctx: &Context) -> Type {
+        self.try_typ(sctx).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Returns the type of the value in `sctx`.  It fails if the value has
+    /// no type there: if a record value has two fields with the same name,
+    /// or if a type in the value binds a name `sctx` binds to another type.
+    pub fn try_typ(&self, sctx: &Context) -> Result<Type> {
+        Ok(match self {
             Value::Uint8(_) => Type::UINT8,
             Value::Uint16(_) => Type::UINT16,
             Value::Uint32(_) => Type::UINT32,
@@ -127,23 +142,92 @@ impl Value {
             Value::Null => Type::NULL,
             Value::Missing => Type::MISSING,
             Value::None => Type::NONE,
-            Value::Record(fields) => Type::Record(
-                fields
-                    .iter()
-                    .map(|(name, v)| Field::new(name.clone(), v.typ()))
-                    .collect(),
-            ),
-            Value::Array(elem, _) => Type::array(elem.clone()),
-            Value::Set(elem, _) => Type::set(elem.clone()),
-            Value::Map(k, v, _) => Type::map(k.clone(), v.clone()),
-            Value::Union(t, _) => t.clone(),
-            Value::Enum(symbols, _) => Type::Enum(symbols.clone()),
-            Value::Error(v) => Type::error(v.typ()),
-            Value::Named(n, _) => Type::Named(n.clone()),
-            Value::Option(t, _) => Type::Option(Arc::new(t.clone())),
-            Value::Super(t, ..) => Type::super_of(t.clone()),
-            Value::Reserved(t, _) => t.clone(),
+            Value::Record(fields) => {
+                let mut tf = Vec::with_capacity(fields.len());
+                for (name, v) in fields {
+                    tf.push(Field::new(name.clone(), v.try_typ(sctx)?));
+                }
+                sctx.lookup_type_record(tf)?
+            }
+            Value::Array(elem, _) => sctx.lookup_type_array(&sctx.translate_type(elem)?),
+            Value::Set(elem, _) => sctx.lookup_type_set(&sctx.translate_type(elem)?),
+            Value::Map(k, v, _) => {
+                sctx.lookup_type_map(&sctx.translate_type(k)?, &sctx.translate_type(v)?)
+            }
+            Value::Union(t, _) | Value::Enum(t, _) | Value::Reserved(t, _) => {
+                sctx.translate_type(t)?
+            }
+            Value::Error(v) => sctx.lookup_type_error(&v.try_typ(sctx)?),
+            Value::Named(n, _) => sctx.translate_type(&Type::Named(n.clone()))?,
+            Value::Option(t, _) => sctx.try_lookup_type_option(&sctx.translate_type(t)?)?,
+            Value::Super(t, ..) => sctx.lookup_type_super(t)?,
+        })
+    }
+
+    /// Returns true if the value is a value of type `t`, without creating
+    /// any types.
+    pub fn has_type(&self, t: &Type) -> bool {
+        match (self, t) {
+            (Value::Record(fields), Type::Record(tf)) => {
+                fields.len() == tf.len()
+                    && fields
+                        .iter()
+                        .zip(tf.iter())
+                        .all(|((n, v), f)| *n == f.name && v.has_type(&f.ty))
+            }
+            (Value::Record(_), _) => false,
+            (Value::Array(e, _), Type::Array(te)) | (Value::Set(e, _), Type::Set(te)) => *e == **te,
+            (Value::Map(k, v, _), Type::Map(kv)) => *k == kv.0 && *v == kv.1,
+            (Value::Union(u, _), t) | (Value::Enum(u, _), t) | (Value::Reserved(u, _), t) => u == t,
+            (Value::Error(v), Type::Error(te)) => v.has_type(te),
+            (Value::Named(n, _), Type::Named(tn)) => **n == **tn,
+            (Value::Option(i, _), Type::Option(ti)) | (Value::Super(i, ..), Type::Super(ti)) => {
+                *i == **ti
+            }
+            (
+                Value::Array(..)
+                | Value::Set(..)
+                | Value::Map(..)
+                | Value::Error(_)
+                | Value::Named(..)
+                | Value::Option(..)
+                | Value::Super(..),
+                _,
+            ) => false,
+            (v, Type::Primitive(p)) => v.primitive() == Some(*p),
+            _ => false,
         }
+    }
+
+    /// Returns the primitive type of a value of a primitive type.
+    fn primitive(&self) -> Option<Primitive> {
+        use Primitive as P;
+        Some(match self {
+            Value::Uint8(_) => P::Uint8,
+            Value::Uint16(_) => P::Uint16,
+            Value::Uint32(_) => P::Uint32,
+            Value::Uint64(_) => P::Uint64,
+            Value::Int8(_) => P::Int8,
+            Value::Int16(_) => P::Int16,
+            Value::Int32(_) => P::Int32,
+            Value::Int64(_) => P::Int64,
+            Value::Duration(_) => P::Duration,
+            Value::Timestamp(_) => P::Timestamp,
+            Value::Float16(_) => P::Float16,
+            Value::Float32(_) => P::Float32,
+            Value::Float64(_) => P::Float64,
+            Value::Bool(_) => P::Bool,
+            Value::Bytes(_) => P::Bytes,
+            Value::String(_) => P::String,
+            Value::Ip(_) => P::Ip,
+            Value::Net(..) => P::Net,
+            Value::Uuid(_) => P::Uuid,
+            Value::Type(_) => P::Type,
+            Value::Null => P::Null,
+            Value::Missing => P::Missing,
+            Value::None => P::None,
+            _ => return None,
+        })
     }
 
     /// Returns true if the value is null, missing, none, or an option
@@ -168,51 +252,66 @@ impl Value {
 
     /// Returns the value with each value of a super type replaced by the
     /// value of its subtype (the value's actual type), as SuperDB's defuse
-    /// does.
-    pub fn defuse(&self) -> Value {
+    /// does.  New types are created in `sctx`.
+    pub fn defuse(&self, sctx: &Context) -> Value {
         match self {
-            Value::Super(_, v, sub) => defuse_to(v, sub),
+            Value::Super(_, v, sub) => defuse_to(sctx, v, sub),
             Value::Record(fields) => Value::Record(
                 fields
                     .iter()
-                    .map(|(n, v)| (n.clone(), v.defuse()))
+                    .map(|(n, v)| (n.clone(), v.defuse(sctx)))
                     .collect(),
             ),
             Value::Array(t, vals) => {
-                let vals: Vec<Value> = vals.iter().map(Value::defuse).collect();
-                Value::Array(defused_elem(t, &vals), vals)
+                let vals: Vec<Value> = vals.iter().map(|v| v.defuse(sctx)).collect();
+                Value::Array(defused_elem(sctx, t, &vals), vals)
             }
             Value::Set(t, vals) => {
-                let vals: Vec<Value> = vals.iter().map(Value::defuse).collect();
-                Value::Set(defused_elem(t, &vals), vals)
+                let vals: Vec<Value> = vals.iter().map(|v| v.defuse(sctx)).collect();
+                Value::Set(defused_elem(sctx, t, &vals), vals)
             }
             Value::Map(k, v, entries) => {
                 let entries: Vec<(Value, Value)> = entries
                     .iter()
-                    .map(|(k, v)| (k.defuse(), v.defuse()))
+                    .map(|(k, v)| (k.defuse(sctx), v.defuse(sctx)))
                     .collect();
                 let keys: Vec<Value> = entries.iter().map(|(k, _)| k.clone()).collect();
                 let vals: Vec<Value> = entries.iter().map(|(_, v)| v.clone()).collect();
-                Value::Map(defused_elem(k, &keys), defused_elem(v, &vals), entries)
+                Value::Map(
+                    defused_elem(sctx, k, &keys),
+                    defused_elem(sctx, v, &vals),
+                    entries,
+                )
             }
             Value::Union(t, v) => {
-                let v = v.defuse();
-                let vt = v.typ();
-                if t.union_tag(&vt).is_some() {
+                let v = v.defuse(sctx);
+                let member = match t {
+                    Type::Union(members) => members.iter().any(|m| v.has_type(m)),
+                    _ => false,
+                };
+                if member {
                     Value::Union(t.clone(), Box::new(v))
                 } else {
                     v
                 }
             }
-            Value::Error(v) => Value::Error(Box::new(v.defuse())),
+            Value::Error(v) => Value::Error(Box::new(v.defuse(sctx))),
             Value::Option(t, Some(v)) => {
-                let v = v.defuse();
+                let v = v.defuse(sctx);
                 Value::Option(
-                    if has_super(t) { v.typ() } else { t.clone() },
+                    if has_super(t) { v.typ(sctx) } else { t.clone() },
                     Some(Box::new(v)),
                 )
             }
             v => v.clone(),
+        }
+    }
+
+    /// Returns the symbol of an enum value.
+    pub fn enum_symbol(&self) -> Option<&str> {
+        match self {
+            Value::Enum(Type::Enum(symbols), k) => symbols.get(*k as usize).map(String::as_str),
+            _ => None,
         }
     }
 
@@ -241,7 +340,8 @@ impl Value {
             Value::Bool(v) => buf.push(u8::from(*v)),
             Value::Bytes(b) => buf.extend_from_slice(b),
             Value::String(s) => buf.extend_from_slice(s.as_bytes()),
-            Value::Ip(ip) => put_ip(buf, ip),
+            Value::Ip(Some(ip)) => put_ip(buf, ip),
+            Value::Ip(None) => {}
             Value::Net(ip, prefix) => {
                 let (addr, mask) = net_bytes(ip, *prefix)?;
                 buf.extend_from_slice(&addr);
@@ -291,16 +391,18 @@ impl Value {
                 }
             }
             Value::Union(t, v) => {
-                let tag = t.union_tag(&v.typ()).ok_or_else(|| {
-                    Error::msg(format!("type {} is not a member of union {t}", v.typ()))
-                })?;
+                let tag = match t {
+                    Type::Union(members) => members.iter().position(|m| v.has_type(m)),
+                    _ => None,
+                }
+                .ok_or_else(|| Error::msg(format!("value {v} is not a member of union {t}")))?;
                 let mut b = Vec::new();
                 put_uint(&mut b, tag as u64);
                 put_body(buf, &b);
                 put_value(buf, v)?;
             }
-            Value::Enum(symbols, k) => {
-                if *k as usize >= symbols.len() {
+            Value::Enum(t, k) => {
+                if !matches!(t, Type::Enum(symbols) if (*k as usize) < symbols.len()) {
                     return Err(Error::msg("enum index out of range"));
                 }
                 put_uint(buf, u64::from(*k));
@@ -322,9 +424,10 @@ impl Value {
         Ok(())
     }
 
-    /// Decodes the body of a value of type `ty`.
-    pub fn decode(ty: &Type, body: &[u8]) -> Result<Value> {
-        decode(ty, body, 0)
+    /// Decodes the body of a value of type `ty`, decoding type values into
+    /// `sctx`.
+    pub fn decode(sctx: &Context, ty: &Type, body: &[u8]) -> Result<Value> {
+        decode(sctx, ty, body, 0)
     }
 }
 
@@ -342,44 +445,46 @@ fn has_super(t: &Type) -> bool {
 
 /// Returns the element type of a container whose element type was `t` and
 /// whose elements, now defused, are `vals`.
-fn defused_elem(t: &Type, vals: &[Value]) -> Type {
+fn defused_elem(sctx: &Context, t: &Type, vals: &[Value]) -> Type {
     if !has_super(t) {
         return t.clone();
     }
     if vals.is_empty() {
         return Type::NONE;
     }
-    Type::union(vals.iter().map(|v| match v {
-        Value::Union(_, inner) => inner.typ(),
-        v => v.typ(),
+    sctx.unique_union(vals.iter().map(|v| match v {
+        Value::Union(_, inner) => inner.typ(sctx),
+        v => v.typ(sctx),
     }))
     .unwrap_or(Type::NONE)
 }
 
 /// Converts `v`, a value of a super type's fused type, to a value of its subtype
 /// `sub`.
-fn defuse_to(v: &Value, sub: &Type) -> Value {
-    if v.typ() == *sub {
-        return v.defuse();
+fn defuse_to(sctx: &Context, v: &Value, sub: &Type) -> Value {
+    if v.has_type(sub) {
+        return v.defuse(sctx);
     }
     match (v, sub) {
-        (Value::Super(_, inner, s), _) => defuse_to(&defuse_to(inner, s), sub),
-        (Value::Union(_, inner), _) if !matches!(sub, Type::Union(_)) => defuse_to(inner, sub),
+        (Value::Super(_, inner, s), _) => defuse_to(sctx, &defuse_to(sctx, inner, s), sub),
+        (Value::Union(_, inner), _) if !matches!(sub, Type::Union(_)) => {
+            defuse_to(sctx, inner, sub)
+        }
         (_, Type::Union(members)) => {
             let inner = match v {
                 Value::Union(_, inner) => inner,
                 v => v,
             };
-            let vt = inner.typ();
-            if members.contains(&vt) {
-                return Value::Union(sub.clone(), Box::new(inner.defuse()));
+            if members.iter().any(|m| inner.has_type(m)) {
+                return Value::Union(sub.clone(), Box::new(inner.defuse(sctx)));
             }
+            let vt = inner.typ(sctx);
             match members
                 .iter()
                 .find(|m| m.kind() == vt.kind() && !m.is_named())
             {
-                Some(m) => Value::Union(sub.clone(), Box::new(defuse_to(inner, m))),
-                None => inner.defuse(),
+                Some(m) => Value::Union(sub.clone(), Box::new(defuse_to(sctx, inner, m))),
+                None => inner.defuse(sctx),
             }
         }
         (Value::Record(fields), Type::Record(sf)) => Value::Record(
@@ -388,40 +493,40 @@ fn defuse_to(v: &Value, sub: &Type) -> Value {
                     fields
                         .iter()
                         .find(|(n, _)| *n == f.name)
-                        .map(|(n, v)| (n.clone(), defuse_to(v, &f.ty)))
+                        .map(|(n, v)| (n.clone(), defuse_to(sctx, v, &f.ty)))
                 })
                 .collect(),
         ),
         (Value::Array(_, vals), Type::Array(e)) => Value::Array(
             (**e).clone(),
-            vals.iter().map(|v| defuse_to(v, e)).collect(),
+            vals.iter().map(|v| defuse_to(sctx, v, e)).collect(),
         ),
         (Value::Set(_, vals), Type::Set(e)) => Value::Set(
             (**e).clone(),
-            vals.iter().map(|v| defuse_to(v, e)).collect(),
+            vals.iter().map(|v| defuse_to(sctx, v, e)).collect(),
         ),
         (Value::Map(_, _, entries), Type::Map(kv)) => Value::Map(
             kv.0.clone(),
             kv.1.clone(),
             entries
                 .iter()
-                .map(|(k, v)| (defuse_to(k, &kv.0), defuse_to(v, &kv.1)))
+                .map(|(k, v)| (defuse_to(sctx, k, &kv.0), defuse_to(sctx, v, &kv.1)))
                 .collect(),
         ),
         (Value::Option(_, Some(x)), Type::Option(t)) => {
-            Value::Option((**t).clone(), Some(Box::new(defuse_to(x, t))))
+            Value::Option((**t).clone(), Some(Box::new(defuse_to(sctx, x, t))))
         }
         (Value::Option(_, None), Type::Option(t)) => Value::Option((**t).clone(), None),
-        (Value::Option(_, Some(x)), _) => defuse_to(x, sub),
-        (Value::Error(x), Type::Error(t)) => Value::Error(Box::new(defuse_to(x, t))),
-        (Value::Enum(symbols, k), Type::Enum(sub_symbols)) => {
+        (Value::Option(_, Some(x)), _) => defuse_to(sctx, x, sub),
+        (Value::Error(x), Type::Error(t)) => Value::Error(Box::new(defuse_to(sctx, x, t))),
+        (Value::Enum(Type::Enum(symbols), k), Type::Enum(sub_symbols)) => {
             let name = &symbols[*k as usize];
             match sub_symbols.iter().position(|s| s == name) {
-                Some(k) => Value::Enum(sub_symbols.clone(), k as u32),
+                Some(k) => Value::Enum(sub.clone(), k as u32),
                 None => v.clone(),
             }
         }
-        _ => v.defuse(),
+        _ => v.defuse(sctx),
     }
 }
 
@@ -458,18 +563,18 @@ fn net_bytes(ip: &IpAddr, prefix: u8) -> Result<(Vec<u8>, Vec<u8>)> {
 
 const MAX_VALUE_DEPTH: usize = 2000;
 
-fn decode(ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
+fn decode(sctx: &Context, ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
     if depth > MAX_VALUE_DEPTH {
         return Err(Error::malformed("value nested too deeply"));
     }
     let depth = depth + 1;
     Ok(match ty {
-        Type::Primitive(p) => decode_primitive(*p, body)?,
+        Type::Primitive(p) => decode_primitive(sctx, *p, body)?,
         Type::Record(fields) => {
             let mut c = Cursor::new(body);
             let mut out = Vec::with_capacity(fields.len());
             for f in fields.iter() {
-                out.push((f.name.clone(), decode(&f.ty, c.body()?, depth)?));
+                out.push((f.name.clone(), decode(sctx, &f.ty, c.body()?, depth)?));
             }
             check_end(&c)?;
             Value::Record(out)
@@ -478,7 +583,7 @@ fn decode(ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
             let mut c = Cursor::new(body);
             let mut out = Vec::new();
             while !c.is_empty() {
-                out.push(decode(elem, c.body()?, depth)?);
+                out.push(decode(sctx, elem, c.body()?, depth)?);
             }
             if matches!(ty, Type::Array(_)) {
                 Value::Array((**elem).clone(), out)
@@ -490,8 +595,8 @@ fn decode(ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
             let mut c = Cursor::new(body);
             let mut out = Vec::new();
             while !c.is_empty() {
-                let k = decode(&kv.0, c.body()?, depth)?;
-                let v = decode(&kv.1, c.body()?, depth)?;
+                let k = decode(sctx, &kv.0, c.body()?, depth)?;
+                let v = decode(sctx, &kv.1, c.body()?, depth)?;
                 out.push((k, v));
             }
             Value::Map(kv.0.clone(), kv.1.clone(), out)
@@ -502,7 +607,7 @@ fn decode(ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
             let member = types
                 .get(tag as usize)
                 .ok_or_else(|| Error::malformed(format!("union tag {tag} out of range")))?;
-            let v = decode(member, c.body()?, depth)?;
+            let v = decode(sctx, member, c.body()?, depth)?;
             check_end(&c)?;
             Value::Union(ty.clone(), Box::new(v))
         }
@@ -511,15 +616,15 @@ fn decode(ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
             if k >= symbols.len() as u64 {
                 return Err(Error::malformed("enum index out of range"));
             }
-            Value::Enum(symbols.clone(), k as u32)
+            Value::Enum(ty.clone(), k as u32)
         }
-        Type::Error(t) => Value::Error(Box::new(decode(t, body, depth)?)),
-        Type::Named(n) => Value::Named(n.clone(), Box::new(decode(n.inner(), body, depth)?)),
+        Type::Error(t) => Value::Error(Box::new(decode(sctx, t, body, depth)?)),
+        Type::Named(n) => Value::Named(n.clone(), Box::new(decode(sctx, n.inner(), body, depth)?)),
         Type::Option(t) => {
             let mut c = Cursor::new(body);
             let tag = decode_uint(c.body()?)?;
             let v = match tag {
-                0 => Some(Box::new(decode(t, c.body()?, depth)?)),
+                0 => Some(Box::new(decode(sctx, t, c.body()?, depth)?)),
                 1 => None,
                 _ => return Err(Error::malformed("bad option tag")),
             };
@@ -529,11 +634,11 @@ fn decode(ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
         Type::Super(t) => {
             let mut c = Cursor::new(body);
             let vbody = c.body()?;
-            let sub = decode_type_value(c.body()?)?;
+            let sub = decode_type_value(sctx, c.body()?)?;
             check_end(&c)?;
             // A value of super(all) is a value of its subtype.
             let as_type = if **t == Type::ALL { &sub } else { &**t };
-            let v = decode(as_type, vbody, depth)?;
+            let v = decode(sctx, as_type, vbody, depth)?;
             Value::Super((**t).clone(), Box::new(v), sub)
         }
         Type::Decimal(..) => Value::Reserved(ty.clone(), body.to_vec()),
@@ -548,7 +653,7 @@ fn check_end(c: &Cursor) -> Result<()> {
     }
 }
 
-fn decode_primitive(p: Primitive, body: &[u8]) -> Result<Value> {
+fn decode_primitive(sctx: &Context, p: Primitive, body: &[u8]) -> Result<Value> {
     use Primitive as P;
     let narrow = |v: u64, max: u64| -> Result<u64> {
         if v > max {
@@ -629,14 +734,14 @@ fn decode_primitive(p: Primitive, body: &[u8]) -> Result<Value> {
                     break;
                 }
             }
-            Value::Net(decode_ip(addr)?, prefix as u8)
+            Value::Net(decode_ip(addr)?.expect("net address"), prefix as u8)
         }
         P::Uuid => {
             let mut u = [0u8; 16];
             u.copy_from_slice(fixed(16)?);
             Value::Uuid(u)
         }
-        P::Type => Value::Type(decode_type_value(body)?),
+        P::Type => Value::Type(decode_type_value(sctx, body)?),
         P::Null => Value::Null,
         P::Missing => Value::Missing,
         P::None => Value::None,
@@ -649,13 +754,16 @@ fn decode_primitive(p: Primitive, body: &[u8]) -> Result<Value> {
     })
 }
 
-fn decode_ip(b: &[u8]) -> Result<IpAddr> {
+/// Decodes an IP address as Go's `netip.Addr.UnmarshalBinary` does: an
+/// empty body is the zero `Addr` (`None`).
+pub(crate) fn decode_ip(b: &[u8]) -> Result<Option<IpAddr>> {
     match b.len() {
-        4 => Ok(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))),
+        0 => Ok(None),
+        4 => Ok(Some(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))),
         16 => {
             let mut a = [0u8; 16];
             a.copy_from_slice(b);
-            Ok(IpAddr::V6(Ipv6Addr::from(a)))
+            Ok(Some(IpAddr::V6(Ipv6Addr::from(a))))
         }
         _ => Err(Error::malformed("bad ip body")),
     }
@@ -750,17 +858,24 @@ impl fmt::Display for Value {
 mod tests {
     use super::*;
 
-    fn roundtrip(v: Value) {
+    fn roundtrip(sctx: &Context, v: Value) {
         let mut body = Vec::new();
         v.encode_body(&mut body).unwrap();
-        assert_eq!(Value::decode(&v.typ(), &body).unwrap(), v, "{v}");
+        let got = Value::decode(sctx, &v.typ(sctx), &body).unwrap_or_else(|e| panic!("{v}: {e}"));
+        assert_eq!(got, v, "{v}");
     }
 
     #[test]
     fn roundtrips() {
-        let u = Type::union([Type::INT64, Type::STRING]).unwrap();
-        let point = NamedType::declare("Point");
-        point.bind(Type::record(vec![Field::new("x", Type::INT32)]).unwrap());
+        let sctx = Context::new();
+        let u = sctx.must_lookup_type_union(&[Type::INT64, Type::STRING]);
+        let rec = sctx
+            .lookup_type_record(vec![Field::new("x", Type::INT32)])
+            .unwrap();
+        let Type::Named(point) = sctx.lookup_type_named("Point", &rec).unwrap() else {
+            unreachable!()
+        };
+        let enm = sctx.lookup_type_enum(vec!["a".to_string(), "b".to_string()]);
         for v in [
             Value::Uint8(255),
             Value::Int16(-300),
@@ -771,8 +886,9 @@ mod tests {
             Value::Bool(true),
             Value::Bytes(vec![]),
             Value::String("héllo".into()),
-            Value::Ip("10.0.0.1".parse().unwrap()),
-            Value::Ip("::1".parse().unwrap()),
+            Value::Ip(Some("10.0.0.1".parse().unwrap())),
+            Value::Ip(Some("::1".parse().unwrap())),
+            Value::Ip(None),
             Value::Net("10.1.0.0".parse().unwrap(), 16),
             Value::Uuid([7; 16]),
             Value::Type(u.clone()),
@@ -791,7 +907,7 @@ mod tests {
                 Type::INT64,
                 vec![(Value::String("k".into()), Value::Int64(1))],
             ),
-            Value::Enum(vec!["a".to_string(), "b".to_string()].into(), 1),
+            Value::Enum(enm, 1),
             Value::Error(Box::new(Value::String("oops".into()))),
             Value::Named(
                 point.clone(),
@@ -801,13 +917,28 @@ mod tests {
             Value::Option(Type::INT64, None),
             Value::Super(Type::ALL, Box::new(Value::Int64(3)), Type::INT64),
             Value::Super(
-                Type::union([Type::INT64, Type::STRING]).unwrap(),
-                Box::new(Value::Union(u, Box::new(Value::Int64(1)))),
+                u.clone(),
+                Box::new(Value::Union(u.clone(), Box::new(Value::Int64(1)))),
                 Type::INT64,
             ),
         ] {
-            roundtrip(v);
+            roundtrip(&sctx, v);
         }
+    }
+
+    /// Go decodes an empty IP body as its zero netip.Addr.
+    #[test]
+    fn empty_ip() {
+        let sctx = Context::new();
+        assert_eq!(
+            Value::decode(&sctx, &Type::IP, &[]).unwrap(),
+            Value::Ip(None)
+        );
+        let mut body = vec![1];
+        Value::Ip(None).encode_body(&mut body).unwrap();
+        assert_eq!(body, [1]);
+        assert!(Value::decode(&sctx, &Type::IP, &[1, 2, 3]).is_err());
+        assert_eq!(Value::Ip(None).to_string(), "invalid IP");
     }
 
     #[test]
@@ -818,8 +949,9 @@ mod tests {
         );
         let mut body = Vec::new();
         v.encode_body(&mut body).unwrap();
+        let sctx = Context::new();
         assert_eq!(
-            Value::decode(&v.typ(), &body).unwrap(),
+            Value::decode(&sctx, &v.typ(&sctx), &body).unwrap(),
             Value::Set(Type::INT64, vec![Value::Int64(1), Value::Int64(2)])
         );
     }

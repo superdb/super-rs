@@ -36,6 +36,11 @@ python3 -c 'for i in range(5000): print("{b:%s,n:%d}" % ("true" if i % 3 == 0 el
 run "$SUPER" -f bsup -o bools.cols.bsup bools.sup
 rm -f bools.sup
 
+rec='type list={next:list|null} values <list>, <list>, {next:null}::list, {next:{next:null}::list}::list'
+run "$SUPER" -f bsup -o rec.cols.bsup -c "$rec"
+run "$SUPER" -f bsup -rows -o rec.rows.bsup -c "$rec"
+run "$SUPER" -s -o rec.expected.sup -c "$rec"
+
 if [ $failed -ne 0 ]; then
   echo "super couldn't make some of the test data" >&2
   exit 1

@@ -10,6 +10,13 @@ use superdb::Value;
 use crate::types::{Context, Field, Type, encode_value};
 use crate::*;
 
+/// The context of the types of the test values, which are translated into
+/// the context of each vector.
+fn tx() -> &'static Context {
+    static TX: std::sync::OnceLock<Context> = std::sync::OnceLock::new();
+    TX.get_or_init(Context::new)
+}
+
 fn sup(v: &Value) -> String {
     superdb::sup::format_value(v)
 }
@@ -21,7 +28,10 @@ fn sups(vec: &Any) -> Vec<String> {
 /// Returns the type and body of each value, which is how vectors and values
 /// are compared (sets and maps are normalized in both).
 fn encoded(values: &[Value]) -> Vec<(Type, Vec<u8>)> {
-    values.iter().map(|v| (v.typ(), encode_value(v))).collect()
+    values
+        .iter()
+        .map(|v| (v.typ(tx()), encode_value(v)))
+        .collect()
 }
 
 fn vec_encoded(vec: &Any) -> Vec<(Type, Vec<u8>)> {
@@ -34,8 +44,10 @@ fn vec_encoded(vec: &Any) -> Vec<(Type, Vec<u8>)> {
         .collect()
 }
 
+/// Returns a named type in a context of its own, since tests bind a name
+/// to different types.
 fn named(name: &str, t: Type) -> (Type, Arc<superdb::NamedType>) {
-    let t = Type::named(name, t).unwrap();
+    let t = Context::new().lookup_type_named(name, &t).unwrap();
     match &t {
         Type::Named(n) => (t.clone(), n.clone()),
         _ => unreachable!(),
@@ -65,10 +77,10 @@ fn corpus() -> Vec<(Kind, &'static str, Vec<Value>)> {
     let _ = port;
     let ip4: IpAddr = "10.0.0.1".parse().unwrap();
     let ip6: IpAddr = "fe80::1".parse().unwrap();
-    let int_str = Type::union([Type::INT64, Type::STRING]).unwrap();
-    let three = Type::union([Type::INT64, Type::STRING, Type::BOOL]).unwrap();
-    let rec_t = Type::record(vec![Field::new("a", Type::INT64)]).unwrap();
-    let enum_syms: Arc<[String]> = vec!["red".to_string(), "green".to_string()].into();
+    let int_str = tx().must_lookup_type_union(&[Type::INT64, Type::STRING]);
+    let three = tx().must_lookup_type_union(&[Type::INT64, Type::STRING, Type::BOOL]);
+    let rec_t = tx().must_lookup_type_record(vec![Field::new("a", Type::INT64)]);
+    let enum_t = tx().lookup_type_enum(vec!["red".to_string(), "green".to_string()]);
     vec![
         (Kind::Int, "Int", vec![Value::Int8(-3), Value::Int8(4)]),
         (Kind::Int, "Int", vec![Value::Int16(-300), Value::Int16(0)]),
@@ -137,7 +149,11 @@ fn corpus() -> Vec<(Kind, &'static str, Vec<Value>)> {
             "String",
             vec![Value::String("".into()), Value::String("héllo".into())],
         ),
-        (Kind::Ip, "IP", vec![Value::Ip(ip4), Value::Ip(ip6)]),
+        (
+            Kind::Ip,
+            "IP",
+            vec![Value::Ip(Some(ip4)), Value::Ip(Some(ip6))],
+        ),
         (
             Kind::Net,
             "Net",
@@ -157,7 +173,7 @@ fn corpus() -> Vec<(Kind, &'static str, Vec<Value>)> {
             vec![
                 Value::Type(Type::STRING),
                 Value::Type(rec_t.clone()),
-                Value::Type(Type::array(rec_t.clone())),
+                Value::Type(tx().lookup_type_array(&rec_t)),
             ],
         ),
         (Kind::Null, "Null", vec![Value::Null, Value::Null]),
@@ -242,7 +258,7 @@ fn corpus() -> Vec<(Kind, &'static str, Vec<Value>)> {
         (
             Kind::Enum,
             "Enum",
-            vec![Value::Enum(enum_syms.clone(), 1), Value::Enum(enum_syms, 0)],
+            vec![Value::Enum(enum_t.clone(), 1), Value::Enum(enum_t, 0)],
         ),
         (
             Kind::Error,
@@ -301,17 +317,17 @@ fn build_and_read_back_every_kind() {
     let sctx = Context::new();
     for (kind, go_type, values) in corpus() {
         let vec = from_values(&sctx, &values).unwrap();
-        let what = format!("{go_type} {}", values[0].typ());
+        let what = format!("{go_type} {}", values[0].typ(tx()));
         assert_eq!(vec.go_type(), go_type, "{what}");
         assert_eq!(vec.kind(), kind, "{what}");
         assert_eq!(vec.len(), values.len() as u32, "{what}");
-        assert_eq!(vec.typ(), values[0].typ(), "{what}");
+        assert_eq!(vec.typ(), values[0].typ(tx()), "{what}");
         assert_eq!(vec_encoded(&vec), encoded(&values), "{what}");
         // to_values decodes the bodies back into the values (normalized
         // as their encodings are).
         let normalized: Vec<String> = values
             .iter()
-            .map(|v| sup(&crate::types::decode_value(&v.typ(), &encode_value(v))))
+            .map(|v| sup(&crate::types::decode_value(&v.typ(tx()), &encode_value(v))))
             .collect();
         assert_eq!(sups(&vec), normalized, "{what}");
     }
@@ -329,7 +345,7 @@ fn dynamic_of_mixed_types() {
         panic!("not a dynamic");
     };
     for (slot, v) in values.iter().enumerate() {
-        assert_eq!(d.type_of(slot as u32), v.typ());
+        assert_eq!(d.type_of(slot as u32), v.typ(tx()));
     }
     assert_eq!(vec_encoded(&vec), encoded(&values));
     assert_eq!(vec.kind(), Kind::Invalid);
@@ -441,7 +457,7 @@ fn consts() {
         (Const::new_string("ab", 2), Value::String("ab".into())),
         (
             Const::new_ip(Some("1.2.3.4".parse().unwrap()), 2),
-            Value::Ip("1.2.3.4".parse().unwrap()),
+            Value::Ip(Some("1.2.3.4".parse().unwrap())),
         ),
         (Const::new_uuid([3; 16], 2), Value::Uuid([3; 16])),
         (
@@ -449,8 +465,8 @@ fn consts() {
             Value::Net("1.2.0.0".parse().unwrap(), 16),
         ),
         (
-            Const::new_type(&sctx, &Type::array(Type::IP), 2),
-            Value::Type(Type::array(Type::IP)),
+            Const::new_type(&sctx, &tx().lookup_type_array(&Type::IP), 2),
+            Value::Type(tx().lookup_type_array(&Type::IP)),
         ),
     ];
     for (c, v) in cases {
@@ -546,8 +562,11 @@ fn value_accessors_see_through_forms() {
         uuid_value(&pick(&Uuid::new(vec![[1; 16], [2; 16]]).into(), &[1]), 0),
         [2; 16]
     );
-    let tv: Any = TypeValue::new(&sctx, &[Type::IP, Type::array(Type::IP)]).into();
-    assert_eq!(type_value_value(&pick(&tv, &[1]), 0), Type::array(Type::IP));
+    let tv: Any = TypeValue::new(&sctx, &[Type::IP, tx().lookup_type_array(&Type::IP)]).into();
+    assert_eq!(
+        type_value_value(&pick(&tv, &[1]), 0),
+        tx().lookup_type_array(&Type::IP)
+    );
     assert!(std::panic::catch_unwind(|| int_value(&strings(&["x"]), 0)).is_err());
 }
 
@@ -606,7 +625,7 @@ fn union_value_order_differs_from_type_order() {
     let tags: Vec<usize> = to_values(&vec)
         .iter()
         .map(|v| match v {
-            Value::Union(_, inner) => crate::types::union_tag_of(&utyp, &inner.typ()).unwrap(),
+            Value::Union(_, inner) => crate::types::union_tag_of(&utyp, &inner.typ(tx())).unwrap(),
             _ => panic!(),
         })
         .collect();
@@ -838,7 +857,7 @@ fn apply_options() {
     // Rip supers into their fused values.
     let s: Any = Super::new(
         &sctx,
-        sctx.lookup_type_super(&Type::INT64),
+        sctx.must_lookup_type_super(&Type::INT64),
         ints(&[1, 2]),
         &[Type::INT64, Type::INT8],
     )
@@ -860,7 +879,7 @@ fn apply_options() {
     all.append(b"hi");
     let s: Any = Super::new(
         &sctx,
-        sctx.lookup_type_super(&Type::ALL),
+        sctx.must_lookup_type_super(&Type::ALL),
         all.into(),
         &[Type::INT64, Type::STRING],
     )
@@ -1006,7 +1025,7 @@ fn options() {
 #[test]
 fn supers() {
     let sctx = Context::new();
-    let styp = sctx.lookup_type_super(&Type::INT64);
+    let styp = sctx.must_lookup_type_super(&Type::INT64);
     let s: Any = Super::new(
         &sctx,
         styp,
@@ -1031,7 +1050,7 @@ fn supers() {
     all.append(&scode::encode_uint(8));
     let Any::Super(s) = Super::new(
         &sctx,
-        sctx.lookup_type_super(&Type::ALL),
+        sctx.must_lookup_type_super(&Type::ALL),
         all.into(),
         &[Type::UINT8, Type::STRING, Type::UINT8],
     )

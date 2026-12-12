@@ -43,3 +43,118 @@ an entry says when that hasn't happened yet.
 - Why: a `Default` Rust table must be usable.
 - Where: `crates/superdb-vector/src/bytes.rs` (`BytesTable::append`);
   Go's `vector/bytes.go`.
+
+## Types of different contexts compare by their encodings
+
+- What: Go compares types by pointer, so types of two contexts are
+  never equal.  Rust compares types of one context by ID, as Go does in
+  effect, but types of two contexts by their type-value encodings
+  (after a hash check), so `{a:int64}` read by two readers is one type.
+- Why: `superdb` values are trees that carry their types, and serde
+  users compare values from different readers and writers without
+  translating them.  It also keeps comparing recursive named types
+  finite: a named type compares by name and encoding, never by walking
+  its body.
+- Where: `crates/superdb/src/types.rs` (`PartialEq for Type` and
+  `NamedType`).
+
+## Context caches the types it translates
+
+- What: `Context::translate_type` caches each foreign type it
+  translates, keyed by the foreign context and type ID.  Go's
+  `TranslateType` encodes and decodes the type every time.
+- Why: the BSUP writer translates the type of every value it writes
+  into its own context, and values from a reader keep the reader's
+  context.
+- Where: `crates/superdb/src/context.rs` (`translate_type`).
+
+## Recursive named types leak
+
+- What: a recursive named type (e.g., `type list={next:list|null}`)
+  holds an `Arc` cycle, so its context's types are never freed.
+- Why: Go's garbage collector frees cycles; `Arc` doesn't, and weak
+  references would cost every type access.  Contexts are few and
+  long-lived, as in Go.
+- Where: `crates/superdb/src/types.rs` (`NamedType`).
+
+## Type decoding is depth-bounded
+
+- What: decoding a type value or a typedefs table fails past
+  `MAX_TYPE_DEPTH` (2000) levels of nesting.  Go recurses without a
+  bound.
+- Why: a malformed or hostile input shouldn't overflow the stack.
+- Where: `crates/superdb/src/context.rs` (`decode_type_value`),
+  `crates/superdb/src/typedefs.rs` (`TypeDefsMapper`, `MAX_TYPE_DEPTH`).
+
+## Rebinding a typedef name returns an error
+
+- What: `TypeDefsBuilder` returns `Error::Redefined` when a typedef
+  binds a name that's already bound to a different type, where Go's
+  `TypeDefsBuilder` panics.  `Context::lookup_type_named` returns the
+  same error, as Go's does.
+- Why: a library shouldn't panic on input.
+- Where: `crates/superdb/src/typedefs.rs` (`check_binding`).
+
+## TypeDefsMapper drops its patches and snapshots copy
+
+- What: Rust's `TypeDefsMapper` removes the patches of a block of
+  mutually recursive named types once they're bound; Go keeps them.
+  `TypeDefsBuilder::snapshot` copies the table, where Go's
+  `TypeDefsSnapshot` shares its storage.
+- Why: Rust can't share the builder's growing buffer without unsafe
+  code, and stale patches are never read again.
+- Where: `crates/superdb/src/typedefs.rs`.
+
+## TypeRef and TypeDefsMerger aren't ported
+
+- What: `superdb` has no ref types (`TypeRef`, typedef code 11, type
+  value code 59) and no `TypeDefsMerger`.  A ref typedef or type value
+  is a decoding error.
+- Why: nothing ported uses them yet.
+- Where: `crates/superdb/src/typedefs.rs`, `crates/superdb/src/context.rs`.
+
+## DecodeTypeValue panics on option(none) (Go bug)
+
+- What: Go's `Context.DecodeTypeValue` calls `LookupTypeOption`, which
+  panics when the inner type is `none`, `missing` or an option, so the
+  type value `0x3a1f` (`option(none)`) panics Go.  Rust returns an
+  error.
+  - Repro: `c.DecodeTypeValue([]byte{super.TypeValueOption,
+    byte(super.IDNone)})` panics with `&{}`.
+- Why: input shouldn't panic the decoder.
+- Where: `crates/superdb/src/context.rs` (`decode_type_value`,
+  `try_lookup_type_option`); test `option_of_none_type_value_is_an_error`.
+  Go's `context.go`.  Not yet fixed in Go.
+
+## Marshal gives super.Type the static type null (Go bug, matched)
+
+- What: Go's `Marshaler.lookupType` means to give the interface
+  `super.Type` the static type `super(all)`, but it compares the
+  interface's package path with `"super"`, where the path is
+  `github.com/superdb/super`, so the check never matches and the type
+  is `null` (e.g., an empty `[]super.Type` is `[]::[null]`).  Rust
+  matches Go.  Likewise Go's `lookupType` of `super.Value` sees its
+  unexported fields, `{typ:null,base:uint8,len:uint64}`, which Rust
+  matches too.
+- Where: `crates/superdb/src/marshal.rs` (`impl Marshal for Type` and
+  `for Value`); Go's `marshal.go`.  Not yet fixed in Go.
+
+## Marshal of Vec<u8>
+
+- What: Go marshals a `[]byte` as `bytes`.  Rust's `Marshal for Vec<T>`
+  can't single out `Vec<u8>` (no specialization), so a `Vec<u8>` is an
+  array of `uint8`; a type that ports a `[]byte` implements `Marshal`
+  itself (e.g., `superdb_dag::TypeDefs`).
+- Where: `crates/superdb/src/marshal.rs`.
+
+## SUP formatting of values of named types
+
+- What: `superdb::sup` now leaves out the decorations implied by a
+  named type (`{next:null}::list`, not `{next:null::(list|null)}::list`)
+  and omits absent optional fields in them, as Go does.  It still
+  differs from Go in places, e.g., Go writes an array of a named union
+  as `[1.5,{w:2.,h:3.}]::[Shape]` where Rust writes
+  `[1.5::Shape_Circle,{w:2.,h:3.}::Shape_Rect]`.  Both parse to the same
+  value.  A zero IP (an empty body) formats as `invalid IP`, as Go's
+  does.
+- Where: `crates/superdb/src/sup.rs`.

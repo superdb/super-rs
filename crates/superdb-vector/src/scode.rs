@@ -299,7 +299,7 @@ pub fn encode_float64(v: f64) -> Small {
 /// its length.
 pub fn decode_float(b: &[u8]) -> f64 {
     match b.len() {
-        2 => match superdb::Value::decode(&superdb::Type::FLOAT16, b) {
+        2 => match superdb::Value::decode(&superdb::Context::new(), &superdb::Type::FLOAT16, b) {
             Ok(superdb::Value::Float16(v)) => f64::from(v),
             _ => unreachable!(),
         },

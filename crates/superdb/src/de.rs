@@ -108,7 +108,10 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
                 it: entries.iter(),
                 val: None,
             }),
-            Value::Enum(symbols, k) => visitor.visit_borrowed_str(&symbols[*k as usize]),
+            Value::Enum(..) => match v.enum_symbol() {
+                Some(s) => visitor.visit_borrowed_str(s),
+                None => Err(Error::msg("bad enum value")),
+            },
             Value::Error(inner) => Err(Error::msg(format!("error value: {inner}"))),
             Value::Union(..) | Value::Named(..) | Value::Option(..) | Value::Super(..) => {
                 unreachable!()
@@ -276,9 +279,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
                     }
                     v = peel(inner, false);
                 }
-                Value::Enum(symbols, k) => {
+                Value::Enum(..) => {
                     return visitor.visit_enum(EnumAccess {
-                        variant: &symbols[*k as usize],
+                        variant: v
+                            .enum_symbol()
+                            .ok_or_else(|| Error::msg("bad enum value"))?,
                         payload: None,
                     });
                 }
@@ -305,7 +310,7 @@ impl<'de> de::Deserializer<'de> for Deserializer<'de> {
                         other => return Err(de::Error::invalid_type(unexpected(other), &visitor)),
                     }
                 }
-                Value::Ip(ip) if name == "IpAddr" => {
+                Value::Ip(Some(ip)) if name == "IpAddr" => {
                     return visitor.visit_enum(IpAccess { ip: *ip });
                 }
                 other => return Err(de::Error::invalid_type(unexpected(other), &visitor)),

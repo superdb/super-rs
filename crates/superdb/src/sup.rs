@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use crate::context::Context;
 use crate::types::{format_field_name, format_type_name, Primitive, Type};
 use crate::value::{quote_string, Value};
 
@@ -14,6 +15,7 @@ use crate::value::{quote_string, Value};
 /// type.
 #[derive(Default)]
 pub struct Formatter {
+    sctx: Context,
     declared: HashSet<String>,
 }
 
@@ -29,13 +31,13 @@ impl Formatter {
     pub fn format(&mut self, v: &Value) -> String {
         let mut s = String::new();
         let mut decls = Vec::new();
-        crate::types::declare(&v.typ(), &mut self.declared, &mut decls);
+        crate::types::declare(&v.typ(&self.sctx), &mut self.declared, &mut decls);
         collect_type_value_decls(v, &mut self.declared, &mut decls);
         for d in decls {
             s.push_str(&d);
             s.push('\n');
         }
-        fmt_value(&mut s, v, Deco::Yes);
+        fmt_value(&self.sctx, &mut s, v, Deco::Yes);
         s
     }
 }
@@ -65,7 +67,7 @@ fn collect_type_value_decls(v: &Value, seen: &mut HashSet<String>, out: &mut Vec
 /// Returns the SUP text of `v` without type declarations.
 pub fn format_value(v: &Value) -> String {
     let mut s = String::new();
-    fmt_value(&mut s, v, Deco::Yes);
+    fmt_value(&Context::new(), &mut s, v, Deco::Yes);
     s
 }
 
@@ -73,8 +75,10 @@ pub fn format_value(v: &Value) -> String {
 enum Deco {
     /// Decorate the value if its type isn't implied by its syntax.
     Yes,
-    /// The type of the value is implied by its context.
-    No,
+    /// The type of the value and of the values in it (named types
+    /// included) is implied by the named type it's in, except for the
+    /// values of unions (as in Go).
+    Implied,
 }
 
 /// Returns true if the syntax of a value of primitive type `p` implies its
@@ -113,20 +117,26 @@ fn decorate(s: &mut String, t: &Type) {
 
 /// Returns the type implied by the values of a container, which is `none`
 /// for no values and otherwise the union of their types.
-fn implied_elem_type(vals: &mut dyn Iterator<Item = &Value>) -> Type {
+fn implied_elem_type(sctx: &Context, vals: &mut dyn Iterator<Item = &Value>) -> Type {
     let types: Vec<Type> = vals
         .map(|v| match v {
-            Value::Union(_, inner) => inner.typ(),
-            v => v.typ(),
+            Value::Union(_, inner) => inner.typ(sctx),
+            v => v.typ(sctx),
         })
         .collect();
     if types.is_empty() {
         return Type::NONE;
     }
-    Type::union(types).unwrap_or(Type::NONE)
+    sctx.unique_union(types).unwrap_or(Type::NONE)
 }
 
-fn fmt_value(s: &mut String, v: &Value, deco: Deco) {
+fn fmt_value(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
+    // The decoration of the values in this one.
+    let inner = if deco == Deco::Implied {
+        Deco::Implied
+    } else {
+        Deco::Yes
+    };
     match v {
         Value::Uint8(x) => prim(s, &x.to_string(), Primitive::Uint8, deco),
         Value::Uint16(x) => prim(s, &x.to_string(), Primitive::Uint16, deco),
@@ -159,7 +169,9 @@ fn fmt_value(s: &mut String, v: &Value, deco: Deco) {
             }
         }
         Value::String(x) => quote_string(s, x),
-        Value::Ip(ip) => s.push_str(&ip.to_string()),
+        Value::Ip(Some(ip)) => s.push_str(&ip.to_string()),
+        // Go formats its zero netip.Addr (an empty body) this way.
+        Value::Ip(None) => s.push_str("invalid IP"),
         Value::Net(ip, n) => s.push_str(&format!("{ip}/{n}")),
         Value::Uuid(u) => {
             for (i, b) in u.iter().enumerate() {
@@ -179,16 +191,22 @@ fn fmt_value(s: &mut String, v: &Value, deco: Deco) {
         Value::None => s.push_str("none"),
         Value::Record(fields) => {
             s.push('{');
-            for (i, (name, v)) in fields.iter().enumerate() {
-                if i > 0 {
+            let mut first = true;
+            for (name, v) in fields {
+                // Go leaves out an absent field whose type is implied.
+                if deco == Deco::Implied && matches!(v, Value::Option(_, None)) {
+                    continue;
+                }
+                if !first {
                     s.push(',');
                 }
+                first = false;
                 format_field_name(s, name);
                 match v {
                     Value::Option(t, opt) => {
                         s.push_str("?:");
                         match opt {
-                            Some(v) => fmt_value(s, v, Deco::Yes),
+                            Some(v) => fmt_value(sctx, s, v, inner),
                             None => {
                                 s.push_str("none");
                                 decorate(s, t);
@@ -197,22 +215,22 @@ fn fmt_value(s: &mut String, v: &Value, deco: Deco) {
                     }
                     v => {
                         s.push(':');
-                        fmt_value(s, v, Deco::Yes);
+                        fmt_value(sctx, s, v, inner);
                     }
                 }
             }
             s.push('}');
         }
         Value::Array(elem, vals) => {
-            container(s, "[", "]", vals.iter(), elem);
-            if deco == Deco::Yes && implied_elem_type(&mut vals.iter()) != *elem {
-                decorate(s, &Type::array(elem.clone()));
+            container(sctx, s, "[", "]", vals.iter(), inner);
+            if deco == Deco::Yes && implied_elem_type(sctx, &mut vals.iter()) != *elem {
+                decorate(s, &sctx.lookup_type_array(elem));
             }
         }
         Value::Set(elem, vals) => {
-            container(s, "set[", "]", vals.iter(), elem);
-            if deco == Deco::Yes && implied_elem_type(&mut vals.iter()) != *elem {
-                decorate(s, &Type::set(elem.clone()));
+            container(sctx, s, "set[", "]", vals.iter(), inner);
+            if deco == Deco::Yes && implied_elem_type(sctx, &mut vals.iter()) != *elem {
+                decorate(s, &sctx.lookup_type_set(elem));
             }
         }
         Value::Map(k, val, entries) => {
@@ -221,39 +239,40 @@ fn fmt_value(s: &mut String, v: &Value, deco: Deco) {
                 if i > 0 {
                     s.push(',');
                 }
-                elem(s, key, k);
-                if matches!(key.under(), Value::Ip(std::net::IpAddr::V6(_))) {
+                elem(sctx, s, key, inner);
+                if matches!(key.under(), Value::Ip(Some(std::net::IpAddr::V6(_)))) {
                     s.push(' ');
                 }
                 s.push(':');
-                elem(s, v, val);
+                elem(sctx, s, v, inner);
             }
             s.push('}');
-            let ki = implied_elem_type(&mut entries.iter().map(|(k, _)| k));
-            let vi = implied_elem_type(&mut entries.iter().map(|(_, v)| v));
+            let ki = implied_elem_type(sctx, &mut entries.iter().map(|(k, _)| k));
+            let vi = implied_elem_type(sctx, &mut entries.iter().map(|(_, v)| v));
             if deco == Deco::Yes && (ki != *k || vi != *val) {
-                decorate(s, &Type::map(k.clone(), val.clone()));
+                decorate(s, &sctx.lookup_type_map(k, val));
             }
         }
         Value::Union(t, v) => {
-            fmt_value(s, v, Deco::Yes);
+            // A union's value is decorated even if the union is implied.
+            fmt_value(sctx, s, v, Deco::Yes);
             if deco == Deco::Yes {
                 decorate(s, t);
             }
         }
-        Value::Enum(symbols, k) => {
-            quote_string(s, &symbols[*k as usize]);
+        Value::Enum(t, _) => {
+            quote_string(s, v.enum_symbol().unwrap_or(""));
             if deco == Deco::Yes {
-                decorate(s, &Type::Enum(symbols.clone()));
+                decorate(s, t);
             }
         }
         Value::Error(v) => {
             s.push_str("error(");
-            fmt_value(s, v, Deco::Yes);
+            fmt_value(sctx, s, v, inner);
             s.push(')');
         }
         Value::Named(n, v) => {
-            fmt_value(s, v, Deco::No);
+            fmt_value(sctx, s, v, Deco::Implied);
             if deco == Deco::Yes {
                 s.push_str("::");
                 format_type_name(s, n.name());
@@ -262,15 +281,17 @@ fn fmt_value(s: &mut String, v: &Value, deco: Deco) {
         Value::Option(t, v) => match v {
             Some(v) => {
                 s.push_str("some(");
-                fmt_value(s, v, Deco::Yes);
+                fmt_value(sctx, s, v, inner);
                 s.push(')');
             }
             None => {
                 s.push_str("none");
-                decorate(s, t);
+                if deco == Deco::Yes {
+                    decorate(s, t);
+                }
             }
         },
-        Value::Super(..) => fmt_value(s, &v.defuse(), deco),
+        Value::Super(..) => fmt_value(sctx, s, &v.defuse(sctx), deco),
         Value::Reserved(t, b) => {
             s.push_str("0x");
             for byte in b {
@@ -282,28 +303,29 @@ fn fmt_value(s: &mut String, v: &Value, deco: Deco) {
 }
 
 fn container<'a>(
+    sctx: &Context,
     s: &mut String,
     open: &str,
     close: &str,
     vals: impl Iterator<Item = &'a Value>,
-    t: &Type,
+    deco: Deco,
 ) {
     s.push_str(open);
     for (i, v) in vals.enumerate() {
         if i > 0 {
             s.push(',');
         }
-        elem(s, v, t);
+        elem(sctx, s, v, deco);
     }
     s.push_str(close);
 }
 
-/// Formats an element of a container whose element type is `t`.  The union
-/// type of a union element is implied by the container's type.
-fn elem(s: &mut String, v: &Value, _t: &Type) {
+/// Formats an element of a container.  The union type of a union element
+/// is implied by the container's type.
+fn elem(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
     match v {
-        Value::Union(_, inner) => fmt_value(s, inner, Deco::Yes),
-        v => fmt_value(s, v, Deco::Yes),
+        Value::Union(_, inner) => fmt_value(sctx, s, inner, Deco::Yes),
+        v => fmt_value(sctx, s, v, deco),
     }
 }
 

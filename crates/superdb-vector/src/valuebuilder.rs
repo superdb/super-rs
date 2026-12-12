@@ -54,9 +54,9 @@ impl DynamicValueBuilder {
         self.values[tag].write(bytes);
     }
 
-    /// Appends a `superdb` value.
-    pub fn write_value(&mut self, v: &superdb::Value) {
-        self.write(&v.typ(), &crate::types::encode_value(v));
+    /// Appends a `superdb` value, whose type is translated into `sctx`.
+    pub fn write_value(&mut self, sctx: &Context, v: &superdb::Value) {
+        self.write(&v.typ(sctx), &crate::types::encode_value(v));
     }
 
     /// Returns the vector of the values written.
