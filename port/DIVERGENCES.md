@@ -65,8 +65,13 @@ an entry says when that hasn't happened yet.
   `TranslateType` encodes and decodes the type every time.
 - Why: the BSUP writer translates the type of every value it writes
   into its own context, and values from a reader keep the reader's
-  context.
-- Where: `crates/superdb/src/context.rs` (`translate_type`).
+  context.  The cache holds at most 4096 translations and is emptied
+  when full, since the entries of a context that's gone are never used
+  again (e.g., a value built in a fresh context per call).  The writer
+  builds the values whose types it infers (`Writer::write_untyped`)
+  in its own context, so it doesn't translate them at all.
+- Where: `crates/superdb/src/context.rs` (`translate_type`,
+  `MAX_TRANSLATED`).
 
 ## Recursive named types leak
 
@@ -74,8 +79,13 @@ an entry says when that hasn't happened yet.
   holds an `Arc` cycle, so its context's types are never freed.
 - Why: Go's garbage collector frees cycles; `Arc` doesn't, and weak
   references would cost every type access.  Contexts are few and
-  long-lived, as in Go.
-- Where: `crates/superdb/src/types.rs` (`NamedType`).
+  long-lived, as in Go.  So code that runs per value mustn't translate
+  types into a fresh context: SUP formatting checks a container's
+  values against its type instead of creating their types.  Formatting a value of a super type still defuses it
+  in a fresh context (`sup::format_value`, `Value`'s `Display`), which
+  leaks if its types include a recursive named type.
+- Where: `crates/superdb/src/types.rs` (`NamedType`),
+  `crates/superdb/src/sup.rs`.
 
 ## Type decoding is depth-bounded
 
@@ -126,18 +136,59 @@ an entry says when that hasn't happened yet.
   `try_lookup_type_option`); test `option_of_none_type_value_is_an_error`.
   Go's `context.go`.  Not yet fixed in Go.
 
-## Marshal gives super.Type the static type null (Go bug, matched)
+## Marshal: the static types of leaf types
 
-- What: Go's `Marshaler.lookupType` means to give the interface
-  `super.Type` the static type `super(all)`, but it compares the
-  interface's package path with `"super"`, where the path is
-  `github.com/superdb/super`, so the check never matches and the type
-  is `null` (e.g., an empty `[]super.Type` is `[]::[null]`).  Rust
-  matches Go.  Likewise Go's `lookupType` of `super.Value` sees its
-  unexported fields, `{typ:null,base:uint8,len:uint64}`, which Rust
-  matches too.
-- Where: `crates/superdb/src/marshal.rs` (`impl Marshal for Type` and
-  `for Value`); Go's `marshal.go`.  Not yet fixed in Go.
+- What: the static type Rust gives a leaf type (`Marshal::lookup_type`,
+  used for an empty slice's element type) is the type of its values.
+  Go's `Marshaler.lookupType` special-cases none of these types (only
+  `encodeAny` does), so it differs:
+  - `netip.Addr`: Go's is the record of its unexported fields,
+    `{addr:{hi:uint64,lo:uint64},z:{value:{isV6:bool,zoneV6:string}}}`;
+    Rust's (`IpAddr`) is `ip`.
+  - `nano.Ts`: Go's is `int64`; Rust's (`Timestamp`) is `timestamp`.
+  - `super.Value`: Go's is `{typ:null,base:uint8,len:uint64}`; Rust's
+    is `super(all)`.
+  - `super.Type`: Go's is `null`, though `lookupType` means to give it
+    `super(all)`: it compares the interface's package path with
+    `"super"`, where the path is `github.com/superdb/super`, so the
+    check never matches (a Go bug).  Rust's is `type`.
+  Go's static type of a struct also includes its unexported fields and
+  those tagged `json:"-"`, which it doesn't encode; a Rust type's
+  `lookup_type` lists the fields it encodes.
+- Why: these are the types the values marshal as, and nothing ported
+  depends on Go's (superdb-dag marshals none of these types).
+- Where: `crates/superdb/src/marshal.rs`; Go's `marshal.go`.  The
+  package-path bug isn't fixed in Go yet.
+
+## Waiting for a named type to be bound (Go bugs)
+
+- What: when `Context::decode_type_value` (and so `translate_type`)
+  finds a name that another thread has declared but not yet bound, Rust
+  waits for the binding and then checks it.  Go compares the inner type
+  with the still-unbound named type's, so concurrent decodes of a valid
+  type value fail spuriously ("bad type value encoding").
+  - Repro: 4 threads decoding the type value of `foo` (a record of 200
+    fields) into a shared fresh context, 2000 times: Go fails some
+    decodes; Rust fails none.
+- What: a thread doesn't wait for a name it declared and hasn't bound
+  (e.g., the type value `foo={x:foo=int64}`, which defines `foo` inside
+  its own definition, or a name declared with `declare_type_named` and
+  not bound): that's an error.  Go returns an error for the type value.
+- What: a thread doesn't wait for a name whose declaring thread waits,
+  directly or through other threads, for a name the waiting thread
+  declared; that's an error.  This happens when two threads map the same
+  mutually recursive types from different roots into one context, e.g.,
+  `A={b:B|null}` and `B={a:A|null}` from typedefs tables that list `A`
+  first and `B` first, since `declareBlock` declares only the names a
+  root's loop revisits, so each thread declares its root and then waits
+  for the other's.  Go deadlocks there (reproduced with two
+  TypeDefsMappers).  Rust fails both lookups instead (about 1 time in
+  25), and the names stay bound to `missing` in that context.  A fix
+  would declare a loop's whole strongly connected component at once,
+  which changes the order of the type IDs from Go's.
+- Where: `crates/superdb/src/types.rs` (`NamedType::wait`),
+  `crates/superdb/src/context.rs` (`decode`, `declare_block`); Go's
+  `context.go`.  Not yet fixed in Go.
 
 ## Marshal of Vec<u8>
 

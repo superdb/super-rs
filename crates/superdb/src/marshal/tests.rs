@@ -1,5 +1,7 @@
 //! The expected values and types come from marshaling the same Go values
-//! with Go's `super.Marshal` (superdb/super at e57d93de1).
+//! with Go's `super.Marshal` (superdb/super at e57d93de1), except where a
+//! test says it checks a static type of Rust's own (see
+//! port/DIVERGENCES.md).
 
 use std::collections::HashMap;
 
@@ -209,13 +211,19 @@ fn zero_struct() {
     assert_eq!(fields[9].1, Value::Ip(None));
     assert_eq!(fields[9].1.to_string(), "invalid IP");
     assert_eq!(fields[1].1.to_string(), "[]::[null]");
-    // As Pair's static type has it.
+    // Pair's static type by Rust's rules, not Go's: Pair's lookup_type
+    // leaves out the fields it doesn't encode, and a leaf type's static
+    // type is the type of its values.  Go's is
+    // {a:int8,b:[null],c:map{string:uint16},d:{kind:string,value:string},
+    // "-":string,Plain:bool,E:[null],T:null,V:{typ:null,base:uint8,
+    // len:uint64},F:float32,priv:int64,Addr:{addr:{hi:uint64,lo:uint64},
+    // z:{value:{isV6:bool,zoneV6:string}}},Arr:[int16]}.
     assert_eq!(
         Marshaler::new(&sctx)
             .lookup_type::<Pair>()
             .unwrap()
             .to_string(),
-        "{a:int8,b:[null],c:map{string:uint16},d:{kind:string,value:string},Plain:bool,E:[null],T:null,V:{typ:null,base:uint8,len:uint64},F:float32,Addr:ip,Arr:[int16]}"
+        "{a:int8,b:[null],c:map{string:uint16},d:{kind:string,value:string},Plain:bool,E:[null],T:type,V:super(all),F:float32,Addr:ip,Arr:[int16]}"
     );
 }
 
@@ -276,10 +284,15 @@ fn empty_slices_have_static_types() {
         s(m.marshal(&BTreeMap::<String, Vec<isize>>::new()).unwrap()),
         "map{string:[int64]}"
     );
-    assert_eq!(s(m.marshal(&Vec::<Type>::new()).unwrap()), "[null]");
+    // The static types of leaf types are Rust's own (Go's are [null],
+    // [{typ:null,base:uint8,len:uint64}], a record of netip.Addr's fields,
+    // and [int64]).
+    assert_eq!(s(m.marshal(&Vec::<Type>::new()).unwrap()), "[type]");
+    assert_eq!(s(m.marshal(&Vec::<Value>::new()).unwrap()), "[super(all)]");
+    assert_eq!(s(m.marshal(&Vec::<IpAddr>::new()).unwrap()), "[ip]");
     assert_eq!(
-        s(m.marshal(&Vec::<Value>::new()).unwrap()),
-        "[{typ:null,base:uint8,len:uint64}]"
+        s(m.marshal(&Vec::<crate::ser::Timestamp>::new()).unwrap()),
+        "[timestamp]"
     );
 }
 

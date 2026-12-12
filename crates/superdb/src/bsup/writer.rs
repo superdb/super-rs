@@ -197,13 +197,16 @@ impl<W: Write> Writer<W> {
         &mut self,
         value: &T,
     ) -> Result<()> {
-        self.write_value(&crate::to_value(value)?)
+        // A value whose type is inferred gets its types in the writer's
+        // context, so they needn't be translated (and cached) there.
+        self.write_value(&crate::to_value_in(&self.sctx, value)?)
     }
 
     /// Writes a Rust value with a type inferred from the value (see
     /// [`crate::to_value_untyped`]).
     pub fn write_untyped<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        self.write_value(&crate::to_value_untyped(value)?)
+        let v = value.serialize(crate::ser::Serializer::new(&self.sctx))?;
+        self.write_value(&v)
     }
 
     /// Writes a control message, which a reader delivers in order with the
@@ -421,5 +424,61 @@ impl<W: Write> Drop for Writer<W> {
                 let _ = w.flush();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct S {
+        a: i64,
+    }
+
+    #[test]
+    fn untyped_writes_dont_grow_the_context() {
+        // A value whose type is inferred is built in the writer's context,
+        // so writing many adds no translations there.
+        let mut w = Writer::new(Vec::new());
+        for _ in 0..(crate::context::MAX_TRANSLATED + 100) {
+            w.write_untyped(&vec![S { a: 1 }]).unwrap();
+        }
+        assert_eq!(w.sctx.n_translated(), 0);
+        assert_eq!(w.sctx.n_types(), 2);
+        // Values from fresh contexts are translated, but the cache of their
+        // translations is bounded.
+        for _ in 0..(crate::context::MAX_TRANSLATED + 100) {
+            w.write_value(&crate::to_value_untyped(&vec![S { a: 1 }]).unwrap())
+                .unwrap();
+        }
+        assert!(w.sctx.n_translated() <= crate::context::MAX_TRANSLATED);
+        assert_eq!(w.sctx.n_types(), 2);
+        let bytes = w.finish().unwrap();
+        let mut r = super::super::Reader::new(&bytes[..]);
+        assert_eq!(r.next_value().unwrap().unwrap().to_string(), "[{a:1}]");
+    }
+
+    #[test]
+    fn rebinding_across_streams_names_the_type() {
+        let mut bytes = Vec::new();
+        for inner in [Type::INT64, Type::STRING] {
+            let c = Context::new();
+            let Type::Named(foo) = c.lookup_type_named("foo", &inner).unwrap() else {
+                unreachable!()
+            };
+            let v = if inner == Type::INT64 {
+                Value::Int64(1)
+            } else {
+                Value::String("x".into())
+            };
+            let mut w = Writer::new(Vec::new());
+            w.write_value(&Value::Named(foo, Box::new(v))).unwrap();
+            bytes.extend(w.finish().unwrap());
+        }
+        let mut r = super::super::Reader::new(&bytes[..]);
+        assert_eq!(r.next_value().unwrap().unwrap().to_string(), "1::foo");
+        let err = r.next_value().unwrap_err();
+        assert_eq!(err.to_string(), r#"type "foo" redefined"#);
     }
 }

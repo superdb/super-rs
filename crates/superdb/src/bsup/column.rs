@@ -78,8 +78,10 @@ pub(crate) fn decode_column_frame(
 
 /// Returns the type with ID `id` in a frame's table.
 pub(crate) fn lookup(m: &mut TypeDefsMapper, id: u32) -> Result<Type> {
-    m.lookup_type(id)
-        .ok_or_else(|| Error::malformed(format!("bad type ID {id}")))
+    m.lookup_type(id).ok_or_else(|| match m.redefined() {
+        Some(name) => Error::Redefined(name.to_string()),
+        None => Error::malformed(format!("bad type ID {id}")),
+    })
 }
 
 /// Returns the values of `vecs` in the order given by `tags`, which select

@@ -20,6 +20,10 @@
 //!   have different types is an error.
 //! * A struct is a record of its fields, named by [`field_name`].
 //!
+//! The static type of a leaf type (e.g., [`IpAddr`], [`Timestamp`], [`Type`]
+//! and [`Value`]) is the type of its values, where Go's `lookupType` gives
+//! some of them other types (see port/DIVERGENCES.md).
+//!
 //! Reflection doesn't exist in Rust, so a Rust type implements [`Marshal`]
 //! (a struct with [`Marshaler::encode_record`] and
 //! [`Marshaler::lookup_type_record`]) to say what Go type it ports.
@@ -374,18 +378,22 @@ primitive! {
     usize => UINT64, |v: &usize| Value::Uint64(*v as u64);
     f32 => FLOAT32, |v: &f32| Value::Float32(*v);
     f64 => FLOAT64, |v: &f64| Value::Float64(*v);
-    // Go's nano.Ts and time.Time, which Go never names.
+    // Go's nano.Ts and time.Time, which Go never names.  (Go's static
+    // type of nano.Ts is int64 and of time.Time a record; see
+    // port/DIVERGENCES.md.)
     Timestamp => TIMESTAMP, |v: &Timestamp| Value::Timestamp(v.0);
-    // Go's netip.Addr (and net.IP).
+    // Go's netip.Addr (and net.IP).  (Go's static type of netip.Addr is a
+    // record of its unexported fields.)
     IpAddr => IP, |v: &IpAddr| Value::Ip(Some(*v));
 }
 
 /// Go's `super.Type`, an interface whose values are type values.  Its
-/// static type is `null`: Go's `lookupType` means to give it `super(all)`
-/// but compares its package path with `"super"`, which never matches.
+/// static type is `type`, the type of its values.  (Go's is `null`: its
+/// `lookupType` means to give it `super(all)` but compares its package path
+/// with `"super"`, which never matches.)
 impl Marshal for Type {
     fn lookup_type(_: &Marshaler) -> Result<Type> {
-        Ok(Type::NULL)
+        Ok(Type::TYPE)
     }
     fn encode_any(&self, m: &Marshaler) -> Result<Value> {
         Ok(Value::Type(m.sctx.translate_type(self)?))
@@ -393,16 +401,12 @@ impl Marshal for Type {
 }
 
 /// Go's `super.Value`, which is a value of `super(all)` (Go's struct has
-/// no named type and Go never names it).
+/// no named type and Go never names it).  Its static type is `super(all)`,
+/// the type of its values.  (Go's is a record of the struct's unexported
+/// fields, `{typ:null,base:uint8,len:uint64}`.)
 impl Marshal for Value {
     fn lookup_type(m: &Marshaler) -> Result<Type> {
-        // Go's lookupTypeRecord sees the struct's unexported fields: typ
-        // (super.Type), base (*byte) and len (uint64).
-        m.lookup_type_record(vec![
-            ("typ", Type::NULL),
-            ("base", Type::UINT8),
-            ("len", Type::UINT64),
-        ])
+        Ok(m.sctx.super_all())
     }
     fn encode_any(&self, m: &Marshaler) -> Result<Value> {
         let sub = self.try_typ(&m.sctx)?;

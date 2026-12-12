@@ -26,12 +26,27 @@ use crate::typevalue::{
 };
 use crate::varint::Cursor;
 
+/// The most translations a context caches (see [`Context::translate_type`]).
+pub(crate) const MAX_TRANSLATED: usize = 4096;
+
 /// Go's `MaxDecimalPrecision`.
 pub const MAX_DECIMAL_PRECISION: u64 = 38;
 
 /// The serial number of the next context (or of a context after a reset),
 /// which identifies the context of a type.  Serial numbers aren't reused.
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    /// The number of contexts the thread has created.
+    static CREATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the number of contexts the calling thread has created.
+#[cfg(test)]
+pub(crate) fn contexts_created() -> u64 {
+    CREATED.with(|n| n.get())
+}
 
 fn next_serial() -> u64 {
     NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
@@ -178,6 +193,8 @@ fn named_cycle(named: &NamedType, inner: &Type) -> bool {
 impl Context {
     /// Returns a new, empty context (Go's `NewContext`).
     pub fn new() -> Context {
+        #[cfg(test)]
+        CREATED.with(|n| n.set(n.get() + 1));
         Context(Arc::new(Inner {
             serial: AtomicU64::new(next_serial()),
             state: RwLock::new(State::default()),
@@ -279,12 +296,19 @@ impl Context {
     /// Go's `LookupTypeRecord`: the record type with `fields`.  It fails if
     /// two fields have the same name.
     pub fn lookup_type_record(&self, mut fields: Vec<Field>) -> Result<Type> {
-        for f in fields.iter_mut() {
-            if !self.is_local(&f.ty) {
-                f.ty = self.translate_type(&f.ty)?;
+        let mut st = loop {
+            for f in fields.iter_mut() {
+                if !self.is_local(&f.ty) {
+                    f.ty = self.translate_type(&f.ty)?;
+                }
             }
-        }
-        let mut st = self.write();
+            // As in Go, the types are checked under the lock, since the
+            // context may have been reset since they were translated.
+            let st = self.write();
+            if fields.iter().all(|f| self.is_local(&f.ty)) {
+                break st;
+            }
+        };
         let b = &mut st.typedefs;
         let at = b.begin(TYPEDEF_RECORD);
         b.append_uvarint(fields.len() as u64);
@@ -323,8 +347,13 @@ impl Context {
         inner: &Type,
         make: fn(Arc<Interned<Type>>) -> Type,
     ) -> Type {
-        let inner = self.must_local(inner);
-        let mut st = self.write();
+        let (inner, mut st) = loop {
+            let inner = self.must_local(inner);
+            let st = self.write();
+            if self.is_local(&inner) {
+                break (inner, st);
+            }
+        };
         let at = st.typedefs.begin(typedef);
         st.typedefs.append_uvarint(u64::from(inner.type_id()));
         self.intern(&mut st, at, |id, ctx| {
@@ -346,9 +375,14 @@ impl Context {
 
     /// Go's `LookupTypeMap`.
     pub fn lookup_type_map(&self, key: &Type, val: &Type) -> Type {
-        let key = self.must_local(key);
-        let val = self.must_local(val);
-        let mut st = self.write();
+        let (key, val, mut st) = loop {
+            let key = self.must_local(key);
+            let val = self.must_local(val);
+            let st = self.write();
+            if self.is_local(&key) && self.is_local(&val) {
+                break (key, val, st);
+            }
+        };
         let at = st.typedefs.begin(crate::typedefs::TYPEDEF_MAP);
         st.typedefs.append_uvarint(u64::from(key.type_id()));
         st.typedefs.append_uvarint(u64::from(val.type_id()));
@@ -370,13 +404,18 @@ impl Context {
         if types.iter().any(|t| matches!(t, Type::Union(_))) {
             return None;
         }
-        let mut types = types
-            .iter()
-            .map(|t| self.local(t))
-            .collect::<Result<Vec<Type>>>()
-            .ok()?;
-        types.sort_by(compare_types);
-        let mut st = self.write();
+        let (types, mut st) = loop {
+            let mut types = types
+                .iter()
+                .map(|t| self.local(t))
+                .collect::<Result<Vec<Type>>>()
+                .ok()?;
+            types.sort_by(compare_types);
+            let st = self.write();
+            if types.iter().all(|t| self.is_local(t)) {
+                break (types, st);
+            }
+        };
         let b = &mut st.typedefs;
         let at = b.begin(crate::typedefs::TYPEDEF_UNION);
         b.append_uvarint(types.len() as u64);
@@ -519,7 +558,7 @@ impl Context {
         let mut st = self.write();
         if let Some(named) = st.named.get(name).cloned() {
             drop(st);
-            named.wait();
+            named.wait()?;
             return Ok((named, None));
         }
         let (id, patch) = st
@@ -533,14 +572,22 @@ impl Context {
     }
 
     /// Go's `declareBlock`: declares the named types of a block of mutually
-    /// recursive types.
-    pub(crate) fn declare_block(&self, comps: &[CompId]) -> Vec<Patch> {
+    /// recursive types, waiting for those another thread declared to be
+    /// bound.  As in Go, two threads mapping the same mutually recursive
+    /// types from different roots can deadlock; see port/DIVERGENCES.md.
+    pub(crate) fn declare_block(&self, comps: &[CompId]) -> Result<Vec<Patch>> {
         let mut patches = Vec::new();
         for comp in comps {
             let mut st = self.write();
             if let Some(named) = st.named.get(&comp.name).cloned() {
                 drop(st);
-                named.wait();
+                if let Err(err) = named.wait() {
+                    // Release the waiters for the names declared so far.
+                    for p in &patches {
+                        self.release(p);
+                    }
+                    return Err(err);
+                }
                 continue;
             }
             let (id, off) = st
@@ -556,7 +603,12 @@ impl Context {
                 inner: comp.inner,
             });
         }
-        patches
+        Ok(patches)
+    }
+
+    /// Binds the named type of `patch` to `missing`, releasing its waiters.
+    fn release(&self, patch: &Patch) {
+        let _ = self.bind_type_named(patch.off, &patch.named, &Type::MISSING);
     }
 
     /// Go's `BindTypeNamed`: binds the named type declared with `patch` to
@@ -735,8 +787,23 @@ impl Context {
         }
         let tv = encode_type_value(ext)?;
         let t = self.lookup_by_value(&tv)?;
-        self.write().translated.insert(key, t.clone());
+        let mut st = self.write();
+        // Cache the translation unless the context was reset meanwhile.  The
+        // cache is bounded, since a type from a context that's gone is never
+        // translated again but its entry would stay.
+        if self.is_local(&t) {
+            if st.translated.len() >= MAX_TRANSLATED {
+                st.translated.clear();
+            }
+            st.translated.insert(key, t.clone());
+        }
         Ok(t)
+    }
+
+    /// Returns the number of cached translations.
+    #[cfg(test)]
+    pub(crate) fn n_translated(&self) -> usize {
+        self.read().translated.len()
     }
 
     /// Go's `LocalTypeID`: the ID of `t` in the context, translating it if
@@ -774,9 +841,15 @@ impl Context {
                 let name = c.name()?;
                 if let Some(named) = self.lookup_by_name(&name) {
                     // The name exists in the context, so the inner type must
-                    // be the one it's bound to.
+                    // be the one it's bound to.  Go compares with the inner
+                    // type without waiting for another thread to bind it, so
+                    // it fails spuriously; see port/DIVERGENCES.md.
+                    let Type::Named(n) = &named else {
+                        unreachable!()
+                    };
+                    n.wait()?;
                     let inner = self.decode(c, depth)?;
-                    if inner != *named_inner(&named) {
+                    if inner != *n.inner() {
                         return Err(Error::Redefined(name));
                     }
                     return Ok(named);
@@ -1026,13 +1099,6 @@ impl Context {
         crate::varint::put_body(&mut b, &tv);
         crate::varint::put_body(&mut b, bytes);
         (err, b)
-    }
-}
-
-fn named_inner(t: &Type) -> &Type {
-    match t {
-        Type::Named(n) => n.inner(),
-        _ => unreachable!(),
     }
 }
 

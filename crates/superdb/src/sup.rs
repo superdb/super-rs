@@ -15,6 +15,8 @@ use crate::value::{quote_string, Value};
 /// type.
 #[derive(Default)]
 pub struct Formatter {
+    /// The context of the types of values of super types shown as values
+    /// of their subtypes.
     sctx: Context,
     declared: HashSet<String>,
 }
@@ -31,14 +33,50 @@ impl Formatter {
     pub fn format(&mut self, v: &Value) -> String {
         let mut s = String::new();
         let mut decls = Vec::new();
-        crate::types::declare(&v.typ(&self.sctx), &mut self.declared, &mut decls);
+        collect_decls(v, &mut self.declared, &mut decls);
         collect_type_value_decls(v, &mut self.declared, &mut decls);
         for d in decls {
             s.push_str(&d);
             s.push('\n');
         }
-        fmt_value(&self.sctx, &mut s, v, Deco::Yes);
+        fmt_value(Some(&self.sctx), &mut s, v, Deco::Yes);
         s
+    }
+}
+
+/// Collects the declarations of the named types in the type of `v`.  This
+/// walks the value rather than its type, since a value's type is created
+/// in a context, and a value can mix bindings of a name from different
+/// contexts.  (The first binding of a name is the one declared.)
+fn collect_decls(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    use crate::types::declare;
+    match v {
+        Value::Record(fields) => fields.iter().for_each(|(_, v)| collect_decls(v, seen, out)),
+        Value::Array(t, vals) | Value::Set(t, vals) => {
+            declare(t, seen, out);
+            vals.iter().for_each(|v| collect_decls(v, seen, out));
+        }
+        Value::Map(k, v, entries) => {
+            declare(k, seen, out);
+            declare(v, seen, out);
+            entries.iter().for_each(|(k, v)| {
+                collect_decls(k, seen, out);
+                collect_decls(v, seen, out)
+            });
+        }
+        Value::Union(t, v) | Value::Option(t, Some(v)) => {
+            declare(t, seen, out);
+            collect_decls(v, seen, out);
+        }
+        Value::Option(t, None) | Value::Enum(t, _) | Value::Reserved(t, _) => declare(t, seen, out),
+        Value::Error(v) => collect_decls(v, seen, out),
+        Value::Named(n, _) => declare(&Type::Named(n.clone()), seen, out),
+        Value::Super(t, v, sub) => {
+            declare(t, seen, out);
+            declare(sub, seen, out);
+            collect_decls(v, seen, out);
+        }
+        _ => {}
     }
 }
 
@@ -67,7 +105,7 @@ fn collect_type_value_decls(v: &Value, seen: &mut HashSet<String>, out: &mut Vec
 /// Returns the SUP text of `v` without type declarations.
 pub fn format_value(v: &Value) -> String {
     let mut s = String::new();
-    fmt_value(&Context::new(), &mut s, v, Deco::Yes);
+    fmt_value(None, &mut s, v, Deco::Yes);
     s
 }
 
@@ -104,6 +142,20 @@ fn implied(p: Primitive) -> bool {
     )
 }
 
+/// Decorates a container value with its type, `open`, `elem`, and
+/// `close` (e.g., `[`, `int64`, and `]`).
+fn decorate_container(s: &mut String, open: &str, elems: &[&Type], close: &str) {
+    s.push_str("::");
+    s.push_str(open);
+    for (i, t) in elems.iter().enumerate() {
+        if i > 0 {
+            s.push(':');
+        }
+        s.push_str(&t.to_string());
+    }
+    s.push_str(close);
+}
+
 fn decorate(s: &mut String, t: &Type) {
     s.push_str("::");
     if matches!(t, Type::Union(_)) {
@@ -115,22 +167,42 @@ fn decorate(s: &mut String, t: &Type) {
     }
 }
 
-/// Returns the type implied by the values of a container, which is `none`
-/// for no values and otherwise the union of their types.
-fn implied_elem_type(sctx: &Context, vals: &mut dyn Iterator<Item = &Value>) -> Type {
-    let types: Vec<Type> = vals
+/// Returns true if `t`, the element type of a container, is implied by the
+/// container's values: the type of every value if they have the same type,
+/// the union of their types if they don't, and `none` if there are none.
+/// (Go's formatter compares the types; this checks the values against the
+/// type so no types are created.)
+fn implied_elem_type(t: &Type, vals: &mut dyn Iterator<Item = &Value>) -> bool {
+    let mut vals = vals
         .map(|v| match v {
-            Value::Union(_, inner) => inner.typ(sctx),
-            v => v.typ(sctx),
+            Value::Union(_, inner) => &**inner,
+            v => v,
         })
-        .collect();
-    if types.is_empty() {
-        return Type::NONE;
+        .peekable();
+    if vals.peek().is_none() {
+        return *t == Type::NONE;
     }
-    sctx.unique_union(types).unwrap_or(Type::NONE)
+    match t {
+        Type::Union(members) if members.len() > 1 => {
+            let mut seen = vec![false; members.len()];
+            for v in vals {
+                match members.iter().position(|m| v.has_type(m)) {
+                    Some(k) => seen[k] = true,
+                    None => return false,
+                }
+            }
+            seen.iter().all(|&b| b)
+        }
+        // A union of one type isn't implied: the values imply the type.
+        Type::Union(_) => false,
+        t => vals.all(|v| v.has_type(t)),
+    }
 }
 
-fn fmt_value(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
+/// Formats `v`.  A value of a super type is shown as a value of its
+/// subtype, whose types are created in `sctx` or, if it's `None`, a new
+/// context.
+fn fmt_value(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
     // The decoration of the values in this one.
     let inner = if deco == Deco::Implied {
         Deco::Implied
@@ -223,14 +295,14 @@ fn fmt_value(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
         }
         Value::Array(elem, vals) => {
             container(sctx, s, "[", "]", vals.iter(), inner);
-            if deco == Deco::Yes && implied_elem_type(sctx, &mut vals.iter()) != *elem {
-                decorate(s, &sctx.lookup_type_array(elem));
+            if deco == Deco::Yes && !implied_elem_type(elem, &mut vals.iter()) {
+                decorate_container(s, "[", &[elem], "]");
             }
         }
         Value::Set(elem, vals) => {
             container(sctx, s, "set[", "]", vals.iter(), inner);
-            if deco == Deco::Yes && implied_elem_type(sctx, &mut vals.iter()) != *elem {
-                decorate(s, &sctx.lookup_type_set(elem));
+            if deco == Deco::Yes && !implied_elem_type(elem, &mut vals.iter()) {
+                decorate_container(s, "set[", &[elem], "]");
             }
         }
         Value::Map(k, val, entries) => {
@@ -247,10 +319,11 @@ fn fmt_value(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
                 elem(sctx, s, v, inner);
             }
             s.push('}');
-            let ki = implied_elem_type(sctx, &mut entries.iter().map(|(k, _)| k));
-            let vi = implied_elem_type(sctx, &mut entries.iter().map(|(_, v)| v));
-            if deco == Deco::Yes && (ki != *k || vi != *val) {
-                decorate(s, &sctx.lookup_type_map(k, val));
+            if deco == Deco::Yes
+                && !(implied_elem_type(k, &mut entries.iter().map(|(k, _)| k))
+                    && implied_elem_type(val, &mut entries.iter().map(|(_, v)| v)))
+            {
+                decorate_container(s, "map{", &[k, val], "}");
             }
         }
         Value::Union(t, v) => {
@@ -291,7 +364,13 @@ fn fmt_value(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
                 }
             }
         },
-        Value::Super(..) => fmt_value(sctx, s, &v.defuse(sctx), deco),
+        Value::Super(..) => {
+            let v = match sctx {
+                Some(sctx) => v.defuse(sctx),
+                None => v.defuse(&Context::new()),
+            };
+            fmt_value(sctx, s, &v, deco)
+        }
         Value::Reserved(t, b) => {
             s.push_str("0x");
             for byte in b {
@@ -303,7 +382,7 @@ fn fmt_value(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
 }
 
 fn container<'a>(
-    sctx: &Context,
+    sctx: Option<&Context>,
     s: &mut String,
     open: &str,
     close: &str,
@@ -322,7 +401,7 @@ fn container<'a>(
 
 /// Formats an element of a container.  The union type of a union element
 /// is implied by the container's type.
-fn elem(sctx: &Context, s: &mut String, v: &Value, deco: Deco) {
+fn elem(sctx: Option<&Context>, s: &mut String, v: &Value, deco: Deco) {
     match v {
         Value::Union(_, inner) => fmt_value(sctx, s, inner, Deco::Yes),
         v => fmt_value(sctx, s, v, deco),
@@ -484,6 +563,116 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Field;
+
+    #[test]
+    fn container_decorations_match_go() {
+        // Expected output from `super -s` at e57d93de1.
+        let c = Context::new();
+        let int_str = c.must_lookup_type_union(&[Type::INT64, Type::STRING]);
+        let three = c.must_lookup_type_union(&[Type::INT64, Type::STRING, Type::BOOL]);
+        let u = |t: &Type, v: Value| Value::Union(t.clone(), Box::new(v));
+        let s = |x: &str| Value::String(x.into());
+        let cases = [
+            (
+                Value::Array(
+                    int_str.clone(),
+                    vec![u(&int_str, Value::Int64(1)), u(&int_str, s("a"))],
+                ),
+                r#"[1,"a"]"#,
+            ),
+            (
+                Value::Array(int_str.clone(), vec![u(&int_str, Value::Int64(1))]),
+                "[1]::[int64|string]",
+            ),
+            (
+                Value::Array(
+                    three.clone(),
+                    vec![u(&three, Value::Int64(1)), u(&three, s("a"))],
+                ),
+                r#"[1,"a"]::[int64|bool|string]"#,
+            ),
+            (
+                Value::Set(
+                    int_str.clone(),
+                    vec![u(&int_str, Value::Int64(1)), u(&int_str, s("a"))],
+                ),
+                r#"set[1,"a"]"#,
+            ),
+            (
+                Value::Map(
+                    Type::INT64,
+                    int_str.clone(),
+                    vec![(Value::Int64(1), u(&int_str, s("a")))],
+                ),
+                r#"map{1:"a"}::map{int64:int64|string}"#,
+            ),
+            (
+                Value::Map(
+                    Type::INT64,
+                    int_str.clone(),
+                    vec![
+                        (Value::Int64(1), u(&int_str, s("a"))),
+                        (Value::Int64(2), u(&int_str, Value::Int64(3))),
+                    ],
+                ),
+                r#"map{1:"a",2:3}"#,
+            ),
+            (Value::Array(Type::INT64, vec![Value::Int64(1)]), "[1]"),
+            (Value::Array(Type::NONE, vec![]), "[]"),
+        ];
+        for (v, want) in cases {
+            assert_eq!(format_value(&v), want);
+        }
+        // A union of one type isn't implied by its values.
+        let one = c.must_lookup_type_union(&[Type::INT64]);
+        let v = Value::Array(one.clone(), vec![u(&one, Value::Int64(1))]);
+        assert_eq!(format_value(&v), "[1]::[int64]");
+    }
+
+    #[test]
+    fn formatting_creates_no_context() {
+        // A context of a recursive named type is never freed, so formatting
+        // mustn't create one per call.
+        let c = Context::new();
+        let (list, patch) = c.declare_type_named("list").unwrap();
+        let next = c.nullable(&Type::Named(list.clone()));
+        let rec = c.must_lookup_type_record(vec![Field::new("next", next)]);
+        c.bind_type_named(patch.unwrap(), &list, &rec).unwrap();
+        let v = Value::Named(list, Box::new(Value::record([("next", Value::Null)])));
+        let arr = Value::Array(
+            Type::Named(match &c.lookup_by_name("list").unwrap() {
+                Type::Named(n) => n.clone(),
+                _ => unreachable!(),
+            }),
+            vec![v],
+        );
+        let before = crate::context::contexts_created();
+        assert_eq!(format_value(&arr), "[{next:null}::list]");
+        assert_eq!(arr.to_string(), "[{next:null}::list]");
+        assert_eq!(crate::context::contexts_created(), before);
+    }
+
+    #[test]
+    fn mixed_bindings_dont_panic() {
+        // A value can mix two contexts' bindings of a name, which has no
+        // type; formatting it shows each binding's value.
+        let (c1, c2) = (Context::new(), Context::new());
+        let Type::Named(f1) = c1.lookup_type_named("foo", &Type::INT64).unwrap() else {
+            unreachable!()
+        };
+        let Type::Named(f2) = c2.lookup_type_named("foo", &Type::STRING).unwrap() else {
+            unreachable!()
+        };
+        let a = Value::Named(f1, Box::new(Value::Int64(1)));
+        let b = Value::Named(f2, Box::new(Value::String("x".into())));
+        let rec = Value::record([("a", a), ("b", b)]);
+        assert_eq!(rec.to_string(), r#"{a:1::foo,b:"x"::foo}"#);
+        let arr = Value::Array(Type::NULL, vec![rec.clone()]);
+        assert_eq!(arr.to_string(), r#"[{a:1::foo,b:"x"::foo}]::[null]"#);
+        let mut f = Formatter::new();
+        assert_eq!(f.format(&rec), "type foo=int64\n{a:1::foo,b:\"x\"::foo}");
+    }
 
     #[test]
     fn floats() {

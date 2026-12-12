@@ -158,3 +158,132 @@ fn option_of_none_type_value_is_an_error() {
         "option(int64)"
     );
 }
+
+/// The type value of `foo={x:foo=int64}`, which defines `foo` again inside
+/// its own definition.
+const FOO_IN_FOO: &[u8] = &[
+    55, 3, b'f', b'o', b'o', 48, 1, 1, b'x', 55, 3, b'f', b'o', b'o', 8,
+];
+
+#[test]
+fn name_defined_in_its_own_definition_is_an_error() {
+    // Go fails cleanly here; Rust used to panic on the unbound type.
+    let c = Context::new();
+    assert!(c.decode_type_value(FOO_IN_FOO).is_err());
+    // The same type value as the body of a value of type type.
+    assert!(crate::Value::decode(&Context::new(), &Type::TYPE, FOO_IN_FOO).is_err());
+    // A name the calling thread declared and hasn't bound yet.
+    let c = Context::new();
+    let (_foo, patch) = c.declare_type_named("foo").unwrap();
+    assert!(patch.is_some());
+    assert!(c.declare_type_named("foo").is_err());
+    assert!(c.lookup_type_named("foo", &Type::INT64).is_err());
+    assert!(c.decode_type_value(&[55, 3, b'f', b'o', b'o', 8]).is_err());
+}
+
+#[test]
+fn concurrent_decodes_of_a_named_type_succeed() {
+    // A thread that finds the name declared by another waits for it to be
+    // bound.  (Go fails spuriously here; see port/DIVERGENCES.md.)
+    let c0 = Context::new();
+    let fields: Vec<Field> = (0..200)
+        .map(|i| {
+            let p = Type::Primitive(Primitive::from_id(i % 30).unwrap());
+            Field::new(
+                format!("f{i}"),
+                c0.lookup_type_array(&c0.lookup_type_set(&p)),
+            )
+        })
+        .collect();
+    let foo = c0
+        .lookup_type_named("foo", &c0.must_lookup_type_record(fields))
+        .unwrap();
+    let tv = Arc::new(encode_type_value(&foo).unwrap());
+    for _ in 0..200 {
+        let c = Context::new();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (c, tv, barrier) = (c.clone(), tv.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    c.decode_type_value(&tv).map(|(t, _)| t)
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap().unwrap(), foo);
+        }
+    }
+}
+
+#[test]
+fn conflicting_bindings_are_errors() {
+    let c = Context::new();
+    c.lookup_type_named("foo", &Type::INT64).unwrap();
+    // foo=string as a type value.
+    let tv = [55, 3, b'f', b'o', b'o', Primitive::String.id() as u8];
+    assert!(matches!(
+        c.decode_type_value(&tv),
+        Err(Error::Redefined(name)) if name == "foo"
+    ));
+    // The same binding is fine.
+    let tv = [55, 3, b'f', b'o', b'o', 8];
+    assert_eq!(c.decode_type_value(&tv).unwrap().0.type_id(), 48);
+    // foo=string from another context.
+    let other = Context::new();
+    let foo = other.lookup_type_named("foo", &Type::STRING).unwrap();
+    assert!(matches!(
+        c.translate_type(&foo),
+        Err(Error::Redefined(name)) if name == "foo"
+    ));
+    let rec = other.must_lookup_type_record(vec![field("a", &foo)]);
+    assert!(c.translate_type(&rec).is_err());
+}
+
+#[test]
+fn translation_cache_is_bounded() {
+    let c = Context::new();
+    for i in 0..(MAX_TRANSLATED + 100) {
+        let other = Context::new();
+        let t = other.lookup_type_array(&Type::INT64);
+        assert_eq!(c.translate_type(&t).unwrap().type_id(), 48);
+        assert!(c.n_translated() <= MAX_TRANSLATED, "{i}");
+    }
+}
+
+#[test]
+fn concurrent_mutually_recursive_decodes_dont_deadlock() {
+    // A={b:B={a:A|null}|null} and B={a:A={b:B|null}|null}: each thread
+    // declares its root and finds the other name declared by the other
+    // thread.  Rust fails one or both decodes instead of deadlocking.
+    let c = Context::new();
+    let (a, pa) = c.declare_type_named("A").unwrap();
+    let (b, pb) = c.declare_type_named("B").unwrap();
+    let (ta, tb) = (Type::Named(a.clone()), Type::Named(b.clone()));
+    let ra = c.must_lookup_type_record(vec![field("b", &c.nullable(&tb))]);
+    let rb = c.must_lookup_type_record(vec![field("a", &c.nullable(&ta))]);
+    c.bind_type_named(pa.unwrap(), &a, &ra).unwrap();
+    c.bind_type_named(pb.unwrap(), &b, &rb).unwrap();
+    let tvs = [
+        encode_type_value(&ta).unwrap(),
+        encode_type_value(&tb).unwrap(),
+    ];
+    for _ in 0..500 {
+        let c = Context::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for tv in tvs.clone() {
+            let (c, barrier, tx) = (c.clone(), barrier.clone(), tx.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                tx.send(c.decode_type_value(&tv).map(|(t, _)| t.to_string()).ok())
+                    .unwrap();
+            });
+        }
+        for _ in 0..2 {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("deadlock");
+        }
+    }
+}

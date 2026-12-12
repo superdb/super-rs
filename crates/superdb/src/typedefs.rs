@@ -577,6 +577,9 @@ pub struct TypeDefsMapper {
     cache: HashMap<u32, Option<Type>>,
     patches: HashMap<String, Patch>,
     depth: usize,
+    /// A name the table binds to a type other than the context's, if a
+    /// lookup failed for that reason (for errors; Go has none).
+    redefined: Option<String>,
 }
 
 impl TypeDefsMapper {
@@ -588,7 +591,14 @@ impl TypeDefsMapper {
             cache: HashMap::new(),
             patches: HashMap::new(),
             depth: 0,
+            redefined: None,
         }
+    }
+
+    /// Returns a name the table binds to a type other than the context's,
+    /// if a lookup failed for that reason.
+    pub fn redefined(&self) -> Option<&str> {
+        self.redefined.as_deref()
     }
 
     /// Returns the table the mapper maps.
@@ -736,10 +746,16 @@ impl TypeDefsMapper {
             let Type::Named(named) = &typ else {
                 unreachable!()
             };
-            named.wait();
+            named.wait().ok()?;
             self.cache.insert(id, Some(typ.clone()));
             let ok = match self.lookup_type(inner_id) {
-                Some(inner) => self.sctx.any_to_super(&inner) == *named.inner(),
+                Some(inner) => {
+                    let ok = self.sctx.any_to_super(&inner) == *named.inner();
+                    if !ok && self.redefined.is_none() {
+                        self.redefined = Some(name.clone());
+                    }
+                    ok
+                }
                 None => false,
             };
             if !ok {
@@ -753,13 +769,21 @@ impl TypeDefsMapper {
         let mut comps = self.defs.conncomps(id)?;
         if comps.is_empty() {
             let inner = self.lookup_type(inner_id)?;
-            return self.sctx.lookup_type_named(&name, &inner).ok();
+            return match self.sctx.lookup_type_named(&name, &inner) {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    if matches!(err, Error::Redefined(_)) && self.redefined.is_none() {
+                        self.redefined = Some(name);
+                    }
+                    None
+                }
+            };
         }
         // A name being resolved by a call frame up the stack is declared but
         // not yet bound.  That frame binds it, so it's left out here as
         // declare_block would wait for it to be bound.
         comps.retain(|cid| !self.patches.contains_key(&cid.name));
-        let patches = self.sctx.declare_block(&comps);
+        let patches = self.sctx.declare_block(&comps).ok()?;
         let names: Vec<String> = patches.iter().map(|p| p.named.name().to_string()).collect();
         for p in patches {
             self.patches.insert(p.named.name().to_string(), p);
@@ -978,5 +1002,78 @@ mod tests {
         assert!(TypeDefsMapper::new(&Context::new(), defs)
             .lookup_type(48)
             .is_none());
+    }
+
+    #[test]
+    fn mapped_rebinding_fails() {
+        let sctx = Context::new();
+        sctx.lookup_type_named("foo", &Type::INT64).unwrap();
+        let defs = |inner: Primitive| {
+            Arc::new(TypeDefs::from_bytes(&table(&[named("foo", inner.id())])).unwrap())
+        };
+        assert!(TypeDefsMapper::new(&sctx, defs(Primitive::String))
+            .lookup_type(48)
+            .is_none());
+        let mut m = TypeDefsMapper::new(&sctx, defs(Primitive::String));
+        assert!(m.lookup_type(48).is_none());
+        assert_eq!(m.redefined(), Some("foo"));
+        let foo = TypeDefsMapper::new(&sctx, defs(Primitive::Int64))
+            .lookup_type(48)
+            .unwrap();
+        assert_eq!(foo.type_id(), 48);
+    }
+
+    /// The table of `A={b:B|null}` and `B={a:A|null}`, and the ID of `A`
+    /// in it, with `A` first or `B` first.
+    fn mutual(a_first: bool) -> (Arc<TypeDefs>, u32) {
+        let c = Context::new();
+        let (a, pa) = c.declare_type_named("A").unwrap();
+        let (b, pb) = c.declare_type_named("B").unwrap();
+        let (ta, tb) = (Type::Named(a.clone()), Type::Named(b.clone()));
+        let ra = c.must_lookup_type_record(vec![Field::new("b", c.nullable(&tb))]);
+        let rb = c.must_lookup_type_record(vec![Field::new("a", c.nullable(&ta))]);
+        c.bind_type_named(pa.unwrap(), &a, &ra).unwrap();
+        c.bind_type_named(pb.unwrap(), &b, &rb).unwrap();
+        let mut enc = TypeDefsEncoder::new();
+        let id = enc.lookup_type(if a_first { &ta } else { &tb }).unwrap();
+        (Arc::new(TypeDefs::from_bytes(&enc.bytes()).unwrap()), id)
+    }
+
+    #[test]
+    fn concurrent_mutually_recursive_mappers_dont_deadlock() {
+        // Each thread declares the name of its root and waits for the other
+        // to bind the other name.  Go deadlocks here; Rust fails both
+        // lookups (see port/DIVERGENCES.md).
+        let tables = [mutual(true), mutual(false)];
+        for _ in 0..500 {
+            let sctx = Context::new();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let (tx, rx) = std::sync::mpsc::channel();
+            for (defs, id) in tables.iter().cloned() {
+                let (sctx, barrier, tx) = (sctx.clone(), barrier.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let mut m = TypeDefsMapper::new(&sctx, defs);
+                    barrier.wait();
+                    tx.send(m.lookup_type(id).map(|t| t.to_string())).unwrap();
+                });
+            }
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                got.push(
+                    rx.recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("deadlock"),
+                );
+            }
+            got.sort();
+            assert!(
+                got == [None, None] || got == [Some("A".into()), Some("B".into())],
+                "{got:?}"
+            );
+        }
+        // One at a time, both succeed.
+        let sctx = Context::new();
+        for (defs, id) in tables {
+            assert!(TypeDefsMapper::new(&sctx, defs).lookup_type(id).is_some());
+        }
     }
 }

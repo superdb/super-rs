@@ -98,12 +98,21 @@ use serde::{Deserialize, Serialize};
 /// if the value doesn't conform to `T`'s static type (e.g., a field that
 /// isn't an `Option` is skipped when it's serialized).
 pub fn to_value<T: Serialize + DeserializeOwned>(value: &T) -> Result<Value> {
+    to_value_in(&Context::new(), value)
+}
+
+/// [`to_value`], inferring the type of a value of a type that can't be
+/// traced in `sctx`.
+pub(crate) fn to_value_in<T: Serialize + DeserializeOwned>(
+    sctx: &Context,
+    value: &T,
+) -> Result<Value> {
     match schema::cached_type_of::<T>()? {
         Some((sctx, t)) => {
             let v = value.serialize(ser::Serializer::new(&sctx))?;
             coerce::coerce(&sctx, v, &t)
         }
-        None => value.serialize(ser::Serializer::new(&Context::new())),
+        None => value.serialize(ser::Serializer::new(sctx)),
     }
 }
 
