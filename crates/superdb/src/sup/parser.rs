@@ -482,7 +482,16 @@ impl<'r> Parser<'r> {
         if self.lexer.match_byte(b'=')? {
             return msg("embedded type syntax ::=<type> no longer supported");
         }
-        let typ = no_eof(self.match_type_component())?;
+        // A decorator without a type, or with one cut off at EOF, is an
+        // error.  (Go drops it or panics; see port/DIVERGENCES.md.)
+        let typ = match self.match_type_component() {
+            Ok(Some(typ)) => typ,
+            Ok(None) => {
+                return msg(format!("line {}: syntax error", self.lexer.line));
+            }
+            Err(LexError::Eof) => return Err(self.error("incomplete type decorator at EOF")),
+            Err(err) => return Err(err),
+        };
         Ok((AstValue::Decorated(Box::new(val), typ), true))
     }
 

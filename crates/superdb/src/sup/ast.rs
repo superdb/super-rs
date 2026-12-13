@@ -51,7 +51,7 @@ pub(crate) enum AstValue {
     Some(Box<AstValue>),
     /// A value with a decorator, which may be empty (e.g., `1::` followed
     /// by no type).
-    Decorated(Box<AstValue>, Option<AstType>),
+    Decorated(Box<AstValue>, AstType),
     /// A value preceded by type declarations.
     Decls(Vec<TypeDecl>, Box<AstValue>),
     /// Where Go's parser leaves a nil value (e.g., `{a:}` at the end of the

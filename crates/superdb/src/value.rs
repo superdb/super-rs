@@ -751,6 +751,59 @@ fn sort_set(vals: Vec<Value>) -> Vec<Value> {
     keyed.into_iter().map(|(_, v)| v).collect()
 }
 
+/// Returns true if `v`, a value of a super type's fused type, can be a
+/// value of its subtype `sub`, matching them as [`defuse_to`] does: a union
+/// value by its member, a record by the fields of `sub` (any others must be
+/// missing or none), containers by their elements, and a nested value of a super
+/// type by its own subtype (it's checked on its own).
+pub(crate) fn fits_subtype(v: &Value, sub: &Type) -> bool {
+    // Records and errors are matched part by part below, since has_type
+    // would walk them all again at each level.
+    if !matches!(v, Value::Record(_) | Value::Error(_)) && v.has_type(sub) {
+        return true;
+    }
+    crate::stack::grow(|| match (v, sub) {
+        (Value::Super(_, _, s), Type::Union(members)) => s == sub || members.contains(s),
+        (Value::Super(_, _, s), _) => s == sub,
+        (Value::Union(_, inner), _) if !matches!(sub, Type::Union(_)) => fits_subtype(inner, sub),
+        (_, Type::Union(members)) => {
+            let inner = match v {
+                Value::Union(_, inner) => inner,
+                v => v,
+            };
+            members.iter().any(|m| fits_subtype(inner, m))
+        }
+        (Value::Record(fields), Type::Record(sf)) => {
+            sf.iter().all(|f| {
+                fields
+                    .iter()
+                    .find(|(n, _)| *n == f.name)
+                    .is_some_and(|(_, v)| fits_subtype(v, &f.ty))
+            }) && fields.iter().all(|(n, v)| {
+                sf.iter().any(|f| f.name == *n)
+                    || matches!(
+                        v.under(),
+                        Value::Missing | Value::None | Value::Option(_, None)
+                    )
+            })
+        }
+        (Value::Array(_, vals), Type::Array(e)) | (Value::Set(_, vals), Type::Set(e)) => {
+            vals.iter().all(|v| fits_subtype(v, e))
+        }
+        (Value::Map(_, _, entries), Type::Map(kv)) => entries
+            .iter()
+            .all(|(k, v)| fits_subtype(k, &kv.0) && fits_subtype(v, &kv.1)),
+        (Value::Option(_, Some(x)), Type::Option(t)) => fits_subtype(x, t),
+        (Value::Option(_, None), Type::Option(_)) => true,
+        (Value::Option(_, Some(x)), _) => fits_subtype(x, sub),
+        (Value::Error(x), Type::Error(t)) => fits_subtype(x, t),
+        (Value::Enum(Type::Enum(symbols), k), Type::Enum(sub_symbols)) => symbols
+            .get(*k as usize)
+            .is_some_and(|name| sub_symbols.contains(name)),
+        _ => false,
+    })
+}
+
 /// Converts `v`, a value of a super type's fused type, to a value of its subtype
 /// `sub`.
 fn defuse_to(sctx: Option<&Context>, v: &Value, sub: &Type) -> Value {

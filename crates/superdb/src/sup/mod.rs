@@ -952,4 +952,73 @@ mod tests {
             ],
         );
     }
+
+    // Go drops these decorators or panics (port/DIVERGENCES.md).
+    #[test]
+    fn decorators_without_types_are_errors() {
+        let eof = "incomplete type decorator at EOF";
+        let mut bad: Vec<(&str, &str)> = [
+            "[1]::[int64",
+            "1::option(int64",
+            "{a:1}::{a:int64",
+            "\"a\"::enum(a,b",
+            "1::[",
+            "1::{",
+            "1::enum(a",
+            "1::(int64|string",
+            "1::(int64",
+            "1::set[int64",
+            "1::map{int64:string",
+            "1::error(int64",
+            "1::super(int64",
+            "{a:1}::{a",
+            "{a:1}::{a:",
+        ]
+        .into_iter()
+        .map(|t| (t, eof))
+        .collect();
+        bad.extend([
+            ("{a:\"x\"::}", "line 1: syntax error"),
+            ("[\"x\"::,1]", "line 1: syntax error"),
+        ]);
+        check_literals(&["[1::int8]", "1::(int64|string)", "{a:1::int8}"], &bad);
+    }
+
+    // Go reads these and defuses them to errors or drops fields
+    // (port/DIVERGENCES.md).
+    #[test]
+    fn super_values_must_fit_their_subtypes() {
+        let c = Context::new();
+        for (text, want) in [
+            ("super(1::(int64|string),<int64>)", "1"),
+            ("super({a:1,b:missing::(int64|missing)},<{a:int64}>)", "{a:1}"),
+            ("super({a:1,b:none::int64},<{a:int64}>)", "{a:1}"),
+            (
+                "super([1::(int64|string),\"x\"::(int64|string)],<[int64|string]>)",
+                "[1,\"x\"]",
+            ),
+            ("super(super(1,<int64>),<int64>)", "1"),
+            (
+                "super([super({a:1},<{a:int64}>),super({b:2},<{b:int64}>)],<[{a:int64}|{b:int64}]>)",
+                "[{a:1},{b:2}]",
+            ),
+        ] {
+            let v = parse_value(&c, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(format_value(&v), want, "{text}");
+        }
+        check_literals(
+            &[],
+            &[
+                (
+                    "super(1::(int64|string),<string>)",
+                    "value 1::(int64|string) of a super type can't be a value of its subtype \"string\"",
+                ),
+                ("super(\"a\"::(int64|string),<int64>)", "subtype \"int64\""),
+                ("super({a:1,b:2},<{a:int64}>)", "subtype \"{a:int64}\""),
+                ("super({a:1},<{a:int64,b:int64}>)", "subtype"),
+                ("super(super(1,<int64>),<string>)", "subtype \"string\""),
+                ("[super(1::(int64|string),<string>)]", "subtype \"string\""),
+            ],
+        );
+    }
 }

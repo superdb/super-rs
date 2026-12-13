@@ -415,6 +415,39 @@ an entry says when that hasn't happened yet.
   encoding.  The SUP harness reads Go's values from `-f bsup -rows`.
   Not yet fixed in Go.
 
+## SUP decorators without types (Go bug)
+
+- What: Go's SUP parser takes a decorator whose type is cut off at EOF,
+  or that has no type before a `,`, `]`, or `}`, as no decorator.  Its
+  analyzer then panics on most (`[1]::[int64`, `1::option(int64`,
+  `{a:1}::{a:int64`, `"a"::enum(a,b`, `1::[`, `1::{`, `1::enum(a`,
+  `1::error(int64`, `1::super(int64`) and drops the rest silently
+  (`1::(int64|string`, `1::(int64`, `1::set[int64`,
+  `1::map{int64:string` read as `1`; `{a:"x"::}` as `{a:"x"}`).  Rust
+  fails with "incomplete type decorator at EOF", or "syntax error" for
+  a decorator without a type.
+- Where: `crates/superdb/src/sup/parser.rs` (`match_decorator`); Go's
+  `sup/parser-values.go` (`matchDecorator`, which wraps the type in
+  `noEOF`).  The SUP harness lists the cases as known differences.  Not
+  yet fixed in Go.
+
+## SUP super values whose subtypes don't fit them (Go bug)
+
+- What: Go's SUP reader accepts a value of a super type whose subtype
+  doesn't fit the value, as in `super(1::(int64|string),<string>)`,
+  `super({a:1},<{a:int64,b:int64}>)`, or `super({a:1,b:2},<{a:int64}>)`.
+  Defusing one gives an error value ("downcast: type mismatch to
+  string") or drops the fields not in the subtype.  Rust's SUP reader
+  fails ("value 1::(int64|string) of a super type can't be a value of
+  its subtype "string"").  A value fits a subtype as `defuse_to` matches
+  them: a union value by its member, a record by the subtype's fields
+  (its other fields must be missing or none), containers by their
+  elements, and a nested value of a super type by its own subtype (equal
+  to the type expected, or one of its union members).
+- Where: `crates/superdb/src/value.rs` (`fits_subtype`) and
+  `sup/analyzer.rs` (`build`); Go's `sup/analyzer.go`.  The SUP harness
+  lists the cases as known differences.  Not yet fixed in Go.
+
 ## SUP float formatting at the int64 limits
 
 - What: SUP formats a float with an integral value as an integer and a

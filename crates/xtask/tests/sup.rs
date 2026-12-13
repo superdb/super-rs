@@ -44,9 +44,48 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// `tests/data/sup-cases.txt` and the DIVERGENCES.md entry that explains
 /// it.  Each must mismatch, so a fixed Go bug shows up here.
 const INT_RANGE: &str = "SUP integers out of the range of their types";
+const DECORATOR: &str = "SUP decorators without types";
+const SUBTYPE: &str = "SUP super values whose subtypes don't fit them";
 const WRAP: &str = "SUP durations and times wrap on overflow";
 
 const EXPECTED: &[(&str, &str)] = &[
+    ("truncated decorator [1]::[int64", DECORATOR),
+    ("truncated decorator 1::option(int64", DECORATOR),
+    ("truncated decorator {a:1}::{a:int64", DECORATOR),
+    ("truncated decorator \"a\"::enum(a,b", DECORATOR),
+    ("truncated decorator 1::[", DECORATOR),
+    ("truncated decorator 1::{", DECORATOR),
+    ("truncated decorator 1::enum(a", DECORATOR),
+    ("truncated decorator 1::(int64|string", DECORATOR),
+    ("truncated decorator 1::(int64", DECORATOR),
+    ("truncated decorator 1::set[int64", DECORATOR),
+    ("truncated decorator 1::map{int64:string", DECORATOR),
+    ("truncated decorator 1::super(int64", DECORATOR),
+    ("truncated decorator 1::error(int64", DECORATOR),
+    ("truncated decorator {a:1}::{a", DECORATOR),
+    ("truncated decorator {a:1}::{a:", DECORATOR),
+    ("decorators without types: {a:\"x\"::}", DECORATOR),
+    ("decorators without types: [\"x\"::,1]", DECORATOR),
+    (
+        "super values and their subtypes: super(1::(int64|string),<string>)",
+        SUBTYPE,
+    ),
+    (
+        "super values and their subtypes: super(\"a\"::(int64|string),<int64>)",
+        SUBTYPE,
+    ),
+    (
+        "super values and their subtypes: super({a:1,b:2},<{a:int64}>)",
+        SUBTYPE,
+    ),
+    (
+        "super values and their subtypes: super({a:1},<{a:int64,b:int64}>)",
+        SUBTYPE,
+    ),
+    (
+        "super values and their subtypes: super(super(1,<int64>),<string>)",
+        SUBTYPE,
+    ),
     ("primitives: 200::int8", INT_RANGE),
     ("numeric edges: 256::uint8", INT_RANGE),
     ("numeric edges: -129::int8", INT_RANGE),

@@ -150,14 +150,11 @@ impl<'a> Analyzer<'a> {
                 self.bind_type_decls(decls)?;
                 self.convert_value(val)
             }
-            AstValue::Decorated(val, typ) => match typ {
-                Some(typ) => {
-                    let decorator = self.convert_type(typ)?;
-                    let v = self.convert_value(val)?;
-                    self.decorate(v, &decorator)
-                }
-                None => self.convert_value(val),
-            },
+            AstValue::Decorated(val, typ) => {
+                let decorator = self.convert_type(typ)?;
+                let v = self.convert_value(val)?;
+                self.decorate(v, &decorator)
+            }
             AstValue::Primitive(name, text) => self.convert_primitive(name, text),
             AstValue::TypeValue(t) => self.convert_type_value(t),
             AstValue::Record(fields) => {
@@ -770,7 +767,15 @@ fn build_as(val: &Typed, typ: &Type) -> Result<Value> {
                 let Type::Super(inner) = typ else {
                     unreachable!()
                 };
-                Value::Super((**inner).clone(), Box::new(build(v)?), sub.clone())
+                let v = build(v)?;
+                if !crate::value::fits_subtype(&v, sub) {
+                    return err(format!(
+                        "value {} of a super type can't be a value of its subtype {}",
+                        super::format_value(&v),
+                        quote(&format_type(sub))
+                    ));
+                }
+                Value::Super((**inner).clone(), Box::new(v), sub.clone())
             }
             Typed::Option(_, v) => {
                 let Type::Option(inner) = typ else {
