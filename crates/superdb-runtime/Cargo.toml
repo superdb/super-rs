@@ -11,11 +11,16 @@ publish = false
 # The hash function.
 blake3 = "1"
 crossbeam-channel = "0.5"
+# Go's regexp (RE2) for regexp, regexp_replace, grep and grok; see
+# expr/function/goregexp.rs for the translation from Go's syntax.
+regex = "1.10"
 # Recursive walks of types grow the stack as superdb's do.
 stacker = "0.1.25"
 superdb = { path = "../superdb" }
 superdb-dag = { path = "../superdb-dag" }
 superdb-sio = { path = "../superdb-sio" }
 superdb-vector = { path = "../superdb-vector" }
+# Go's grep normalizes its pattern to NFC.
+unicode-normalization = "0.1"
 # The uuid function.
 uuid = { version = "1", features = ["v7"] }
