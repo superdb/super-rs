@@ -162,6 +162,12 @@ fn fused() {
     }
 }
 
+/// Type values in plain, dict, and const vectors.
+#[test]
+fn type_values() {
+    check("typevals");
+}
+
 #[test]
 fn recursive() {
     check("rec");
@@ -176,19 +182,15 @@ fn recursive() {
 
 /// Writing the values of each file in tests/data, as SuperDB decodes
 /// them, reproduces the file byte for byte, in row frames and in column
-/// frames.  (Not yet rec.cols.bsup: SuperDB writes a vector of type values
-/// as a dictionary or constant when it can, and collects the zone map of a
-/// constant one, which the writer doesn't do yet.)
+/// frames.
 #[test]
 fn same_bytes() {
     let mut identical = 0;
-    for stem in ["types", "mixed", "zones", "bools", "rec", "refs", "fused"] {
+    for stem in [
+        "types", "mixed", "zones", "bools", "rec", "refs", "fused", "typevals",
+    ] {
         for (kind, column_frames) in [("rows", false), ("cols", true)] {
             let name = format!("{stem}.{kind}.bsup");
-            // TODO: fused.cols.bsup differs from SuperDB's by 4 bytes.
-            if name == "rec.cols.bsup" || name == "fused.cols.bsup" {
-                continue;
-            }
             let Ok(go) = fs::read(data(&name)) else {
                 continue;
             };
@@ -211,5 +213,5 @@ fn same_bytes() {
             identical += 1;
         }
     }
-    assert_eq!(identical, 10);
+    assert_eq!(identical, 14);
 }

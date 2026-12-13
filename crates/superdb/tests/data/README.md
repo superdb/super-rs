@@ -40,3 +40,8 @@ compare equal without recursing forever.
 `fused.*` are JSON read by SuperDB (`fused.json`), whose arrays of records
 with differing fields SuperDB fuses into values of super types, and which
 defuse to arrays of unions of the records' types (`fused.expected.sup`).
+
+`typevals.*` have type values in plain, dict, and const vectors (a const
+one has bounds in the zone maps) and values of a super type, whose
+subtypes SuperDB enters in a column frame's table of type values as it
+encodes its vectors.

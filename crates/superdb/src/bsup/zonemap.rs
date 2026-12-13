@@ -16,8 +16,9 @@
 //! frame.  A path's type is the type of its bounds, or the union of their
 //! types if they differ between frames, with `missing` for the frames that
 //! have no bounds for the path.  Bounds are kept for numbers, strings,
-//! bytes, UUIDs, addresses, and enums (as the indexes of their symbols),
-//! inside records, unions, options, named types, errors, and super types,
+//! bytes, UUIDs, addresses, enums (as the indexes of their symbols), and
+//! type values (only where a frame has more than one at the path, all the
+//! same type, which SuperDB writes as a const vector), inside records, unions, options, named types, errors, and super types,
 //! but not inside arrays, sets, or maps.  If the values themselves have
 //! bounds (e.g., some are numbers), `min` and `max` are those bounds
 //! instead of records, and if nothing has bounds, they're `missing`.

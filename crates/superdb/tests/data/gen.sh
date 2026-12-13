@@ -36,6 +36,10 @@ python3 -c 'for i in range(5000): print("{b:%s,n:%d}" % ("true" if i % 3 == 0 el
 run "$SUPER" -f bsup -o bools.cols.bsup bools.sup
 rm -f bools.sup
 
+run "$SUPER" -f bsup -o typevals.cols.bsup typevals.sup
+run "$SUPER" -f bsup -rows -o typevals.rows.bsup typevals.sup
+run "$SUPER" -s -o typevals.expected.sup typevals.sup
+
 run "$SUPER" -i json -f bsup -o fused.cols.bsup fused.json
 run "$SUPER" -i json -f bsup -rows -o fused.rows.bsup fused.json
 run "$SUPER" -i json -s -o fused.expected.sup fused.json

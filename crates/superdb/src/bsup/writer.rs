@@ -96,7 +96,8 @@ struct Columns {
     /// The index in `roots` of the column of each value.
     tags: Vec<u32>,
     /// The types of the frame's type values and of its values of super
-    /// types.
+    /// types, entered as they're gathered to check that they can be (the
+    /// frame's table is made when it's encoded).
     types: TypeDefsEncoder,
     /// The size of the values as rows, which bounds the frame.
     bytes: usize,
@@ -266,7 +267,7 @@ impl<W: Write> Writer<W> {
                 zone_maps.collect(path, min, max)
             });
         }
-        let frame = column_frame(columns.roots, &columns.tags, columns.types, &fused)?;
+        let frame = column_frame(columns.roots, &columns.tags, &fused)?;
         let w = self
             .w
             .as_mut()
@@ -366,7 +367,7 @@ impl<W: Write> Writer<W> {
         for v in &vals {
             col.append(v, &mut types)?;
         }
-        column_frame(vec![(ty.clone(), col)], &[], types, &ty)
+        column_frame(vec![(ty.clone(), col)], &[], &ty)
     }
 
     /// Ends the super frame, flushes the underlying writer, and returns it.
@@ -386,15 +387,12 @@ impl<W: Write> Writer<W> {
 /// Returns a column frame of the values in `roots` (see
 /// [`encode_column_frame`]), where `types` has the types of the type values
 /// in the columns and `fused` is the fused type of the values.
-fn column_frame(
-    roots: Vec<(Type, Column)>,
-    tags: &[u32],
-    mut types: TypeDefsEncoder,
-    fused: &Type,
-) -> Result<Vec<u8>> {
-    // The fused type is in the table of the types of type values.
+fn column_frame(roots: Vec<(Type, Column)>, tags: &[u32], fused: &Type) -> Result<Vec<u8>> {
+    // The fused type is in the table of the types of type values, after
+    // those of the vectors, as SuperDB enters them.
+    let mut types = TypeDefsEncoder::new();
+    let frame = encode_column_frame(roots, tags, &mut types)?;
     let fused = types.lookup_type(fused)?;
-    let frame = encode_column_frame(roots, tags)?;
     let type_values = types.bytes();
     let sections = [
         &frame.vector_typedefs,

@@ -112,8 +112,9 @@ pub(crate) enum Column {
         bytes: Vec<u8>,
         offsets: Vec<u32>,
     },
-    /// Type values as type IDs of the frame's type values table.
-    Types(Vec<u32>),
+    /// Type values, which are entered in the frame's type values table
+    /// when the frame is encoded, in the order SuperDB enters them.
+    Types(Vec<Type>),
     /// The values of a type with one value: `null`, `missing`, or `none`.
     Unit(usize),
     Record {
@@ -152,7 +153,8 @@ pub(crate) enum Column {
     Super {
         all: bool,
         inner: Box<Column>,
-        subtypes: Vec<u32>,
+        /// Entered in the frame's type values table as `Types` are.
+        subtypes: Vec<Type>,
     },
     /// Options, with a tag of 1 for each that's none and the values of the
     /// rest in `inner`.
@@ -284,7 +286,11 @@ impl Column {
                     }
                     offsets.push(offset(bytes.len())?);
                 }
-                (Column::Types(ids), Value::Type(t)) => ids.push(types.lookup_type(t)?),
+                // `types` checks that the type can be entered in a table.
+                (Column::Types(ts), Value::Type(t)) => {
+                    types.lookup_type(t)?;
+                    ts.push(t.clone());
+                }
                 (Column::Unit(n), Value::Null | Value::Missing | Value::None) => *n += 1,
                 (Column::Record { len, fields }, Value::Record(vals)) => {
                     if fields.len() != vals.len() {
@@ -402,7 +408,8 @@ impl Column {
                     } else {
                         col.append(inner, types)?;
                     }
-                    subtypes.push(types.lookup_type(sub)?);
+                    types.lookup_type(sub)?;
+                    subtypes.push(sub.clone());
                 }
                 (Column::Option { tags, nones, inner }, Value::Option(_, opt)) => match opt {
                     Some(v) => {
@@ -449,11 +456,20 @@ pub(crate) struct ColumnFrame {
 /// Encodes a column frame of the values in `roots`, which has the column
 /// of each type of value with the type, where `tags` has the index in
 /// `roots` of the column of each value in order.
-pub(crate) fn encode_column_frame(roots: Vec<(Type, Column)>, tags: &[u32]) -> Result<ColumnFrame> {
+///
+/// The types of type values and of the subtypes of values of super types
+/// are entered in `types`, the frame's type values table, as the vectors
+/// are encoded, depth first, as SuperDB enters them.
+pub(crate) fn encode_column_frame(
+    roots: Vec<(Type, Column)>,
+    tags: &[u32],
+    types: &mut TypeDefsEncoder,
+) -> Result<ColumnFrame> {
     let mut vtypes = TypeDefsEncoder::new();
     let mut e = Encoder {
         loc: Vec::new(),
         data: Vec::new(),
+        types,
     };
     put_uvarint(&mut e.loc, roots.len() as u64);
     for (ty, _) in &roots {
@@ -463,7 +479,7 @@ pub(crate) fn encode_column_frame(roots: Vec<(Type, Column)>, tags: &[u32]) -> R
         e.uint32s(tags);
     }
     for (_, col) in roots {
-        e.vector(col);
+        e.vector(col)?;
     }
     Ok(ColumnFrame {
         vector_typedefs: vtypes.bytes(),
@@ -472,9 +488,11 @@ pub(crate) fn encode_column_frame(roots: Vec<(Type, Column)>, tags: &[u32]) -> R
     })
 }
 
-struct Encoder {
+struct Encoder<'a> {
     loc: Vec<u8>,
     data: Vec<u8>,
+    /// The frame's type values table.
+    types: &'a mut TypeDefsEncoder,
 }
 
 /// How the values of a vector of integers or strings are encoded.
@@ -520,7 +538,7 @@ fn plan<K: std::hash::Hash + Eq>(n: usize, key: impl Fn(usize) -> K) -> Plan {
     }
 }
 
-impl Encoder {
+impl Encoder<'_> {
     /// Appends a segment and its locator.  The segment is compressed if
     /// `compress` is set and that makes it smaller.
     fn segment(&mut self, bytes: &[u8], compress: bool) {
@@ -536,6 +554,20 @@ impl Encoder {
         self.loc.push(0);
         put_uvarint(&mut self.loc, bytes.len() as u64);
         self.data.extend_from_slice(bytes);
+    }
+
+    /// The IDs of `ts` in the frame's type values table.
+    fn lookup_types(&mut self, ts: &[Type]) -> Result<Vec<u32>> {
+        ts.iter().map(|t| self.types.lookup_type(t)).collect()
+    }
+
+    /// Appends a plain vector of type values.
+    fn types(&mut self, ts: &[Type]) -> Result<()> {
+        let ids = self.lookup_types(ts)?;
+        self.loc.push(KIND_PLAIN);
+        self.count(ids.len());
+        self.uint32s(&ids);
+        Ok(())
     }
 
     fn uint32s(&mut self, vals: &[u32]) {
@@ -590,7 +622,7 @@ impl Encoder {
     }
 
     /// Appends the vector of `col`.
-    fn vector(&mut self, col: Column) {
+    fn vector(&mut self, col: Column) -> Result<()> {
         crate::stack::grow(|| {
             match col {
                 Column::Ints { signed, vals } => match plan(vals.len(), |i| vals[i]) {
@@ -649,12 +681,18 @@ impl Encoder {
                     let val = |i: usize| &bytes[offsets[i] as usize..offsets[i + 1] as usize];
                     // UUIDs and the bodies of super(all) are always plain.
                     if matches!(ty, Primitive::Uuid | Primitive::All) {
-                        return self.bytes(&bytes, &offsets);
+                        {
+                            self.bytes(&bytes, &offsets);
+                            return Ok(());
+                        }
                     }
                     if n == 0 && ty == Primitive::String {
                         // SuperDB writes a string vector with no values as a
                         // const vector.
-                        return self.constant(0, &[]);
+                        {
+                            self.constant(0, &[]);
+                            return Ok(());
+                        }
                     }
                     match plan(n, val) {
                         Plan::Plain => self.bytes(&bytes, &offsets),
@@ -677,11 +715,20 @@ impl Encoder {
                         }
                     }
                 }
-                Column::Types(ids) => {
-                    self.loc.push(KIND_PLAIN);
-                    self.count(ids.len());
-                    self.uint32s(&ids);
-                }
+                // As SuperDB does, type values are a dict or const vector
+                // when they can be, with the types of a dict's values
+                // entered in the table in order, and a const's type in its
+                // body (not in the table).
+                Column::Types(ts) => match plan(ts.len(), |i| &ts[i]) {
+                    Plan::Plain => self.types(&ts)?,
+                    Plan::Const => self.constant(ts.len(), &body(&Value::Type(ts[0].clone()))),
+                    Plan::Dict(firsts, counts, index) => {
+                        self.loc.push(KIND_DICT);
+                        let distinct: Vec<Type> = firsts.iter().map(|&i| ts[i].clone()).collect();
+                        self.types(&distinct)?;
+                        self.dict(&counts, &index);
+                    }
+                },
                 Column::Unit(n) => {
                     self.loc.push(KIND_PLAIN);
                     self.count(n);
@@ -692,14 +739,14 @@ impl Encoder {
                         self.count(len);
                     }
                     for f in fields {
-                        self.vector(f);
+                        self.vector(f)?;
                     }
                 }
                 Column::List { offsets, elems, .. } => {
                     self.loc.push(KIND_PLAIN);
                     self.count(offsets.len() - 1);
                     self.uint32s(&offsets);
-                    self.vector(*elems);
+                    self.vector(*elems)?;
                 }
                 Column::Map {
                     offsets,
@@ -709,8 +756,8 @@ impl Encoder {
                     self.loc.push(KIND_PLAIN);
                     self.count(offsets.len() - 1);
                     self.uint32s(&offsets);
-                    self.vector(*keys);
-                    self.vector(*vals);
+                    self.vector(*keys)?;
+                    self.vector(*vals)?;
                 }
                 Column::Union { tags, members, .. } => {
                     self.loc.push(KIND_PLAIN);
@@ -721,7 +768,7 @@ impl Encoder {
                         self.uint32s(&tags);
                     }
                     for m in members {
-                        self.vector(m);
+                        self.vector(m)?;
                     }
                 }
                 Column::Enum(vals) => {
@@ -731,19 +778,19 @@ impl Encoder {
                 }
                 Column::Error(inner) => {
                     self.loc.push(KIND_PLAIN);
-                    self.vector(*inner);
+                    self.vector(*inner)?;
                 }
                 // As SuperDB does, a ref vector with no values is written as a
                 // const vector of no values with no body.
                 Column::Ref { len: 0, .. } => self.empty_const(),
                 Column::Ref { inner, .. } => {
                     self.loc.push(KIND_PLAIN);
-                    self.vector(*inner);
+                    self.vector(*inner)?;
                 }
                 Column::Named { inner, .. } => match inner {
                     Some(inner) => {
                         self.loc.push(KIND_PLAIN);
-                        self.vector(*inner);
+                        self.vector(*inner)?;
                     }
                     // As SuperDB does, a named vector with no values is written
                     // as a const vector of no values with no body (which also
@@ -754,8 +801,9 @@ impl Encoder {
                     inner, subtypes, ..
                 } => {
                     self.loc.push(KIND_PLAIN);
-                    self.vector(*inner);
-                    self.uint32s(&subtypes);
+                    self.vector(*inner)?;
+                    let ids = self.lookup_types(&subtypes)?;
+                    self.uint32s(&ids);
                 }
                 Column::Option { tags, nones, inner } => {
                     self.loc.push(KIND_PLAIN);
@@ -770,10 +818,11 @@ impl Encoder {
                         self.loc.push(KIND_NONE);
                         self.count(nones);
                     } else {
-                        self.vector(*inner);
+                        self.vector(*inner)?;
                     }
                 }
             }
+            Ok(())
         })
     }
 }
@@ -910,6 +959,13 @@ pub(crate) fn stats(
                 }
                 if let (Some(min), Some(max)) = (value(val(min)), value(val(max))) {
                     collect(path, min, max);
+                }
+            }
+            // Type values have bounds only in a const vector, whose value
+            // SuperDB collects as it does that of any const vector.
+            (Column::Types(ts), _) => {
+                if let Plan::Const = plan(ts.len(), |i| &ts[i]) {
+                    collect(path, Value::Type(ts[0].clone()), Value::Type(ts[0].clone()));
                 }
             }
             // The bounds of enums are those of the indexes of their symbols.
