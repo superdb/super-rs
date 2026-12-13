@@ -336,7 +336,3 @@ impl Translator {
         tag
     }
 }
-
-pub fn ids_to_strings(ids: &[ast::ID]) -> Vec<String> {
-    ids.iter().map(|i| i.name.clone()).collect()
-}

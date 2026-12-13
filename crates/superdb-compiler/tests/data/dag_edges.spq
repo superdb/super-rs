@@ -1,0 +1,10 @@
+# Queries for dag_corpus.rs that the ztest and book corpus doesn't have:
+# the cases where Go's semantic pass panics (see port/DIVERGENCES.md) and
+# other edges.  One query per line.
+drop this
+select a from (values {a:1}) group by 99999999999999999999
+select a from (values {a:1}) order by 99999999999999999999
+select (values 1 | count) as x from (values {a:1}) group by (values 1 | count)
+select (values 1 | pass) as x from (values {a:1}) group by (values 1 | pass)
+select map{1:2,3:4} as x from (values {a:1}) group by map{1:2}
+select map{1:2} as x from (values {a:1}) group by map{1:2,3:4}

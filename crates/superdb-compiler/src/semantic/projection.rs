@@ -60,8 +60,10 @@ fn walk_opt(e: Option<sem::BExpr>, visit: &mut ExprVisitor) -> Option<sem::BExpr
     e.map(|e| Box::new(expr_walk(*e, visit)))
 }
 
-fn walk_box(e: sem::BExpr, visit: &mut ExprVisitor) -> sem::BExpr {
-    Box::new(expr_walk(*e, visit))
+fn walk_box(mut e: sem::BExpr, visit: &mut ExprVisitor) -> sem::BExpr {
+    let inner = std::mem::replace(&mut *e, Expr::bad());
+    *e = expr_walk(inner, visit);
+    e
 }
 
 pub fn expr_walk(e: Expr, visit: &mut ExprVisitor) -> Expr {

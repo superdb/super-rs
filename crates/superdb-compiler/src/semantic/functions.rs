@@ -103,11 +103,8 @@ pub fn agg_check_params(op: &str, params: &[Val]) -> Result<(), String> {
 fn quantile_param(val: &Value) -> Result<f64, String> {
     let err = || "quantile: second argument must be a number from 0 to 1".to_string();
     let mut val = val;
-    loop {
-        match val {
-            Value::Named(_, v) | Value::Ref(_, v) => val = v,
-            _ => break,
-        }
+    while let Value::Named(_, v) | Value::Ref(_, v) = val {
+        val = v;
     }
     let q = match val {
         Value::Uint8(v) => *v as f64,

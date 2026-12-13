@@ -275,12 +275,13 @@ impl Translator {
                 return (e, typ);
             }
             let lateral = sch.borrow().lateral;
-            if lateral && !input_first {
-                if let Some((e, _)) = self.resolve_lateral_column(sch, &path[0], in_type) {
-                    let e = extend(n, e, &path[1..]);
-                    let typ = self.ck_expr(in_type, &e);
-                    return (e, typ);
-                }
+            if lateral
+                && !input_first
+                && let Some((e, _)) = self.resolve_lateral_column(sch, &path[0], in_type)
+            {
+                let e = extend(n, e, &path[1..]);
+                let typ = self.ck_expr(in_type, &e);
+                return (e, typ);
             }
         }
         let (out, dyn_, err) = scope.resolve_unqualified(&path[0]);
@@ -311,12 +312,13 @@ impl Translator {
         }
         if let RelScope::Select(sch) = &scope {
             let lateral = sch.borrow().lateral;
-            if lateral && input_first {
-                if let Some((e, _)) = self.resolve_lateral_column(sch, &path[0], in_type) {
-                    let e = extend(n, e, &path[1..]);
-                    let typ = self.ck_expr(in_type, &e);
-                    return (e, typ);
-                }
+            if lateral
+                && input_first
+                && let Some((e, _)) = self.resolve_lateral_column(sch, &path[0], in_type)
+            {
+                let e = extend(n, e, &path[1..]);
+                let typ = self.ck_expr(in_type, &e);
+                return (e, typ);
             }
         }
         if path.len() == 1 {

@@ -327,14 +327,6 @@ located_enum!(Type {
     DateTypeHack,
 });
 
-/// Go's `Seq.Pos` and `Seq.End`.
-pub fn seq_loc(s: &[ast::Op]) -> Loc {
-    match (s.first(), s.last()) {
-        (Some(a), Some(b)) => Loc::new(a.loc().pos(), b.loc().end()),
-        _ => Loc::new(-1, -1),
-    }
-}
-
 /// Go's `Assignments.Pos` and `Assignments.End`.
 pub fn assignments_loc(a: &[ast::Assignment]) -> Loc {
     Loc::new(a[0].loc.pos(), a[a.len() - 1].loc.end())

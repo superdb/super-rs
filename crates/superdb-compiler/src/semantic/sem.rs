@@ -27,7 +27,38 @@ pub const NONE: Node = Loc {
     last: -1,
 };
 
-#[derive(Clone, Debug, PartialEq)]
+/// Implements `Clone`, `PartialEq` and `Debug` for an enum of the IR so
+/// that they run with stack to spare (see [`super::grow`]): derived ones
+/// recurse once per level of a tree, and a tree as deep as the parser
+/// allows overflows a thread's stack that way.
+macro_rules! stack_safe {
+    ($name:ident { $($v:ident),* }) => {
+        impl Clone for $name {
+            fn clone(&self) -> Self {
+                super::grow(|| match self {
+                    $($name::$v(x) => $name::$v(x.clone()),)*
+                })
+            }
+        }
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                super::grow(|| match (self, other) {
+                    $(($name::$v(a), $name::$v(b)) => a == b,)*
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                })
+            }
+        }
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                super::grow(|| match self {
+                    $($name::$v(x) => f.debug_tuple(stringify!($v)).field(x).finish(),)*
+                })
+            }
+        }
+    };
+}
+
 pub enum Expr {
     AggFunc(AggFunc),
     AggRef(AggRef),
@@ -56,6 +87,35 @@ pub enum Expr {
     Unary(UnaryExpr),
     FuncRef(FuncRef),
 }
+
+stack_safe!(Expr {
+    AggFunc,
+    AggRef,
+    Array,
+    Bad,
+    Binary,
+    Call,
+    Cond,
+    Dot,
+    Index,
+    IsNull,
+    TypeAssert,
+    Match,
+    MapCall,
+    Map,
+    Primitive,
+    Record,
+    RegexpMatch,
+    RegexpSearch,
+    SearchTerm,
+    Set,
+    Slice,
+    Subquery,
+    This,
+    Type,
+    Unary,
+    FuncRef
+});
 
 pub type BExpr = Box<Expr>;
 
@@ -500,7 +560,7 @@ pub fn new_filter(n: Node, e: Expr) -> Op {
 
 // Ops.
 
-#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Op {
     CommitMetaScan(CommitMetaScan),
     DBMetaScan(DBMetaScan),
@@ -540,6 +600,46 @@ pub enum Op {
     Unnest(UnnestOp),
     Values(ValuesOp),
 }
+
+stack_safe!(Op {
+    CommitMetaScan,
+    DBMetaScan,
+    DeleteScan,
+    FileScan,
+    HTTPScan,
+    NullScan,
+    RobotScan,
+    TableMetaScan,
+    TableScan,
+    Aggregate,
+    Bad,
+    Count,
+    Cut,
+    Debug,
+    Distinct,
+    Drop,
+    Filter,
+    Fork,
+    Fuse,
+    Head,
+    Infer,
+    Join,
+    Load,
+    MaterializedScan,
+    Merge,
+    Output,
+    Pass,
+    Put,
+    Rename,
+    Skip,
+    Sort,
+    Switch,
+    Tail,
+    Top,
+    Uniq,
+    Unnest,
+    Values
+});
 
 pub type Seq = Vec<Op>;
 

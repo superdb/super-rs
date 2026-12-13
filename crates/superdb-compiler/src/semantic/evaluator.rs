@@ -188,6 +188,9 @@ struct Evaluator<'a> {
     errs: ErrLocs,
     const_this: bool,
     bad: bool,
+    /// readData allows the expression to read data (as with the query of
+    /// a type query declaration).
+    read_data: bool,
 }
 
 impl Evaluator<'_> {
@@ -215,8 +218,10 @@ impl Evaluator<'_> {
             | Op::TableMetaScan(_)
             | Op::CommitMetaScan(_)
             | Op::DeleteScan(_) => {
-                self.errs
-                    .push((op.node(), "cannot read data in constant expression".into()));
+                if !self.read_data {
+                    self.errs
+                        .push((op.node(), "cannot read data in constant expression".into()));
+                }
                 false
             }
             Op::MaterializedScan(o) => {
@@ -404,17 +409,17 @@ impl Evaluator<'_> {
             return false;
         }
         let is_const = self.exprs(&e.args);
-        if let Some(f) = self.funcs.get(&e.tag) {
-            if !self.seen.get(&e.tag).copied().unwrap_or(false) {
-                self.seen.insert(e.tag.clone(), true);
-                let save = self.const_this;
-                self.const_this = true;
-                if let Some(body) = &f.body {
-                    let body = body.clone();
-                    self.expr(&body);
-                }
-                self.const_this = save;
+        if let Some(f) = self.funcs.get(&e.tag)
+            && !self.seen.get(&e.tag).copied().unwrap_or(false)
+        {
+            self.seen.insert(e.tag.clone(), true);
+            let save = self.const_this;
+            self.const_this = true;
+            if let Some(body) = &f.body {
+                let body = body.clone();
+                self.expr(&body);
             }
+            self.const_this = save;
         }
         is_const
     }
@@ -438,7 +443,12 @@ impl Translator {
     /// mustEval leaves errors on the reporter and returns whether the eval
     /// was successful.
     pub fn must_eval(&mut self, e: &Expr) -> Option<Val> {
-        let (val, errs) = self.eval(e);
+        self.must_eval_with(e, false)
+    }
+
+    /// mustEval of an evaluator whose readData is read_data.
+    pub fn must_eval_with(&mut self, e: &Expr, read_data: bool) -> Option<Val> {
+        let (val, errs) = self.eval(e, read_data);
         for (loc, err) in errs {
             self.error(loc, err);
         }
@@ -448,10 +458,10 @@ impl Translator {
     /// maybeEval leaves no errors behind and simply returns a value if the
     /// eval was successful.
     pub fn maybe_eval(&mut self, e: &Expr) -> Option<Val> {
-        self.eval(e).0
+        self.eval(e, false).0
     }
 
-    fn eval(&mut self, e: &Expr) -> (Option<Val>, ErrLocs) {
+    fn eval(&mut self, e: &Expr, read_data: bool) -> (Option<Val>, ErrLocs) {
         if let Expr::Primitive(lit) = e {
             return match superdb::sup::parse_value(&self.sctx, &lit.value) {
                 Ok(v) => (Some(Val::new(&self.sctx, v)), Vec::new()),
@@ -465,6 +475,7 @@ impl Translator {
             errs: Vec::new(),
             const_this: false,
             bad: false,
+            read_data,
         };
         ev.expr(e);
         if !ev.errs.is_empty() || ev.bad {
@@ -547,17 +558,30 @@ impl Interp<'_> {
             }
             Expr::Array(a) => {
                 let elems = self.array_elems(&a.elems)?;
-                let inner = self.elem_type(&elems);
+                let inner = self.elem_type(&elems)?;
                 Value::Array(inner, elems)
             }
             Expr::Set(a) => {
-                let mut elems = self.array_elems(&a.elems)?;
-                let inner = self.elem_type(&elems);
-                elems.dedup();
-                Value::Set(inner, elems)
+                let elems = self.array_elems(&a.elems)?;
+                let inner = self.elem_type(&elems)?;
+                // The runtime sorts a set's elements by their encodings and
+                // removes duplicates, as the SUP parser does, so the set is
+                // normalized by a trip through SUP.
+                let set = Value::Set(inner, elems);
+                superdb::sup::parse_value(self.sctx, &superdb::sup::format_value(&set))
+                    .map_err(|_| Unsupported("this expression".into()))?
             }
             Expr::Unary(u) => {
                 let v = self.expr(&u.operand)?;
+                if u.op == "-" && matches!(v, Value::Error(_)) {
+                    return Ok(Value::Error(Box::new(Value::Record(vec![
+                        (
+                            "message".into(),
+                            Value::String("unary '-': error value encountered".into()),
+                        ),
+                        ("on".into(), v),
+                    ]))));
+                }
                 match (u.op.as_str(), v) {
                     ("-", Value::Int64(i)) => Value::Int64(i.wrapping_neg()),
                     ("-", Value::Float64(f)) => Value::Float64(-f),
@@ -609,7 +633,9 @@ impl Interp<'_> {
         Ok(out)
     }
 
-    fn elem_type(&self, elems: &[Value]) -> Type {
+    /// The element type of an array or set of elems.  The runtime makes a
+    /// union of mixed types and wraps the elements, which isn't done here.
+    fn elem_type(&self, elems: &[Value]) -> Result<Type, Unsupported> {
         let mut types: Vec<Type> = Vec::new();
         for e in elems {
             let t = e.try_typ(self.sctx).unwrap_or(Type::NULL);
@@ -618,9 +644,9 @@ impl Interp<'_> {
             }
         }
         match types.len() {
-            0 => Type::NULL,
-            1 => types.pop().unwrap(),
-            _ => self.sctx.must_lookup_type_union(&types),
+            0 => Ok(Type::NULL),
+            1 => Ok(types.pop().unwrap()),
+            _ => Err(Unsupported("this expression".into())),
         }
     }
 
@@ -673,6 +699,34 @@ fn binary(op: &str, l: Value, r: Value) -> Result<Value, Unsupported> {
             superdb::sup::format_value(r)
         ))
     };
+    // An error operand is wrapped as the runtime does.
+    if matches!(
+        op,
+        "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">="
+    ) {
+        for v in [&l, &r] {
+            if let Error(_) = v {
+                return Ok(Error(Box::new(Record(vec![
+                    (
+                        "message".into(),
+                        String(format!("{op}: error value encountered")),
+                    ),
+                    ("on".into(), v.clone()),
+                ]))));
+            }
+        }
+    }
+    if matches!(op, "and" | "or") {
+        for v in [&l, &r] {
+            if let Error(_) = v {
+                return Ok(v.clone());
+            }
+        }
+    }
+    if matches!(op, "==" | "!=") && std::mem::discriminant(&l) != std::mem::discriminant(&r) {
+        // The runtime compares numbers of different types by value.
+        return Err(unsupported(&l, &r));
+    }
     Ok(match (op, &l, &r) {
         ("+", Int64(a), Int64(b)) => Int64(a.wrapping_add(*b)),
         ("-", Int64(a), Int64(b)) => Int64(a.wrapping_sub(*b)),

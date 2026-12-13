@@ -158,7 +158,7 @@ fn without_null(sctx: &Context, typ: &Type) -> (Option<Type>, bool) {
     let Type::Union(u) = typ else {
         return (Some(typ.clone()), false);
     };
-    if !u.iter().any(|t| *t == Type::NULL) {
+    if !u.contains(&Type::NULL) {
         return (Some(typ.clone()), false);
     }
     let types: Vec<Type> = u.iter().filter(|t| **t != Type::NULL).cloned().collect();
@@ -170,7 +170,7 @@ fn without_null(sctx: &Context, typ: &Type) -> (Option<Type>, bool) {
 
 fn nullable(sctx: &Context, typ: &Type) -> Type {
     if let Type::Union(u) = typ {
-        if u.iter().any(|t| *t == Type::NULL) {
+        if u.contains(&Type::NULL) {
             return typ.clone();
         }
         let mut types: Vec<Type> = u.iter().cloned().collect();

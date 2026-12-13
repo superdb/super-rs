@@ -1,0 +1,106 @@
+//! The semantic pass on the deepest queries the parser accepts: it must
+//! not overflow the stack on a thread with a 2 MB stack, and the DAG it
+//! returns must clone, compare and drop there too, and marshal.  (Marshaling
+//! is tested less deep: the marshaled DAG's type nests as deep as the DAG,
+//! so typing it takes time quadratic in the depth.)
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use superdb_compiler::{compiler, parser};
+
+/// A query nesting `shape` `n` times.  The innermost text refers to the
+/// input, so constant evaluation doesn't fold it.
+fn nested(shape: &str, n: usize) -> String {
+    let (open, mid, close) = match shape {
+        "parens" => ("(", "x", ")"),
+        "arrays" => ("[", "x", "]"),
+        "records" => ("{a:", "x", "}"),
+        "calls" => ("upper(", "s", ")"),
+        "not" => ("!", "b", ""),
+        "minus" => ("-", "x", ""),
+        "derefs" => ("", "r", ".r"),
+        "sums" => ("", "x", "+x"),
+        "ors" => ("", "b", " or b"),
+        "casts" => ("cast(", "x", ", <int64>)"),
+        "conds" => ("b ? x : (", "x", ")"),
+        "subqueries" => ("(values ", "x", ")"),
+        "fstrings" => ("f\"{", "x", "}\""),
+        _ => panic!("unknown shape {shape}"),
+    };
+    format!(
+        "values {{x:1,s:'a',b:true,r:{{r:null}}}} | values {}{mid}{}",
+        open.repeat(n),
+        close.repeat(n)
+    )
+}
+
+const SHAPES: &[&str] = &[
+    "parens",
+    "arrays",
+    "records",
+    "calls",
+    "not",
+    "minus",
+    "derefs",
+    "sums",
+    "ors",
+    "casts",
+    "conds",
+    "subqueries",
+    "fstrings",
+];
+
+/// Compiles `text` on a thread with a 2 MB stack, and clones, compares,
+/// drops and, if `marshal`, marshals its DAG there.  Returns false if it
+/// doesn't parse.
+fn compile_on_small_stack(text: String, marshal: bool) -> bool {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let Ok(ast) = parser::parse_text(&text) else {
+                tx.send(false).unwrap();
+                return;
+            };
+            let env = compiler::Environment {
+                dynamic: true,
+                ..Default::default()
+            };
+            if let Ok(main) = compiler::analyze(&ast, &env, false) {
+                let copy = main.clone();
+                assert!(copy == main);
+                if marshal {
+                    main.to_value().unwrap();
+                }
+            }
+            tx.send(true).unwrap();
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(300))
+        .expect("compiling took too long")
+}
+
+#[test]
+fn deepest_queries_compile_on_a_small_stack() {
+    for shape in SHAPES {
+        // The deepest nesting the parser accepts for the shape, within a
+        // factor of two.
+        let mut n = parser::MAX_DEPTH;
+        while !compile_on_small_stack(nested(shape, n), false) {
+            n /= 2;
+            assert!(n > 0, "{shape}: no depth parses");
+        }
+        assert!(n >= parser::MAX_DEPTH / 8, "{shape}: only {n} levels parse");
+    }
+}
+
+#[test]
+fn deep_dags_marshal_on_a_small_stack() {
+    for shape in SHAPES {
+        assert!(
+            compile_on_small_stack(nested(shape, 1000), true),
+            "{shape}: doesn't parse"
+        );
+    }
+}

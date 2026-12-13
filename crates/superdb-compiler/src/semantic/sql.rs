@@ -281,10 +281,10 @@ impl Translator {
             }
             return label.name.clone();
         }
-        if let Some(ast::Expr::IDExpr(id)) = expr {
-            if id.id.name == "this" {
-                return "that".into();
-            }
+        if let Some(ast::Expr::IDExpr(id)) = expr
+            && id.id.name == "this"
+        {
+            return "that".into();
         }
         if let Some(path) = path {
             // Go indexes path[len(path)-1], which panics on an empty path
@@ -977,10 +977,10 @@ impl Translator {
 }
 
 fn maybe_sql_query_body(pipe: &ast::SQLPipe) -> Option<&ast::SQLQueryBody> {
-    if pipe.body.len() == 1 {
-        if let ast::Op::SQLOp(op) = &pipe.body[0] {
-            return Some(&op.body);
-        }
+    if pipe.body.len() == 1
+        && let ast::Op::SQLOp(op) = &pipe.body[0]
+    {
+        return Some(&op.body);
     }
     None
 }
@@ -1099,12 +1099,12 @@ pub fn group_tmp(k: usize) -> String {
 }
 
 pub fn is_ordinal(e: &ast::Expr) -> Option<i64> {
-    if let ast::Expr::Primitive(p) = e {
-        if p.typ == "int64" {
-            // Go's strconv.Atoi panics here on overflow; an out-of-range
-            // ordinal is treated as an expression, which reports it.
-            return p.text.parse::<i64>().ok();
-        }
+    if let ast::Expr::Primitive(p) = e
+        && p.typ == "int64"
+    {
+        // Go's strconv.Atoi panics here on overflow; an out-of-range
+        // ordinal is treated as an expression, which reports it.
+        return p.text.parse::<i64>().ok();
     }
     None
 }

@@ -147,10 +147,10 @@ fn asserts_type(typ: &Type, target: &Type) -> bool {
     if typ == target {
         return true;
     }
-    if let Type::Union(u) = cu(target) {
-        if u.iter().any(|t| t == typ) {
-            return true;
-        }
+    if let Type::Union(u) = cu(target)
+        && u.iter().any(|t| t == typ)
+    {
+        return true;
     }
     match cu(typ) {
         Type::Union(u) => u.iter().any(|t| asserts_type(t, target)),
@@ -207,7 +207,8 @@ impl Translator {
         if has_unknown(typ) {
             return typ.clone();
         }
-        let (cmp_keep, in_keep): (fn(&Type) -> bool, fn(&Type) -> bool) = if or_null {
+        type Keep = fn(&Type) -> bool;
+        let (cmp_keep, in_keep): (Keep, Keep) = if or_null {
             (not_error_like, not_error_like)
         } else {
             (is_comparable, is_present)
@@ -277,10 +278,11 @@ impl Translator {
                     if let Some(r) = plain_path(&e.args[0]) {
                         return self.ck_narrow_path(typ, &r, is_error_like);
                     }
-                } else if e.tag == "has" && e.args.len() == 2 {
-                    if let Some((r, key)) = has_test(e) {
-                        return self.ck_refine_path(typ, &r, &|t, ty| t.ck_with_field(&key, ty));
-                    }
+                } else if e.tag == "has"
+                    && e.args.len() == 2
+                    && let Some((r, key)) = has_test(e)
+                {
+                    return self.ck_refine_path(typ, &r, &|t, ty| t.ck_with_field(&key, ty));
                 }
             }
             Expr::Unary(e) if e.op == "!" => match &*e.operand {
@@ -291,16 +293,17 @@ impl Translator {
                     }
                 }
                 Expr::Call(operand) => {
-                    if operand.tag == "is_error" && operand.args.len() == 1 {
-                        if let Some(r) = plain_path(&operand.args[0]) {
-                            return self.ck_narrow_path(typ, &r, not_error_like);
-                        }
+                    if operand.tag == "is_error"
+                        && operand.args.len() == 1
+                        && let Some(r) = plain_path(&operand.args[0])
+                    {
+                        return self.ck_narrow_path(typ, &r, not_error_like);
                     }
-                    if operand.tag == "has" && operand.args.len() == 2 {
-                        if let Some((r, key)) = has_test(operand) {
-                            return self
-                                .ck_refine_path(typ, &r, &|t, ty| t.ck_without_field(&key, ty));
-                        }
+                    if operand.tag == "has"
+                        && operand.args.len() == 2
+                        && let Some((r, key)) = has_test(operand)
+                    {
+                        return self.ck_refine_path(typ, &r, &|t, ty| t.ck_without_field(&key, ty));
                     }
                 }
                 _ => {}
@@ -475,12 +478,12 @@ impl Translator {
             if fits(&target, ty) {
                 return Some(target.clone());
             }
-            if let Type::Union(u) = cu(&target) {
-                if assert {
-                    let members: Vec<Type> = u.iter().filter(|m| fits(m, ty)).cloned().collect();
-                    if !members.is_empty() {
-                        return Some(t.ck_fuse(&members));
-                    }
+            if let Type::Union(u) = cu(&target)
+                && assert
+            {
+                let members: Vec<Type> = u.iter().filter(|m| fits(m, ty)).cloned().collect();
+                if !members.is_empty() {
+                    return Some(t.ck_fuse(&members));
                 }
             }
             None

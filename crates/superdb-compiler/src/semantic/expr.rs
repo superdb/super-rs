@@ -157,10 +157,10 @@ impl Translator {
             ast::Expr::FuncNameExpr(e) => {
                 // We get here for &refs that are in a call expression.
                 let mut id = e.name.clone();
-                if let Ok(bound) = self.lookup_func_decl_or_param(&id) {
-                    if !bound.is_empty() {
-                        id = bound;
-                    }
+                if let Ok(bound) = self.lookup_func_decl_or_param(&id)
+                    && !bound.is_empty()
+                {
+                    id = bound;
                 }
                 (
                     sem::Expr::FuncRef(sem::FuncRef { node: e.loc, id }),
@@ -571,16 +571,16 @@ impl Translator {
             return self.dotted_base_case(e.loc, lhs, id, nullish, in_type);
         }
         // Handle SQL double-quoted IDs without checking for this.
-        if let ast::Expr::DoubleQuoteExpr(lhs) = &e.lhs {
-            if self.sql_scope().is_some() {
-                let lhs_id = ast::IDExpr {
-                    id: ast::ID {
-                        name: lhs.text.clone(),
-                        loc: lhs.loc,
-                    },
-                };
-                return self.dotted_base_case(e.loc, &lhs_id, id, nullish, in_type);
-            }
+        if let ast::Expr::DoubleQuoteExpr(lhs) = &e.lhs
+            && self.sql_scope().is_some()
+        {
+            let lhs_id = ast::IDExpr {
+                id: ast::ID {
+                    name: lhs.text.clone(),
+                    loc: lhs.loc,
+                },
+            };
+            return self.dotted_base_case(e.loc, &lhs_id, id, nullish, in_type);
         }
         let (lhs, typ) = self.expr(&e.lhs, in_type);
         self.deref(e.loc, lhs, id, nullish, &typ)
@@ -776,10 +776,10 @@ impl Translator {
             }
             return (expr, Type::BOOL);
         }
-        if op == "in" || op == "not in" {
-            if let sem::Expr::Subquery(q) = &mut rhs {
-                q.array = true;
-            }
+        if (op == "in" || op == "not in")
+            && let sem::Expr::Subquery(q) = &mut rhs
+        {
+            q.array = true;
         }
         match op.as_str() {
             "=" => op = "==".into(),
@@ -835,12 +835,12 @@ impl Translator {
     }
 
     fn is_index_of_this(&mut self, lhs: &sem::Expr, rhs: &sem::Expr) -> Option<sem::ThisExpr> {
-        if let sem::Expr::This(this) = lhs {
-            if let Some(s) = self.maybe_eval_string(rhs) {
-                let mut this = this.clone();
-                sem::chain_append(&mut this.chain, &s, false);
-                return Some(this);
-            }
+        if let sem::Expr::This(this) = lhs
+            && let Some(s) = self.maybe_eval_string(rhs)
+        {
+            let mut this = this.clone();
+            sem::chain_append(&mut this.chain, &s, false);
+            return Some(this);
         }
         None
     }
@@ -958,11 +958,9 @@ impl Translator {
             );
             return;
         }
-        if quoted {
-            if let Err(err) = functions::parse_committish(&name) {
-                self.error(call.args[0].loc(), format!("{fname}: {err}"));
-                return;
-            }
+        if quoted && let Err(err) = functions::parse_committish(&name) {
+            self.error(call.args[0].loc(), format!("{fname}: {err}"));
+            return;
         }
         self.error(call.loc, format!("{fname}: no database attached"));
     }
@@ -1035,19 +1033,19 @@ impl Translator {
                 if lower == "position" && call.args.len() == 1 {
                     // The in of SQL's position(sub IN s) is syntax rather than
                     // the in operator so it isn't checked as one.
-                    if let ast::Expr::BinaryExpr(b) = &call.args[0] {
-                        if b.op.eq_ignore_ascii_case("in") {
-                            let (lhs, _) = self.expr(&b.lhs, in_type);
-                            let (rhs, _) = self.expr(&b.rhs, in_type);
-                            let args = vec![sem::new_binary(b.loc, "in", lhs, rhs)];
-                            return self.sem_call_by_name(
-                                call,
-                                &f.name,
-                                args,
-                                vec![Type::BOOL],
-                                in_type,
-                            );
-                        }
+                    if let ast::Expr::BinaryExpr(b) = &call.args[0]
+                        && b.op.eq_ignore_ascii_case("in")
+                    {
+                        let (lhs, _) = self.expr(&b.lhs, in_type);
+                        let (rhs, _) = self.expr(&b.rhs, in_type);
+                        let args = vec![sem::new_binary(b.loc, "in", lhs, rhs)];
+                        return self.sem_call_by_name(
+                            call,
+                            &f.name,
+                            args,
+                            vec![Type::BOOL],
+                            in_type,
+                        );
                     }
                 }
                 let (args, arg_types) = self.exprs(&call.args, in_type);
@@ -1190,14 +1188,14 @@ impl Translator {
                 );
             }
             _ => {
-                if name_lower == "position" && nargs == 1 {
-                    if let sem::Expr::Binary(b) = &args[0] {
-                        if b.op.to_lowercase() == "in" {
-                            // Support for SQL style position function call.
-                            args = vec![(*b.rhs).clone(), (*b.lhs).clone()];
-                            nargs = 2;
-                        }
-                    }
+                if name_lower == "position"
+                    && nargs == 1
+                    && let sem::Expr::Binary(b) = &args[0]
+                    && b.op.to_lowercase() == "in"
+                {
+                    // Support for SQL style position function call.
+                    args = vec![(*b.rhs).clone(), (*b.lhs).clone()];
+                    nargs = 2;
                 }
                 if let Err(err) = functions::check_new(&name_lower, nargs) {
                     self.error(call.loc, err);
@@ -1350,11 +1348,11 @@ impl Translator {
             self.error(assign.loc, "illegal left-hand side of assignment");
             lhs = sem::Expr::bad();
         }
-        if let sem::Expr::This(this) = &lhs {
-            if this.chain.is_empty() {
-                self.error(assign.loc, "cannot assign to 'this'");
-                lhs = sem::Expr::bad();
-            }
+        if let sem::Expr::This(this) = &lhs
+            && this.chain.is_empty()
+        {
+            self.error(assign.loc, "cannot assign to 'this'");
+            lhs = sem::Expr::bad();
         }
         (
             sem::Assignment {
@@ -1622,20 +1620,20 @@ impl Translator {
             ),
             Err(err) => {
                 // Try looking in the input for named types which did not resolve.
-                if let ast::Type::TypeRef(r) = typ {
-                    if let Some(named) = self.sctx.lookup_by_name(&r.name) {
-                        let local = self
-                            .defs
-                            .translate_type(&named)
-                            .expect("translate named type");
-                        return (
-                            sem::Expr::Type(sem::TypeExpr {
-                                node: typ.loc(),
-                                id: local.type_id(),
-                            }),
-                            Type::TYPE,
-                        );
-                    }
+                if let ast::Type::TypeRef(r) = typ
+                    && let Some(named) = self.sctx.lookup_by_name(&r.name)
+                {
+                    let local = self
+                        .defs
+                        .translate_type(&named)
+                        .expect("translate named type");
+                    return (
+                        sem::Expr::Type(sem::TypeExpr {
+                            node: typ.loc(),
+                            id: local.type_id(),
+                        }),
+                        Type::TYPE,
+                    );
                 }
                 self.error(typ.loc(), err);
                 (sem::Expr::bad(), self.unknown())
@@ -1977,14 +1975,13 @@ fn primitive_type(name: &str) -> Type {
 }
 
 fn array_subquery(elems: &[sem::ArrayElem]) -> Option<sem::SubqueryExpr> {
-    if elems.len() == 1 {
-        if let sem::ArrayElem::Expr(elem) = &elems[0] {
-            if let sem::Expr::Subquery(subquery) = &elem.expr {
-                let mut q = subquery.clone();
-                q.array = true;
-                return Some(q);
-            }
-        }
+    if elems.len() == 1
+        && let sem::ArrayElem::Expr(elem) = &elems[0]
+        && let sem::Expr::Subquery(subquery) = &elem.expr
+    {
+        let mut q = subquery.clone();
+        q.array = true;
+        return Some(q);
     }
     None
 }
@@ -2051,10 +2048,10 @@ pub fn derive_name_from_expr(e: &ast::Expr) -> String {
                 if (s == "ok" || s == "is_ok") && !e.args.is_empty() {
                     return derive_name_from_expr(&e.args[0]);
                 }
-                if e.args.len() > 1 {
-                    if let Some(n) = quantile_name(&name, &e.args[1..]) {
-                        return n;
-                    }
+                if e.args.len() > 1
+                    && let Some(n) = quantile_name(&name, &e.args[1..])
+                {
+                    return n;
                 }
                 return name;
             }
@@ -2116,10 +2113,10 @@ fn dotted_name(e: &ast::BinaryExpr) -> Option<String> {
     if id_string(&e.lhs).is_some() {
         return Some(rhs);
     }
-    if let ast::Expr::BinaryExpr(lhs) = &e.lhs {
-        if dotted_name(lhs).is_some() {
-            return Some(rhs);
-        }
+    if let ast::Expr::BinaryExpr(lhs) = &e.lhs
+        && dotted_name(lhs).is_some()
+    {
+        return Some(rhs);
     }
     None
 }
@@ -2152,35 +2149,5 @@ fn is_correlated(seq: &sem::Seq) -> bool {
         | sem::Op::TableScan(_) => false,
         sem::Op::Fork(op) => op.paths.iter().any(is_correlated),
         _ => true,
-    }
-}
-
-/// Go's `DotExprToFieldPath`.
-pub fn dot_expr_to_field_path(e: &ast::Expr) -> Option<sem::ThisExpr> {
-    match e {
-        ast::Expr::BinaryExpr(e) if e.op == "." || e.op == "?." => {
-            let mut lhs = dot_expr_to_field_path(&e.lhs)?;
-            let ast::Expr::IDExpr(id) = &e.rhs else {
-                return None;
-            };
-            sem::chain_append(&mut lhs.chain, &id.id.name, e.op == "?.");
-            Some(lhs)
-        }
-        ast::Expr::IndexExpr(e) => {
-            let mut this = dot_expr_to_field_path(&e.expr)?;
-            let ast::Expr::Primitive(id) = &e.index else {
-                return None;
-            };
-            if id.typ != "string" {
-                return None;
-            }
-            sem::chain_append(&mut this.chain, &id.text, false);
-            Some(this)
-        }
-        ast::Expr::IDExpr(e) => Some(sem::ThisExpr {
-            node: e.id.loc,
-            chain: sem::new_chain(&[&e.id.name]),
-        }),
-        _ => None,
     }
 }

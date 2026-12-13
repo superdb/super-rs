@@ -2,6 +2,9 @@
 //!
 //! Go: `compiler/semantic/op.go`.
 
+// Go names some methods fromX that aren't constructors.
+#![allow(clippy::wrong_self_convention)]
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -47,13 +50,13 @@ impl Translator {
         let mut typ = typ;
         let mut input = input;
         while !input.is_empty() {
-            if input.len() >= 2 {
-                if let Some((s, t)) = self.parent_join(input, &seq, &typ) {
-                    seq = s;
-                    typ = t;
-                    input = &input[2..];
-                    continue;
-                }
+            if input.len() >= 2
+                && let Some((s, t)) = self.parent_join(input, &seq, &typ)
+            {
+                seq = s;
+                typ = t;
+                input = &input[2..];
+                continue;
             }
             let (s, t) = super::grow(|| self.sem_op(&input[0], std::mem::take(&mut seq), &typ));
             seq = s;
@@ -184,10 +187,10 @@ impl Translator {
                             seq = s;
                             table = RelScope::Static(tbl);
                         } else {
-                            if !matches!(input.source, ast::FromSource::FromEval(_)) {
-                                if let Some(bad) = self.has_from_parent(e.loc, &seq) {
-                                    return (bad, bad_rel());
-                                }
+                            if !matches!(input.source, ast::FromSource::FromEval(_))
+                                && let Some(bad) = self.has_from_parent(e.loc, &seq)
+                            {
+                                return (bad, bad_rel());
                             }
                             let (s, typ, name) = self.from_source(&input.source, &input.args, seq);
                             seq = s;
@@ -320,18 +323,18 @@ impl Translator {
     ) -> (Seq, String) {
         let unknown = self.unknown();
         let (expr, _) = self.fstring_expr(&entity.expr, &unknown);
-        if let Some(val) = self.maybe_eval(&expr) {
-            if !self.has_error(&val) {
-                if !seq.is_empty() && val.is_string() && is_url(&val.as_string()) {
-                    // A URL with a parent is fetched for each input value so
-                    // its HTTP options may refer to the value.
-                    return (self.robot_scan(entity.loc, expr, args, seq), String::new());
-                }
-                if let Some(bad) = self.has_from_parent(entity.loc, &seq) {
-                    return (bad, String::new());
-                }
-                return self.from_const(&val, entity, args);
+        if let Some(val) = self.maybe_eval(&expr)
+            && !self.has_error(&val)
+        {
+            if !seq.is_empty() && val.is_string() && is_url(&val.as_string()) {
+                // A URL with a parent is fetched for each input value so
+                // its HTTP options may refer to the value.
+                return (self.robot_scan(entity.loc, expr, args, seq), String::new());
             }
+            if let Some(bad) = self.has_from_parent(entity.loc, &seq) {
+                return (bad, String::new());
+            }
+            return self.from_const(&val, entity, args);
         }
         (self.robot_scan(entity.loc, expr, args, seq), String::new())
     }
@@ -351,34 +354,28 @@ impl Translator {
         }
         let (delim, _) = self.delim_arg(&op_args, &format);
         let (method, loc) = self.method_arg(&op_args);
-        if let Some(m) = &method {
-            if let Some(val) = self.maybe_eval(m) {
-                if !self.has_error(&val) {
-                    if let Err(err) = super::evaluator::http_method(&val) {
-                        self.error(loc, err);
-                    }
-                }
-            }
+        if let Some(m) = &method
+            && let Some(val) = self.maybe_eval(m)
+            && !self.has_error(&val)
+            && let Err(err) = super::evaluator::http_method(&val)
+        {
+            self.error(loc, err);
         }
         let (headers, loc) = self.expr_arg(&op_args, "headers");
-        if let Some(h) = &headers {
-            if let Some(val) = self.maybe_eval(h) {
-                if !self.has_error(&val) {
-                    if let Err(err) = super::evaluator::http_headers(&val) {
-                        self.error(loc, err);
-                    }
-                }
-            }
+        if let Some(h) = &headers
+            && let Some(val) = self.maybe_eval(h)
+            && !self.has_error(&val)
+            && let Err(err) = super::evaluator::http_headers(&val)
+        {
+            self.error(loc, err);
         }
         let (body, loc) = self.expr_arg(&op_args, "body");
-        if let Some(b) = &body {
-            if let Some(val) = self.maybe_eval(b) {
-                if !self.has_error(&val) {
-                    if let Err(err) = super::evaluator::http_body(&val) {
-                        self.error(loc, err);
-                    }
-                }
-            }
+        if let Some(b) = &body
+            && let Some(val) = self.maybe_eval(b)
+            && !self.has_error(&val)
+            && let Err(err) = super::evaluator::http_body(&val)
+        {
+            self.error(loc, err);
         }
         push(
             seq,
@@ -548,28 +545,28 @@ impl Translator {
         let mut method = String::new();
         let mut body = String::new();
         let mut headers = None;
-        if let (Some(e), loc) = self.method_arg(op_args) {
-            if let Some(val) = self.must_eval(&e) {
-                match super::evaluator::http_method(&val) {
-                    Ok(m) => method = m,
-                    Err(err) => self.error(loc, err),
-                }
+        if let (Some(e), loc) = self.method_arg(op_args)
+            && let Some(val) = self.must_eval(&e)
+        {
+            match super::evaluator::http_method(&val) {
+                Ok(m) => method = m,
+                Err(err) => self.error(loc, err),
             }
         }
-        if let (Some(e), loc) = self.expr_arg(op_args, "headers") {
-            if let Some(val) = self.must_eval(&e) {
-                match super::evaluator::http_headers(&val) {
-                    Ok(h) => headers = h,
-                    Err(err) => self.error(loc, err),
-                }
+        if let (Some(e), loc) = self.expr_arg(op_args, "headers")
+            && let Some(val) = self.must_eval(&e)
+        {
+            match super::evaluator::http_headers(&val) {
+                Ok(h) => headers = h,
+                Err(err) => self.error(loc, err),
             }
         }
-        if let (Some(e), loc) = self.expr_arg(op_args, "body") {
-            if let Some(val) = self.must_eval(&e) {
-                match super::evaluator::http_body(&val) {
-                    Ok(b) => body = String::from_utf8_lossy(&b.unwrap_or_default()).into_owned(),
-                    Err(err) => self.error(loc, err),
-                }
+        if let (Some(e), loc) = self.expr_arg(op_args, "body")
+            && let Some(val) = self.must_eval(&e)
+        {
+            match super::evaluator::http_body(&val) {
+                Ok(b) => body = String::from_utf8_lossy(&b.unwrap_or_default()).into_owned(),
+                Err(err) => self.error(loc, err),
             }
         }
         (format, method, body, headers)
@@ -1011,13 +1008,12 @@ impl Translator {
                 // to type them (Go's dynamic mode), so it's unknown.
                 let mut paths = o.paths.clone();
                 let mut formats = Vec::new();
-                for p in paths.iter_mut() {
+                // Go stops at the first file it can't type.
+                if let Some(p) = paths.first_mut() {
                     if p == "-" {
                         *p = "stdio:stdin".into();
                     }
                     formats.push(self.file_format(p));
-                    // Go stops at the first file it can't type.
-                    break;
                 }
                 // Go computes a format for each path only until it fails
                 // to type one, which is the first in dynamic mode.
@@ -1054,15 +1050,17 @@ impl Translator {
                     self.ck_group_key(o.keys[k].rhs.loc(), &typ);
                     key_paths[k].typ = self.ck_unwrap_options(&typ);
                 }
-                if keys.is_empty() && o.aggs.len() == 1 {
-                    if let Some(out) = self.singleton_agg(&o.aggs[0], seq.clone(), in_type) {
-                        return out;
-                    }
+                if keys.is_empty()
+                    && o.aggs.len() == 1
+                    && let Some(out) = self.singleton_agg(&o.aggs[0], seq.clone(), in_type)
+                {
+                    return out;
                 }
-                if keys.len() == 1 && o.aggs.is_empty() {
-                    if let Some(out) = self.singleton_key(&o.keys[0], seq.clone(), in_type) {
-                        return out;
-                    }
+                if keys.len() == 1
+                    && o.aggs.is_empty()
+                    && let Some(out) = self.singleton_key(&o.keys[0], seq.clone(), in_type)
+                {
+                    return out;
                 }
                 // An output may refer to the keys by their output names, so it's
                 // checked against the input with the keys put into it, while the
@@ -1351,13 +1349,12 @@ impl Translator {
                     // If both paths are static validate them. Otherwise this will be
                     // done at runtime.
                     if let (sem::Expr::This(lhs), sem::Expr::This(rhs)) = (&assign.lhs, &assign.rhs)
-                    {
-                        if let Err(err) = check_rename_field(
+                        && let Err(err) = check_rename_field(
                             &sem::chain_path(&lhs.chain),
                             &sem::chain_path(&rhs.chain),
-                        ) {
-                            self.error(fa.loc, err);
-                        }
+                        )
+                    {
+                        self.error(fa.loc, err);
                     }
                     assignments.push(assign);
                 }
@@ -1568,10 +1565,10 @@ impl Translator {
                 }
                 let last = &rec.elems[n - 1];
                 let mut a = String::new();
-                if let ast::RecordElem::ExprElem(ee) = last {
-                    if let ast::Expr::IDExpr(id) = &ee.expr {
-                        a = id.id.name.clone();
-                    }
+                if let ast::RecordElem::ExprElem(ee) = last
+                    && let ast::Expr::IDExpr(id) = &ee.expr
+                {
+                    a = id.id.name.clone();
                 }
                 if a.is_empty() {
                     self.error(
@@ -2073,9 +2070,76 @@ impl Translator {
     /// typeQueryDecl runs the query of d, which must yield a single type value,
     /// and binds d's name to that type.
     fn type_query_decl(&mut self, d: &Arc<ast::TypeQueryDecl>) {
-        // Running a query at compile time needs the runtime, which isn't
-        // ported yet.
-        self.error(d.loc, "type query requires access to data");
+        let sq = ast::Expr::SubqueryExpr(Arc::new(ast::SubqueryExpr {
+            materialized: false,
+            body: d.body.clone(),
+            array: false,
+            loc: d.loc,
+        }));
+        let (e, _) = self.expr(&sq, &Type::NULL);
+        let Some(val) = self.must_eval_with(&e, true) else {
+            return;
+        };
+        let name = &d.name.name;
+        let mut v = &val.val;
+        while let Value::Named(_, inner) | Value::Ref(_, inner) = v {
+            v = inner;
+        }
+        if let Value::Error(_) = v {
+            self.error(
+                d.loc,
+                format!(
+                    "type query for {}: {}",
+                    quote(name),
+                    superdb::sup::format_value(v)
+                ),
+            );
+            return;
+        }
+        if let Value::None = v {
+            self.error(
+                d.loc,
+                format!(
+                    "type query for {} must yield a single type value but yielded no values",
+                    quote(name)
+                ),
+            );
+            return;
+        }
+        let Value::Type(typ) = v else {
+            self.error(
+                d.loc,
+                format!(
+                    "type query for {} must yield a single type value: {}",
+                    quote(name),
+                    superdb::sup::format_value(v)
+                ),
+            );
+            return;
+        };
+        // Bind the name in the query's type context (defs) as type
+        // declarations do.
+        let local = match self.defs.translate_type(typ) {
+            Ok(t) => t,
+            Err(err) => {
+                self.error(d.loc, err.to_string());
+                return;
+            }
+        };
+        let named = match self.defs.lookup_type_named(name, &local) {
+            Ok(t) => t,
+            Err(err) => {
+                self.error(d.name.loc, err.to_string());
+                return;
+            }
+        };
+        let type_ref = sem::Expr::Type(sem::TypeExpr {
+            node: d.loc,
+            id: named.type_id(),
+        });
+        if let Err(err) = self.bind_symbol(name, Entry::Expr(type_ref)) {
+            self.error(d.name.loc, err);
+        }
     }
 
     fn func_decl(&mut self, d: &Arc<ast::FuncDecl>) {
@@ -2224,10 +2288,10 @@ impl Translator {
         // Temporary names must not collide with the output fields.
         let mut used = HashSet::new();
         for a in keys.iter().chain(aggs.iter()) {
-            if let sem::Expr::This(this) = &a.lhs {
-                if !this.chain.is_empty() {
-                    used.insert(this.chain[0].id.clone());
-                }
+            if let sem::Expr::This(this) = &a.lhs
+                && !this.chain.is_empty()
+            {
+                used.insert(this.chain[0].id.clone());
             }
         }
         let mut tmps: Vec<sem::Assignment> = Vec::new();
@@ -2318,10 +2382,10 @@ impl Translator {
                 return (e, true);
             }
             for key in keys {
-                if let sem::Expr::This(k) = &key.lhs {
-                    if has_chain_prefix(&this.chain, &k.chain) {
-                        return (e, true);
-                    }
+                if let sem::Expr::This(k) = &key.lhs
+                    && has_chain_prefix(&this.chain, &k.chain)
+                {
+                    return (e, true);
                 }
             }
             let name = if this.chain.is_empty() {

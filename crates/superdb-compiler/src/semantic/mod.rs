@@ -177,7 +177,7 @@ pub struct MaterializedDef {
 }
 
 /// Go's `opDecl`.
-pub(crate) struct OpDecl {
+pub struct OpDecl {
     pub ast: Option<Arc<crate::ast::OpDecl>>,
     pub scope: Option<ScopeRef>,
     pub bad: bool,
@@ -274,7 +274,7 @@ pub fn is_bad_type(t: &Type) -> bool {
 
 /// Go's `isUnknown`.
 pub fn is_unknown(t: &Type) -> bool {
-    *t == Type::ANY
+    coerce::is_unknown(t)
 }
 
 pub fn is_url(s: &str) -> bool {

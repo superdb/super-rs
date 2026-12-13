@@ -789,3 +789,69 @@ differences.
   for them.
 - Why: a Rust string must be UTF-8.
 - Where: `File::line_of_pos` in `crates/superdb-compiler/src/srcfiles.rs`.
+
+## semantic: comparing expressions panics on some operators (Go bug)
+
+- What: SQL matches a SELECT expression to a GROUP BY key by comparing
+  their semantic trees (`eqOp`, `eqExpr` in Go's
+  `compiler/semantic/compare.go`).  Go panics on the `count` and `pass`
+  operators (and on `infer` and function references, which the
+  translator doesn't make there):
+  `select (values 1 | count) as x from (values {a:1}) group by (values 1 | count)`
+  panics with `(*sem.CountOp)`.  Rust compares them.
+- Why: a panic on any input is a bug.
+- Where: `eq_op`, `eq_expr` in
+  `crates/superdb-compiler/src/semantic/compare.rs`; the queries are in
+  `tests/data/dag_edges.spq`, and `dag_corpus.rs` expects them.
+
+## semantic: comparing map expressions ignores their lengths (Go bug)
+
+- What: Go's `eqExpr` compares two map expressions entry by entry over
+  the first one's entries only.  When the first is longer it indexes
+  past the end of the second and panics
+  (`select map{1:2,3:4} as x from (values {a:1}) group by map{1:2}`);
+  when it's shorter, `map{1:2}` matches the group key `map{1:2,3:4}`,
+  so `select map{1:2} as x ... group by map{1:2,3:4}` gives `x` the
+  key's value, `map{1:2,3:4}`.  Rust compares the lengths first.
+- Why: the map literals differ.
+- Where: `eq_expr` in `crates/superdb-compiler/src/semantic/compare.rs`;
+  the queries are in `tests/data/dag_edges.spq`.
+
+## semantic: `drop this` panics (Go bug)
+
+- What: Go's `drop` checks its arguments with `lvalsToPaths`, which
+  returns no paths for `this`; the checker then asserts the result to a
+  `[]path` and panics.  Rust reports the translator's error, "cannot use
+  'this' as a field reference".
+- Why: a panic on any input is a bug.
+- Where: the `DropOp` case of `ck_op` in
+  `crates/superdb-compiler/src/semantic/checker.rs` and of
+  `sem_op` in `op.rs`; `tests/data/dag_edges.spq`.
+
+## semantic: an out-of-range ordinal panics (Go bug)
+
+- What: Go's `isOrdinal` panics when an integer literal in GROUP BY or
+  ORDER BY doesn't fit an `int`
+  (`select a from (values {a:1}) group by 99999999999999999999`).  Rust
+  treats it as an expression, whose literal reports "invalid integer".
+- Why: a panic on any input is a bug.
+- Where: `is_ordinal` in `crates/superdb-compiler/src/semantic/sql.rs`;
+  `tests/data/dag_edges.spq`.
+
+## semantic: compile-time evaluation is partial until the runtime lands
+
+- What: Go evaluates constant expressions (`const`, `let`, type query
+  declarations, operator arguments such as `head`'s) at compile time by
+  generating a DAG and running it with the runtime
+  (`rungen.EvalAtCompileTime`).  The runtime isn't ported, so Rust's
+  semantic pass uses a minimal local interpreter (literals, records,
+  arrays and sets of one element type, unary and binary operators on
+  `int64`, `float64`, `string` and `bool`, conditionals, and `concat`,
+  `lower`, `upper`, `len`, `error` and casts to `string`).  Anything
+  else is an error, "compile-time evaluation of ... requires the
+  runtime (not yet ported)".  The interpreter refuses what it can't get
+  right rather than guessing.
+- Why: temporary, until the runtime's evaluator replaces it.
+- Where: `Interp` in `crates/superdb-compiler/src/semantic/evaluator.rs`.
+  `dag_corpus.rs` counts these queries as "need the runtime" (16 in the
+  corpus) without failing.

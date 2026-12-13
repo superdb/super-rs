@@ -188,7 +188,19 @@ impl Translator {
 }
 
 fn check_some_type(t: &Type) -> Result<()> {
-    let under = t.under();
+    // Go's TypeUnder of a named type that isn't bound yet (as in a
+    // recursive declaration) is nil.
+    let mut under = t;
+    loop {
+        match under {
+            Type::Named(n) => match n.try_inner() {
+                Some(inner) => under = inner,
+                None => return Ok(()),
+            },
+            Type::Ref(r) => under = &r.1,
+            _ => break,
+        }
+    }
     if *under == Type::MISSING || *under == Type::NONE {
         return Err(format!(
             "option some type cannot be type {}",

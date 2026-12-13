@@ -163,10 +163,10 @@ pub fn has_unknown(typ: &Type) -> bool {
 
 pub fn has_missing(typ: &Type) -> bool {
     let u = cu(typ);
-    if let Type::Union(members) = &u {
-        if members.iter().any(has_missing) {
-            return true;
-        }
+    if let Type::Union(members) = &u
+        && members.iter().any(has_missing)
+    {
+        return true;
     }
     u == Type::MISSING
 }
@@ -357,7 +357,7 @@ fn handles_missing(tag: &str) -> bool {
 fn cast_none_type(sctx: &superdb::Context, typ: &Type) -> Type {
     match typ.under() {
         Type::Option(_) => return typ.clone(),
-        Type::Union(u) if u.iter().any(|t| *t == Type::NONE) => return typ.clone(),
+        Type::Union(u) if u.contains(&Type::NONE) => return typ.clone(),
         _ => {}
     }
     if *typ.under() == Type::NONE {
@@ -437,20 +437,20 @@ impl Translator {
         let mut seq = seq;
         while !seq.is_empty() {
             typ = defuse(&typ);
-            if seq.len() >= 2 {
-                if let Op::Join(join) = &seq[1] {
-                    if let Op::Fork(fork) = &seq[0] {
-                        let types = self.ck_fork(&typ, fork);
-                        typ = self.ck_join(&types, join);
-                        seq = &seq[2..];
-                        continue;
-                    }
-                    if let Op::Switch(sw) = &seq[0] {
-                        let types = self.ck_switch(&typ, sw);
-                        typ = self.ck_join(&types, join);
-                        seq = &seq[2..];
-                        continue;
-                    }
+            if seq.len() >= 2
+                && let Op::Join(join) = &seq[1]
+            {
+                if let Op::Fork(fork) = &seq[0] {
+                    let types = self.ck_fork(&typ, fork);
+                    typ = self.ck_join(&types, join);
+                    seq = &seq[2..];
+                    continue;
+                }
+                if let Op::Switch(sw) = &seq[0] {
+                    let types = self.ck_switch(&typ, sw);
+                    typ = self.ck_join(&types, join);
+                    seq = &seq[2..];
+                    continue;
                 }
             }
             typ = self.ck_op(&typ, &seq[0]);
@@ -1354,7 +1354,7 @@ impl Translator {
         let Type::Union(u) = defuse(typ) else {
             return typ.clone();
         };
-        if !u.iter().any(|t| *t == Type::NONE) {
+        if !u.contains(&Type::NONE) {
             return typ.clone();
         }
         let types: Vec<Type> = u
@@ -1506,10 +1506,10 @@ impl Translator {
             out = self.ck_fuse(&[typ.clone(), none]);
         }
         if has_null_type(input) && !has_null_type(&typ) {
-            if let Type::Option(o) = cu(&typ) {
-                if !has_null_type(o.wrapped()) {
-                    return out;
-                }
+            if let Type::Option(o) = cu(&typ)
+                && !has_null_type(o.wrapped())
+            {
+                return out;
             }
             return self.ck_fuse(&[out, Type::NULL]);
         }
@@ -2240,10 +2240,11 @@ impl Translator {
             return None;
         }
         let out = out.unwrap();
-        if let Some(sup) = sup {
-            if out != sup && matches!(out, Type::Union(_)) {
-                return Some(self.sctx.must_lookup_type_super(&out));
-            }
+        if let Some(sup) = sup
+            && out != sup
+            && matches!(out, Type::Union(_))
+        {
+            return Some(self.sctx.must_lookup_type_super(&out));
         }
         Some(out)
     }
@@ -2290,10 +2291,10 @@ impl Translator {
             return Type::ANY;
         };
         let mut types = vec![target.clone()];
-        if target.is_named() {
-            if let Type::Union(u) = cu(&target) {
-                types.extend(u.iter().cloned());
-            }
+        if target.is_named()
+            && let Type::Union(u) = cu(&target)
+        {
+            types.extend(u.iter().cloned());
         }
         if !has_unknown(input) {
             let d = defuse(input);

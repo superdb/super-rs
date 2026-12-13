@@ -15,7 +15,6 @@ use super::scope::quote;
 use super::sem::{self, Node};
 use super::sql::{Column, ExprLoc, agg_tmp, group_tmp};
 use super::{Translator, is_bad_type};
-use crate::ast::Loc;
 
 pub type Path = Vec<String>;
 
@@ -138,8 +137,8 @@ impl SelectScope {
         for (k, e) in self.groupings.iter().enumerate() {
             fields.push(Field::new(group_tmp(k), e.typ.clone()));
         }
-        for k in 0..self.aggs.len() {
-            fields.push(Field::new(agg_tmp(k), self.agg_types[k].clone()));
+        for (k, t) in self.agg_types.iter().enumerate().take(self.aggs.len()) {
+            fields.push(Field::new(agg_tmp(k), t.clone()));
         }
         sctx.must_lookup_type_record(fields)
     }
@@ -221,16 +220,15 @@ impl RelScope {
             }
             RelScope::Select(s) => {
                 let s = s.borrow();
-                if let Some(out) = &s.out {
-                    if !s.is_grouped() {
-                        let (path, dyn_, err) =
-                            RelScope::Static(out.clone()).resolve_unqualified(col);
-                        if err.is_some() {
-                            return (None, false, err);
-                        }
-                        if let Some(path) = path {
-                            return (Some(prepend("out", path)), dyn_, None);
-                        }
+                if let Some(out) = &s.out
+                    && !s.is_grouped()
+                {
+                    let (path, dyn_, err) = RelScope::Static(out.clone()).resolve_unqualified(col);
+                    if err.is_some() {
+                        return (None, false, err);
+                    }
+                    if let Some(path) = path {
+                        return (Some(prepend("out", path)), dyn_, None);
                     }
                 }
                 let (path, dyn_, err) = s.in_.resolve_unqualified(col);
@@ -330,8 +328,9 @@ impl RelScope {
             RelScope::Select(s) => {
                 let s = s.borrow();
                 if s.grouped {
-                    let out = s.out.clone().expect("grouped select scope without output");
-                    return RelScope::Static(out).this(n, with(&path, "out"));
+                    // The output table may not be set yet (as for HAVING), and
+                    // a static table's this() doesn't look at it.
+                    return sem::new_this(n, sem::new_chain(&with(&path, "out")));
                 }
                 s.in_.this(n, with(&path, "in"))
             }
@@ -661,8 +660,4 @@ pub fn add_table_alias(t: &RelScope, table: &str) -> RelScope {
         // There shouldn't be any other table types.
         _ => panic!("add_table_alias on a non-table"),
     }
-}
-
-pub fn no_loc() -> Loc {
-    sem::NONE
 }

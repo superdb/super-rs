@@ -60,6 +60,10 @@ impl<'a> Dagen<'a> {
         }
     }
 
+    /// Go's `assembleExpr`, which Go's evaluator uses to run a constant
+    /// expression with the runtime.  Unused until the runtime is ported
+    /// (see evaluator.rs).
+    #[allow(dead_code)]
     pub fn assemble_expr(
         &mut self,
         e: &Expr,
@@ -594,6 +598,7 @@ impl<'a> Dagen<'a> {
             return seq;
         }
         let last_n = seq.len() - 1;
+        #[allow(clippy::needless_range_loop)]
         for i in 0..seq.len() {
             let is_last = last_n == i;
             match &mut seq[i] {
