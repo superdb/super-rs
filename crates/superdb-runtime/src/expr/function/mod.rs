@@ -11,7 +11,9 @@
 //! |---------------|--------------------------------------------------------------|
 //! | this module   | `function.go`                                                |
 //! | [`cast`]      | `cast.go`                                                    |
-//! | [`types`]     | `types.go`, `typecons.go`, `some.go`, `ok.go`, `under.go`, `unwrap.go`, `optionize.go`, `sumtype.go`, `nullif.go`, `coalesce.go`, `has.go`, `len.go`, `hash.go`, `uuid.go` |
+//! | [`types`]     | `types.go`, `some.go`, `ok.go`, `under.go`, `unwrap.go`, `optionize.go` |
+//! | [`typecons`]  | `typecons.go`, `sumtype.go`                                  |
+//! | [`values`]    | `nullif.go`, `coalesce.go`, `has.go`, `len.go`, `hash.go`, `uuid.go` |
 //! | [`fuse`]      | `upcast.go`, `downcast.go`, `superdefuse.go`                 |
 //! | [`string`]    | `string.go`, `bytes.go`, `regexp.go`, `grep.go`, `grok.go`, `json.go`, `parse.go` |
 //! | [`math`]      | `math.go`, `time.go`, `datepart.go`, `datepartfuncs.go`, `networkof.go`, `cidrmatch.go` |
@@ -22,7 +24,9 @@ pub mod flatten;
 pub mod fuse;
 pub mod math;
 pub mod string;
+pub mod typecons;
 pub mod types;
+pub mod values;
 
 use std::sync::Arc;
 
@@ -96,6 +100,8 @@ pub const ERR_TOO_MANY_ARGS: &str = "too many arguments";
 pub fn new(rctx: &Arc<Context>, name: &str, narg: usize) -> Result<Box<dyn Function>> {
     let spec = cast::lookup(rctx, name)
         .or_else(|| types::lookup(rctx, name))
+        .or_else(|| typecons::lookup(rctx, name))
+        .or_else(|| values::lookup(rctx, name))
         .or_else(|| fuse::lookup(rctx, name))
         .or_else(|| string::lookup(rctx, name))
         .or_else(|| math::lookup(rctx, name))
