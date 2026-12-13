@@ -1072,6 +1072,89 @@ differences.
   `crates/superdb-compiler/src/semantic/sfmt.rs`;
   `tests/data/dag_edges.spq`.
 
+## optimizer: `sort | tail` past the limit of `top` reverses the sort (Go bug)
+
+- What: Go's `replaceSortAndHeadOrTailWithTop` reverses the sort's
+  expressions in place for a `tail` before it checks the limit, so when
+  the count is over 1048576 and it keeps the `sort` and `tail`, the
+  sort's order is reversed: `from 'x.json' | sort a | tail 2000000`
+  sorts `a` descending and returns the smallest values.  Rust reverses
+  the order only in the `top` that replaces them.
+- Why: the query returns the wrong values.
+- Where: `replace_sort_and_head_or_tail_with_top` in
+  `crates/superdb-compiler/src/optimizer/mod.rs`;
+  `tests/data/dag_edges.spq`.
+
+## optimizer: `sort | head` after a fork overwrites the next operator (Go bug)
+
+- What: when Go's `liftIntoParPaths` lifts a `top` (from `sort | head`
+  or `sort | tail`) into the paths of a fork, it puts the merge in the
+  top's place and a `head` in the place of the operator after the top,
+  which is lost: `values 1 | fork (values 2) (values 3) | sort this |
+  head 1 | values 5` drops `values 5`, and the main output drops its
+  `output` operator.  (With no operator after the top, Go would index
+  past the end of the sequence and panic.)  Rust inserts the `head`
+  after the merge.
+- Why: the query loses an operator.
+- Where: `Optimizer::lift_into_par_paths` and
+  `Optimizer::optimize_parallels` in
+  `crates/superdb-compiler/src/optimizer/parallelize.rs`;
+  `tests/data/dag_edges.spq`.
+
+## optimizer: a filter on a join input of one operator panics (Go bug)
+
+- What: Go's `liftFilterIntoJoin` moves a filter that refers to one
+  side of a join into that side's path by calling itself on the path,
+  which indexes the path's second operator, so it panics when the path
+  has only one: `from 'a.json' | join (from 'b.json') on left.x=right.y
+  | where left.x==left.y`.  A path whose first two operators aren't a
+  fork and a join leaves the filter where it is, so Rust does that for a
+  path of one operator too.  (Go also panics on a fork of other than two
+  paths before a join, which the semantic pass doesn't make; Rust leaves
+  the filter.)
+- Why: a panic on any input is a bug.
+- Where: `lift_filter_into_join` in
+  `crates/superdb-compiler/src/optimizer/join.rs`;
+  `tests/data/dag_edges.spq`.
+
+## optimizer: a filter on `this` after a join panics (Go bug)
+
+- What: Go's `firstThisPathComponent` indexes the first element of each
+  `this` path in a join's filter, so a bare `this` panics:
+  `from 'a.json' | values this | join (from 'b.json' | values this) on
+  left.x=right.y | where this==this`.  Rust treats a bare `this` as
+  referring to neither side, so the filter stays after the join.
+- Why: a panic on any input is a bug.
+- Where: `first_this_path_component` in
+  `crates/superdb-compiler/src/optimizer/join.rs`;
+  `tests/data/dag_edges.spq`.
+
+## optimizer: projections are sorted
+
+- What: Go builds the projections of a scan's pushdown (and of its
+  filters and type assertions) from a map, so their order changes from
+  run to run.  Rust's are sorted.  The DAG corpus test sorts both sides'
+  before comparing.
+- Why: a DAG should be deterministic.
+- Where: `Demand` (BTreeMap) in
+  `crates/superdb-compiler/src/optimizer/demand.rs` and
+  `projection_tree.rs`; `sort_projections` in
+  `crates/superdb-compiler/tests/dag_corpus.rs`.
+
+## optimizer: regexps are parsed by a port of Go's `regexp/syntax`
+
+- What: to see which patterns are literals or have literal prefixes,
+  the optimizer parses them as Go's `syntax.Parse(pattern, syntax.Perl)`
+  and `Simplify` do (which factor alternations and merge literals), with
+  a port of Go's parser.  The Unicode tables for `\p{...}` and the
+  simple case folding come from `regex_syntax`, whose Unicode version
+  may differ from Go's, and `\p{...}` accepts the names `regex_syntax`
+  does.  The tables matter only where a class of one character becomes
+  a literal or the factoring compares classes.
+- Why: the rewrites must match Go's, and Rust's regex crates shape a
+  pattern differently.
+- Where: `crates/superdb-compiler/src/optimizer/goregexp.rs`.
+
 ## runtime: a SUP read error discards its batch's earlier values (Go bug, fixed in Rust)
 
 - What: when a SUP input fails to parse, Go's file scan returns the
