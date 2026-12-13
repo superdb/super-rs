@@ -322,7 +322,6 @@ fn duration_syntax(b: &[u8]) -> bool {
 }
 
 /// Go's `nano.Duration.String`.
-#[allow(dead_code)]
 pub(crate) fn format_duration(d: i64) -> String {
     if d == i64::MIN {
         return "-292y171d23h47m16.854775808s".into();

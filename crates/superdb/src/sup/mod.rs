@@ -252,50 +252,7 @@ pub(crate) fn format_float(v: f64, single: bool) -> String {
     out
 }
 
-/// Formats a duration in nanoseconds as Go's `time.Duration.String`.
-pub(crate) fn format_duration(d: i64) -> String {
-    let neg = d < 0;
-    let mut u = d.unsigned_abs();
-    let mut out = String::new();
-    if u < 1_000_000_000 {
-        let (unit, prec) = match u {
-            0 => return "0s".into(),
-            n if n < 1_000 => ("ns", 0),
-            n if n < 1_000_000 => ("us", 3),
-            _ => ("ms", 6),
-        };
-        out.push_str(&frac_int(u, prec));
-        out.push_str(unit);
-    } else {
-        let secs = frac_int(u % 60_000_000_000, 9);
-        u /= 60_000_000_000;
-        let mut s = format!("{secs}s");
-        if u > 0 {
-            s = format!("{}m{s}", u % 60);
-            u /= 60;
-            if u > 0 {
-                s = format!("{u}h{s}");
-            }
-        }
-        out = s;
-    }
-    if neg {
-        out.insert(0, '-');
-    }
-    out
-}
-
-/// Formats `v` with the last `prec` digits as a fraction without trailing
-/// zeros.
-fn frac_int(v: u64, prec: u32) -> String {
-    let p = 10u64.pow(prec);
-    let (int, frac) = (v / p, v % p);
-    if frac == 0 {
-        return int.to_string();
-    }
-    let f = format!("{:0width$}", frac, width = prec as usize);
-    format!("{int}.{}", f.trim_end_matches('0'))
-}
+pub(crate) use literal::format_duration;
 
 /// Go's shortest formatting rounds the exact value to the shortest digits
 /// that read back as the value, half to even when both neighbors do,
@@ -805,7 +762,13 @@ mod tests {
         assert_eq!(format_duration(3_723_000_000_000), "1h2m3s");
         assert_eq!(format_duration(90_500_000_000), "1m30.5s");
         assert_eq!(format_duration(-2_000_000), "-2ms");
-        assert_eq!(format_duration(3_600_000_000_000), "1h0m0s");
+        // Go's nano.Duration.String: units up to years, without zero
+        // units.
+        assert_eq!(format_duration(3_600_000_000_000), "1h");
+        assert_eq!(format_duration(300_000_000_000), "5m");
+        assert_eq!(format_duration(86_400_000_000_000), "1d");
+        assert_eq!(format_duration(31_536_000_000_000_000), "1y");
+        assert_eq!(format_duration(31_626_000_000_000_000), "1y1d1h");
     }
 
     #[test]
