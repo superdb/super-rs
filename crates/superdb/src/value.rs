@@ -402,7 +402,7 @@ impl Value {
 
     /// Appends the body of the value to `buf`.
     pub fn encode_body(&self, buf: &mut Vec<u8>) -> Result<()> {
-        self.encode(buf, false)
+        self.encode(buf, false, 0).map(|_| ())
     }
 
     /// Like [`Value::encode_body`], but checks as it encodes that each part
@@ -412,11 +412,29 @@ impl Value {
     /// BSUP can't encode.  (The type of a container value is the type it
     /// holds, not one derived from its parts, so a value can be built whose
     /// parts don't agree with it.)
-    pub(crate) fn encode_checked(&self, buf: &mut Vec<u8>) -> Result<()> {
-        self.encode(buf, true)
+    ///
+    /// It also fails if the value (or a type value in it) is nested more
+    /// than [`crate::MAX_DEPTH`] deep, as a reader would when decoding it,
+    /// and returns the depth of the value's deepest part.
+    pub(crate) fn encode_checked(&self, buf: &mut Vec<u8>) -> Result<usize> {
+        self.encode(buf, true, 0)
     }
 
-    fn encode(&self, buf: &mut Vec<u8>, check: bool) -> Result<()> {
+    /// Encodes the body of the value, at `depth` in the value being
+    /// encoded, and returns the depth of its deepest part.
+    fn encode(&self, buf: &mut Vec<u8>, check: bool, depth: usize) -> Result<usize> {
+        // A reader's decoding counts each part of a value as a level.
+        if check && depth > crate::MAX_DEPTH {
+            return Err(Error::msg(format!(
+                "value nested more than {} deep",
+                crate::MAX_DEPTH
+            )));
+        }
+        let deepest = std::cell::Cell::new(depth);
+        let type_value = |t: &Type| match check {
+            true => crate::typevalue::encode_type_value_checked(t),
+            false => encode_type_value(t),
+        };
         // A part that isn't a value of the type `t` its container gives it.
         let fits = |v: &Value, t: &Type| {
             if !check || v.has_type(t) {
@@ -426,7 +444,16 @@ impl Value {
                 "value {v} isn't a value of type {t} of its container"
             )))
         };
-        let put_value = |buf: &mut Vec<u8>, v: &Value| put_value(buf, v, check);
+        let put_value = |buf: &mut Vec<u8>, v: &Value| {
+            let d = put_value(buf, v, check, depth + 1)?;
+            deepest.set(deepest.get().max(d));
+            Ok::<(), Error>(())
+        };
+        let encode = |buf: &mut Vec<u8>, v: &Value| {
+            let d = v.encode(buf, check, depth + 1)?;
+            deepest.set(deepest.get().max(d));
+            Ok::<(), Error>(())
+        };
         crate::stack::grow(|| {
             match self {
                 Value::Uint8(v) => put_uint(buf, u64::from(*v)),
@@ -450,7 +477,7 @@ impl Value {
                     buf.extend_from_slice(&mask);
                 }
                 Value::Uuid(u) => buf.extend_from_slice(u),
-                Value::Type(t) => buf.extend_from_slice(&encode_type_value(t)?),
+                Value::Type(t) => buf.extend_from_slice(&type_value(t)?),
                 Value::Null | Value::Missing | Value::None => {}
                 Value::Record(fields) => {
                     for (_, v) in fields {
@@ -529,14 +556,14 @@ impl Value {
                     }
                     put_uint(buf, u64::from(*k));
                 }
-                Value::Error(v) => v.encode(buf, check)?,
+                Value::Error(v) => encode(buf, v)?,
                 Value::Named(n, v) => {
                     fits(v, n.inner())?;
-                    v.encode(buf, check)?
+                    encode(buf, v)?
                 }
                 Value::Ref(r, v) => {
                     fits(v, &r.1)?;
-                    v.encode(buf, check)?
+                    encode(buf, v)?
                 }
                 Value::Option(t, v) => match v {
                     Some(v) => {
@@ -556,11 +583,11 @@ impl Value {
                         check_field_names(v)?;
                     }
                     put_value(buf, v)?;
-                    put_body(buf, &encode_type_value(sub)?);
+                    put_body(buf, &type_value(sub)?);
                 }
                 Value::Reserved(_, b) => buf.extend_from_slice(b),
             }
-            Ok(())
+            Ok(deepest.get())
         })
     }
 
@@ -932,7 +959,7 @@ fn sort_set(vals: Vec<Value>) -> Vec<Value> {
         .into_iter()
         .map(|v| {
             let mut b = Vec::new();
-            let _ = put_value(&mut b, &v, false);
+            let _ = put_value(&mut b, &v, false, 0);
             // The canonical order of their types (see compare_types): a
             // union's tag, then named types, primitive types by ID, and
             // other types by kind.
@@ -1012,7 +1039,7 @@ pub(crate) fn normalize_set(vals: Vec<Value>) -> Result<Vec<Value>> {
     let mut keyed = Vec::with_capacity(vals.len());
     for v in vals {
         let mut b = Vec::new();
-        put_value(&mut b, &v, false)?;
+        put_value(&mut b, &v, false, 0)?;
         keyed.push((b, v));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1030,7 +1057,7 @@ pub(crate) fn normalize_map(entries: Vec<(Value, Value)>) -> Result<Vec<(Value, 
     let mut keyed = Vec::with_capacity(entries.len());
     for (k, v) in entries {
         let mut b = Vec::new();
-        put_value(&mut b, &k, false)?;
+        put_value(&mut b, &k, false, 0)?;
         keyed.push((b, (k, v)));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1038,11 +1065,13 @@ pub(crate) fn normalize_map(entries: Vec<(Value, Value)>) -> Result<Vec<(Value, 
     Ok(keyed.into_iter().map(|(_, e)| e).collect())
 }
 
-fn put_value(buf: &mut Vec<u8>, v: &Value, check: bool) -> Result<()> {
+/// Appends the tagged body of `v`, at `depth` in the value being encoded,
+/// and returns the depth of its deepest part.
+fn put_value(buf: &mut Vec<u8>, v: &Value, check: bool, depth: usize) -> Result<usize> {
     let mut b = Vec::new();
-    v.encode(&mut b, check)?;
+    let d = v.encode(&mut b, check, depth)?;
     put_body(buf, &b);
-    Ok(())
+    Ok(d)
 }
 
 /// Fails if two fields of a record in `v`, outside its containers of

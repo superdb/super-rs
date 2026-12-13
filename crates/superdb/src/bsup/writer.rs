@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use super::colwriter::{encode_column_frame, has_vector_encoding, stats, Column};
+use super::colwriter::{encode_column_frame, has_vector_encoding, stats, vector_depth, Column};
 use super::zonemap::ZoneMaps;
 use super::{
     version_bytes, COLUMN_HEADER_SIZE, COLUMN_MAGIC, CONTROL_MAGIC, ROW_HEADER_SIZE, ROW_MAGIC,
@@ -14,7 +14,6 @@ use crate::error::{Error, Result};
 use crate::fuser::Fuser;
 use crate::typedefs::TypeDefsEncoder;
 use crate::types::Type;
-use crate::typevalue::encode_type_value;
 use crate::value::Value;
 use crate::varint::put_uvarint;
 
@@ -140,8 +139,8 @@ impl<W: Write> Writer<W> {
         // Encoding the value as a row checks that its parts have the types
         // their containers give them.
         self.scratch.clear();
-        value.encode_checked(&mut self.scratch)?;
-        if self.opts.column_frames && self.gather(value, &ty)? {
+        let depth = value.encode_checked(&mut self.scratch)?;
+        if self.opts.column_frames && self.gather(value, &ty, depth)? {
             self.columns.bytes += self.scratch.len();
         } else {
             let id = self.typedefs.lookup_type(&ty)?;
@@ -160,15 +159,19 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    /// Adds `value` to the columns of the current frame.  It returns false
-    /// if the type of the value has no vector encoding, in which case the
-    /// value is to be written as a row.
-    fn gather(&mut self, value: &Value, ty: &Type) -> Result<bool> {
+    /// Adds `value`, whose deepest part is at `depth`, to the columns of
+    /// the current frame.  It returns false if the type of the value has
+    /// no vector encoding, or its vectors would be nested more deeply than
+    /// a reader allows, in which case the value is to be written as a row.
+    fn gather(&mut self, value: &Value, ty: &Type, depth: usize) -> Result<bool> {
         if self.columns.failed {
             return Err(Error::msg("BSUP writer failed in a column frame"));
         }
         let slot = self.columns.index.get(ty).copied();
-        let rows = slot.is_none() && !has_vector_encoding(ty);
+        // The vector of a part of a value is one deeper than the part, and
+        // a dict vector has a vector of its values (see vector_depth).
+        let rows = depth + 2 > crate::MAX_DEPTH
+            || slot.is_none() && (!has_vector_encoding(ty) || vector_depth(ty) > crate::MAX_DEPTH);
         // The row frames of values with no vector encoding are in super
         // frames of their own, in order with the rest, so that the zone
         // maps of a super frame cover every frame of values in it.
@@ -324,7 +327,7 @@ impl<W: Write> Writer<W> {
             return Ok(());
         }
         let fused = match self.super_fuser.fused_type() {
-            Some(t) => encode_type_value(&t)?,
+            Some(t) => crate::typevalue::encode_type_value_checked(&t)?,
             None => Vec::new(),
         };
         let zone_maps = self.encode_zone_maps()?;

@@ -88,6 +88,43 @@ pub(crate) fn has_vector_encoding(ty: &Type) -> bool {
     check(ty, &mut Vec::new())
 }
 
+/// The depth of the deepest vector of the values of `ty`, as a reader
+/// counts it: one for the vector of the values, and one more for each
+/// level of vectors inside it, where a vector of primitive values or
+/// enums may be a dict vector, with a vector of its values inside it.  The
+/// vectors of a named type inside itself are counted once (their depth
+/// depends on the values).
+pub(crate) fn vector_depth(ty: &Type) -> usize {
+    fn depth<'a>(ty: &'a Type, seen: &mut Vec<&'a str>) -> usize {
+        crate::stack::grow(|| {
+            1 + match ty {
+                Type::Primitive(_) | Type::Enum(_) | Type::Decimal(..) => 1,
+                Type::Record(fields) => {
+                    fields.iter().map(|f| depth(&f.ty, seen)).max().unwrap_or(0)
+                }
+                Type::Array(t)
+                | Type::Set(t)
+                | Type::Error(t)
+                | Type::Option(t)
+                | Type::Super(t) => depth(t, seen),
+                Type::Map(kv) => depth(&kv.0, seen).max(depth(&kv.1, seen)),
+                Type::Union(types) => types.iter().map(|t| depth(t, seen)).max().unwrap_or(0),
+                Type::Ref(r) => depth(&r.1, seen),
+                Type::Named(n) => {
+                    if seen.contains(&n.name()) {
+                        return 0;
+                    }
+                    seen.push(n.name());
+                    let d = depth(n.inner(), seen);
+                    seen.pop();
+                    d
+                }
+            }
+        })
+    }
+    depth(ty, &mut Vec::new())
+}
+
 fn mismatch(v: &Value) -> Error {
     Error::msg(format!("value {v} doesn't have the type of its vector"))
 }

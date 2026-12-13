@@ -113,6 +113,69 @@ fn too_deep() {
     });
 }
 
+/// Arrays, records, and a type value `n` levels deep, and an empty array
+/// whose type is `n` levels deep, built without the parser (which stops at
+/// `MAX_DEPTH`).
+fn deep_parts(sctx: &Context, n: usize) -> Vec<(&'static str, Value)> {
+    let (mut arr, mut at) = (Value::Int64(1), Type::INT64);
+    let (mut rec, mut rt) = (Value::Int64(1), Type::INT64);
+    for _ in 0..n {
+        let t = sctx.lookup_type_array(&at);
+        arr = Value::Array(at, vec![arr]);
+        at = t;
+        rec = Value::Record(vec![("a".into(), rec)]);
+        rt = sctx.lookup_type_record(vec![Field::new("a", rt)]).unwrap();
+    }
+    // The type of the empty array is `at`.
+    let elem = match &at {
+        Type::Array(t) => (**t).clone(),
+        _ => unreachable!(),
+    };
+    let empty = Value::Array(elem, Vec::new());
+    vec![
+        ("arrays", arr),
+        ("records", rec),
+        ("type value", Value::Type(rt)),
+        ("empty array", empty),
+    ]
+}
+
+/// A writer refuses what a reader would reject for its depth, and writes
+/// what a reader accepts, in column frames as well as rows.
+#[test]
+fn writer_depth() {
+    on_small_stack(|| {
+        let sctx = Context::new();
+        for n in [MAX_DEPTH - 1, MAX_DEPTH] {
+            for (name, v) in deep_parts(&sctx, n) {
+                let want = Formatter::new().format(&v);
+                for column_frames in [false, true] {
+                    let vals = read_all(&write_all(std::slice::from_ref(&v), column_frames));
+                    let got = Formatter::new().format(&vals[0]);
+                    assert!(got == want, "{name} {n} in column frames: {column_frames}");
+                }
+            }
+        }
+        for (name, v) in deep_parts(&sctx, MAX_DEPTH + 1) {
+            for column_frames in [false, true] {
+                let opts = WriterOptions {
+                    column_frames,
+                    ..WriterOptions::default()
+                };
+                let mut w = Writer::with_options(Vec::new(), opts);
+                let err = match w.write_value(&v).and_then(|_| w.finish()) {
+                    Ok(_) => panic!("{name} in column frames: {column_frames}: no error"),
+                    Err(err) => err.to_string(),
+                };
+                assert!(
+                    err.contains("nested more than 10000 deep"),
+                    "{name} in column frames: {column_frames}: {err}"
+                );
+            }
+        }
+    });
+}
+
 /// `{a:super({a:super(...1...)})}`, `n` levels deep: each level a record
 /// whose field is a value of a super type, whose subtype is the defused
 /// type below it.  (As SUP text it'd be quadratic in `n`, since each

@@ -31,7 +31,15 @@ pub(crate) const TV_REF: u8 = 60;
 /// a type of one context.
 pub fn encode_type_value(ty: &Type) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    append(&mut buf, ty, &mut HashMap::new())?;
+    append(&mut buf, ty, &mut HashMap::new(), None)?;
+    Ok(buf)
+}
+
+/// Like [`encode_type_value`], but fails if the type is nested more than
+/// `MAX_DEPTH` deep, as a reader would when decoding it (for writers).
+pub(crate) fn encode_type_value_checked(ty: &Type) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    append(&mut buf, ty, &mut HashMap::new(), Some(0))?;
     Ok(buf)
 }
 
@@ -42,11 +50,25 @@ pub(crate) fn encode_named(named: &NamedType) -> Result<Vec<u8>> {
     defs.insert(named.name().to_string(), named.inner().clone());
     buf.push(TV_NAME_DEF);
     put_name(&mut buf, named.name());
-    append(&mut buf, named.inner(), &mut defs)?;
+    append(&mut buf, named.inner(), &mut defs, None)?;
     Ok(buf)
 }
 
-fn append(buf: &mut Vec<u8>, ty: &Type, defs: &mut HashMap<String, Type>) -> Result<()> {
+/// Appends the type value of `ty`.  If `depth` is given, it's that of
+/// `ty` in the type value, which a reader's decoding limits.
+fn append(
+    buf: &mut Vec<u8>,
+    ty: &Type,
+    defs: &mut HashMap<String, Type>,
+    depth: Option<usize>,
+) -> Result<()> {
+    if depth.is_some_and(|d| d > crate::MAX_DEPTH) {
+        return Err(Error::msg(format!(
+            "type value nested more than {} deep",
+            crate::MAX_DEPTH
+        )));
+    }
+    let depth = depth.map(|d| d + 1);
     crate::stack::grow(|| {
         match ty {
             Type::Primitive(p) => buf.push(p.id() as u8),
@@ -61,7 +83,7 @@ fn append(buf: &mut Vec<u8>, ty: &Type, defs: &mut HashMap<String, Type>) -> Res
                     defs.insert(named.name().to_string(), named.inner().clone());
                     buf.push(TV_NAME_DEF);
                     put_name(buf, named.name());
-                    append(buf, named.inner(), defs)?;
+                    append(buf, named.inner(), defs, depth)?;
                 }
             }
             Type::Record(fields) => {
@@ -69,27 +91,27 @@ fn append(buf: &mut Vec<u8>, ty: &Type, defs: &mut HashMap<String, Type>) -> Res
                 put_uvarint(buf, fields.len() as u64);
                 for f in fields.iter() {
                     put_name(buf, &f.name);
-                    append(buf, &f.ty, defs)?;
+                    append(buf, &f.ty, defs, depth)?;
                 }
             }
             Type::Array(t) => {
                 buf.push(TV_ARRAY);
-                append(buf, t, defs)?;
+                append(buf, t, defs, depth)?;
             }
             Type::Set(t) => {
                 buf.push(TV_SET);
-                append(buf, t, defs)?;
+                append(buf, t, defs, depth)?;
             }
             Type::Map(kv) => {
                 buf.push(TV_MAP);
-                append(buf, &kv.0, defs)?;
-                append(buf, &kv.1, defs)?;
+                append(buf, &kv.0, defs, depth)?;
+                append(buf, &kv.1, defs, depth)?;
             }
             Type::Union(types) => {
                 buf.push(TV_UNION);
                 put_uvarint(buf, types.len() as u64);
                 for t in types.iter() {
-                    append(buf, t, defs)?;
+                    append(buf, t, defs, depth)?;
                 }
             }
             Type::Enum(symbols) => {
@@ -101,20 +123,20 @@ fn append(buf: &mut Vec<u8>, ty: &Type, defs: &mut HashMap<String, Type>) -> Res
             }
             Type::Error(t) => {
                 buf.push(TV_ERROR);
-                append(buf, t, defs)?;
+                append(buf, t, defs, depth)?;
             }
             Type::Super(t) => {
                 buf.push(TV_SUPER);
-                append(buf, t, defs)?;
+                append(buf, t, defs, depth)?;
             }
             Type::Ref(r) => {
                 buf.push(TV_REF);
                 buf.extend_from_slice(&r.0);
-                append(buf, &r.1, defs)?;
+                append(buf, &r.1, defs, depth)?;
             }
             Type::Option(t) => {
                 buf.push(TV_OPTION);
-                append(buf, t, defs)?;
+                append(buf, t, defs, depth)?;
             }
             Type::Decimal(d) => {
                 buf.push(TV_DECIMAL);

@@ -79,6 +79,7 @@ pub(crate) fn decode_column_frame(
 pub(crate) fn lookup(m: &mut TypeDefsMapper, id: u32) -> Result<Type> {
     m.lookup_type(id).ok_or_else(|| match m.redefined() {
         Some(name) => Error::Redefined(name.to_string()),
+        None if m.too_deep() => Error::malformed(format!("type nested more than {MAX_DEPTH} deep")),
         None => Error::malformed(format!("bad type ID {id}")),
     })
 }

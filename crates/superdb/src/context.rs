@@ -1029,7 +1029,7 @@ impl Context {
         if let Some(t) = self.read().translated.get(&key) {
             return Ok(t.clone());
         }
-        let tv = encode_type_value(ext)?;
+        let tv = crate::typevalue::encode_type_value_checked(ext)?;
         let t = self.lookup_by_value(&tv)?;
         // A translation made while this thread holds the binder isn't
         // cached: it may refer to named types the thread declared, which
