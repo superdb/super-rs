@@ -1,12 +1,13 @@
 //! The SUP reader and formatter of `superdb::sup` against Go's, on a
 //! corpus.
 //!
-//! Each input is read by Go twice, as `super -i sup -s -` and as
-//! `super -i sup -f bsup -rows -`, and by Rust with [`sup::Reader`].  When Go
-//! succeeds, Rust must too, its values must equal those Go wrote as BSUP
-//! (read back with [`bsup::Reader`]), and [`sup::Formatter`] must format
-//! them byte for byte as Go's `-s` output.  When Go fails, Rust must fail
-//! with the same message.
+//! Each input is read by Go as `super -i sup -s -` and by Rust with
+//! [`sup::Reader`].  When Go fails, Rust must fail with the same message.
+//! When Go succeeds, Rust must too, its values must equal those Go writes
+//! with `-f bsup -rows` (read back with [`bsup::Reader`]), and
+//! [`sup::Formatter`] must format them byte for byte as Go's `-s` output
+//! and its pretty printed output (`-f sup -pretty N`, for each N in
+//! [`PRETTY`]).
 //!
 //! The inputs are every input and output of the ztests in `$SUPER_SRC`
 //! (whatever their format, so the errors get exercised too), the `.sup`
@@ -36,6 +37,10 @@ macro_rules! report {
 }
 
 const THREADS: usize = 6;
+
+/// The tab sizes of the pretty printed SUP compared, for each input Go
+/// reads, after the line-oriented SUP of `-s`.
+const PRETTY: [usize; 2] = [4, 1];
 
 /// How long a Go run may take before it's killed and counted as hung.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -463,8 +468,10 @@ fn rust_read(data: &[u8]) -> Result<Vec<Value>, String> {
     }
 }
 
-fn rust_format(vals: &[Value]) -> Vec<u8> {
-    let mut f = sup::Formatter::new();
+/// Rust's SUP text of `vals`, pretty printed with tabs of `pretty`
+/// spaces if it isn't 0.
+fn rust_format(vals: &[Value], pretty: usize) -> Vec<u8> {
+    let mut f = sup::Formatter::with_pretty(pretty);
     let mut out = String::new();
     for v in vals {
         out.push_str(&go_text(&mut f, v));
@@ -649,12 +656,30 @@ fn compare(env: &Env, input: &Input) -> Outcome {
             ));
         }
     }
-    let got = rust_format(&vals);
+    let got = rust_format(&vals, 0);
     if got != text.stdout {
         return Outcome::Mismatch(format!(
             "formatting\n{}",
             clip(&xtask::ztest::diff_err("output", &text.stdout, &got))
         ));
+    }
+    for pretty in PRETTY {
+        let tab = pretty.to_string();
+        let text = run(
+            &env.sup,
+            &["-i", "sup", "-f", "sup", "-pretty", &tab, "-"],
+            &input.data,
+        );
+        if !text.ok {
+            return Outcome::Mismatch(format!("Go -pretty {pretty} failed: {}", text.stderr));
+        }
+        let got = rust_format(&vals, pretty);
+        if got != text.stdout {
+            return Outcome::Mismatch(format!(
+                "formatting with -pretty {pretty}\n{}",
+                clip(&xtask::ztest::diff_err("output", &text.stdout, &got))
+            ));
+        }
     }
     Outcome::Same { go_ok: true }
 }

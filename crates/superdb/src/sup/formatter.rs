@@ -178,27 +178,35 @@ fn implied_type(t: &Type) -> bool {
     })
 }
 
+/// Go's `IsPrimitiveType`: whether `t` isn't a record, array, set, map,
+/// or union type (or a named or ref type of one).  Enum, error, option,
+/// super, and decimal types are "primitive" here.
+fn is_primitive_type(t: &Type) -> bool {
+    !matches!(
+        t.under(),
+        Type::Record(_) | Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Union(_)
+    )
+}
+
 /// Go's `isShortType`.
 fn is_short(t: &Type) -> bool {
+    if let Type::Named(n) = t {
+        return n.name().len() < 20;
+    }
+    if is_primitive_type(t) {
+        return true;
+    }
     crate::stack::grow(|| match t {
-        Type::Named(n) => n.name().len() < 20,
-        Type::Primitive(_) | Type::Decimal(_) => true,
-        // Go's IsPrimitiveType: the key type isn't a container type.
-        Type::Ref(r) => !matches!(
-            r.1.under(),
-            Type::Record(_) | Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Union(_)
-        ),
         Type::Record(a) => a.flag(Short, |fields| {
             fields.len() <= 4 && fields.iter().all(|f| is_short(&f.ty) && f.name.len() <= 12)
         }),
-        Type::Array(a) | Type::Set(a) | Type::Error(a) | Type::Super(a) | Type::Option(a) => {
-            a.flag(Short, is_short)
-        }
+        Type::Array(a) | Type::Set(a) => a.flag(Short, is_short),
         Type::Map(a) => a.flag(Short, |kv| is_short(&kv.0) && is_short(&kv.1)),
         Type::Union(a) => a.flag(Short, |types| {
             types.len() <= 6 && types.iter().all(is_short)
         }),
-        Type::Enum(_) => false,
+        // A ref type of a container type.
+        _ => false,
     })
 }
 
@@ -722,7 +730,7 @@ impl Fmt {
 
     fn map_type(&mut self, indent: usize, k: &Type, v: &Type) {
         self.build("map{");
-        let (newline, tab, indent) = if k.primitive().is_some() && v.primitive().is_some() {
+        let (newline, tab, indent) = if is_primitive_type(k) && is_primitive_type(v) {
             ("", 0, 0)
         } else {
             (self.newline, self.tab, indent + self.tab)

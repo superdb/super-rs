@@ -1021,4 +1021,46 @@ mod tests {
             ],
         );
     }
+
+    // Go's isShortType takes any type that isn't a record, array, set,
+    // map, or union (an enum, error, option, super, or decimal type) for
+    // short, and a map type's key and value types for primitive if they
+    // aren't one of those.
+    #[test]
+    fn pretty_prints_as_go() {
+        // Expected output from `super -f sup -pretty 4` at e57d93de1.
+        let input = r#"type n=int64
+<enum(a,b)>
+[<enum(x,y)>]
+<map{int64:option(string)}>
+<map{n:n}>
+<map{error(string):decimal(10,2)}>
+<[super(int64|string)]>
+{a:<error({x:int64})>}
+"#;
+        let want = r#"<enum(a,b)>
+[
+    <enum(x,y)>
+]
+<map{int64:option(string)}>
+type n = int64
+<map{n:n}>
+<map{error(string):decimal(10,2)}>
+<[super(int64|string)]>
+{
+    a: <error({
+        x: int64
+    })>
+}
+"#;
+        let c = Context::new();
+        let mut r = Reader::new(&c, input.as_bytes());
+        let mut f = Formatter::with_pretty(4);
+        let mut got = String::new();
+        while let Some(v) = r.read().unwrap() {
+            got.push_str(&f.format(&v));
+            got.push('\n');
+        }
+        assert_eq!(got, want);
+    }
 }
