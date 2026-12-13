@@ -10,6 +10,7 @@
 //! | [`literal`]    | `literal.go`                                     |
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
+//! | [`search`]     | `search.go`, the regexp matcher in `matcher.go`  |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
 
 pub mod call;
@@ -20,6 +21,7 @@ pub mod function;
 pub mod literal;
 pub mod logic;
 pub mod recordexpr;
+pub mod search;
 pub mod superdefuse;
 
 use superdb_vector::{Any, ApplyOpt, Error as ErrorVec, Kind, apply};

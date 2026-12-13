@@ -13,14 +13,20 @@
 //! | [`cast`]      | `cast.go`                                                    |
 //! | [`types`]     | `types.go`, `typecons.go`, `some.go`, `ok.go`, `under.go`, `unwrap.go`, `optionize.go`, `sumtype.go`, `nullif.go`, `coalesce.go`, `has.go`, `len.go`, `hash.go`, `uuid.go` |
 //! | [`fuse`]      | `upcast.go`, `downcast.go`, `superdefuse.go`                 |
-//! | [`string`]    | `string.go`, `bytes.go`, `regexp.go`, `grep.go`, `grok.go`, `json.go`, `parse.go` |
+//! | [`string`]    | `string.go`, `bytes.go`, `json.go`, `parse.go`             |
+//! | [`regexp`]    | `regexp.go`, `grep.go`                                       |
+//! | [`grok`]      | `grok.go`, `pkg/grok`                                        |
+//! | [`goregexp`]  | Go's `regexp` and `regexp/syntax` on the `regex` crate       |
 //! | [`math`]      | `math.go`, `time.go`, `datepart.go`, `datepartfuncs.go`, `networkof.go`, `cidrmatch.go` |
 //! | [`flatten`]   | `flatten.go`, `paths.go`, `nestdotted.go`                    |
 
 pub mod cast;
 pub mod flatten;
 pub mod fuse;
+pub mod goregexp;
+pub mod grok;
 pub mod math;
+pub mod regexp;
 pub mod string;
 pub mod types;
 
