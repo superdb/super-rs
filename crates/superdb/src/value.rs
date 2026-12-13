@@ -200,7 +200,7 @@ impl Value {
     }
 
     /// Returns the primitive type of a value of a primitive type.
-    fn primitive(&self) -> Option<Primitive> {
+    pub(crate) fn primitive(&self) -> Option<Primitive> {
         use Primitive as P;
         Some(match self {
             Value::Uint8(_) => P::Uint8,
@@ -227,6 +227,28 @@ impl Value {
             Value::Missing => P::Missing,
             Value::None => P::None,
             _ => return None,
+        })
+    }
+
+    /// Returns true if a value of a super type is in the value.
+    pub(crate) fn contains_super(&self) -> bool {
+        crate::stack::grow(|| match self {
+            Value::Super(..) => true,
+            Value::Record(fields) => fields.iter().any(|(_, v)| v.contains_super()),
+            Value::Array(t, vals) | Value::Set(t, vals) => {
+                has_super(t) || vals.iter().any(Value::contains_super)
+            }
+            Value::Map(k, v, entries) => {
+                has_super(k)
+                    || has_super(v)
+                    || entries
+                        .iter()
+                        .any(|(k, v)| k.contains_super() || v.contains_super())
+            }
+            Value::Union(t, v) => has_super(t) || v.contains_super(),
+            Value::Option(t, v) => has_super(t) || v.as_ref().is_some_and(|v| v.contains_super()),
+            Value::Error(v) | Value::Named(_, v) => v.contains_super(),
+            _ => false,
         })
     }
 
@@ -435,11 +457,15 @@ fn defuse(sctx: Option<&Context>, val: &Value) -> Value {
         ),
         Value::Array(t, vals) => {
             let vals: Vec<Value> = vals.iter().map(|v| defuse(sctx, v)).collect();
-            Value::Array(defused_elem(sctx, t, &vals), vals)
+            let e = defused_elem(sctx, t, &vals);
+            let vals = wrap_elems(t, &e, vals);
+            Value::Array(e, vals)
         }
         Value::Set(t, vals) => {
             let vals: Vec<Value> = vals.iter().map(|v| defuse(sctx, v)).collect();
-            Value::Set(defused_elem(sctx, t, &vals), vals)
+            let e = defused_elem(sctx, t, &vals);
+            let vals = wrap_elems(t, &e, vals);
+            Value::Set(e, vals)
         }
         Value::Map(k, v, entries) => {
             let entries: Vec<(Value, Value)> = entries
@@ -448,11 +474,10 @@ fn defuse(sctx: Option<&Context>, val: &Value) -> Value {
                 .collect();
             let keys: Vec<Value> = entries.iter().map(|(k, _)| k.clone()).collect();
             let vals: Vec<Value> = entries.iter().map(|(_, v)| v.clone()).collect();
-            Value::Map(
-                defused_elem(sctx, k, &keys),
-                defused_elem(sctx, v, &vals),
-                entries,
-            )
+            let (kt, vt) = (defused_elem(sctx, k, &keys), defused_elem(sctx, v, &vals));
+            let keys = wrap_elems(k, &kt, keys);
+            let vals = wrap_elems(v, &vt, vals);
+            Value::Map(kt, vt, keys.into_iter().zip(vals).collect())
         }
         Value::Union(t, v) => {
             let v = defuse(sctx, v);
@@ -567,6 +592,21 @@ fn defused_elem(sctx: Option<&Context>, t: &Type, vals: &[Value]) -> Type {
     .unwrap_or(Type::NONE)
 }
 
+/// Returns the defused elements `vals` of a container whose element type
+/// was `t` and is now `e`: if `e` is a union of their types, each is a
+/// value of it.
+fn wrap_elems(t: &Type, e: &Type, vals: Vec<Value>) -> Vec<Value> {
+    if !has_super(t) || !matches!(e, Type::Union(_)) {
+        return vals;
+    }
+    vals.into_iter()
+        .map(|v| match v {
+            Value::Union(_, x) => Value::Union(e.clone(), x),
+            v => Value::Union(e.clone(), Box::new(v)),
+        })
+        .collect()
+}
+
 /// Converts `v`, a value of a super type's fused type, to a value of its subtype
 /// `sub`.
 fn defuse_to(sctx: Option<&Context>, v: &Value, sub: &Type) -> Value {
@@ -633,6 +673,35 @@ fn defuse_to(sctx: Option<&Context>, v: &Value, sub: &Type) -> Value {
         }
         _ => defuse(sctx, v),
     }
+}
+
+/// Sorts the values of a set by their encodings and removes duplicates,
+/// as the set's BSUP body has them (Go's `NormalizeSet`).
+pub(crate) fn normalize_set(vals: Vec<Value>) -> Result<Vec<Value>> {
+    let mut keyed = Vec::with_capacity(vals.len());
+    for v in vals {
+        let mut b = Vec::new();
+        put_value(&mut b, &v)?;
+        keyed.push((b, v));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+    Ok(keyed.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Sorts the entries of a map by the encodings of their keys and keeps the
+/// first entry of each key, as the map's BSUP body has them (Go's
+/// `NormalizeMap`).
+pub(crate) fn normalize_map(entries: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>> {
+    let mut keyed = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let mut b = Vec::new();
+        put_value(&mut b, &k)?;
+        keyed.push((b, (k, v)));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+    Ok(keyed.into_iter().map(|(_, e)| e).collect())
 }
 
 fn put_value(buf: &mut Vec<u8>, v: &Value) -> Result<()> {

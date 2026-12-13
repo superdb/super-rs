@@ -1,413 +1,183 @@
-//! Formatting of values in SUP, the text format of SuperDB.
+//! SUP, the text format of SuperDB: a parser of SUP values and types and
+//! a formatter of values.
+//!
+//! The parser (Go source: `sup/{lexer,parser*,analyzer,builder}.go`) reads
+//! a stream of SUP values, with their type decorators and declarations,
+//! into [`Value`]s whose types it creates in a [`Context`].  Its error
+//! messages are Go's.
 //!
 //! The output follows the conventions of `super -s` (e.g., values of
-//! super types are shown as values of their subtypes) but isn't guaranteed
-//! to match it character for character.
+//! super types are shown as values of their subtypes).
 
 use std::collections::HashSet;
+use std::io::Read;
 
-use crate::types::{format_field_name, format_type_name, Primitive, Type};
-use crate::value::{quote_string, Value};
+use crate::context::Context;
+use crate::error::{Error, Result};
+use crate::types::Type;
+use crate::value::Value;
 
-/// Formats values as a stream of SUP text, emitting a type declaration
-/// (`type name=type`) before the first value that refers to each named
-/// type.
-#[derive(Default)]
+mod analyzer;
+mod ast;
+mod formatter;
+mod lexer;
+mod literal;
+mod parser;
+mod unicode_tables;
+
+pub use lexer::{is_identifier, is_type_name};
+
+impl From<lexer::LexError> for Error {
+    fn from(err: lexer::LexError) -> Error {
+        match err {
+            lexer::LexError::Io(err) => Error::Io(err),
+            err => Error::Message(err.to_string()),
+        }
+    }
+}
+
+/// A reader of a stream of SUP values (Go's `supio.Reader`).
+pub struct Reader<'r> {
+    parser: parser::Parser<'r>,
+    sctx: Context,
+}
+
+impl<'r> Reader<'r> {
+    /// Returns a reader of the SUP values in `r`, whose types are created
+    /// in `sctx`.
+    pub fn new(sctx: &Context, r: impl Read + 'r) -> Reader<'r> {
+        Reader {
+            parser: parser::Parser::new(r),
+            sctx: sctx.clone(),
+        }
+    }
+
+    /// Returns the next value, or `None` at the end of the input.
+    pub fn read(&mut self) -> Result<Option<Value>> {
+        let ast = match self.parser.parse_value() {
+            Ok(Some(ast)) => ast,
+            Ok(None) => return Ok(None),
+            // The input ends inside a value (Go's io.EOF as an error).
+            Err(err) => return Err(err.into()),
+        };
+        analyzer::Analyzer::new(&self.sctx)
+            .convert_and_build(&ast)
+            .map(Some)
+    }
+
+    /// Returns the context of the values.
+    pub fn context(&self) -> &Context {
+        &self.sctx
+    }
+}
+
+impl Iterator for Reader<'_> {
+    type Item = Result<Value>;
+
+    fn next(&mut self) -> Option<Result<Value>> {
+        self.read().transpose()
+    }
+}
+
+/// Parses the first SUP value in `text` (Go's `sup.ParseValue`), creating
+/// its types in `sctx`.  Text after the value is ignored.
+pub fn parse_value(sctx: &Context, text: &str) -> Result<Value> {
+    let mut p = parser::Parser::new(text.as_bytes());
+    let ast = match p.parse_value() {
+        Ok(Some(ast)) => ast,
+        Ok(None) | Err(lexer::LexError::Eof) => {
+            return Err(Error::Message(format!(
+                "invalid value: {}",
+                literal::go_quote(text)
+            )))
+        }
+        Err(err) => return Err(err.into()),
+    };
+    analyzer::Analyzer::new(sctx).convert_and_build(&ast)
+}
+
+/// Parses the SUP type in `text` (Go's `sup.ParseType`), creating it in
+/// `sctx`.
+pub fn parse_type(sctx: &Context, text: &str) -> Result<Type> {
+    let mut p = parser::Parser::new(text.as_bytes());
+    let ast = p.parse_type()?;
+    analyzer::Analyzer::new(sctx).convert_type(&ast)
+}
+
+/// Go's `sup.FormatType`: the SUP text of a type, with named types as
+/// their names.
+pub fn format_type(t: &Type) -> String {
+    let mut f = formatter::Fmt::new(0);
+    f.ty(0, formatter::Ty::of_type(t), false);
+    f.out
+}
+
+/// Formats values as a stream of SUP text as Go's `super -s` does: a
+/// value of a super type is shown as a value of its subtype (as
+/// [`Value::defuse`] makes it, but without a context), and a type
+/// declaration (`type name=type`) precedes the first value that refers to
+/// each named type.
 pub struct Formatter {
-    declared: HashSet<String>,
+    pretty: usize,
+    decls: HashSet<String>,
+}
+
+impl Default for Formatter {
+    fn default() -> Formatter {
+        Formatter::new()
+    }
 }
 
 impl Formatter {
     /// Returns a new formatter.
     pub fn new() -> Formatter {
-        Formatter::default()
+        Formatter::with_pretty(0)
+    }
+
+    /// Returns a new formatter that indents nested values by `pretty`
+    /// spaces, one per line, as Go's `-pretty` (`super -S` is
+    /// `-pretty 4`).  Zero formats each value on one line.
+    pub fn with_pretty(pretty: usize) -> Formatter {
+        Formatter {
+            pretty,
+            decls: HashSet::new(),
+        }
     }
 
     /// Returns the SUP text of `v`, preceded by declarations of the named
     /// types it refers to that weren't declared by earlier calls, each on a
     /// line of its own.
     pub fn format(&mut self, v: &Value) -> String {
-        let mut s = String::new();
-        let mut decls = Vec::new();
-        collect_decls(v, &mut self.declared, &mut decls);
-        collect_type_value_decls(v, &mut self.declared, &mut decls);
-        for d in decls {
-            s.push_str(&d);
-            s.push('\n');
+        let defused;
+        let v = if v.contains_super() {
+            defused = v.defuse_for_display();
+            &defused
+        } else {
+            v
+        };
+        let mut f = formatter::Fmt::new(self.pretty);
+        if formatter::value_type_decls(&mut f, &mut self.decls, v) {
+            formatter::type_value_decls(&mut f, &mut self.decls, v);
         }
-        fmt_value(false, &mut s, v, Deco::Yes);
-        s
+        f.value_and_decorate(v);
+        f.out
     }
 }
 
-/// Collects the declarations of the named types in the type of `v`.  This
-/// walks the value rather than its type, since a value's type is created
-/// in a context, and a value can mix bindings of a name from different
-/// contexts.  (The first binding of a name is the one declared.)
-fn collect_decls(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
-    use crate::types::declare;
-    match v {
-        Value::Record(fields) => fields.iter().for_each(|(_, v)| collect_decls(v, seen, out)),
-        Value::Array(t, vals) | Value::Set(t, vals) => {
-            declare(t, seen, out);
-            vals.iter().for_each(|v| collect_decls(v, seen, out));
-        }
-        Value::Map(k, v, entries) => {
-            declare(k, seen, out);
-            declare(v, seen, out);
-            entries.iter().for_each(|(k, v)| {
-                collect_decls(k, seen, out);
-                collect_decls(v, seen, out)
-            });
-        }
-        Value::Union(t, v) | Value::Option(t, Some(v)) => {
-            declare(t, seen, out);
-            collect_decls(v, seen, out);
-        }
-        Value::Option(t, None) | Value::Enum(t, _) | Value::Reserved(t, _) => declare(t, seen, out),
-        Value::Error(v) => collect_decls(v, seen, out),
-        Value::Named(n, _) => declare(&Type::Named(n.clone()), seen, out),
-        Value::Super(t, v, sub) => {
-            declare(t, seen, out);
-            declare(sub, seen, out);
-            collect_decls(v, seen, out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_type_value_decls(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
-    match v {
-        Value::Type(t) => crate::types::declare(t, seen, out),
-        Value::Record(fields) => fields
-            .iter()
-            .for_each(|(_, v)| collect_type_value_decls(v, seen, out)),
-        Value::Array(_, vals) | Value::Set(_, vals) => vals
-            .iter()
-            .for_each(|v| collect_type_value_decls(v, seen, out)),
-        Value::Map(_, _, entries) => entries.iter().for_each(|(k, v)| {
-            collect_type_value_decls(k, seen, out);
-            collect_type_value_decls(v, seen, out)
-        }),
-        Value::Union(_, v)
-        | Value::Error(v)
-        | Value::Named(_, v)
-        | Value::Option(_, Some(v))
-        | Value::Super(_, v, _) => collect_type_value_decls(v, seen, out),
-        _ => {}
-    }
-}
-
-/// Returns the SUP text of `v` without type declarations.
+/// Returns the SUP text of `v` without type declarations, as Go's
+/// `sup.FormatValue` but with a value of a super type shown as a value of
+/// its subtype, as by [`Formatter`].
 pub fn format_value(v: &Value) -> String {
-    let mut s = String::new();
-    fmt_value(false, &mut s, v, Deco::Yes);
-    s
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Deco {
-    /// Decorate the value if its type isn't implied by its syntax.
-    Yes,
-    /// The type of the value and of the values in it (named types
-    /// included) is implied by the named type it's in, except for the
-    /// values of unions (as in Go).
-    Implied,
-}
-
-/// Returns true if the syntax of a value of primitive type `p` implies its
-/// type.
-fn implied(p: Primitive) -> bool {
-    use Primitive::*;
-    matches!(
-        p,
-        Int64
-            | Duration
-            | Timestamp
-            | Float64
-            | Bool
-            | Bytes
-            | String
-            | Ip
-            | Net
-            | Uuid
-            | Type
-            | Null
-            | Missing
-            | None
-    )
-}
-
-/// Decorates a container value with its type, `open`, `elem`, and
-/// `close` (e.g., `[`, `int64`, and `]`).
-fn decorate_container(s: &mut String, open: &str, elems: &[&Type], close: &str) {
-    s.push_str("::");
-    s.push_str(open);
-    for (i, t) in elems.iter().enumerate() {
-        if i > 0 {
-            s.push(':');
-        }
-        s.push_str(&t.to_string());
-    }
-    s.push_str(close);
-}
-
-fn decorate(s: &mut String, t: &Type) {
-    s.push_str("::");
-    if matches!(t, Type::Union(_)) {
-        s.push('(');
-        s.push_str(&t.to_string());
-        s.push(')');
+    let defused;
+    let v = if v.contains_super() {
+        defused = v.defuse_for_display();
+        &defused
     } else {
-        s.push_str(&t.to_string());
-    }
-}
-
-/// Returns true if `t`, the element type of a container, is implied by the
-/// container's values: the type of every value if they have the same type,
-/// the union of their types if they don't, and `none` if there are none.
-/// (Go's formatter compares the types; this checks the values against the
-/// type so no types are created.)  In a `defused` value, an element type
-/// with a super type in it stands for the union of the values' types (see
-/// [`Value::defuse_for_display`]), so it's implied.
-fn implied_elem_type(defused: bool, t: &Type, vals: &mut dyn Iterator<Item = &Value>) -> bool {
-    let mut vals = vals
-        .map(|v| match v {
-            Value::Union(_, inner) => &**inner,
-            v => v,
-        })
-        .peekable();
-    if vals.peek().is_none() {
-        return *t == Type::NONE;
-    }
-    if defused && crate::value::has_super(t) {
-        return true;
-    }
-    match t {
-        Type::Union(members) if members.len() > 1 => {
-            let mut seen = vec![false; members.len()];
-            for v in vals {
-                match members.iter().position(|m| v.has_type(m)) {
-                    Some(k) => seen[k] = true,
-                    None => return false,
-                }
-            }
-            seen.iter().all(|&b| b)
-        }
-        // A union of one type isn't implied: the values imply the type.
-        Type::Union(_) => false,
-        t => vals.all(|v| v.has_type(t)),
-    }
-}
-
-/// Formats `v`.  A value of a super type is shown as a value of its
-/// subtype (see [`Value::defuse_for_display`]), and `defused` is true for
-/// the values in it, where an element type with a super type in it is
-/// implied by the values.
-fn fmt_value(defused: bool, s: &mut String, v: &Value, deco: Deco) {
-    // The decoration of the values in this one.
-    let inner = if deco == Deco::Implied {
-        Deco::Implied
-    } else {
-        Deco::Yes
+        v
     };
-    match v {
-        Value::Uint8(x) => prim(s, &x.to_string(), Primitive::Uint8, deco),
-        Value::Uint16(x) => prim(s, &x.to_string(), Primitive::Uint16, deco),
-        Value::Uint32(x) => prim(s, &x.to_string(), Primitive::Uint32, deco),
-        Value::Uint64(x) => prim(s, &x.to_string(), Primitive::Uint64, deco),
-        Value::Int8(x) => prim(s, &x.to_string(), Primitive::Int8, deco),
-        Value::Int16(x) => prim(s, &x.to_string(), Primitive::Int16, deco),
-        Value::Int32(x) => prim(s, &x.to_string(), Primitive::Int32, deco),
-        Value::Int64(x) => s.push_str(&x.to_string()),
-        Value::Duration(x) => s.push_str(&format_duration(*x)),
-        Value::Timestamp(x) => s.push_str(&format_timestamp(*x)),
-        Value::Float16(x) => prim(
-            s,
-            &format_float(f64::from(*x), true),
-            Primitive::Float16,
-            deco,
-        ),
-        Value::Float32(x) => prim(
-            s,
-            &format_float(f64::from(*x), true),
-            Primitive::Float32,
-            deco,
-        ),
-        Value::Float64(x) => s.push_str(&format_float(*x, false)),
-        Value::Bool(x) => s.push_str(if *x { "true" } else { "false" }),
-        Value::Bytes(b) => {
-            s.push_str("0x");
-            for byte in b {
-                s.push_str(&format!("{byte:02x}"));
-            }
-        }
-        Value::String(x) => quote_string(s, x),
-        Value::Ip(ip) => s.push_str(&ip.to_string()),
-        Value::Net(ip, n) => s.push_str(&format!("{ip}/{n}")),
-        Value::Uuid(u) => {
-            for (i, b) in u.iter().enumerate() {
-                if matches!(i, 4 | 6 | 8 | 10) {
-                    s.push('-');
-                }
-                s.push_str(&format!("{b:02x}"));
-            }
-        }
-        Value::Type(t) => {
-            s.push('<');
-            s.push_str(&t.to_string());
-            s.push('>');
-        }
-        Value::Null => s.push_str("null"),
-        Value::Missing => s.push_str("missing"),
-        Value::None => s.push_str("none"),
-        Value::Record(fields) => {
-            s.push('{');
-            let mut first = true;
-            for (name, v) in fields {
-                // Go leaves out an absent field whose type is implied.
-                if deco == Deco::Implied && matches!(v, Value::Option(_, None)) {
-                    continue;
-                }
-                if !first {
-                    s.push(',');
-                }
-                first = false;
-                format_field_name(s, name);
-                match v {
-                    Value::Option(t, opt) => {
-                        s.push_str("?:");
-                        match opt {
-                            Some(v) => fmt_value(defused, s, v, inner),
-                            None => {
-                                s.push_str("none");
-                                decorate(s, t);
-                            }
-                        }
-                    }
-                    v => {
-                        s.push(':');
-                        fmt_value(defused, s, v, inner);
-                    }
-                }
-            }
-            s.push('}');
-        }
-        Value::Array(elem, vals) => {
-            container(defused, s, "[", "]", vals.iter(), inner);
-            if deco == Deco::Yes && !implied_elem_type(defused, elem, &mut vals.iter()) {
-                decorate_container(s, "[", &[elem], "]");
-            }
-        }
-        Value::Set(elem, vals) => {
-            container(defused, s, "set[", "]", vals.iter(), inner);
-            if deco == Deco::Yes && !implied_elem_type(defused, elem, &mut vals.iter()) {
-                decorate_container(s, "set[", &[elem], "]");
-            }
-        }
-        Value::Map(k, val, entries) => {
-            s.push_str("map{");
-            for (i, (key, v)) in entries.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                elem(defused, s, key, inner);
-                if matches!(key.under(), Value::Ip(std::net::IpAddr::V6(_))) {
-                    s.push(' ');
-                }
-                s.push(':');
-                elem(defused, s, v, inner);
-            }
-            s.push('}');
-            if deco == Deco::Yes
-                && !(implied_elem_type(defused, k, &mut entries.iter().map(|(k, _)| k))
-                    && implied_elem_type(defused, val, &mut entries.iter().map(|(_, v)| v)))
-            {
-                decorate_container(s, "map{", &[k, val], "}");
-            }
-        }
-        Value::Union(t, v) => {
-            // A union's value is decorated even if the union is implied.
-            fmt_value(defused, s, v, Deco::Yes);
-            if deco == Deco::Yes {
-                decorate(s, t);
-            }
-        }
-        Value::Enum(t, _) => {
-            quote_string(s, v.enum_symbol().unwrap_or(""));
-            if deco == Deco::Yes {
-                decorate(s, t);
-            }
-        }
-        Value::Error(v) => {
-            s.push_str("error(");
-            fmt_value(defused, s, v, inner);
-            s.push(')');
-        }
-        Value::Named(n, v) => {
-            fmt_value(defused, s, v, Deco::Implied);
-            if deco == Deco::Yes {
-                s.push_str("::");
-                format_type_name(s, n.name());
-            }
-        }
-        Value::Option(t, v) => match v {
-            Some(v) => {
-                s.push_str("some(");
-                fmt_value(defused, s, v, inner);
-                s.push(')');
-            }
-            None => {
-                s.push_str("none");
-                if deco == Deco::Yes {
-                    decorate(s, t);
-                }
-            }
-        },
-        Value::Super(..) => fmt_value(true, s, &v.defuse_for_display(), deco),
-        Value::Reserved(t, b) => {
-            s.push_str("0x");
-            for byte in b {
-                s.push_str(&format!("{byte:02x}"));
-            }
-            decorate(s, t);
-        }
-    }
-}
-
-fn container<'a>(
-    defused: bool,
-    s: &mut String,
-    open: &str,
-    close: &str,
-    vals: impl Iterator<Item = &'a Value>,
-    deco: Deco,
-) {
-    s.push_str(open);
-    for (i, v) in vals.enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        elem(defused, s, v, deco);
-    }
-    s.push_str(close);
-}
-
-/// Formats an element of a container.  The union type of a union element
-/// is implied by the container's type.
-fn elem(defused: bool, s: &mut String, v: &Value, deco: Deco) {
-    match v {
-        Value::Union(_, inner) => fmt_value(defused, s, inner, Deco::Yes),
-        v => fmt_value(defused, s, v, deco),
-    }
-}
-
-fn prim(s: &mut String, text: &str, p: Primitive, deco: Deco) {
-    s.push_str(text);
-    if deco == Deco::Yes && !implied(p) {
-        s.push_str("::");
-        s.push_str(p.name());
-    }
+    let mut f = formatter::Fmt::new(0);
+    f.value_and_decorate(v);
+    f.out
 }
 
 /// Formats a float as SUP does: an integral value as an integer followed by
@@ -423,7 +193,14 @@ pub(crate) fn format_float(v: f64, single: bool) -> String {
             "-Inf".into()
         };
     }
-    if v == v.trunc() && v.abs() < 9.2e18 {
+    // Go's f == float64(int64(f)), where the conversion saturates (as
+    // on arm64, where the pinned Go runs; amd64 differs at the extremes).
+    if single {
+        let (f, i) = (v as f32, v as f32 as i64);
+        if i as f32 == f {
+            return format!("{i}.");
+        }
+    } else if v as i64 as f64 == v {
         return format!("{}.", v as i64);
     }
     // The shortest digits that round-trip and the decimal exponent.
@@ -433,9 +210,13 @@ pub(crate) fn format_float(v: f64, single: bool) -> String {
         format!("{v:e}")
     };
     let (mantissa, exp) = e.split_once('e').unwrap();
-    let exp: i32 = exp.parse().unwrap();
+    let mut exp: i32 = exp.parse().unwrap();
     let neg = mantissa.starts_with('-');
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if let Some((d, e)) = shortest_tie(v, single, digits.len()) {
+        digits = d;
+        exp = e;
+    }
     let mut out = String::new();
     if neg {
         out.push('-');
@@ -514,6 +295,57 @@ fn frac_int(v: u64, prec: u32) -> String {
     }
     let f = format!("{:0width$}", frac, width = prec as usize);
     format!("{int}.{}", f.trim_end_matches('0'))
+}
+
+/// Go's shortest formatting rounds the exact value to the shortest digits
+/// that read back as the value, half to even when both neighbors do,
+/// where Rust's rounds half up.  Returns Go's digits and exponent of `v`
+/// with `n` significant digits if they differ from Rust's.
+fn shortest_tie(v: f64, single: bool, n: usize) -> Option<(String, i32)> {
+    // The exact value to well past any tie: a tie at n digits is an exact
+    // value of n + 1 digits ending in 5.
+    let exact = format!("{:.*e}", n + 40, v.abs());
+    let (mant, exp) = exact.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: Vec<u8> = mant.bytes().filter(u8::is_ascii_digit).collect();
+    if digits[n] != b'5' || digits[n + 1..].iter().any(|&d| d != b'0') {
+        return None;
+    }
+    let down: String = digits[..n].iter().map(|&d| d as char).collect();
+    // Round up with carry.
+    let mut up = digits[..n].to_vec();
+    let mut k = n;
+    let mut up_exp = exp;
+    loop {
+        if k == 0 {
+            up.insert(0, b'1');
+            up.pop();
+            up_exp += 1;
+            break;
+        }
+        k -= 1;
+        if up[k] == b'9' {
+            up[k] = b'0';
+        } else {
+            up[k] += 1;
+            break;
+        }
+    }
+    let up: String = up.iter().map(|&d| d as char).collect();
+    let reads_back = |d: &str, e: i32| {
+        let s = format!("{}.{}e{e}", &d[..1], &d[1..]);
+        if single {
+            s.parse::<f32>().ok() == Some(v.abs() as f32)
+        } else {
+            s.parse::<f64>().ok() == Some(v.abs())
+        }
+    };
+    let (ok_down, ok_up) = (reads_back(&down, exp), reads_back(&up, up_exp));
+    if ok_down && ok_up {
+        let even = (down.as_bytes()[n - 1] - b'0') % 2 == 0;
+        return Some(if even { (down, exp) } else { (up, up_exp) });
+    }
+    None
 }
 
 /// Formats a timestamp in nanoseconds since the Unix epoch in RFC 3339 with
@@ -619,10 +451,12 @@ mod tests {
         for (v, want) in cases {
             assert_eq!(format_value(&v), want);
         }
-        // A union of one type isn't implied by its values.
+        // Go makes a union of one type its member type, so it never
+        // formats one; as its formatter would, the elements of a union
+        // that are each seen aren't decorated.
         let one = c.must_lookup_type_union(&[Type::INT64]);
         let v = Value::Array(one.clone(), vec![u(&one, Value::Int64(1))]);
-        assert_eq!(format_value(&v), "[1]::[int64]");
+        assert_eq!(format_value(&v), "[1]");
     }
 
     #[test]
@@ -863,10 +697,92 @@ mod tests {
         let b = Value::Named(f2, Box::new(Value::String("x".into())));
         let rec = Value::record([("a", a), ("b", b)]);
         assert_eq!(rec.to_string(), r#"{a:1::foo,b:"x"::foo}"#);
+        // An array whose values aren't of its element type is formatted by
+        // its values.
         let arr = Value::Array(Type::NULL, vec![rec.clone()]);
-        assert_eq!(arr.to_string(), r#"[{a:1::foo,b:"x"::foo}]::[null]"#);
+        assert_eq!(arr.to_string(), r#"[{a:1::foo,b:"x"::foo}]"#);
         let mut f = Formatter::new();
         assert_eq!(f.format(&rec), "type foo=int64\n{a:1::foo,b:\"x\"::foo}");
+    }
+
+    /// Reads `text` with a [`Reader`] and formats its values with a
+    /// [`Formatter`], one per line, or returns the error.
+    fn reformat(text: &str) -> std::result::Result<String, String> {
+        let sctx = Context::new();
+        let mut f = Formatter::new();
+        let mut out = Vec::new();
+        for v in Reader::new(&sctx, text.as_bytes()) {
+            out.push(f.format(&v.map_err(|e| e.to_string())?));
+        }
+        Ok(out.join("\n"))
+    }
+
+    #[test]
+    fn reads_and_formats_as_go() {
+        // Go's output (`super -i sup -s`, less its "stdio:stdin: "
+        // prefix on errors) at e57d93de1, except for the Go bug in
+        // port/DIVERGENCES.md where Rust keeps the type of an empty
+        // container at the top level.
+        let ok = [
+            ("1", "1"),
+            ("1::uint8", "1::uint8"),
+            ("-1::int8", "-1::int8"),
+            ("1.5::float32", "1.5::float32"),
+            ("1.::float16", "1.::float16"),
+            (r#""a\tb""#, r#""a\tb""#),
+            (r#""é""#, r#""é""#),
+            ("0x0102", "0x0102"),
+            ("10.1.2.3/8", "10.0.0.0/8"),
+            ("fe80::1", "fe80::1"),
+            (
+                "123e4567-e89b-12d3-a456-426614174000",
+                "123e4567-e89b-12d3-a456-426614174000",
+            ),
+            ("2024-03-01T12:34:56+01:00", "2024-03-01T11:34:56Z"),
+            (
+                r#"{a:1,b:"x",c:[1,2],"d e":set[3,1,2,1]}"#,
+                r#"{a:1,b:"x",c:[1,2],"d e":set[1,2,3]}"#,
+            ),
+            ("{a?:1}", "{a?:1}"),
+            (r#"[1,"a"]"#, r#"[1,"a"]"#),
+            ("[1::(int64|string)]", "[1]::[int64|string]"),
+            ("[]", "[]"),
+            ("[]::[int8]", "[]::[int8]"),
+            (r#"map{2:"b",1:"a"}"#, r#"map{1:"a",2:"b"}"#),
+            ("1::(int64|string)", "1::(int64|string)"),
+            (r#""b"::enum(a,b)"#, r#""b"::enum(a,b)"#),
+            (r#"error("x")"#, r#"error("x")"#),
+            ("some(1)", "some(1)"),
+            ("none::int64", "none::int64"),
+            ("1::option(int64)", "some(1)"),
+            ("<{a:int64,b:[string]}>", "<{a:int64,b:[string]}>"),
+            ("<int64|string>", "<int64|string>"),
+            (
+                "type foo=int64 [1::foo,2::foo]",
+                "type foo=int64\n[1::foo,2::foo]",
+            ),
+            (r#"set[1,"a"]"#, r#"set[1,"a"]"#),
+        ];
+        for (text, want) in ok {
+            assert_eq!(reformat(text).as_deref(), Ok(want), "{text}");
+        }
+        let errs = [
+            ("null::string", r#"illegal null value decorator: "string""#),
+            ("{a?:_}", r#"line 1: syntax error at "_""#),
+            (
+                "<foo=int64>",
+                "line 1: parse error: mismatched parentheses while parsing type value",
+            ),
+            ("1::(int64|string)::u", r#"no such type name: "u""#),
+            (
+                "{x:1::super(int64)}",
+                r#"type mismatch: "int64" cannot be used as "super(int64)""#,
+            ),
+            ("{a:", "EOF"),
+        ];
+        for (text, want) in errs {
+            assert_eq!(reformat(text), Err(want.to_string()), "{text}");
+        }
     }
 
     #[test]

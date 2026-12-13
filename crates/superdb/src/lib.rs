@@ -60,6 +60,7 @@ mod fuser;
 pub mod marshal;
 pub mod schema;
 pub mod ser;
+mod stack;
 pub mod sup;
 mod typedefs;
 mod types;
@@ -83,6 +84,10 @@ pub use types::{
 };
 pub use typevalue::{decode_type_value, encode_type_value};
 pub use value::Value;
+
+/// The deepest nesting of values (and of types) that `superdb` decodes or
+/// parses.  Deeper input is an error rather than a stack overflow.
+pub const MAX_DEPTH: usize = 5000;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

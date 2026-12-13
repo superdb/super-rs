@@ -764,9 +764,7 @@ impl fmt::Debug for Type {
 /// name (see [`Type::declarations`] for its definition).
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::new();
-        format_type(&mut s, self, &mut None);
-        f.write_str(&s)
+        f.write_str(&crate::sup::format_type(self))
     }
 }
 
@@ -804,7 +802,7 @@ pub(crate) fn declare(
                 let mut s = String::from("type ");
                 format_type_name(&mut s, &n.name);
                 s.push('=');
-                format_type(&mut s, n.inner(), &mut None);
+                s.push_str(&crate::sup::format_type(n.inner()));
                 out.push(s);
             }
         }
@@ -918,12 +916,7 @@ fn named_name(t: &Type) -> &str {
 }
 
 pub(crate) fn is_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c.is_alphabetic() || c == '_' || c == '$' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_alphabetic() || c.is_ascii_digit() || c == '_' || c == '$')
+    crate::sup::is_identifier(name)
 }
 
 pub(crate) fn format_field_name(s: &mut String, name: &str) {

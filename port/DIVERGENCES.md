@@ -81,11 +81,11 @@ an entry says when that hasn't happened yet.
   references would cost every type access.  Contexts are few and
   long-lived, as in Go.  So code that runs per value mustn't translate
   types into a fresh context: SUP formatting checks a container's
-  values against its type instead of creating their types, and defuses
-  a value of a super type without creating types
-  (`Value::defuse_for_display`), where Go defuses it in a fresh context.
+  values for their types instead of creating them, and defuses a value
+  of a super type without creating types (`Value::defuse_for_display`),
+  where Go defuses it in a fresh context.
 - Where: `crates/superdb/src/types.rs` (`NamedType`),
-  `crates/superdb/src/sup.rs`.
+  `crates/superdb/src/sup/`.
 
 ## Type decoding is depth-bounded
 
@@ -286,13 +286,97 @@ an entry says when that hasn't happened yet.
   itself (e.g., `superdb_dag::TypeDefs`).
 - Where: `crates/superdb/src/marshal.rs`.
 
-## SUP formatting of values of named types
+## SUP: union elements in a container of a known type (Go bug)
 
-- What: `superdb::sup` now leaves out the decorations implied by a
-  named type (`{next:null}::list`, not `{next:null::(list|null)}::list`)
-  and omits absent optional fields in them, as Go does.  It still
-  differs from Go in places, e.g., Go writes an array of a named union
-  as `[1.5,{w:2.,h:3.}]::[Shape]` where Rust writes
-  `[1.5::Shape_Circle,{w:2.,h:3.}::Shape_Rect]`.  Both parse to the same
-  value.
-- Where: `crates/superdb/src/sup.rs`.
+- What: in a value of a named type, Go formats the elements of an array,
+  set or map whose element type is a union without their member types,
+  so Go can't read its own output.  With
+
+      type Shape_Circle=float64
+      type Shape_Rect={w:float64,h:float64}
+      type Shape=Shape_Circle|Shape_Rect
+      type Thing={shapes:[Shape]}
+
+  the value `{shapes:[1.5::Shape_Circle::Shape]}::Thing` is formatted
+  by Go as `{shapes:[1.5]::[Shape]}::Thing`, which Go then fails to
+  read ("float64" is not in union type ...).  Go's formatter passes
+  the parent's "known" flag on to the union's members in `formatElems`
+  and `formatMap`, where `formatUnion` resets it because a known union
+  type doesn't give a member's type.  Rust resets it there too and
+  writes `{shapes:[1.5::Shape_Circle]::[Shape]}::Thing`.
+- Where: `crates/superdb/src/sup/formatter.rs` (`ElemHelper::known`);
+  Go's `sup/formatter.go`.  The SUP harness
+  (`crates/xtask/tests/sup.rs`) lists the case as a known difference.
+  Not yet fixed in Go.
+
+## SUP: an empty container at the top level loses its type (Go bug)
+
+- What: Go formats `[]::[int8]`, `set[]::set[string]` and
+  `map{}::map{int64:string}` at the top level as `[]`, `set[]` and
+  `map{}`, which read back with element type `none`.  (Inside a value
+  they keep their decorators.)  `formatValueAndDecorate` calls
+  `decorate` with `empty` false, so the type is taken to be implied by
+  the value.  Rust passes whether the container is empty, as
+  `formatValue` does.
+- Where: `crates/superdb/src/sup/formatter.rs`
+  (`Fmt::value_and_decorate`); Go's `sup/formatter.go`.  The SUP harness
+  computes Go's output from Rust's for these.  Not yet fixed in Go.
+
+## SUP lexer fails on primitives longer than 64KB (Go bug)
+
+- What: Go's SUP lexer fails with "short buffer" on a primitive token
+  longer than its 64KB read size, e.g.
+  `python3 -c "print('0x'+'ab'*40000)" | super -i sup -s -`.  Its
+  `fill` asks for the token's remaining length rather than its total.
+  Rust reads it (up to the lexer's 50MB buffer limit, as Go's).
+- Where: `crates/superdb/src/sup/lexer.rs` (`Lexer::fill`); Go's
+  `sup/lexer.go`.  Not yet fixed in Go.
+
+## SUP string escapes of UTF-16 surrogates (Go bug)
+
+- What: Go mishandles `\u` escapes of UTF-16 surrogates in SUP
+  strings: `"\ud800"` panics Go (slice bounds out of range),
+  `"\ud800abcdefg"` reads as `"g"`, and `"é\ud800"` and even the valid
+  pair `"é\ud83d\ude00"` fail with "illegal surrogate utf-16 rune
+  pair".  Rust decodes a surrogate pair as its rune and a lone
+  surrogate as U+FFFD, as Go's encoding/json does.
+- Where: `crates/superdb/src/sup/lexer.rs` (`parse_string_bytes`); Go's
+  `sup/lexer.go` (`unescapeBytes`).  Not yet fixed in Go.
+
+## SUP: a type redefined in one block hangs (Go bug)
+
+- What: `type a=int64 type a=string 1::a` hangs Go: the second
+  declaration waits forever for the first, which isn't bound until the
+  block is.  Rust checks the second against the first and fails with
+  `type "a" redefined` when they differ.
+- Where: `crates/superdb/src/sup/analyzer.rs` (`bind_type_decls`); Go's
+  `sup/analyzer.go`.  Not yet fixed in Go.
+
+## SUP analyzer panics on incomplete input (Go bug)
+
+- What: Go's SUP analyzer panics on some malformed input that its
+  parser lets through as nil nodes: `error()` ("panic called with nil
+  argument") and `1::option(option(int64))` (`LookupTypeOption`
+  panics on an option of an option).  Rust returns errors ("value
+  expected", "bad option type: option(option(int64))").
+- Where: `crates/superdb/src/sup/analyzer.rs`; Go's `sup/analyzer.go`.
+  Not yet fixed in Go.
+
+## SUP nesting is depth-bounded
+
+- What: the SUP parser fails with "values or types nested more than
+  5000 deep" (`superdb::MAX_DEPTH`).  Go's has no bound.
+- Why: a hostile input shouldn't take unbounded stack.  The parser
+  and analyzer grow the stack as they go (`stacker`), so the bound is
+  only a limit on input.
+- Where: `crates/superdb/src/sup/parser.rs` (`Parser::nested`).
+
+## SUP float formatting at the int64 limits
+
+- What: SUP formats a float with an integral value as an integer and a
+  period when Go's `f == float64(int64(f))`, where Go's conversion of
+  an out-of-range float is platform-dependent.  Rust saturates, as Go
+  does on arm64 (where the pinned Go was checked), so
+  `9223372036854775808.` formats as `9223372036854775807.`.  On amd64
+  Go formats it as `9.223372036854776e+18`.
+- Where: `crates/superdb/src/sup/mod.rs` (`format_float`).

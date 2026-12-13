@@ -12,6 +12,8 @@ categories = ["encoding"]
 
 [dependencies]
 serde = "1.0"
+stacker = "0.1"
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 serde = { version = "1.0", features = ["derive"] }

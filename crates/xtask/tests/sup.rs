@@ -1,0 +1,609 @@
+//! The SUP reader and formatter of `superdb::sup` against Go's, on a
+//! corpus.
+//!
+//! Each input is read by Go twice, as `super -i sup -s -` and as
+//! `super -i sup -f bsup -`, and by Rust with [`sup::Reader`].  When Go
+//! succeeds, Rust must too, its values must equal those Go wrote as BSUP
+//! (read back with [`bsup::Reader`]), and [`sup::Formatter`] must format
+//! them byte for byte as Go's `-s` output.  When Go fails, Rust must fail
+//! with the same message.
+//!
+//! The inputs are every input and output of the ztests in `$SUPER_SRC`
+//! (whatever their format, so the errors get exercised too), the `.sup`
+//! files in `$SUPER_SRC`, and the cases in `tests/data/sup-cases.txt`.
+//!
+//! It runs `$SUPER` (the pinned Go `super`) with `$SUPER_SRC` (default
+//! `~/repo/super-pin`), the tree it was built from.  Without `SUPER` it
+//! reports that it skipped and passes.  Known mismatches, each a Go bug
+//! recorded in port/DIVERGENCES.md, are listed in [`EXPECTED`] and are
+//! counted, not failed; any other mismatch fails the test.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use superdb::{Context, Value, bsup, sup};
+
+/// Writes to stderr past the test harness's capture, so it's seen even
+/// when the test passes.
+macro_rules! report {
+    ($($arg:tt)*) => {
+        { let _ = writeln!(std::io::stderr(), $($arg)*); }
+    };
+}
+
+const THREADS: usize = 6;
+
+/// How long a Go run may take before it's killed and counted as hung.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Cases where Go is wrong, by the name of the case in
+/// `tests/data/sup-cases.txt` and the DIVERGENCES.md entry that explains
+/// it.  Each must mismatch, so a fixed Go bug shows up here.
+const EXPECTED: &[(&str, &str)] = &[
+    (
+        "long primitive",
+        "SUP lexer fails on primitives longer than 64KB",
+    ),
+    ("lone surrogate", "SUP string escapes of UTF-16 surrogates"),
+    (
+        "lone surrogate before text",
+        "SUP string escapes of UTF-16 surrogates",
+    ),
+    (
+        "text before lone surrogate",
+        "SUP string escapes of UTF-16 surrogates",
+    ),
+    (
+        "surrogate pair after text",
+        "SUP string escapes of UTF-16 surrogates",
+    ),
+    (
+        "type redefined in a block",
+        "SUP type redefined in one block hangs",
+    ),
+    ("nil error", "SUP analyzer panics on incomplete input"),
+    ("nested option", "SUP analyzer panics on incomplete input"),
+    (
+        "array of named union in a named record",
+        "SUP union elements in a container of a known type",
+    ),
+];
+
+struct Env {
+    sup: PathBuf,
+    src: PathBuf,
+}
+
+fn env(test: &str) -> Option<Env> {
+    let Some(sup) = std::env::var_os("SUPER") else {
+        report!("SKIPPED sup::{test}: SUPER is not set");
+        return None;
+    };
+    let src = std::env::var_os("SUPER_SRC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+    assert!(
+        src.join("sup").is_dir(),
+        "SUPER_SRC: {} is not a super source tree",
+        src.display()
+    );
+    Some(Env {
+        sup: sup.into(),
+        src,
+    })
+}
+
+struct Output {
+    stdout: Vec<u8>,
+    stderr: String,
+    ok: bool,
+    hung: bool,
+}
+
+/// Runs `sup` with `args` on `stdin`, killing it after [`TIMEOUT`].
+fn run(sup: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(sup)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("running $SUPER");
+    let mut w = child.stdin.take().unwrap();
+    let input = stdin.to_vec();
+    let feeder = std::thread::spawn(move || {
+        let _ = w.write_all(&input);
+    });
+    let mut out = child.stdout.take().unwrap();
+    let stdout = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let mut err = child.stderr.take().unwrap();
+    let stderr = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err.read_to_end(&mut b);
+        b
+    });
+    let start = Instant::now();
+    let mut hung = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > TIMEOUT {
+            let _ = child.kill();
+            hung = true;
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    feeder.join().unwrap();
+    Output {
+        stdout: stdout.join().unwrap(),
+        stderr: String::from_utf8_lossy(&stderr.join().unwrap()).into_owned(),
+        ok: status.success() && !hung,
+        hung,
+    }
+}
+
+/// Runs `f` on each item in parallel, on threads with large stacks for
+/// deeply nested values.
+fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let results = Mutex::new((0..items.len()).map(|_| None).collect::<Vec<Option<R>>>());
+    let next = Mutex::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(s, || {
+                    loop {
+                        let i = {
+                            let mut next = next.lock().unwrap();
+                            *next += 1;
+                            *next - 1
+                        };
+                        let Some(item) = items.get(i) else { break };
+                        let r = f(item);
+                        results.lock().unwrap()[i] = Some(r);
+                    }
+                })
+                .unwrap();
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect()
+}
+
+struct Input {
+    name: String,
+    data: Vec<u8>,
+}
+
+/// Every input and output of the ztests in `src`.
+fn ztest_inputs(src: &Path) -> Vec<Input> {
+    let mut out = Vec::new();
+    for rel in xtask::runner::find_ztest_files(src).unwrap() {
+        let path = src.join(&rel);
+        let Ok(tests) = xtask::ztest::from_yaml_file(&path) else {
+            continue;
+        };
+        let dir = path.parent().unwrap();
+        for (k, z) in tests.iter().enumerate() {
+            let name = format!("{rel}#{k}");
+            if let Some(input) = &z.input {
+                out.push(Input {
+                    name: format!("{name}:input"),
+                    data: input.clone(),
+                });
+            }
+            if !z.output.is_empty() {
+                out.push(Input {
+                    name: format!("{name}:output"),
+                    data: z.output.clone(),
+                });
+            }
+            let files = z.inputs.iter().flatten().chain(z.outputs.iter().flatten());
+            for f in files {
+                if let Ok(xtask::ztest::Expected::Data(data)) = f.load(dir) {
+                    out.push(Input {
+                        name: format!("{name}:{}", f.name),
+                        data,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `.sup` files in `src`.
+fn sup_files(src: &Path) -> Vec<Input> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                if !name.to_string_lossy().starts_with('.') {
+                    walk(&entry.path(), out);
+                }
+            } else if name.to_string_lossy().ends_with(".sup") {
+                out.push(entry.path());
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    walk(src, &mut paths);
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|p| Input {
+            name: p.strip_prefix(src).unwrap().display().to_string(),
+            data: std::fs::read(&p).unwrap(),
+        })
+        .collect()
+}
+
+/// Parses `tests/data/sup-cases.txt`: each case starts with a line
+/// `=== <name>`, and its input is the lines up to the next case, with
+/// `\n`, `\\` and `\xHH` unescaped in lines that start with `\ `.
+/// Lines starting with `#` before the first case are comments.  A case
+/// named `gen:<what>` is generated by [`generated`].
+fn file_cases(path: &Path) -> Vec<Input> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut out: Vec<Input> = Vec::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("=== ") {
+            out.push(Input {
+                name: name.to_string(),
+                data: Vec::new(),
+            });
+            continue;
+        }
+        let Some(cur) = out.last_mut() else { continue };
+        if let Some(esc) = line.strip_prefix("\\ ") {
+            cur.data.extend(unescape(esc));
+        } else {
+            cur.data.extend(line.as_bytes());
+            cur.data.push(b'\n');
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            match b[i + 1] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                    continue;
+                }
+                b'x' if i + 3 < b.len() => {
+                    out.push(u8::from_str_radix(&s[i + 2..i + 4], 16).unwrap());
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Generated cases: long tokens and deep nesting.
+fn generated() -> Vec<Input> {
+    let mut out = Vec::new();
+    let mut add = |name: &str, data: String| {
+        out.push(Input {
+            name: name.to_string(),
+            data: data.into_bytes(),
+        })
+    };
+    add("long primitive", format!("0x{}\n", "ab".repeat(40000)));
+    add("long string", format!("\"{}\"\n", "x".repeat(200000)));
+    add("long identifier", format!("{{{}:1}}\n", "a".repeat(100000)));
+    for depth in [100, 400] {
+        add(
+            &format!("arrays {depth} deep"),
+            format!("{}1{}\n", "[".repeat(depth), "]".repeat(depth)),
+        );
+        add(
+            &format!("records {depth} deep"),
+            format!("{}1{}\n", "{a:".repeat(depth), "}".repeat(depth)),
+        );
+        add(
+            &format!("array types {depth} deep"),
+            format!("<{}int64{}>\n", "[".repeat(depth), "]".repeat(depth)),
+        );
+    }
+    // Random floats (from a fixed LCG), for Go's shortest formatting.
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = || {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        x
+    };
+    let mut floats = String::new();
+    for _ in 0..20000 {
+        let f = f32::from_bits((next() >> 32) as u32);
+        if f.is_finite() {
+            floats.push_str(&format!("{f:e}::float32\n"));
+        }
+        let f = f64::from_bits(next());
+        if f.is_finite() {
+            floats.push_str(&format!("{f:e}\n"));
+        }
+        // Few-digit values, where ties are common.
+        let f = (next() % 100_000) as f32 / 1024.0;
+        floats.push_str(&format!("{f:e}::float32\n{f:e}::float16\n"));
+    }
+    add("random floats", floats);
+    add(
+        "many values",
+        (0..20000)
+            .map(|i| format!("{{a:{i},b:\"{i}\"}}\n"))
+            .collect(),
+    );
+    out
+}
+
+/// Rust's reading of `data`: the values, or the error message.
+fn rust_read(data: &[u8]) -> Result<Vec<Value>, String> {
+    let sctx = Context::new();
+    let mut r = sup::Reader::new(&sctx, data);
+    let mut vals = Vec::new();
+    loop {
+        match r.read() {
+            Ok(Some(v)) => vals.push(v),
+            Ok(None) => return Ok(vals),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn rust_format(vals: &[Value]) -> Vec<u8> {
+    let mut f = sup::Formatter::new();
+    let mut out = String::new();
+    for v in vals {
+        out.push_str(&f.format(v));
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+/// Go's output for Rust's `out`, for the Go formatter bugs that Rust
+/// fixes and whose Go output can be computed from Rust's (see
+/// port/DIVERGENCES.md):
+///
+/// * Go doesn't decorate an empty container at the top level, as in
+///   `[]::[int8]`, which it formats as `[]`.
+fn go_model(out: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(out);
+    let mut model = String::new();
+    for line in text.split_inclusive('\n') {
+        let mut line = line;
+        for empty in ["[]::", "set[]::", "map{}::"] {
+            if let Some(rest) = line.strip_prefix(empty)
+                && (rest.starts_with('[') || rest.starts_with("set[") || rest.starts_with("map{"))
+            {
+                model.push_str(&empty[..empty.len() - 2]);
+                line = if line.ends_with('\n') { "\n" } else { "" };
+                break;
+            }
+        }
+        model.push_str(line);
+    }
+    model.into_bytes()
+}
+
+/// Go's error message, without the input's name.
+fn go_error(stderr: &str) -> String {
+    let s = stderr.trim_end_matches('\n');
+    s.strip_prefix("stdio:stdin: ").unwrap_or(s).to_string()
+}
+
+enum Outcome {
+    /// Go and Rust read it the same, and Rust formatted it as Go.
+    Same {
+        go_ok: bool,
+    },
+    /// Go hung on both runs.
+    Hung,
+    Mismatch(String),
+}
+
+fn compare(env: &Env, input: &Input) -> Outcome {
+    let text = run(&env.sup, &["-i", "sup", "-s", "-"], &input.data);
+    // Go's anyio, not its SUP reader, skips a byte order mark.
+    let data = input
+        .data
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&input.data);
+    let rust = rust_read(data);
+    if text.hung {
+        return match rust {
+            Err(_) => Outcome::Hung,
+            Ok(_) => Outcome::Mismatch("Go hung".into()),
+        };
+    }
+    if !text.ok {
+        let want = go_error(&text.stderr);
+        return match rust {
+            Err(got) if got == want => Outcome::Same { go_ok: false },
+            Err(got) => Outcome::Mismatch(format!("error\n  go:   {want}\n  rust: {got}")),
+            Ok(_) => Outcome::Mismatch(format!("Rust read it; Go failed: {want}")),
+        };
+    }
+    // Go's runtime drops top-level nones, in unions too (but not values
+    // of a named type whose underlying type is none).
+    let vals = match rust {
+        Ok(vals) => vals
+            .into_iter()
+            .filter(|v| {
+                let mut v = v;
+                while let Value::Union(_, x) = v {
+                    v = x;
+                }
+                !matches!(v, Value::None)
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => return Outcome::Mismatch(format!("Go read it; Rust failed: {e}")),
+    };
+    let bin = run(&env.sup, &["-i", "sup", "-f", "bsup", "-"], &input.data);
+    if !bin.ok {
+        return Outcome::Mismatch(format!("Go -f bsup failed: {}", bin.stderr));
+    }
+    let mut r = bsup::Reader::new(bin.stdout.as_slice());
+    let mut want = Vec::new();
+    loop {
+        match r.next_value() {
+            Ok(Some(v)) => want.push(v),
+            Ok(None) => break,
+            Err(e) => return Outcome::Mismatch(format!("reading Go's BSUP: {e}")),
+        }
+    }
+    if want.len() != vals.len() {
+        return Outcome::Mismatch(format!(
+            "Go read {} values, Rust {}",
+            want.len(),
+            vals.len()
+        ));
+    }
+    for (k, (w, g)) in want.iter().zip(&vals).enumerate() {
+        // Debug text, for NaNs.
+        if w != g && format!("{w:?}") != format!("{g:?}") {
+            return Outcome::Mismatch(format!(
+                "value {k}\n  go:   {}\n  rust: {}",
+                clip(&format!("{w:?}")),
+                clip(&format!("{g:?}"))
+            ));
+        }
+    }
+    let got = go_model(&rust_format(&vals));
+    if got != text.stdout {
+        return Outcome::Mismatch(format!(
+            "formatting\n{}",
+            clip(&xtask::ztest::diff_err("output", &text.stdout, &got))
+        ));
+    }
+    Outcome::Same { go_ok: true }
+}
+
+fn clip(s: &str) -> String {
+    if s.len() <= 2000 {
+        return s.to_string();
+    }
+    let mut end = 2000;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes)", &s[..end], s.len())
+}
+
+#[test]
+fn sup_against_go() {
+    let Some(env) = env("sup_against_go") else {
+        return;
+    };
+    let mut inputs = ztest_inputs(&env.src);
+    let nztest = inputs.len();
+    inputs.extend(sup_files(&env.src));
+    let nfiles = inputs.len() - nztest;
+    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sup-cases.txt");
+    let mut extra = file_cases(&cases);
+    extra.extend(generated());
+    let nextra = extra.len();
+    inputs.extend(extra);
+
+    std::panic::set_hook(Box::new(|_| {}));
+    // Go's anyio, not its SUP reader, decompresses gzip.
+    let ngzip = inputs.len();
+    inputs.retain(|i| !i.data.starts_with(b"\x1f\x8b"));
+    let ngzip = ngzip - inputs.len();
+
+    let outcomes = parallel(&inputs, |input| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&env, input)))
+            .unwrap_or_else(|e| {
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| e.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                Outcome::Mismatch(format!("panic: {msg}"))
+            })
+    });
+    let _ = std::panic::take_hook();
+
+    let mut same_ok = 0;
+    let mut same_err = 0;
+    let mut hung = Vec::new();
+    let mut expected: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (input, outcome) in inputs.iter().zip(&outcomes) {
+        let known = EXPECTED.iter().find(|(name, _)| *name == input.name);
+        match (outcome, known) {
+            (Outcome::Same { .. }, Some(_)) => {
+                failures.push(format!("{}: expected a mismatch (Go fixed?)", input.name))
+            }
+            (Outcome::Same { go_ok: true }, None) => same_ok += 1,
+            (Outcome::Same { go_ok: false }, None) => same_err += 1,
+            (Outcome::Hung, None) => hung.push(input.name.clone()),
+            (Outcome::Mismatch(_) | Outcome::Hung, Some((_, why))) => {
+                *expected.entry(why).or_default() += 1
+            }
+            (Outcome::Mismatch(m), None) => failures.push(format!("{}: {m}", input.name)),
+        }
+    }
+    for name in EXPECTED.iter().map(|(name, _)| name) {
+        if !inputs.iter().any(|i| i.name == *name) {
+            failures.push(format!("{name}: no such case"));
+        }
+    }
+    report!(
+        "sup: {} inputs ({nztest} ztest inputs and outputs, {nfiles} .sup files, {nextra} cases, \
+         less {ngzip} gzipped): \
+         {same_ok} read and formatted as Go, {same_err} rejected as Go, {} known Go bugs, \
+         {} mismatches",
+        inputs.len(),
+        expected.values().sum::<usize>(),
+        failures.len()
+    );
+    for (why, n) in &expected {
+        report!("  {n} x {why}");
+    }
+    for name in &hung {
+        report!("  Go hung (Rust failed): {name}");
+    }
+    for f in &failures {
+        report!("MISMATCH {f}");
+    }
+    assert!(
+        hung.is_empty() && failures.is_empty(),
+        "{} mismatches, {} Go hangs",
+        failures.len(),
+        hung.len()
+    );
+}
