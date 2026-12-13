@@ -4,11 +4,10 @@
 //! in `marshal.rs`), so a derived `Clone`, `PartialEq`, `Debug` or `Drop`,
 //! or `Marshal`, recurses once or more per level of a tree, and a tree as
 //! deep as the parser allows overflows a thread's stack that way.  So each
-//! enum's `Clone`, `PartialEq`, `Debug` and `Marshal` run with stack to
-//! spare, moving to a new stack segment when the stack runs low, and its
-//! `Drop` then moves a value to a new segment to drop it there.  (The
-//! compiler's AST does the same; see its `ast/deep.rs`.)  Reading a DAG
-//! with serde still recurses.
+//! enum's `Clone`, `PartialEq`, `Debug`, `Marshal` and `Deserialize` run
+//! with stack to spare, moving to a new stack segment when the stack runs
+//! low, and its `Drop` then moves a value to a new segment to drop it
+//! there.  (The compiler's AST does the same; see its `ast/deep.rs`.)
 
 use crate::expr::{BadExpr, Expr, RecordElem, Spread, VectorElem};
 use crate::op::{Op, PassOp};
