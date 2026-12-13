@@ -9,6 +9,7 @@
 //! | [`dot`]        | `dot.go`                                         |
 //! | [`literal`]    | `literal.go`                                     |
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
+//! | [`predicatewalk`] | `PredicateWalk` in `logic.go`                 |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
 
@@ -19,6 +20,7 @@ pub mod dot;
 pub mod function;
 pub mod literal;
 pub mod logic;
+pub mod predicatewalk;
 pub mod recordexpr;
 pub mod superdefuse;
 
