@@ -1290,3 +1290,16 @@ differences.
   compare on values of super types are refused as not yet supported.
 - Where: `crates/superdb-runtime/src/expr/function/string.rs`,
   `expr/cast/dateparse.rs`, `expr/function/math/compare.rs`.
+
+## SUP: deeply nested errors and maps fail to read (Go bug)
+
+- What: Go's SUP reader fails with "short buffer" on `error(...)` (and
+  `map{1:...}`) values nested about 4700 or more deep, under the depth
+  limit; 4600 deep reads.
+  `python3 -c "n=4700; print('error('*n+'1'+')'*n)" > e.sup; super -i sup -s -c 'values kind(this)' e.sup`
+  fails; Rust reads it and prints `"error"`.
+- Why: values within the depth limit must read.
+- Where: Go's `sup` reader; Rust's `crates/superdb/src/sup`.  Found by
+  the function port's deep-value tests
+  (`crates/superdb-runtime/tests/deep_functions.rs`).  Not yet fixed in
+  Go.
