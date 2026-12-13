@@ -14,7 +14,7 @@ use superdb_vector::{
     StringVec, bytes_value, combine, pick, string_value, to_value, under,
 };
 
-use super::{Function, Spec, under_all};
+use super::{Function, Spec, gounicode, under_all};
 use crate::context::Context;
 use crate::expr::{CATCH_ALL, CATCH_NULL, catch_first};
 
@@ -287,59 +287,27 @@ fn go_split<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
     s.split(sep).collect()
 }
 
-/// Go's `unicode.ToLower`, which (unlike Rust's `char::to_lowercase`)
-/// maps a character to one character.
-fn go_to_lower(c: char) -> char {
-    let mut it = c.to_lowercase();
-    match (it.next(), it.next()) {
-        (Some(l), None) => l,
-        // U+0130 (İ) is the only character whose lowercase is more than
-        // one character; its simple lowercase is i.
-        _ if c == '\u{130}' => 'i',
-        _ => c,
-    }
-}
-
-/// Go's `unicode.ToUpper`, which maps a character to one character (its
-/// simple uppercase mapping).
-fn go_to_upper(c: char) -> char {
-    let mut it = c.to_uppercase();
-    match (it.next(), it.next()) {
-        (Some(u), None) => u,
-        // Characters whose full uppercase is more than one character have
-        // no simple uppercase except the Greek letters with ypogegrammeni,
-        // whose simple uppercase is the letter with prosgegrammeni.
-        _ => match c as u32 {
-            0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7 => {
-                char::from_u32(c as u32 + 8).unwrap_or(c)
-            }
-            0x1FB3 => '\u{1FBC}',
-            0x1FC3 => '\u{1FCC}',
-            0x1FF3 => '\u{1FFC}',
-            _ => c,
-        },
-    }
-}
-
-/// Go's `ToLower`.
+/// Go's `ToLower` (`strings.ToLower`, which maps each character with
+/// `unicode.ToLower`).
 pub struct ToLower {
     rctx: Arc<Context>,
 }
 
 impl Function for ToLower {
     fn call(&mut self, args: &[Any]) -> Any {
-        case_map(&self.rctx, args, "lower", go_to_lower)
+        case_map(&self.rctx, args, "lower", gounicode::to_lower)
     }
 }
 
-/// Go's `ToUpper`.
+/// Go's `ToUpper` (`strings.ToUpper`, which maps each character with
+/// `unicode.ToUpper`).
 pub struct ToUpper {
     rctx: Arc<Context>,
 }
 
 impl Function for ToUpper {
     fn call(&mut self, args: &[Any]) -> Any {
-        case_map(&self.rctx, args, "upper", go_to_upper)
+        case_map(&self.rctx, args, "upper", gounicode::to_upper)
     }
 }
 
@@ -767,9 +735,30 @@ mod tests {
 
     #[test]
     fn case() {
-        let up = |s: &str| s.chars().map(go_to_upper).collect::<String>();
-        let low = |s: &str| s.chars().map(go_to_lower).collect::<String>();
-        assert_eq!(up("straße ŉ ᾀ ﬁ"), "STRAßE ŉ ᾈ ﬁ");
-        assert_eq!(low("İSTANBUL ΣΑΣ"), "istanbul σασ");
+        let up = |s: &str| call("upper", &[strings(&[s])]);
+        let low = |s: &str| call("lower", &[strings(&[s])]);
+        assert_eq!(up("straße ŉ ᾀ ﬁ"), r#""STRAßE ŉ ᾈ ﬁ""#);
+        assert_eq!(low("İSTANBUL ΣΑΣ"), r#""istanbul σασ""#);
+        // Go's tables (Unicode 17), not Rust's standard library's.
+        assert_eq!(
+            up("ɷɼꭋꭌ\u{1DF41}\u{1DF7F}ɤ"),
+            "\"ɷɼꭋꭌ\u{1DF41}\u{1DF7F}\u{A7CB}\""
+        );
+        assert_eq!(low("\u{A7DD}\u{A7CB}\u{A7CE}"), "\"\u{A7DD}ɤ\u{A7CF}\"");
+    }
+
+    /// Each string is parsed by a reader of its own (Go's reader keeps
+    /// text buffered from the previous string, so Go gives 1, an error,
+    /// and 23 here).
+    #[test]
+    fn parse_sup() {
+        assert_eq!(
+            call("parse_sup", &[strings(&["1 2", "3", ""])]),
+            "1, 3, null"
+        );
+        assert_eq!(
+            call("parse_sup", &[strings(&["[1,", "4"])]),
+            r#"error({message:"parse_sup: EOF",on:"[1,"}), 4"#
+        );
     }
 }
