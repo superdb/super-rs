@@ -1,18 +1,24 @@
 //! Handling trees of any depth.
 //!
-//! The AST's nodes nest through its enums, whose variants box them, so a
-//! derived `Clone`, `Drop`, `PartialEq` or `Debug`, or [`Marshal`],
-//! recurses once or more per level of a tree.  A tree as deep as the
-//! parser allows (`parser::MAX_DEPTH`) overflows an ordinary thread's
-//! stack that way.  So each enum's `Clone`, `PartialEq`, `Debug` and
-//! `Marshal` (see `stack_safe!` and `node_enum!` in `mod.rs`) run with
-//! stack to spare, moving to a new stack segment when the stack runs low,
-//! and its `Drop` then moves a value to a new segment to drop it there.
-//! Every cycle in the AST's types passes through an enum, so no recursion
-//! goes unchecked.  (Reading an AST with serde still recurses.)
+//! The AST's nodes nest through its enums, whose variants hold them in
+//! `Arc`s, so a derived `Drop`, `PartialEq` or `Debug`, or [`Marshal`],
+//! recurses once or more per level of a tree.  (`Clone` doesn't: it
+//! shares the node.)  A tree as deep as the parser allows
+//! (`parser::MAX_DEPTH`) overflows an ordinary thread's stack that way.
+//! So each enum's `PartialEq`, `Debug` and `Marshal` (see `stack_safe!`
+//! and `node_enum!` in `mod.rs`) run with stack to spare, moving to a new
+//! stack segment when the stack runs low, and its `Drop` then moves a
+//! value to a new segment to drop it there.  Every cycle in the AST's
+//! types passes through an enum, so no recursion goes unchecked.
+//!
+//! Two recursions remain: reading an AST with serde, and the alternate
+//! form of `Debug` (`{:#?}`), whose nested `PadAdapter`s overflow a 2 MB
+//! stack at about a thousand levels in a debug build, as a derived
+//! `Debug` does.  `{:?}` handles any depth.
 //!
 //! Because the enums implement `Drop`, a node can't be moved out of one:
-//! match a reference and clone it, or swap in a [`Placeholder`].
+//! match a reference and clone it (which is cheap), or swap in a
+//! [`Placeholder`].
 
 use super::*;
 
@@ -39,8 +45,7 @@ pub(super) fn drop_on_new_stack<T>(v: T) {
 }
 
 /// A cheap value of an enum, which `Drop` leaves in place of the value it
-/// moves to a new stack.  (The parser also uses it for values it
-/// discards.)
+/// moves to a new stack.
 pub(crate) trait Placeholder {
     fn placeholder() -> Self;
 }
@@ -151,7 +156,7 @@ impl Placeholder for SQLTableExpr {
 
 impl Placeholder for SQLTableInput {
     fn placeholder() -> Self {
-        SQLTableInput::FromItem(Box::new(FromItem {
+        SQLTableInput::FromItem(std::sync::Arc::new(FromItem {
             source: FromSource::placeholder(),
             args: Vec::new(),
             loc: loc(),

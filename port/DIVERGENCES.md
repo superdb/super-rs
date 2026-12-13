@@ -94,13 +94,17 @@ differences.
     left-deep chain (`a.b.c`, `1+2+3`, `x or y or z`, joins, UNION),
     which nests in the AST.  A parenthesized subquery, a query inside
     an expression, takes two, so 4,999 of them nest.  Go accepts these.
-  - The AST's `Clone`, `Drop`, `PartialEq` and `Debug`, which recurse
-    through a tree, grow the stack too
-    (`crates/superdb-compiler/src/ast/deep.rs`), so the deepest tree
-    the parser returns can be handled on a 2 MB thread.  `Marshal`
-    does too, but the `superdb::Value` it builds doesn't yet:
-    `Value::typ` recurses, and overflows a 2 MB thread in a debug build
-    when marshaling 1,000 chained ORs.
+  - The AST's `Drop`, `PartialEq` and `Debug`, which recurse through a
+    tree, grow the stack too (`crates/superdb-compiler/src/ast/deep.rs`),
+    so the deepest tree the parser returns can be handled on a 2 MB
+    thread.  (`Clone` shares the tree's nodes, so it doesn't recurse.)
+    Only the plain form of `Debug` (`{:?}`) is safe at any depth: the
+    alternate form (`{:#?}`) nests a `PadAdapter` per level, as a
+    derived `Debug` does, and overflows a 2 MB thread in a debug build
+    at about 1,000 levels.  `Marshal` grows the stack, but the
+    `superdb::Value` it builds doesn't yet: `Value::typ` recurses, and
+    overflows a 2 MB thread in a debug build when marshaling 1,000
+    chained ORs.
 - Why: a query must never crash the process, and the limit bounds the
   memory and time a query can take.  It's far above any real query's
   nesting; a chain of 10,000 ORs is the likeliest to reach it.
@@ -126,13 +130,12 @@ differences.
   `SQLQueryOrSetExpr`, and memoizes `LambdaExpr`, which reads ahead
   through all nested parentheses at each level, and the `!Literal`
   of `UnaryPlusOrMinus`, which parses a whole nested f-string at each
-  level.  Each change is commented in `grammar.rs`.  Reparsing gives
-  the same match and records the same failures, so ASTs and error
-  positions are Go's; the memo replays the failures and errors that
-  Go's reparse would record.  A memoized value goes to one use rather
-  than being copied, and a predicate, which discards values, gets a
-  placeholder (see `Parser::memo`), so no level copies or reparses
-  the levels inside it more than a few times.
+  level.  Each change is commented in `grammar.rs`.  Reparsing gives the same match
+  and records the same failures, so ASTs and error positions are Go's;
+  the memo replays the failures and errors that Go's reparse would
+  record.  A memo hit takes constant time: the AST's enums hold their
+  nodes in `Arc`s, so the memo hands out a clone that shares the tree,
+  as Go shares a pointer (see `Parser::memo`).
 - Where: `crates/superdb-compiler/src/parser/grammar.rs`,
   `Parser::memo` in `peg.rs`; tests in `tests/parser_limits.rs`.
 

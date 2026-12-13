@@ -54,7 +54,7 @@ impl AST {
 
     fn script_mut(&mut self) -> Option<&mut Script> {
         match self.seq.as_mut_slice() {
-            [Op::Script(s)] => Some(s),
+            [Op::Script(s)] => Some(std::sync::Arc::make_mut(s)),
             _ => None,
         }
     }

@@ -33,6 +33,9 @@ fn parts(shape: &str) -> (&str, &str, &str, &str) {
         "ors" => ("values ", "", "x", " or x"),
         "joins" => ("", "", "select * from t", " join t on x"),
         "unions" => ("", "", "select 1", " union select 1"),
+        "casts" => ("values ", "cast(", "x", ", <int64>)"),
+        "distinct counts" => ("aggregate ", "count(distinct ", "x", ")"),
+        "lambda calls" => ("values ", "(lambda x: ", "x", ")(1)"),
         _ => panic!("unknown shape {shape}"),
     }
 }
@@ -222,6 +225,9 @@ fn time_is_linear_in_nesting() {
         "pipes",
         "array types",
         "record types",
+        "casts",
+        "distinct counts",
+        "lambda calls",
     ] {
         let small = time(shape, 500);
         let big = time(shape, 4000);

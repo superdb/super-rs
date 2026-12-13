@@ -82,7 +82,7 @@ pub(super) fn new_script(decls: Vec<Decl>, mut stmts: Vec<Stmt>) -> Seq {
     if stmts.len() == 1
         && let Stmt::QueryStmt(q) = &mut stmts[0]
     {
-        let body = std::mem::take(&mut q.body);
+        let body = std::mem::take(&mut std::sync::Arc::make_mut(q).body);
         if decls.is_empty() {
             return body;
         }

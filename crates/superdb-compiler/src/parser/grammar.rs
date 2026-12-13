@@ -24,7 +24,6 @@ use super::support::{
     make_arg_map, make_unicode_char, new_script, parse_int, sql_body_loc, sql_table_expr_loc,
 };
 use super::unicode;
-use crate::ast::deep::Placeholder;
 
 /// A piece of a string from an escape or character rule, and whether Go's
 /// value for it is a `[]byte` (a matched literal) rather than a `string`,
@@ -494,12 +493,7 @@ impl Parser<'_> {
     // it reads ahead through all of them, which takes time quadratic in the
     // nesting (as in Go).
     fn LambdaExpr(&mut self) -> Option<LambdaExpr> {
-        let placeholder = || LambdaExpr {
-            params: Vec::new(),
-            expr: Expr::placeholder(),
-            loc: Loc::default(),
-        };
-        self.memo(Rule::LambdaExpr, placeholder, |p| p.lambda_expr())
+        self.memo(Rule::LambdaExpr, |p| p.lambda_expr())
     }
 
     fn lambda_expr(&mut self) -> Option<LambdaExpr> {
@@ -3045,7 +3039,7 @@ impl Parser<'_> {
     fn UnaryPlusOrMinus(&mut self) -> Option<Expr> {
         choice!(
             self.act(|p, c| {
-                p.not(|p| p.memo(Rule::NotLiteral, || (), |p| p.Literal().map(|_| ())))?;
+                p.not(|p| p.memo(Rule::NotLiteral, |p| p.Literal().map(|_| ())))?;
                 let op = p.PlusOrMinusOp()?;
                 p.__()?;
                 let operand = p.nest(|p| p.UnaryPlusOrMinus())?;
@@ -3113,56 +3107,16 @@ impl Parser<'_> {
             if !self.reuse(depth) {
                 return None;
             }
-            // As for Parser::memo.
-            let v = if self.in_predicate() {
-                self.placeholder(Expr::placeholder)
-            } else {
-                let e = self.deref_memo.get_mut(&start).unwrap();
-                match (e.taken, e.val.take()) {
-                    (false, Some(v)) => {
-                        e.taken = true;
-                        v
-                    }
-                    (true, Some(v)) => {
-                        let copy = v.clone();
-                        e.val = Some(v);
-                        copy
-                    }
-                    (taken, None) => {
-                        let v = self.quietly(|p| {
-                            p.deref_memo.remove(&start);
-                            p.grow_deref()
-                        })?;
-                        let e = self.deref_memo.get_mut(&start).unwrap();
-                        if taken {
-                            e.val = Some(v.clone());
-                        }
-                        e.taken = true;
-                        v
-                    }
-                }
-            };
+            // As for Parser::memo, a clone shares the tree.
+            let v = self.deref_memo[&start].val.clone();
             self.pos = end;
-            return Some(v);
+            return v;
         }
-        let placeholders = self.placeholders();
-        let v = self.deref_effects(|p| p.grow_deref())?;
-        let pure = self.placeholders() == placeholders;
-        if self.in_predicate() {
-            if pure {
-                self.deref_memo.get_mut(&start).unwrap().val = Some(v);
-            }
-            Some(self.placeholder(Expr::placeholder))
-        } else {
-            self.deref_memo.get_mut(&start).unwrap().taken = true;
-            Some(v)
-        }
+        self.deref_effects(|p| p.grow_deref())
     }
 
-    /// Parses `DerefExpr` at the current position, growing the seed.  The
-    /// memo entry keeps the end but not the value, which goes to the
-    /// caller: a second use parses it again (see `DerefExpr`), so a value
-    /// used once is never copied.
+    /// Parses `DerefExpr` at the current position, growing the seed, and
+    /// memoizes the result.
     fn grow_deref(&mut self) -> Option<Expr> {
         let start = self.pos;
         let saved_high = self.high;
@@ -3178,7 +3132,6 @@ impl Parser<'_> {
             start,
             DerefEntry {
                 val: None,
-                taken: false,
                 end: start,
                 ok: false,
                 depth: 0,
@@ -3213,7 +3166,7 @@ impl Parser<'_> {
         let e = self.deref_memo.get_mut(&start).unwrap();
         e.depth = high - depth;
         self.pos = e.end;
-        e.val.take()
+        e.val.clone()
     }
 
     /// The left-recursive reference to `DerefExpr` that begins the first
@@ -3252,8 +3205,7 @@ impl Parser<'_> {
     // be longer than the last result, so Go's loop would stop just as it
     // does when they fail.  (Rerunning them records no failure or error
     // that the first iteration didn't, so skipping them changes nothing
-    // but the time spent, which can be quadratic in nesting depth here, as
-    // the memo hits inside them clone subtrees where Go shares pointers.)
+    // but the time spent.)
     fn deref_expr(&mut self, depth: usize) -> Option<Expr> {
         choice!(
             self.act(|p, c| {
