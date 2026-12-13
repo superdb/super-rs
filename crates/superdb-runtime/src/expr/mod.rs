@@ -11,6 +11,7 @@
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
+//! | [`typeassert`] | `IsType` in `typeassert.go`                      |
 
 pub mod call;
 pub mod coerce;
@@ -21,6 +22,7 @@ pub mod literal;
 pub mod logic;
 pub mod recordexpr;
 pub mod superdefuse;
+pub mod typeassert;
 
 use superdb_vector::{Any, ApplyOpt, Error as ErrorVec, Kind, apply};
 

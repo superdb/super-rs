@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# The hash function.
+blake3 = "1"
 crossbeam-channel = "0.5"
 # Recursive walks of types grow the stack as superdb's do.
 stacker = "0.1.25"
@@ -15,3 +17,5 @@ superdb = { path = "../superdb" }
 superdb-dag = { path = "../superdb-dag" }
 superdb-sio = { path = "../superdb-sio" }
 superdb-vector = { path = "../superdb-vector" }
+# The uuid function.
+uuid = { version = "1", features = ["v7"] }
