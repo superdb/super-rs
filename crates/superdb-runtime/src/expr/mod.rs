@@ -12,6 +12,7 @@
 //! | [`literal`]    | `literal.go`                                     |
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
 //! | [`merge`]      | `vector/vbuild/merge.go`                         |
+//! | [`predicatewalk`] | `PredicateWalk` in `logic.go`                 |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`search`]     | `search.go`, the regexp matcher in `matcher.go`  |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
@@ -27,6 +28,7 @@ pub mod function;
 pub mod literal;
 pub mod logic;
 pub mod merge;
+pub mod predicatewalk;
 pub mod recordexpr;
 pub mod search;
 pub mod superdefuse;
