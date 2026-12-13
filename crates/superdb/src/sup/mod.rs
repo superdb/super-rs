@@ -953,6 +953,25 @@ mod tests {
         );
     }
 
+    /// A duration whose parts sum past the range of an i128 is out of
+    /// range, not a panic (in a debug build) or a wrapped sum.
+    #[test]
+    fn long_durations_out_of_range_are_errors() {
+        let max = "9223372036854775807y";
+        // 2^128 + 5 nanoseconds.
+        let wrap = max.repeat(1169) + "8161159722781270587y16687431768211461ns";
+        let long = max.repeat(1200);
+        let neg = format!("-{long}");
+        check_literals(
+            &[],
+            &[
+                (&wrap, "duration overflow"),
+                (&long, "duration overflow"),
+                (&neg, "duration overflow"),
+            ],
+        );
+    }
+
     // Go drops these decorators or panics (port/DIVERGENCES.md).
     #[test]
     fn decorators_without_types_are_errors() {

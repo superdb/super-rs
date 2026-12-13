@@ -244,7 +244,8 @@ const UNITS: [(&str, i64); 9] = [
 /// Go's `nano.ParseDuration`, but exact: nanoseconds as an `i128`, which
 /// may be out of the range of a duration (Go's arithmetic wraps on
 /// overflow; see port/DIVERGENCES.md).  The number of each unit is an
-/// int64, as Go parses it.
+/// int64, as Go parses it.  A sum past the range of an `i128` is
+/// `i128::MAX` (or `-i128::MAX`), which is out of range too.
 pub(crate) fn parse_duration(s: &str) -> Option<i128> {
     let (negative, s) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -257,7 +258,10 @@ pub(crate) fn parse_duration(s: &str) -> Option<i128> {
     // leftmost-first, so a two-letter unit wins.
     let b = s.as_bytes();
     let mut k = 0;
+    // Each term is less than 2^127 / 2^9, so it can't overflow, but the
+    // sum of many can.
     let mut d: i128 = 0;
+    let add = |d: i128, n: i128| d.checked_add(n).unwrap_or(i128::MAX);
     while k < b.len() {
         let n = b[k..]
             .iter()
@@ -272,7 +276,7 @@ pub(crate) fn parse_duration(s: &str) -> Option<i128> {
         let mut unit = i128::from(unit);
         k += unit_name.len();
         if let Some(val) = parse_int(num).filter(|_| !num.starts_with('+')) {
-            d += i128::from(val) * unit;
+            d = add(d, i128::from(val) * unit);
             continue;
         }
         let parts: Vec<&str> = num.split('.').collect();
@@ -281,7 +285,7 @@ pub(crate) fn parse_duration(s: &str) -> Option<i128> {
         }
         if !parts[0].is_empty() {
             let whole = parse_int(parts[0])?;
-            d += i128::from(whole) * unit;
+            d = add(d, i128::from(whole) * unit);
         }
         let frac = parts[1].trim_end_matches('0');
         let mut extra: i128 = 0;
@@ -289,7 +293,7 @@ pub(crate) fn parse_duration(s: &str) -> Option<i128> {
             extra += i128::from(digit - b'0') * unit;
             unit /= 10;
         }
-        d += (extra + 5) / 10;
+        d = add(d, (extra + 5) / 10);
     }
     Some(if negative { -d } else { d })
 }
