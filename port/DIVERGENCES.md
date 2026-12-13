@@ -494,6 +494,18 @@ an entry says when that hasn't happened yet.
   `runtime/sam/expr/function/defuse.go` (the `TypeMap` case, which also
   tags union members with `u.TagOf(u)`).  Not yet fixed in Go.
 
+## Defusing a super value whose subtype is a super type
+
+- What: a value of a super type whose subtype is itself a super type,
+  as in `super(super(1,<int64>),<super(int64)>)`, defuses in Go to the
+  inner value of a super type, `super(1,<int64>)`, so Go's `super -s`
+  writes that.  Rust defuses the inner value too and writes `1`.  The
+  defused value has no super types in it, which is what defusing is
+  for, so Rust keeps this.  It predates the SUP reader.
+- Where: `crates/superdb/src/value.rs` (`Defuser::defuse_to`); Go's
+  `runtime/sam/expr/function/defuse.go`.  The SUP harness lists the
+  case as a known difference.
+
 ## SUP durations with two minus signs (Go bug)
 
 - What: Go's SUP reader takes `--1s` as `-1s`.  Rust fails with a
