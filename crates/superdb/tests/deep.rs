@@ -103,6 +103,29 @@ fn deep_values() {
     }
 }
 
+/// A value the SUP parser accepts decodes from its body: the value an
+/// option or union value wraps is at the level of the wrapper, as the
+/// parser counts.
+#[test]
+fn decode_counts_as_parser() {
+    on_small_stack(|| {
+        let sctx = Context::new();
+        for text in [
+            nest("{a?:", "1", "}", MAX_DEPTH - 1),
+            // The parser counts the decoration's type too.
+            nest("[", "1::(int64|string)", "]", MAX_DEPTH - 3),
+        ] {
+            let v = parse_value(&sctx, &text).unwrap();
+            let t = v.typ(&sctx);
+            let mut body = Vec::new();
+            v.encode_body(&mut body).unwrap();
+            let got = Value::decode(&sctx, &t, &body).unwrap();
+            let mut f = Formatter::new();
+            assert!(f.format(&got) == f.format(&v));
+        }
+    });
+}
+
 /// Deeper input is an error, not a stack overflow.
 #[test]
 fn too_deep() {
