@@ -3124,6 +3124,10 @@ impl Parser<'_> {
         let mut last_end = start;
         let mut last_errs = self.errs.len();
         let mut iter = 0;
+        // The height of the result, as for Parser::chain: each iteration
+        // after the first nests the last result a level deeper, beside what
+        // the iteration parsed after it.
+        let mut height = 0;
         // The memo entry holds the last result.  Rather than clone it into
         // each iteration's parse, as Go shares its pointer, the
         // left-recursive alternatives take it (deref_left and take_deref),
@@ -3137,16 +3141,18 @@ impl Parser<'_> {
                 depth: 0,
             },
         );
-        loop {
+        // The height of what the last iteration, which failed, parsed.
+        let tail = loop {
+            self.high = self.depth;
             let v = self.deref_expr(iter);
             let end = self.pos;
+            let h = self.high - self.depth;
             if v.is_none() || (end <= last_end && iter != 0) {
                 self.errs.truncate(last_errs);
-                break;
+                break h;
             }
-            // Each iteration after the first nests the result a level
-            // deeper, as a link of a chain (see Parser::link).
-            if iter > 0 && self.high + iter > MAX_DEPTH {
+            height = if iter == 0 { h } else { height.max(h) + 1 };
+            if self.depth + height > MAX_DEPTH {
                 self.pos = last_end;
                 self.stop(DEPTH_ERROR);
                 return None;
@@ -3159,8 +3165,8 @@ impl Parser<'_> {
             e.ok = true;
             self.pos = start;
             iter += 1;
-        }
-        let high = self.high + iter.saturating_sub(1);
+        };
+        let high = self.depth + height.max(tail);
         self.high = saved_high.max(high);
         let depth = self.depth;
         let e = self.deref_memo.get_mut(&start).unwrap();

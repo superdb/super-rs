@@ -246,3 +246,26 @@ fn time_is_linear_in_nesting() {
         );
     }
 }
+
+#[test]
+fn chains_nest_only_their_left_operand() {
+    // A chain's links nest its first element, not the elements of its
+    // links: here a sum of 5,000 terms whose last is 5,000 parentheses
+    // deep, and an index 5,000 parentheses deep at the end of 5,000
+    // dereferences, nest about 5,000 levels in the AST.
+    let deep = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+    for text in [
+        format!("values {}{deep}", "1+".repeat(5000)),
+        format!("values a{}[{deep}]", ".b".repeat(5000)),
+    ] {
+        assert_eq!(parse_on_small_stack(text, Duration::from_secs(60)), None);
+    }
+    // With the deep element first, they nest about 10,000 levels.
+    for text in [
+        format!("values {deep}{}", "+1".repeat(5000)),
+        format!("values {deep}{}", ".b".repeat(5000)),
+    ] {
+        let err = parse_on_small_stack(text, Duration::from_secs(60)).unwrap();
+        assert!(err.starts_with(parser::DEPTH_ERROR), "{err}");
+    }
+}

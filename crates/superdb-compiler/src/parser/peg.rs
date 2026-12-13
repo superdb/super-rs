@@ -135,8 +135,9 @@ pub struct Parser<'a> {
     /// The deepest nesting of a result so far, chains included (a high
     /// water mark).
     pub(super) high: usize,
-    /// The links of the innermost chain so far (see [`Parser::chain`]).
-    links: usize,
+    /// The height of the innermost chain so far, links included, and the
+    /// greatest height of its elements (see [`Parser::chain`]).
+    chain: (usize, usize),
     /// The error that stopped the parse, after which nothing matches.
     pub(super) fatal: Option<ActionError>,
 }
@@ -154,7 +155,7 @@ impl<'a> Parser<'a> {
             effects: Effects::default(),
             depth: 0,
             high: 0,
-            links: 0,
+            chain: (0, 0),
             fatal: None,
         }
     }
@@ -225,23 +226,36 @@ impl<'a> Parser<'a> {
 
     /// Parses a left-deep chain with `f`, which calls [`Parser::link`] for
     /// each link after the first element.  Each link nests the chain a
-    /// level deeper in the AST.
+    /// level deeper in the AST: the first element is under all the links
+    /// and the element of each link under that link and those after it, so
+    /// the chain's height is the greatest of those sums.
     pub(super) fn chain<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        let saved = (self.high, self.links);
+        let saved = (self.high, self.chain);
         self.high = self.depth;
-        self.links = 0;
+        self.chain = (0, 0);
         let r = f(self);
-        let high = self.high + if r.is_some() { self.links } else { 0 };
-        self.high = saved.0.max(high);
-        self.links = saved.1;
+        // What was parsed after the last link, which failed.
+        let tail = self.high - self.depth;
+        let height = if r.is_some() {
+            self.chain.0
+        } else {
+            self.chain.1
+        };
+        self.high = saved.0.max(self.depth + height.max(tail));
+        self.chain = saved.1;
         r
     }
 
     /// Counts a link of a chain (see [`Parser::chain`]) that began at
-    /// `start`.  Beyond [`MAX_DEPTH`], it stops the parse there.
+    /// `start`, after its element.  Beyond [`MAX_DEPTH`], it stops the
+    /// parse there.
     pub(super) fn link(&mut self, start: usize) -> Option<()> {
-        self.links += 1;
-        if self.high + self.links > MAX_DEPTH {
+        // The height of the link's element, and of the first element for
+        // the first link.
+        let h = self.high - self.depth;
+        self.high = self.depth;
+        self.chain = (self.chain.0.max(h) + 1, self.chain.1.max(h));
+        if self.depth + self.chain.0 > MAX_DEPTH {
             self.pos = start;
             self.stop(DEPTH_ERROR);
             return None;

@@ -92,7 +92,9 @@ differences.
     where the limit was exceeded.  A level is a recursive rule (an
     expression, type, pipeline or query inside another) or a link of a
     left-deep chain (`a.b.c`, `1+2+3`, `x or y or z`, joins, UNION),
-    which nests in the AST.  A parenthesized subquery, a query inside
+    which nests the chain's first element a level deeper in the AST
+    (and each link's element under the links after it), so the depth
+    counted is the AST's.  A parenthesized subquery, a query inside
     an expression, takes two, so 4,999 of them nest.  Go accepts these.
   - The AST's `Drop`, `PartialEq` and `Debug`, which recurse through a
     tree, grow the stack too (`crates/superdb-compiler/src/ast/deep.rs`),
