@@ -4,20 +4,24 @@
 //! |----------------|--------------------------------------------------|
 //! | this module    | `eval.go` (`Evaluator`, `Catch*`), `This` in `dot.go` |
 //! | [`call`]       | `Call` in `eval.go`                              |
+//! | [`cast`]       | the `cast` package                               |
 //! | [`function`]   | the `function` package                           |
 //! | [`compare`]    | `compare.go`, `gencomparefuncs.go` (generated), and the parts of `runtime/sam/expr/coerce` it uses |
 //! | [`dot`]        | `dot.go`                                         |
 //! | [`literal`]    | `literal.go`                                     |
+//! | [`literalcast`]| `cast.go`                                        |
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
 
 pub mod call;
+pub mod cast;
 pub mod coerce;
 pub mod compare;
 pub mod dot;
 pub mod function;
 pub mod literal;
+pub mod literalcast;
 pub mod logic;
 pub mod recordexpr;
 pub mod superdefuse;
