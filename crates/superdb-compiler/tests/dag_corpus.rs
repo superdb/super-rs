@@ -214,7 +214,7 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
         return Outcome::Mismatch("Rust panics".into(), msg.clone());
     }
     if let Err(RustErr::Compile(msg)) = &rust
-        && let Some(line) = msg.lines().find(|l| l.contains(NEEDS_RUNTIME))
+        && let Some(line) = msg.lines().find(|l| is_unported(l))
     {
         return needs_runtime(query, source, msg, line, &out);
     }
@@ -278,13 +278,22 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
     )
 }
 
-/// The tail of the semantic pass's error for an expression its local
-/// interpreter can't evaluate at compile time.
-const NEEDS_RUNTIME: &str = "requires the runtime (not yet ported)";
+/// The tails of the semantic pass's errors for what isn't ported yet: an
+/// expression its local interpreter can't evaluate at compile time, and a
+/// column name derived from a subquery.
+const UNPORTED: &[&str] = &[
+    "requires the runtime (not yet ported)",
+    "is not yet supported (name it with AS)",
+];
+
+fn is_unported(line: &str) -> bool {
+    UNPORTED.iter().any(|u| line.contains(u))
+}
 
 /// The queries, by source, that Rust rejects because compile-time
-/// evaluation needs the runtime (see port/DIVERGENCES.md).  Pinned so a
-/// change that sends another query here fails the test.
+/// evaluation needs the runtime, or with another [`UNPORTED`] error (see
+/// port/DIVERGENCES.md).  Pinned so a change that sends another query here
+/// fails the test.
 const NEEDS_RUNTIME_QUERIES: &[&str] = &[
     "compiler/semantic/ztests/const-join.yaml#0",
     "compiler/semantic/ztests/const-subquery-backward.yaml#0",
@@ -305,6 +314,28 @@ const NEEDS_RUNTIME_QUERIES: &[&str] = &[
     "superdb-compiler/tests/data/dag_edges.spq:26",
     "superdb-compiler/tests/data/dag_edges.spq:27",
     "superdb-compiler/tests/data/dag_edges.spq:28",
+    "superdb-compiler/tests/data/dag_edges.spq:37",
+    "superdb-compiler/tests/data/dag_edges.spq:38",
+    "superdb-compiler/tests/data/dag_edges.spq:39",
+    "superdb-compiler/tests/data/dag_edges.spq:40",
+    "superdb-compiler/tests/data/dag_edges.spq:41",
+    "superdb-compiler/tests/data/dag_edges.spq:42",
+    "superdb-compiler/tests/data/dag_edges.spq:43",
+    "superdb-compiler/tests/data/dag_edges.spq:44",
+    "superdb-compiler/tests/data/dag_edges.spq:45",
+    "superdb-compiler/tests/data/dag_edges.spq:46",
+    "superdb-compiler/tests/data/dag_edges.spq:47",
+    "superdb-compiler/tests/data/dag_edges.spq:48",
+    "superdb-compiler/tests/data/dag_edges.spq:49",
+    "superdb-compiler/tests/data/dag_edges.spq:50",
+    "superdb-compiler/tests/data/dag_edges.spq:51",
+    "superdb-compiler/tests/data/dag_edges.spq:52",
+    "superdb-compiler/tests/data/dag_edges.spq:53",
+    "superdb-compiler/tests/data/dag_edges.spq:54",
+    "superdb-compiler/tests/data/dag_edges.spq:55",
+    "superdb-compiler/tests/data/dag_edges.spq:57",
+    "superdb-compiler/tests/data/dag_edges.spq:58",
+    "superdb-compiler/tests/data/dag_edges.spq:59",
 ];
 
 /// The outcome for a query on which Rust reports `msg`, whose line `line`
@@ -336,7 +367,7 @@ fn needs_runtime(
             let go_errs = error_blocks(&go_err);
             let extra: Vec<_> = error_blocks(msg)
                 .into_iter()
-                .filter(|b| !b.contains(NEEDS_RUNTIME) && !go_errs.contains(b))
+                .filter(|b| !is_unported(b) && !go_errs.contains(b))
                 .collect();
             if !extra.is_empty() {
                 return Outcome::Mismatch(

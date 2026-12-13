@@ -901,17 +901,45 @@ differences.
 ## semantic: compile-time evaluation is partial until the runtime lands
 
 - What: Go evaluates constant expressions (`const`, `let`, type query
-  declarations, operator arguments such as `head`'s) at compile time by
+  declarations, operator arguments such as `head`'s, f-strings in
+  `from`, LIKE and grep patterns, constant indexes) at compile time by
   generating a DAG and running it with the runtime
   (`rungen.EvalAtCompileTime`).  The runtime isn't ported, so Rust's
-  semantic pass uses a minimal local interpreter (literals, records,
-  arrays and sets of one element type, unary and binary operators on
-  `int64`, `float64`, `string` and `bool`, conditionals, and `concat`,
-  `lower`, `upper`, `len`, `error` and casts to `string`).  Anything
-  else is an error, "compile-time evaluation of ... requires the
-  runtime (not yet ported)".  The interpreter refuses what it can't get
-  right rather than guessing.
+  semantic pass uses a minimal local interpreter: literals, records,
+  arrays and sets of one element type, `int64` arithmetic (wrapping, as
+  Go's does), `float64` arithmetic, comparisons of `int64`, `string`,
+  `bool` and type values (null gives null), `and`/`or` where a false or
+  true operand decides them, `??` on a null or non-null left side,
+  conditionals, and `concat`, ASCII `lower`/`upper`, `len`, `error`
+  and casts of strings, `int64`s and `bool`s to `string`.  It refuses
+  anything else, whose result it can't be sure matches the runtime's:
+  null, missing or error operands it doesn't model, floats compared
+  (NaN) or resulting in NaN or -0, negating the least `int64`, non-ASCII
+  case mapping (Go maps a rune at a time: `lower("ΑΣ")` is "ασ"), other
+  casts (Go formats floats its own way and keeps a cast of null), and
+  missing fields and elements.  A refused expression is an error,
+  "compile-time evaluation of ... requires the runtime (not yet
+  ported)", wherever its value matters, including where Go would only
+  try to evaluate it (an f-string in `from`, a grep pattern, an index),
+  since going on would make a different DAG than Go's.  Where such an
+  expression refers to `this`, Go's evaluation fails too and the
+  translator goes on as Go does.
 - Why: temporary, until the runtime's evaluator replaces it.
-- Where: `Interp` in `crates/superdb-compiler/src/semantic/evaluator.rs`.
-  `dag_corpus.rs` counts these queries as "need the runtime" (16 in the
-  corpus) without failing.
+- Where: `Interp` and `maybe_eval` in
+  `crates/superdb-compiler/src/semantic/evaluator.rs`.  `dag_corpus.rs`
+  pins the queries that need the runtime (16 in the corpus, and the
+  repros in `tests/data/dag_edges.spq`) and checks their other errors
+  are Go's.
+
+## semantic: column names derived from subqueries aren't supported yet
+
+- What: Go names a column derived from a subquery by formatting the
+  subquery with its operator formatter (`select (select 1)` names the
+  column `(  select 1\n)`).  That formatter isn't ported, so Rust
+  reports "a column name derived from a subquery is not yet supported
+  (name it with AS)" where such a name is used (a select column, a
+  record field or an assignment without a name, including `exists`).
+- Why: temporary, until the AST operator formatter is ported.
+- Where: `derive_name` in
+  `crates/superdb-compiler/src/semantic/expr.rs`, `sfmt.rs`;
+  `tests/data/dag_edges.spq`.

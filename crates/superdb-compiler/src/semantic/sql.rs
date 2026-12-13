@@ -291,7 +291,7 @@ impl Translator {
             // (e.g., * on a table with a column named by this).
             return path.last().cloned().unwrap_or_default();
         }
-        super::expr::derive_name_from_expr(expr.expect("as_name"))
+        self.derive_name(expr.expect("as_name"))
     }
 
     fn projection(&mut self, scope: &Rc<RefCell<SelectScope>>, in_type: &Type) {

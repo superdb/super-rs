@@ -26,3 +26,34 @@ select t.* from (values {a:1,b:2}) order by 1
 const x = (values 1 | pass) values x
 head (values 1 | pass)
 values (a like (a like (a like 'x')))
+const x = null == null values x
+const x = null != null values x
+const x = false and error("x") values x
+const x = error("x") and false values x
+const x = true or error("x") values x
+const x = error("x") or true values x
+const x = missing ?? 1 values x
+const x = null ?? 1 values x
+const x = -(-9223372036854775807-1) values x
+const x = (0.0/0.0)==(0.0/0.0) values x
+const x = [0.0/0.0]==[0.0/0.0] values x
+const x = {a:0.0/0.0}=={a:0.0/0.0} values x
+const x = lower("ΑΣ") values x
+const x = upper("ß") values x
+const x = upper("ﬁ") values x
+const x = cast(1.0,<string>) values x
+const x = cast(100.0,<string>) values x
+const x = cast(0.0,<string>) values x
+const x = 0x0102::string values x
+const x = error("x")::string values x
+const x = cast(null,<string>) values x
+const x = {a:missing} values x
+from f"{1.0}.json"
+from f"{trim(' a ')}.json"
+values grep(trim(" a "), this)
+values {a:1} | values this[trim(" a ")]
+values a | from f"{trim(' a ')}.json"
+values this["a"+"b"]
+select (select 1)
+select exists (select 1)
+values {(values 1)}

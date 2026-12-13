@@ -2,11 +2,16 @@
 //!
 //! Go: `compiler/sfmt` (`ASTExpr` and the expression half of `canon`).  Go
 //! formats the bodies of subqueries with its operator formatter, which
-//! isn't ported; a subquery's body is formatted as `...` here.
+//! isn't ported; a subquery's body is formatted as [`UNPORTED`] here, and
+//! the translator reports a name containing it as not yet supported.
 
 use std::fmt::Write;
 
 use crate::ast;
+
+/// What a subquery's body is formatted as: a NUL, which a formatted name
+/// can't otherwise contain (quoting escapes it).
+pub const UNPORTED: &str = "\0";
 
 /// Go's `sfmt.ASTExpr`.
 pub fn ast_expr(e: &ast::Expr) -> String {
@@ -294,10 +299,10 @@ impl Canon {
                     self.write("materialized ");
                 }
                 self.write(open);
-                self.write("...");
+                self.write(UNPORTED);
                 self.write(close);
             }
-            E::ExistsExpr(_) => self.write("exists(...)"),
+            E::ExistsExpr(_) => self.write(UNPORTED),
             E::FStringExpr(e) => {
                 self.write("f\"");
                 for elem in &e.elems {

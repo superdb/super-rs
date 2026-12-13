@@ -467,7 +467,7 @@ impl Translator {
                         });
                         typ = self.ck_some_type(&typ);
                     }
-                    let name = derive_name_from_expr(&elem.expr);
+                    let name = self.derive_name(&elem.expr);
                     if fields.contains(&name) {
                         self.error(
                             elem.loc,
@@ -1343,7 +1343,7 @@ impl Translator {
         let mut lhs = match &assign.lhs {
             None => sem::new_this(
                 assign.rhs.loc(),
-                sem::new_chain(&[derive_name_from_expr(&assign.rhs)]),
+                sem::new_chain(&[self.derive_name(&assign.rhs)]),
             ),
             Some(l) => self.lval(l),
         };
@@ -1956,16 +1956,17 @@ impl Translator {
         rhs: &ast::Expr,
         names: &mut HashMap<String, bool>,
     ) -> String {
-        let mut name = derive_name_from_expr(rhs);
-        if let Some(lhs) = lhs {
-            match lhs {
-                ast::Expr::IDExpr(id) if id.id.name != "this" => name = id.id.name.clone(),
-                _ => self.error(
+        let name = match lhs {
+            Some(ast::Expr::IDExpr(id)) if id.id.name != "this" => id.id.name.clone(),
+            Some(lhs) => {
+                self.error(
                     lhs.loc(),
                     format!("{op}: left-hand side of := must be a field name"),
-                ),
+                );
+                derive_name_from_expr(rhs)
             }
-        }
+            None => self.derive_name(rhs),
+        };
         if names.get(&name).copied().unwrap_or(false) {
             self.error(
                 rhs.loc(),
@@ -2039,6 +2040,22 @@ pub fn is_lval(e: &sem::Expr) -> Option<Vec<String>> {
         }
         sem::Expr::This(e) => Some(sem::chain_path(&e.chain)),
         _ => None,
+    }
+}
+
+impl Translator {
+    /// derive_name_from_expr, reporting a name this port can't derive yet
+    /// (one from a subquery, whose body Go formats with its operator
+    /// formatter; see sfmt.rs).
+    pub fn derive_name(&mut self, e: &ast::Expr) -> String {
+        let name = derive_name_from_expr(e);
+        if name.contains(super::sfmt::UNPORTED) {
+            self.error(
+                e.loc(),
+                "a column name derived from a subquery is not yet supported (name it with AS)",
+            );
+        }
+        name
     }
 }
 
