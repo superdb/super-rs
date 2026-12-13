@@ -569,16 +569,6 @@ fn kind_name(kind: NodeKind) -> &'static str {
     }
 }
 
-/// Go's `super.DecodeUint`, which keeps the low 64 bits of a longer body.
-fn decode_uint(b: &[u8]) -> u64 {
-    scode::decode_uint(&b[..b.len().min(8)])
-}
-
-/// Go's `super.DecodeInt`, which keeps the low 64 bits of a longer body.
-fn decode_int(b: &[u8]) -> i64 {
-    scode::decode_int(&b[..b.len().min(8)])
-}
-
 impl Node {
     fn with_kind(kind: NodeKind, leaf: Option<Val>) -> Node {
         Node {
@@ -631,9 +621,9 @@ impl Node {
             NodeKind::Array => {
                 let id = type_under(&elem.typ).primitive().map_or(0, Primitive::id);
                 let k = if id >= Primitive::Int8.id() {
-                    decode_int(&elem.bytes)
+                    scode::decode_int(&elem.bytes)
                 } else {
-                    let u = decode_uint(&elem.bytes);
+                    let u = scode::decode_uint(&elem.bytes);
                     if u >= MAX_UNFLATTEN_ARRAY_LEN as u64 {
                         MAX_UNFLATTEN_ARRAY_LEN
                     } else {
@@ -704,7 +694,7 @@ impl Node {
         let length = self
             .keys
             .iter()
-            .map(|key| decode_int(&key.bytes) + 1)
+            .map(|key| scode::decode_int(&key.bytes) + 1)
             .max()
             .unwrap_or(0);
         // slots maps an index to its position in vals or None if it's
@@ -713,7 +703,7 @@ impl Node {
         let mut vals = Vec::with_capacity(self.children.len());
         for (key, child) in self.keys.iter().zip(&self.children) {
             let val = child.build(sctx)?;
-            slots[decode_int(&key.bytes) as usize] = Some(vals.len());
+            slots[scode::decode_int(&key.bytes) as usize] = Some(vals.len());
             vals.push(val);
         }
         let inner = type_of(sctx, &mut vals);

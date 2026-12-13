@@ -67,6 +67,11 @@ fn defuse1(sctx: &Context, vec: &Any) -> Any {
                 return vec.clone();
             };
             let out = apply_all(APPLY_NONE, |vecs| defuse(sctx, &vecs[0]), vec![d]);
+            // Members that defuse to the same type become one vector, so
+            // the pieces have distinct types.  (Go leaves them separate,
+            // so the union type it builds from them has duplicate members
+            // and values are lost; see DIVERGENCES.md.)
+            let out = crate::expr::merge::merge_same_types(sctx, &out);
             if let Any::Dynamic(d) = &out {
                 // If the Dynamic has a single vector with values, return it.
                 let mut nonempty = d.values.iter().filter(|v| !v.is_empty());
@@ -314,7 +319,12 @@ pub fn subset_of_list(
         .collect();
     if sub_vals.len() > 1 {
         let d = flatten_unions(&std::sync::Arc::new(Dynamic::new(tags, sub_vals)));
-        return (Union::from_dynamic(sctx, d).into(), suboffsets);
+        // A union's members must be distinct, so pieces of the same type
+        // are merged first.
+        return match crate::expr::merge::merge_same_types(sctx, &Any::Dynamic(d)) {
+            Any::Dynamic(d) => (Union::from_dynamic(sctx, d).into(), suboffsets),
+            vec => (vec, suboffsets),
+        };
     }
     (sub_vals.into_iter().next().unwrap(), suboffsets)
 }
@@ -358,11 +368,17 @@ fn type_of_range(sctx: &Context, d: &Dynamic, all_types: &[Type], start: u32, en
         0 => Type::NULL,
         1 => all_types[tags[0] as usize].clone(),
         _ => {
-            let types: Vec<Type> = tags
-                .iter()
-                .map(|&t| all_types[t as usize].clone())
-                .collect();
-            sctx.must_lookup_type_union(&types)
+            // Distinct tags may have the same type, and a union's members
+            // must be distinct.
+            let types = superdb::unique_types(
+                tags.iter()
+                    .map(|&t| all_types[t as usize].clone())
+                    .collect(),
+            );
+            match types.len() {
+                1 => types[0].clone(),
+                _ => sctx.must_lookup_type_union(&types),
+            }
         }
     }
 }

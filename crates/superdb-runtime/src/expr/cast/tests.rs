@@ -553,3 +553,31 @@ fn type_predicates() {
     assert!(super::admits_null(&t("null")));
     assert!(!super::admits_null(&t("int64|string")));
 }
+
+/// HasError stops at a named type it has seen, so it ends on a recursive
+/// type (Go recurses forever; see DIVERGENCES.md).  Run on a thread with
+/// a timeout so that a regression fails rather than hangs the tests.
+#[test]
+fn has_error_recursive_type() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let sctx = superdb::Context::new();
+        // list={a:int64,next:list|null}
+        let (named, patch) = sctx.declare_type_named("list").unwrap();
+        let list = Type::Named(named);
+        let next = sctx.must_lookup_type_union(&[list.clone(), Type::NULL]);
+        let rec = sctx
+            .lookup_type_record(vec![
+                superdb::Field::new("a", Type::INT64),
+                superdb::Field::new("next", next),
+            ])
+            .unwrap();
+        sctx.bind_type_named(patch.unwrap(), &rec).unwrap();
+        let arr = sctx.lookup_type_array(&list);
+        let err = sctx.lookup_type_error(&Type::STRING);
+        let with_err = sctx.must_lookup_type_union(&[arr.clone(), err]);
+        let _ = tx.send((super::has_error(&arr), super::has_error(&with_err)));
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(got, Ok((false, true)));
+}

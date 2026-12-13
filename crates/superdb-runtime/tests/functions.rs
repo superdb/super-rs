@@ -179,3 +179,127 @@ fn deep_calls() {
         .join()
         .unwrap();
 }
+
+/// Union members that defuse to the same type are merged, so no value is
+/// lost and no union with duplicate members is built (Go keeps them apart;
+/// see DIVERGENCES.md).  A cast or downcast to the defused type, which
+/// panics in Go, then succeeds.
+#[test]
+fn defuse_union_members_of_one_type() {
+    let cases = [
+        (
+            "[{a:1}::({a:int64}|string),{a:5::(int64|string)}]",
+            "[{a:1},{a:5}]",
+        ),
+        ("[[1]::([int64]|string),[5::(int64|[int64])]]", "[[1],[5]]"),
+        (
+            "map{\"a\":{a:1}::({a:int64}|string),\"b\":{a:5::(int64|string)}}",
+            "map{\"a\":{a:1},\"b\":{a:5}}",
+        ),
+        (
+            "set[{a:1}::({a:int64}|string),{a:5::(int64|string)}]",
+            "set[{a:1},{a:5}]",
+        ),
+        (
+            "{x:[{a:1}::({a:int64}|string),{a:5::(int64|string)},\"s\"::({a:int64}|string)]}",
+            "{x:[{a:1},{a:5},\"s\"]}",
+        ),
+        (
+            "[[{a:1}::({a:int64}|string)],[{a:5::(int64|string)}],[]::[{a:int64}|string]]",
+            "[[{a:1}],[{a:5}],[]::[{a:int64}]]",
+        ),
+    ];
+    let defused = || call("defuse", vec![this()]);
+    for (input, want) in cases {
+        let main = values(defused());
+        assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
+        for f in ["cast", "downcast"] {
+            // As in Go, downcasting {a:int64|string} to the union
+            // string|{a:int64} isn't a subtype, so it's an error.
+            if f == "downcast" && input.starts_with("{x:") {
+                continue;
+            }
+            let to = call("typeof", vec![defused()]);
+            let main = values(call(f, vec![this(), to]));
+            assert_eq!(
+                run(&main, input).unwrap(),
+                format!("{want}\n"),
+                "{f} of {input}"
+            );
+        }
+    }
+}
+
+/// A named type with an empty name is an error, where Go makes one that
+/// SUP can't read back (see DIVERGENCES.md).
+#[test]
+fn empty_type_name() {
+    let main = values(call("cast", vec![this(), prim("\"\"")]));
+    assert_eq!(run(&main, "1").unwrap(), "error(\"empty type name\")\n");
+    // The same, when the name isn't a literal.
+    let main = values(call("cast", vec![prim("1"), this()]));
+    assert_eq!(run(&main, "\"\"").unwrap(), "error(\"empty type name\")\n");
+    let main = values(call("named_type", vec![prim("\"\""), this()]));
+    assert_eq!(
+        run(&main, "<int64>").unwrap(),
+        "error({message:\"named_type: empty type name\",on:<int64>})\n"
+    );
+    let main = values(call("sum_type", vec![this()]));
+    assert_eq!(
+        run(&main, "map{\"\":<int64>,\"b\":<string>}").unwrap(),
+        "error({message:\"sum_type: empty type name\",on:map{\"\":<int64>,\"b\":<string>}})\n"
+    );
+}
+
+fn field(name: &str) -> dag::Expr {
+    dag::ThisExpr {
+        chain: vec![dag::ChainElem {
+            id: name.into(),
+            noneish: false,
+            nullish: false,
+        }],
+    }
+    .into()
+}
+
+/// A downcast to an option type that fails is an error, not an option
+/// holding one (Go puts the error inside the option and prints garbage;
+/// see DIVERGENCES.md).
+#[test]
+fn downcast_option_error() {
+    let main = values(call("downcast", vec![field("v"), field("t")]));
+    let input =
+        "{v:{x?:\"a\"::(int64|string)},t:<{x?:int64}>} {v:{x?:1::(int64|string)},t:<{x?:int64}>}";
+    assert_eq!(
+        run(&main, input).unwrap(),
+        "error({message:\"downcast: type mismatch to int64\",on:\"a\"})\n{x?:1}\n"
+    );
+}
+
+/// Downcasts to map types that Go panics on (Go's toMap tests its keys
+/// where it means its values; see DIVERGENCES.md).
+#[test]
+fn downcast_maps() {
+    let main = values(call("downcast", vec![field("v"), field("t")]));
+    let cases = [
+        (
+            "{v:map{\"a\":\"x\"::(int64|string)},t:<map{string:int64}>}",
+            "error({message:\"downcast: type mismatch to int64\",on:\"x\"})",
+        ),
+        (
+            "{v:map{}::map{int64|string:int64|string},t:<map{int64:int64}>}",
+            "map{}::map{int64:int64}",
+        ),
+        (
+            "{v:map{\"x\"::(int64|string):1::(int64|string)},t:<map{int64:int64}>}",
+            "error({message:\"downcast: type mismatch to int64\",on:\"x\"})",
+        ),
+        (
+            "{v:map{\"z\":{a:1}},t:<map{string:{a:int64|string}|[none]}>}",
+            "error({message:\"downcast: invalid subtype {a:int64|string}|[none]\",on:{a:1}})",
+        ),
+    ];
+    for (input, want) in cases {
+        assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
+    }
+}

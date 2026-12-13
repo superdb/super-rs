@@ -273,11 +273,8 @@ impl Function for NamedTypeFn {
         for i in 0..names.len() {
             let name = str_at(names, i);
             let (typ, body) = superdb_vector::value_at(&mut sb, types, i);
-            let result = lookup_type(&self.sctx, body).and_then(|t| {
-                self.sctx
-                    .lookup_type_named(&name, &t)
-                    .map_err(|e| e.to_string())
-            });
+            let result = lookup_type(&self.sctx, body)
+                .and_then(|t| crate::expr::literalcast::lookup_type_named(&self.sctx, &name, &t));
             match result {
                 Ok(named) => b.write(&Type::TYPE, &type_value_bytes(&self.sctx, &named)),
                 Err(err) => {
@@ -313,9 +310,9 @@ impl SumType {
                 Ok(t) => t,
                 Err(e) => return err(&e.to_string()),
             };
-            match sctx.lookup_type_named(&name, &t) {
+            match crate::expr::literalcast::lookup_type_named(sctx, &name, &t) {
                 Ok(named) => types.push(named),
-                Err(e) => return err(&e.to_string()),
+                Err(e) => return err(&e),
             }
         }
         let typ = match types.len() {

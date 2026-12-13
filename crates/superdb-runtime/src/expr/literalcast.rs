@@ -112,8 +112,25 @@ pub fn cast_to_named(rctx: &Context, vec: &Any, name: &str) -> Any {
         return vec.clone();
     }
     let vec = under(vec);
-    match sctx.lookup_type_named(name, &vec.typ()) {
+    match lookup_type_named(sctx, name, &vec.typ()) {
         Ok(named) => Named::new(named, vec.clone()).into(),
-        Err(err) => ErrorVec::new_string(sctx, &err.to_string(), vec.len()).into(),
+        Err(err) => ErrorVec::new_string(sctx, &err, vec.len()).into(),
     }
+}
+
+/// The error for a named type with an empty name, which Go creates but
+/// can't read back (see DIVERGENCES.md).
+pub const ERR_EMPTY_TYPE_NAME: &str = "empty type name";
+
+/// `sctx.lookup_type_named`, refusing an empty name, for the functions
+/// that name types at runtime (cast, named_type, sum_type).
+pub fn lookup_type_named(
+    sctx: &superdb::Context,
+    name: &str,
+    typ: &Type,
+) -> std::result::Result<Type, String> {
+    if name.is_empty() {
+        return Err(ERR_EMPTY_TYPE_NAME.to_string());
+    }
+    sctx.lookup_type_named(name, typ).map_err(|e| e.to_string())
 }

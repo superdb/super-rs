@@ -1203,6 +1203,60 @@ differences.
   `expr/function/string.rs`, `expr/defuse.rs`, `expr/downcast.rs`,
   `expr/search.rs`.  Not yet fixed in Go.
 
+## defuse: union members of one type stay apart (Go bug)
+
+- What: when members of a union defuse to the same type, Go keeps them
+  as separate pieces, so the type it builds from them is a union with
+  duplicate members, and the values of the second piece are replaced by
+  the first's.
+  `echo '[{a:1}::({a:int64}|string),{a:5::(int64|string)}]' | super -s -c 'values defuse(this)' -`
+  gives `[{a:1},{a:1}]::[{a:int64}|{a:int64}]`; Rust gives
+  `[{a:1},{a:5}]`.  The same happens for arrays
+  (`[[1]::([int64]|string),[5::(int64|[int64])]]`), sets and maps (Go
+  drops the map's entries).  Casting or downcasting such a value to
+  `typeof(defuse(this))` then panics in Go ("NewUnion: multiple vectors
+  with the same type").
+- Why: values are lost, and a union type with duplicate members breaks
+  every vector built on it.  Rust merges the pieces of one type (as Go's
+  `MergeSameTypesInDynamic` does elsewhere), and the other places that
+  build a union from computed member types deduplicate them, so no union
+  with duplicate members is built from parsed or computed types.
+- Where: `crates/superdb-runtime/src/expr/defuse.rs` (the union case of
+  `defuse`, `subset_of_list`, `type_of_range`); Go's
+  `runtime/expr/defuse.go`.  Not yet fixed in Go.
+
+## cast: a type name may not be empty (Go bug)
+
+- What: `echo 1 | super -s -c 'values cast(this, "")' -` makes a named
+  type with an empty name and prints `type ""=int64` and `1`, which
+  doesn't read back.  So do
+  `named_type("", <int64>)` and `sum_type` of a map with an empty key.
+  Rust returns an error: `error("empty type name")` from cast (as Go's
+  `CastToNamed` reports other bad names) and
+  `error({message:"named_type: empty type name",on:<int64>})` from
+  named_type, and likewise from sum_type.
+- Why: a type that can't be written and read back is a bug.
+- Where: `crates/superdb-runtime/src/expr/literalcast.rs`
+  (`lookup_type_named`), used by cast, named_type and sum_type; Go's
+  `runtime/expr/cast.go` and `runtime/expr/function/typecons.go`.  Not
+  yet fixed in Go.
+
+## downcast: downcasts to map types panic (Go bug)
+
+- What: Go's `toMap` tests `keys == nil` where it means `vals == nil`,
+  so a downcast to a map type whose values fail while its keys succeed
+  (or the reverse) panics or crashes.  Each of these
+  `values downcast(this, <...>)` panics in Go:
+  - `map{"a":"x"::(int64|string)}` to `<map{string:int64}>`
+  - rows `map{}::map{int64|string:int64|string}` and
+    `map{"x"::(int64|string):1::(int64|string)}` to `<map{int64:int64}>`
+  - `map{"z":{a:1}}` to `<map{string:{a:int64|string}|[none]}>`
+  Rust returns the downcast errors (and `map{}::map{int64:int64}` for
+  the empty map).
+- Why: a panic is a bug.
+- Where: `crates/superdb-runtime/src/expr/downcast.rs`; Go's
+  `runtime/expr/downcast.go`.  Not yet fixed in Go.
+
 ## cast: out-of-range numbers are errors (Go bug)
 
 - What: Go converts out-of-range floats to integers, durations and
