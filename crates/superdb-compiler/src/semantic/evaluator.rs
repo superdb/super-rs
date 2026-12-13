@@ -449,7 +449,7 @@ impl Translator {
 
     /// mustEval of an evaluator whose readData is read_data.
     pub fn must_eval_with(&mut self, e: &Expr, read_data: bool) -> Option<Val> {
-        let (val, errs, _) = self.eval(e, read_data);
+        let (val, errs, _, _) = self.eval(e, read_data, false);
         for (loc, err) in errs {
             self.error(loc, err);
         }
@@ -458,12 +458,21 @@ impl Translator {
 
     /// maybeEval leaves no errors behind and simply returns a value if the
     /// eval was successful.  But where the local interpreter can't evaluate
-    /// a constant expression that the runtime would, it reports that, since
-    /// going on would make a different DAG than Go's.  (Where the
-    /// expression refers to `this`, Go's evaluation fails too.)
-    pub fn maybe_eval(&mut self, e: &Expr) -> Option<Val> {
-        let (val, errs, refused_const) = self.eval(e, false);
-        if refused_const {
+    /// an expression that the runtime would, it reports that, since going
+    /// on would make a different DAG than Go's.
+    ///
+    /// `per_value` says the expression is evaluated for each input value,
+    /// so `this` is that value.  Go evaluates an expression that refers to
+    /// `this` anyway, on an error value, and folds what it gets (a Go bug;
+    /// see port/DIVERGENCES.md); here such an expression stays dynamic.
+    /// Elsewhere (e.g. `from f"..."` with no input), `this` has no value,
+    /// and Go's evaluation on an error value is the defined behavior.
+    pub fn maybe_eval(&mut self, e: &Expr, per_value: bool) -> Option<Val> {
+        let (val, errs, refused, is_const) = self.eval(e, false, per_value);
+        if per_value && !is_const {
+            return None;
+        }
+        if refused {
             for (loc, err) in errs {
                 self.error(loc, err);
             }
@@ -471,13 +480,19 @@ impl Translator {
         val
     }
 
-    /// Returns the value, the errors, and whether the interpreter refused
-    /// a constant expression.
-    fn eval(&mut self, e: &Expr, read_data: bool) -> (Option<Val>, ErrLocs, bool) {
+    /// Returns the value, the errors, whether the interpreter refused the
+    /// expression, and whether it's constant.  With `stop_if_dynamic`, an
+    /// expression that isn't constant isn't interpreted.
+    fn eval(
+        &mut self,
+        e: &Expr,
+        read_data: bool,
+        stop_if_dynamic: bool,
+    ) -> (Option<Val>, ErrLocs, bool, bool) {
         if let Expr::Primitive(lit) = e {
             return match superdb::sup::parse_value(&self.sctx, &lit.value) {
-                Ok(v) => (Some(Val::new(&self.sctx, v)), Vec::new(), false),
-                Err(err) => (None, vec![(lit.node, err.to_string())], false),
+                Ok(v) => (Some(Val::new(&self.sctx, v)), Vec::new(), false, true),
+                Err(err) => (None, vec![(lit.node, err.to_string())], false, true),
             };
         }
         let mut ev = Evaluator {
@@ -491,20 +506,27 @@ impl Translator {
         };
         let is_const = ev.expr(e);
         if !ev.errs.is_empty() || ev.bad {
-            return (None, ev.errs, false);
+            return (None, ev.errs, false, is_const);
+        }
+        if stop_if_dynamic && !is_const {
+            return (None, Vec::new(), false, false);
         }
         let mut cx = Interp {
             sctx: &self.sctx,
             defs: &self.defs,
         };
         match cx.expr(e) {
-            Ok(v) => (Some(Val::new(&self.sctx, v)), Vec::new(), false),
+            Ok(v) => (Some(Val::new(&self.sctx, v)), Vec::new(), false, is_const),
+            // An expression with an error already reported (e.g. by the
+            // checker) needs no word that its evaluation is refused.
+            Err(_) if self.has_error_within(e.node()) => (None, Vec::new(), false, is_const),
             Err(Unsupported(what)) => (
                 None,
                 vec![(
                     e.node(),
                     format!("compile-time evaluation of {what} {NEEDS_RUNTIME}"),
                 )],
+                true,
                 is_const,
             ),
         }
@@ -686,6 +708,8 @@ impl Interp<'_> {
                     match a {
                         Value::String(x) => s.push_str(x),
                         Value::Null => {}
+                        // The runtime returns the first error.
+                        Value::Error(_) => return Ok(a.clone()),
                         _ => return Err(Unsupported("concat of a non-string".into())),
                     }
                 }
@@ -695,6 +719,8 @@ impl Interp<'_> {
             // other values its own way, and keeps a cast of null.
             ("cast", [v, Value::Type(t)]) if *t == Type::STRING => match v {
                 Value::String(s) => Value::String(s.clone()),
+                // The runtime returns an error unchanged.
+                Value::Error(_) => v.clone(),
                 Value::Int64(i) => Value::String(i.to_string()),
                 Value::Bool(b) => Value::String(b.to_string()),
                 _ => return Err(Unsupported("function cast".into())),
@@ -706,6 +732,10 @@ impl Interp<'_> {
             ("len", [Value::String(s)]) => Value::Int64(s.chars().count() as i64),
             ("len", [Value::Array(_, e) | Value::Set(_, e)]) => Value::Int64(e.len() as i64),
             ("error", [v]) => Value::Error(Box::new(v.clone())),
+            // A value of a named type may be an error underneath.
+            ("is_error", [v]) if !matches!(v, Value::Named(..)) => {
+                Value::Bool(matches!(v, Value::Error(_)))
+            }
             (tag, _) => return Err(Unsupported(format!("function {tag}"))),
         })
     }

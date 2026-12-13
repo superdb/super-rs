@@ -28,6 +28,17 @@ pub enum RelScope {
     Subquery(Rc<SubqueryScope>),
 }
 
+/// A chain of joins nests scopes as deep as the chain, so a scope deep in
+/// the stack is dropped on a new segment.
+impl Drop for RelScope {
+    fn drop(&mut self) {
+        if super::stack_low() {
+            let deep = std::mem::replace(self, RelScope::Dynamic(Rc::default()));
+            stacker::grow(super::STACK_SEGMENT, move || drop(deep));
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DynamicTable {
     pub table: String,
@@ -279,7 +290,7 @@ impl RelScope {
         table: &str,
         path: &[String],
     ) -> Result<Vec<sem::ThisExpr>, String> {
-        match self {
+        super::grow(|| match self {
             RelScope::Dynamic(_) => {
                 Err("the all-columns (*) pattern cannot be used for dynamic inputs".into())
             }
@@ -320,11 +331,11 @@ impl RelScope {
                 Ok(out)
             }
             RelScope::Subquery(s) => s.inner.star(n, table, path),
-        }
+        })
     }
 
     pub fn this(&self, n: Node, path: Path) -> sem::Expr {
-        match self {
+        super::grow(|| match self {
             RelScope::Dynamic(_) => sem::new_this(n, sem::new_chain(&path)),
             RelScope::Join(j) => j.this(n, path),
             RelScope::JoinUsing(j) => j.join.this(n, path),
@@ -339,7 +350,7 @@ impl RelScope {
             }
             RelScope::Static(_) => sem::new_this(n, sem::new_chain(&path)),
             RelScope::Subquery(s) => s.inner.this(n, with(&path, "inner")),
-        }
+        })
     }
 
     pub fn resolve_table(
@@ -348,7 +359,7 @@ impl RelScope {
         table: &str,
         path: Path,
     ) -> (Option<sem::Expr>, bool, Option<String>) {
-        match self {
+        super::grow(|| match self {
             RelScope::Dynamic(d) => {
                 if d.table == table {
                     // Can't refer to dynamic inputs by the table name because of the
@@ -376,11 +387,11 @@ impl RelScope {
             }
             // XXX should search outer once we have suppport for correlated subq
             RelScope::Subquery(s) => s.inner.resolve_table(n, table, path),
-        }
+        })
     }
 
     pub fn super_type(&self, sctx: &Context, unknown: &Type) -> Type {
-        match self {
+        super::grow(|| match self {
             RelScope::Dynamic(_) => unknown.clone(),
             RelScope::Join(j) => j.super_type(sctx, unknown),
             RelScope::JoinUsing(j) => j.join.super_type(sctx, unknown),
@@ -406,7 +417,7 @@ impl RelScope {
             // not wrapping inner/outer paths etc. so for proper type checking
             // we just use the inner type for now without any prefix.
             RelScope::Subquery(s) => s.inner.super_type(sctx, unknown),
-        }
+        })
     }
 
     /// Go's `tableScope.endScope`.

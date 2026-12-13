@@ -80,3 +80,22 @@ values {(values 1 | infer)}
 values {(values 1 | count)}
 values {(values 1 | cross join (values 2))}
 values {(from :branches)}
+values {"x\u0000"}
+values {a:1} | put "x\u0000"
+where grep(is_error(this) ? 'a' : 'b', this)
+values {a:1} | values this[is_error(this) ? 'a' : 'b']
+values this[is_error(this) ? 'a' : 'b']
+values 1 | from f"{is_error(this) ? 'a.json' : 'b.json'}"
+from f"{is_error(this) ? 'a.json' : 'b.json'}"
+from f"{is_error(this) ? 'http://a.com/x' : 'http://b.com/y'}"
+from f"{this}.json"
+from f"{coalesce(this.x,'a')}.json"
+from f"{typeof(this)}.json"
+from f"http://a.com/{coalesce(this.x,'a')}"
+from "http://a.com/x" (method f"{is_error(this) ? 'GET' : 'POST'}")
+(type t = t values 1) | (type t = int64 values <t>)
+(type t = t values 1) | (type t = missing values <t>)
+(type t = t, u = int64 values 1) | (type u = string values <u>)
+const x = 1 == "a" values x
+const x = 1 ? 1 : 2 values x
+from f"{'a'+'b'}.json"

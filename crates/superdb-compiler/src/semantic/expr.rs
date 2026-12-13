@@ -1348,7 +1348,8 @@ impl Translator {
             Some(l) => self.lval(l),
         };
         let path = is_lval(&lhs);
-        if path.is_none() {
+        // In SQL scope, lval has reported the assignment already.
+        if path.is_none() && self.sql_scope().is_none() {
             self.error(assign.loc, "illegal left-hand side of assignment");
             lhs = sem::Expr::bad();
         }
@@ -1483,8 +1484,8 @@ impl Translator {
         // If we are in the context of a having clause, re-expose the select schema
         // since the agg func's arguments and where clause operate on the input relation
         // not the output.
-        let scope = match self.sql_scope() {
-            Some(RelScope::Select(s)) => Some(s),
+        let scope = match self.sql_scope().as_ref() {
+            Some(RelScope::Select(s)) => Some(s.clone()),
             _ => None,
         };
         let mut saved_out = None;

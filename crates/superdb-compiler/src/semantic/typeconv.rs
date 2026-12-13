@@ -58,6 +58,15 @@ impl Translator {
             };
             bound[k] = true;
             match self.convert_ast_type(&d.typ) {
+                // Go bound a name whose declaration failed to missing, so
+                // declaring it again as another type redefines it.
+                Ok(inner)
+                    if self.failed_type_names.contains(&d.name.name) && inner != Type::MISSING =>
+                {
+                    errors[k] = Some(format!("type {} redefined", quote(&d.name.name)));
+                    have_err = true;
+                    drop(patch);
+                }
                 Err(err) => {
                     // Go binds the name to missing here.  Dropping the patch
                     // forgets it.

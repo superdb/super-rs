@@ -599,7 +599,11 @@ impl<'a> Dagen<'a> {
     /// Reports an error for any output operator of seq that isn't located
     /// in a leaf and, if `add_main` is true, adds an output operator for the
     /// main output to any leaf without one.
-    fn check_outputs(&mut self, is_leaf: bool, add_main: bool, mut seq: DSeq) -> DSeq {
+    fn check_outputs(&mut self, is_leaf: bool, add_main: bool, seq: DSeq) -> DSeq {
+        super::grow(|| self.check_outputs_inner(is_leaf, add_main, seq))
+    }
+
+    fn check_outputs_inner(&mut self, is_leaf: bool, add_main: bool, mut seq: DSeq) -> DSeq {
         if seq.is_empty() {
             return seq;
         }

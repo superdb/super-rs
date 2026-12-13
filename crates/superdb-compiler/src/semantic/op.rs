@@ -161,6 +161,10 @@ impl Translator {
     }
 
     pub fn sql_table_expr(&mut self, e: &ast::SQLTableExpr, seq: Seq) -> (Seq, RelScope) {
+        super::grow(|| self.sql_table_expr_inner(e, seq))
+    }
+
+    fn sql_table_expr_inner(&mut self, e: &ast::SQLTableExpr, seq: Seq) -> (Seq, RelScope) {
         match e {
             ast::SQLTableExpr::SQLFromItem(e) => {
                 if let Some(ord) = &e.ordinality {
@@ -323,7 +327,7 @@ impl Translator {
     ) -> (Seq, String) {
         let unknown = self.unknown();
         let (expr, _) = self.fstring_expr(&entity.expr, &unknown);
-        if let Some(val) = self.maybe_eval(&expr)
+        if let Some(val) = self.maybe_eval(&expr, !seq.is_empty())
             && !self.has_error(&val)
         {
             if !seq.is_empty() && val.is_string() && is_url(&val.as_string()) {
@@ -342,6 +346,7 @@ impl Translator {
     /// robotScan appends to seq a robot scan that computes a path or URL from each
     /// value from seq with expr and reads it.
     fn robot_scan(&mut self, node: Node, expr: sem::Expr, args: &[ast::OpArg], seq: Seq) -> Seq {
+        let per_value = !seq.is_empty();
         let unknown = self.unknown();
         let op_args = self.op_args_in(
             args,
@@ -355,7 +360,7 @@ impl Translator {
         let (delim, _) = self.delim_arg(&op_args, &format);
         let (method, loc) = self.method_arg(&op_args);
         if let Some(m) = &method
-            && let Some(val) = self.maybe_eval(m)
+            && let Some(val) = self.maybe_eval(m, per_value)
             && !self.has_error(&val)
             && let Err(err) = super::evaluator::http_method(&val)
         {
@@ -363,7 +368,7 @@ impl Translator {
         }
         let (headers, loc) = self.expr_arg(&op_args, "headers");
         if let Some(h) = &headers
-            && let Some(val) = self.maybe_eval(h)
+            && let Some(val) = self.maybe_eval(h, per_value)
             && !self.has_error(&val)
             && let Err(err) = super::evaluator::http_headers(&val)
         {
@@ -371,7 +376,7 @@ impl Translator {
         }
         let (body, loc) = self.expr_arg(&op_args, "body");
         if let Some(b) = &body
-            && let Some(val) = self.maybe_eval(b)
+            && let Some(val) = self.maybe_eval(b, per_value)
             && !self.has_error(&val)
             && let Err(err) = super::evaluator::http_body(&val)
         {
@@ -2875,8 +2880,10 @@ impl Translator {
         Some(val.as_bool())
     }
 
+    /// maybeEvalString of an expression evaluated for each input value
+    /// (see maybe_eval).
     pub fn maybe_eval_string(&mut self, e: &sem::Expr) -> Option<String> {
-        let val = self.maybe_eval(e)?;
+        let val = self.maybe_eval(e, true)?;
         if *val.typ.under() == Type::STRING {
             return Some(val.as_string());
         }

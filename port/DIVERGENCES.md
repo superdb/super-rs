@@ -258,6 +258,12 @@ differences.
     `failed_mapping_forgets_its_names` and `stress_concurrent_definitions`
     (8 threads decoding valid and malformed type values of the same
     names, 300 rounds, then sequential lookups).
+    Within a query, the semantic pass keeps Go's errors, since the
+    query fails anyway: it resolves a name whose declaration failed to
+    `missing`, and reports a later declaration of it as another type
+    as a redefinition (`(type t = t values 1) | (type t = int64 values
+    <t>)`), as Go does (`failed_type_names` in
+    `crates/superdb-compiler/src/semantic/`).
 - What: a thread looking up a name it declared and hasn't bound (e.g.,
   the type value `foo={x:foo=int64}`, which defines `foo` inside its own
   definition) fails.  Go returns an error for that type value too.
@@ -859,7 +865,7 @@ differences.
   likewise with `cut`, `rename`, `count() by k:=this`, `where exists
   (...)`, `order by (...)` and `[values 1 | put x:=1]`.  Rust reports
   "assignments in a pipe subquery of a SQL expression are not
-  supported".
+  supported", and not also "illegal left-hand side of assignment".
 - Why: a panic on any input is a bug.
 - Where: `lval` in `crates/superdb-compiler/src/semantic/expr.rs`;
   `tests/data/dag_edges.spq`.
@@ -915,8 +921,10 @@ differences.
   Go's does), `float64` arithmetic, comparisons of `int64`, `string`,
   `bool` and type values (null gives null), `and`/`or` where a false or
   true operand decides them, `??` on a null or non-null left side,
-  conditionals, and `concat`, ASCII `lower`/`upper`, `len`, `error`
-  and casts of strings, `int64`s and `bool`s to `string`.  It refuses
+  conditionals, and `concat`, ASCII `lower`/`upper`, `len`, `error`,
+  `is_error`, and casts of strings, `int64`s and `bool`s to `string`.
+  `this` is the error value Go's runtime evaluates it as, which `cast`
+  and `concat` pass through as Go's do.  It refuses
   anything else, whose result it can't be sure matches the runtime's:
   null, missing or error operands it doesn't model, floats compared
   (NaN) or resulting in NaN or -0, negating the least `int64`, non-ASCII
@@ -925,16 +933,45 @@ differences.
   missing fields and elements.  A refused expression is an error,
   "compile-time evaluation of ... requires the runtime (not yet
   ported)", wherever its value matters, including where Go would only
-  try to evaluate it (an f-string in `from`, a grep pattern, an index),
-  since going on would make a different DAG than Go's.  Where such an
-  expression refers to `this`, Go's evaluation fails too and the
-  translator goes on as Go does.
+  try to evaluate it (an f-string in `from` and the HTTP options of
+  the scan it makes, a grep pattern, an index), since going on would
+  make a different DAG than Go's.  That includes an expression that
+  refers to `this` where there's no input (`from
+  f"{typeof(this)}.json"`): Go evaluates `this` as an error value
+  there, and folds `coalesce(this.x,'a')` to "a".  An expression
+  evaluated for each input value that refers to `this` isn't evaluated
+  at all (see "an expression on each value that refers to `this` is
+  folded").  No refusal is reported for an expression with an error
+  already reported, by the checker, say (`const x = 1 == "a" values
+  x`), where Go reports only that error.
 - Why: temporary, until the runtime's evaluator replaces it.
 - Where: `Interp` and `maybe_eval` in
   `crates/superdb-compiler/src/semantic/evaluator.rs`.  `dag_corpus.rs`
-  pins the queries that need the runtime (16 in the corpus, and the
-  repros in `tests/data/dag_edges.spq`) and checks their other errors
-  are Go's.
+  pins the queries that need the runtime, by their text (16 in the
+  corpus, and the repros in `tests/data/dag_edges.spq`), and checks
+  their other errors are Go's.
+
+## semantic: an expression on each value that refers to `this` is folded (Go bug)
+
+- What: where Go tries to evaluate an expression at compile time but
+  the operator evaluates it for each value (a grep pattern, an index of
+  `this`, an f-string in `from` with a parent, the HTTP options of the
+  scan it makes), Go evaluates an expression that refers to `this` with
+  `this` as an error value and uses the result for every value.  So
+  `echo '"a" "b"' | super -s -c "where grep(is_error(this) ? 'a' : 'b',
+  this)" -` gives "a", where the same test as a comparison, `where
+  (is_error(this) ? 'a' : 'b') == this`, gives "b";
+  `values {a:1} | values this[is_error(this) ? 'a' : 'b']` gives 1; and
+  `values 1 | from f"{is_error(this) ? 'a.json' : 'b.json'}"` is
+  rejected as a constant f-string with a parent.  Rust leaves such an
+  expression for the runtime to evaluate for each value: a `grep` call,
+  an `IndexExpr`, a `RobotScan`.  At the top of a query, where `this`
+  is null, `values this[is_error(this) ? 'a' : 'b']` is then the
+  checker's "indexed entity is not indexable".
+- Why: `this` is each input value there, not an error.
+- Where: `maybe_eval` (its `per_value`) in
+  `crates/superdb-compiler/src/semantic/evaluator.rs`;
+  `tests/data/dag_edges.spq`.
 
 ## semantic: column names derived from subqueries are on one line (Go bug)
 

@@ -397,6 +397,14 @@ impl Translator {
         }
     }
 
+    /// Reports whether an error was reported within node `n`, or is held
+    /// on the checker's stack of errors to report.
+    pub fn has_error_within(&self, n: Node) -> bool {
+        let within = |loc: &Node| n.pos() >= 0 && loc.pos() >= n.pos() && loc.pos() <= n.end();
+        self.reporter.has_error_within(n)
+            || self.checker.estack.iter().flatten().any(|e| within(&e.loc))
+    }
+
     pub fn flush_errs(&mut self, errs: ErrList) {
         for e in errs {
             self.error(e.loc, e.err);

@@ -138,6 +138,14 @@ fn check(sup: &std::ffi::OsStr, texts: &[&str], sources: &[&str], name: &str, op
         .unwrap()
         .into_iter()
         .flatten()
+        .zip(texts)
+        .map(|(r, text)| match r {
+            Outcome::SameDag | Outcome::SameError if is_pinned(text) => Outcome::Mismatch(
+                "a pinned query now matches Go (remove its pin)".into(),
+                String::new(),
+            ),
+            r => r,
+        })
         .collect();
 
     let count = |pred: &dyn Fn(&Outcome) -> bool| results.iter().filter(|r| pred(r)).count();
@@ -163,6 +171,15 @@ fn check(sup: &std::ffi::OsStr, texts: &[&str], sources: &[&str], name: &str, op
                 mismatches.push(m);
             }
             _ => {}
+        }
+    }
+    // With every query compared, each pin must name one of them.
+    if std::env::var_os("DAG_CORPUS_FILTER").is_none() {
+        for q in pinned_queries().filter(|q| !texts.contains(q)) {
+            *by_category
+                .entry("a pinned query isn't in the corpus")
+                .or_default() += 1;
+            mismatches.push(format!("a pinned query isn't in the corpus: {q:?}"));
         }
     }
     let mut cats: Vec<_> = by_category.into_iter().collect();
@@ -221,16 +238,24 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
     if !out.status.success() {
         let go_err = String::from_utf8_lossy(&out.stderr).into_owned();
         return match rust {
-            Ok(_) if go_err.starts_with("panic:") => match expected(query) {
-                Some(why) => Outcome::Expected(why),
+            Ok(v) if go_err.starts_with("panic:") => match expected(query) {
+                Some(pin) => pin.check_holds(&v),
                 None => Outcome::Mismatch(
                     "Go panics, Rust accepts".into(),
                     go_err.lines().next().unwrap().to_string(),
                 ),
             },
-            Ok(_) => Outcome::Mismatch("Go rejects, Rust accepts".into(), go_err),
-            Err(_) if go_err.starts_with("panic:") => match expected(query) {
-                Some(_) => Outcome::GoPanics(go_err.lines().next().unwrap().to_string()),
+            Ok(v) => match expected(query) {
+                Some(pin) => pin.check_holds(&v),
+                None => Outcome::Mismatch("Go rejects, Rust accepts".into(), go_err),
+            },
+            Err(e) if go_err.starts_with("panic:") => match expected(query) {
+                Some(pin) => match pin.check_errors(&e.to_string()) {
+                    Outcome::Expected(_) => {
+                        Outcome::GoPanics(go_err.lines().next().unwrap().to_string())
+                    }
+                    other => other,
+                },
                 None => Outcome::Mismatch(
                     "Go panics on a query DIVERGENCES.md doesn't list".into(),
                     go_err.lines().next().unwrap().to_string(),
@@ -240,8 +265,8 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
                 let rust_err = format!("{e}\n");
                 if rust_err == go_err {
                     Outcome::SameError
-                } else if let Some(why) = expected_error_difference(query, &go_err, &rust_err) {
-                    Outcome::Expected(why)
+                } else if let Some(pin) = expected(query) {
+                    pin.check_errors(&rust_err)
                 } else {
                     Outcome::Mismatch(
                         format!("different errors: {}", error_category(&rust_err)),
@@ -258,8 +283,8 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
     let rust_val = match rust {
         Ok(v) => v,
         Err(e) => {
-            if let Some(why) = expected(query) {
-                return Outcome::Expected(why);
+            if let Some(pin) = expected(query) {
+                return pin.check_errors(&e.to_string());
             }
             let e = e.to_string();
             return Outcome::Mismatch(
@@ -275,8 +300,8 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
         return one_line_names(&go_val, &rust_val, name);
     }
     let (path, g, r) = first_difference(&go_val, &rust_val, String::new());
-    if let Some(why) = expected_dag_difference(query, &path, &g, &r) {
-        return Outcome::Expected(why);
+    if let Some(pin) = expected(query) {
+        return pin.check_dag(&path, &g, &r);
     }
     Outcome::Mismatch(
         format!("different DAGs at {}", path_category(&path)),
@@ -292,48 +317,49 @@ fn is_unported(line: &str) -> bool {
     UNPORTED.iter().any(|u| line.contains(u))
 }
 
-/// The queries, by source, that Rust rejects because compile-time
-/// evaluation needs the runtime (see port/DIVERGENCES.md).  Pinned so a change that sends another query here
-/// fails the test.
+/// The queries that Rust rejects because compile-time
+/// evaluation needs the runtime (see port/DIVERGENCES.md), by their text.
+/// Pinned so a change that sends another query here fails the test.
 const NEEDS_RUNTIME_QUERIES: &[&str] = &[
-    "compiler/semantic/ztests/const-join.yaml#0",
-    "compiler/semantic/ztests/const-subquery-backward.yaml#0",
-    "compiler/semantic/ztests/const-subquery.yaml#0",
-    "compiler/semantic/ztests/const-to-func.yaml#0",
-    "compiler/ztests/const-named-type.yaml#0",
-    "compiler/ztests/let.yaml#6",
-    "compiler/ztests/let.yaml#7",
-    "runtime/ztests/expr/const-option.yaml#0",
-    "runtime/ztests/expr/dot-map.yaml#2",
-    "runtime/ztests/expr/function/now.yaml#0",
-    "runtime/ztests/expr/function/upcast.yaml#5",
-    "runtime/ztests/expr/in.yaml#3",
-    "runtime/ztests/expr/shape-map.yaml#0",
-    "runtime/ztests/expr/type-map.yaml#0",
-    "book/src/super-sql/declarations/constants.md:40",
-    "book/src/super-sql/types/map.md:67",
-    "superdb-compiler/tests/data/dag_edges.spq:26",
-    "superdb-compiler/tests/data/dag_edges.spq:27",
-    "superdb-compiler/tests/data/dag_edges.spq:28",
-    "superdb-compiler/tests/data/dag_edges.spq:37",
-    "superdb-compiler/tests/data/dag_edges.spq:38",
-    "superdb-compiler/tests/data/dag_edges.spq:39",
-    "superdb-compiler/tests/data/dag_edges.spq:40",
-    "superdb-compiler/tests/data/dag_edges.spq:41",
-    "superdb-compiler/tests/data/dag_edges.spq:42",
-    "superdb-compiler/tests/data/dag_edges.spq:43",
-    "superdb-compiler/tests/data/dag_edges.spq:44",
-    "superdb-compiler/tests/data/dag_edges.spq:45",
-    "superdb-compiler/tests/data/dag_edges.spq:46",
-    "superdb-compiler/tests/data/dag_edges.spq:47",
-    "superdb-compiler/tests/data/dag_edges.spq:48",
-    "superdb-compiler/tests/data/dag_edges.spq:49",
-    "superdb-compiler/tests/data/dag_edges.spq:50",
-    "superdb-compiler/tests/data/dag_edges.spq:51",
-    "superdb-compiler/tests/data/dag_edges.spq:52",
-    "superdb-compiler/tests/data/dag_edges.spq:53",
-    "superdb-compiler/tests/data/dag_edges.spq:54",
-    "superdb-compiler/tests/data/dag_edges.spq:55",
+    "const ABC = [\n  values 'a', 'b', 'c'\n  | upper(this)\n]\nvalues ABC\n",
+    "const c = upcast({a:1}, <any>)\nvalues c, typeof(c)\n| values {v:this, c, d:upcast({b:\"x\"}, <any>)}\n| values c.a, d.b\n",
+    "const m = map{\"a\":1,\"b\":2}\nvalues {b1: x in m,b2: \"a\" in a}\n",
+    "const m = map{\"x\":1,\"y\":\"s\"}\nvalues (m.x.(int64) ?? 0) + 1, m.y, m.zz, m?.zz ?? 0\n",
+    "const networks = map{\n    192.168.1.0/24:\"private net 1\",\n    192.168.2.0/24:\"private net 2\",\n    10.0.0.0/8:\"net 10\"\n}\nnote:=coalesce(networks[network_of(host)], f\"unknown network for host {host}\")\n",
+    "const s = some(1)\nconst n = none::int64\nconst r = some({x:1})\nconst a = some([1,2])\nconst f = {x:some(1),y:none::int64}\nvalues unwrap(s), unwrap(n), unwrap(s), r?.x, unwrap(a)[0], unwrap(f.x), unwrap(f.y)\n",
+    "const t1 = now()\nvalues t1, now()\n| values this::string ~ '[0-9TZ:\\\\-\\\\.]+'\n",
+    "const x = (0.0/0.0)==(0.0/0.0) values x",
+    "const x = (values 1 | pass) values x",
+    "const x = (values 1,2 | join (values 2,3) on left=right)\nvalues x\n",
+    "const x = (values y+1)\nconst y = 2\nvalues x\n",
+    "const x = -(-9223372036854775807-1) values x",
+    "const x = 0x0102::string values x",
+    "const x = [0.0/0.0]==[0.0/0.0] values x",
+    "const x = cast(0.0,<string>) values x",
+    "const x = cast(1.0,<string>) values x",
+    "const x = cast(100.0,<string>) values x",
+    "const x = cast(null,<string>) values x",
+    "const x = lower(\"ΑΣ\") values x",
+    "const x = upper(\"ß\") values x",
+    "const x = upper(\"ﬁ\") values x",
+    "const x = {a:0.0/0.0}=={a:0.0/0.0} values x",
+    "const x = {a:missing} values x",
+    "fn u(s): upper(s)\nconst foo=u('bar')\nvalues foo\n",
+    "from f\"http://a.com/{coalesce(this.x,'a')}\"",
+    "from f\"{1.0}.json\"",
+    "from f\"{coalesce(this.x,'a')}.json\"",
+    "from f\"{trim(' a ')}.json\"",
+    "from f\"{typeof(this)}.json\"",
+    "head (values 1 | pass)",
+    "let q = materialized (values 1,2)\nconst c = [q]\nvalues c\n",
+    "let q = materialized (values <int64>)\ntype T = (values q)\nvalues 1::T\n| typeof(this)\n",
+    "op addEm: (sum(this))\nfn foo(a) : (\n  unnest a | addEm\n)\nconst bar = [\n  values {a:[1,2,3],b:[10]}, {a:[4,5],b:[11,23]}\n  | {a:foo(a),b:foo(b)}\n]\nvalues bar,bar\n",
+    "type conn = {_path:string, id:{src:ip,dst:ip}, etc:string}\ntype dns = {_path:string, id:{src:ip,dst:ip}, query:string, query_size:uint64}\nconst schemas = map{\n  \"conn\": <conn>,\n  \"dns\": <dns>\n}\nvalues cast(this,schemas[_path])\n",
+    "type conn = {_path:string, id:{src:ip,dst:ip}, etc:string}\ntype dns = {_path:string, id:{src:ip,dst:ip}, query:string, query_size:uint64}\nconst schemas = map{\n  \"conn\": conn,\n  \"dns\": dns\n}\nswitch schemas[_path].is_ok()\n  case true ( cut schema:=schemas[_path] )\n  case false ( put _UNCLASSIFIED:=true )\n| sort this\n",
+    "type port = uint16\nconst p = 2::port\nvalues p\n",
+    "values a | from f\"{trim(' a ')}.json\"",
+    "values grep(trim(\" a \"), this)",
+    "values {a:1} | values this[trim(\" a \")]",
 ];
 
 /// The outcome for a query on which Rust reports `msg`, whose line `line`
@@ -346,20 +372,24 @@ fn needs_runtime(
     line: &str,
     go: &std::process::Output,
 ) -> Outcome {
-    if !NEEDS_RUNTIME_QUERIES.contains(&source) {
+    if !NEEDS_RUNTIME_QUERIES.contains(&query) {
         return Outcome::Mismatch(
             "needs the runtime but isn't in NEEDS_RUNTIME_QUERIES".into(),
-            format!("{source}: {line}"),
+            format!("{source}: {line}\n  query: {query:?}"),
         );
     }
     if !go.status.success() {
         let go_err = String::from_utf8_lossy(&go.stderr).into_owned();
         if go_err.starts_with("panic:") {
-            if expected(query).is_none() {
-                return Outcome::Mismatch(
-                    "Go panics on a query DIVERGENCES.md doesn't list".into(),
-                    go_err.lines().next().unwrap().to_string(),
-                );
+            match expected(query).map(|pin| pin.check_errors(msg)) {
+                None => {
+                    return Outcome::Mismatch(
+                        "Go panics on a query DIVERGENCES.md doesn't list".into(),
+                        go_err.lines().next().unwrap().to_string(),
+                    );
+                }
+                Some(Outcome::Expected(_)) => {}
+                Some(mismatch) => return mismatch,
             }
         } else {
             let go_errs = error_blocks(&go_err);
@@ -464,137 +494,229 @@ fn path_category(path: &str) -> String {
 /// The queries whose results differ from Go's because of the Go bugs that
 /// port/DIVERGENCES.md lists (by its section titles).  The queries are in
 /// data/dag_edges.spq.
-const EXPECTED: &[(&str, &str)] = &[
-    (
-        "values {(values 1 | skip 1)}",
-        "semantic: formatting some operators in a subquery's column name panics",
-    ),
-    (
-        "values {(values 1 | assert this==1)}",
-        "semantic: formatting some operators in a subquery's column name panics",
-    ),
-    (
-        "values {(values 1 | shapes)}",
-        "semantic: formatting some operators in a subquery's column name panics",
-    ),
-    (
-        "values {(values 1 | infer)}",
-        "semantic: formatting some operators in a subquery's column name panics",
-    ),
-    (
-        "values {(values 1 | count)}",
-        "semantic: formatting some operators in a subquery's column name panics",
-    ),
-    (
-        "values {(values 1 | cross join (values 2))}",
-        "semantic: formatting some operators in a subquery's column name panics",
-    ),
-    (
-        "values {(from :branches)}",
-        "semantic: formatting some operators in a subquery's column name panics",
-    ),
-    ("values -0.0", "SUP formats -0.0 as `0.`"),
-    (
-        "fn f(x,x): 1 values 1",
-        "semantic: duplicate function parameters panic",
-    ),
-    (
-        "fn f(g,g): g(1) values f(&upper,&lower)",
-        "semantic: duplicate function parameters panic",
-    ),
-    (
-        "values map([1], lambda x,x: x)",
-        "semantic: duplicate function parameters panic",
-    ),
-    ("drop this", "semantic: `drop this` panics"),
-    (
-        "select a from (values {a:1}) group by 99999999999999999999",
-        "semantic: an out-of-range ordinal panics",
-    ),
-    (
-        "select a from (values {a:1}) order by 99999999999999999999",
-        "semantic: an out-of-range ordinal panics",
-    ),
-    (
-        "values (&upper)",
-        "semantic: a function reference used as a value panics",
-    ),
-    (
-        "fn f(g): g values f(&upper)",
-        "semantic: a function reference used as a value panics",
-    ),
-    (
-        "fn f(g): [g] values f(&upper)",
-        "semantic: a function reference used as a value panics",
-    ),
-    (
-        "select (values 1 | put x:=1) as y from (values {a:1})",
-        "semantic: an assignment in a SQL expression's pipe subquery panics",
-    ),
-    (
-        "select (values 1 | cut x:=1) as y from (values {a:1})",
-        "semantic: an assignment in a SQL expression's pipe subquery panics",
-    ),
-    (
-        "select (values {a:1} | rename b:=a) as y from (values {a:1})",
-        "semantic: an assignment in a SQL expression's pipe subquery panics",
-    ),
-    (
-        "select (values 1 | count() by k:=this) as y from (values {a:1})",
-        "semantic: an assignment in a SQL expression's pipe subquery panics",
-    ),
-    (
-        "select * from (values {a:1}) where exists (values 1 | put x:=1)",
-        "semantic: an assignment in a SQL expression's pipe subquery panics",
-    ),
-    (
-        "select * from (values {a:1}) order by (values 1 | put x:=1)",
-        "semantic: an assignment in a SQL expression's pipe subquery panics",
-    ),
-    (
-        "select [values 1 | put x:=1] as y from (values {a:1})",
-        "semantic: an assignment in a SQL expression's pipe subquery panics",
-    ),
-    (
-        "fn f(x,x): x values f(1,2)",
-        "semantic: duplicate function parameters panic",
-    ),
-    (
-        "values (lambda x,x: x)(1,2)",
-        "semantic: duplicate function parameters panic",
-    ),
-    (
-        "select * from (values 1) order by 1",
-        "semantic: an ORDER BY ordinal over a dynamic select panics",
-    ),
-    (
-        "select t.* from (values {a:1,b:2}) order by 1",
-        "semantic: an ORDER BY ordinal over a dynamic select panics",
-    ),
-    (
-        "const x = (values 1 | pass) values x",
-        "semantic: compile-time evaluation of `pass` or `count` panics",
-    ),
-    (
-        "head (values 1 | pass)",
-        "semantic: compile-time evaluation of `pass` or `count` panics",
-    ),
-    (
-        "select (values 1 | count) as x from (values {a:1}) group by (values 1 | count)",
-        "semantic: comparing expressions panics on some operators",
-    ),
-    (
-        "select (values 1 | pass) as x from (values {a:1}) group by (values 1 | pass)",
-        "semantic: comparing expressions panics on some operators",
-    ),
-    (
-        "select map{1:2,3:4} as x from (values {a:1}) group by map{1:2}",
-        "semantic: comparing map expressions ignores their lengths",
-    ),
-    (
-        "select map{1:2} as x from (values {a:1}) group by map{1:2,3:4}",
-        "semantic: comparing map expressions ignores their lengths",
-    ),
+const EXPECTED: &[Pin] = &[
+    Pin {
+        query: "values {(values 1 | skip 1)}",
+        why: "semantic: formatting some operators in a subquery's column name panics",
+        rust: Rust::Sup("name:\"(values 1 | skip 1)\""),
+    },
+    Pin {
+        query: "values {(values 1 | assert this==1)}",
+        why: "semantic: formatting some operators in a subquery's column name panics",
+        rust: Rust::Sup("name:\"(values 1 | assert this==1)\""),
+    },
+    Pin {
+        query: "values {(values 1 | shapes)}",
+        why: "semantic: formatting some operators in a subquery's column name panics",
+        rust: Rust::Sup("name:\"(values 1 | shapes)\""),
+    },
+    Pin {
+        query: "values {(values 1 | infer)}",
+        why: "semantic: formatting some operators in a subquery's column name panics",
+        rust: Rust::Sup("name:\"(values 1 | infer)\""),
+    },
+    Pin {
+        query: "values {(values 1 | count)}",
+        why: "semantic: formatting some operators in a subquery's column name panics",
+        rust: Rust::Sup("name:\"(values 1 | count)\""),
+    },
+    Pin {
+        query: "values {(values 1 | cross join (values 2))}",
+        why: "semantic: formatting some operators in a subquery's column name panics",
+        rust: Rust::Sup("name:\"(values 1 | cross join (values 2))\""),
+    },
+    Pin {
+        query: "values {(from :branches)}",
+        why: "semantic: formatting some operators in a subquery's column name panics",
+        rust: Rust::Sup("name:\"(from :branches)\""),
+    },
+    Pin {
+        query: "values -0.0",
+        why: "SUP formats -0.0 as `0.`",
+        rust: Rust::Dag(".body[1].exprs[0].value", "\"0.\"", "\"-0.\""),
+    },
+    Pin {
+        query: "fn f(x,x): 1 values 1",
+        why: "semantic: duplicate function parameters panic",
+        rust: Rust::Errors("duplicate parameter \"x\" at line 1, column 8:"),
+    },
+    Pin {
+        query: "fn f(g,g): g(1) values f(&upper,&lower)",
+        why: "semantic: duplicate function parameters panic",
+        rust: Rust::Errors("duplicate parameter \"g\" at line 1, column 8:"),
+    },
+    Pin {
+        query: "values map([1], lambda x,x: x)",
+        why: "semantic: duplicate function parameters panic",
+        rust: Rust::Errors(
+            "duplicate parameter \"x\" at line 1, column 26:\n\"lambda\": expected 2 params but called with 1 at line 1, column 17:",
+        ),
+    },
+    Pin {
+        query: "drop this",
+        why: "semantic: `drop this` panics",
+        rust: Rust::Errors("cannot use 'this' as a field reference at line 1, column 6:"),
+    },
+    Pin {
+        query: "select a from (values {a:1}) group by 99999999999999999999",
+        why: "semantic: an out-of-range ordinal panics",
+        rust: Rust::Errors(
+            "invalid integer: 99999999999999999999 at line 1, column 39:\ncolumn \"a\" must appear in GROUP BY clause at line 1, column 8:",
+        ),
+    },
+    Pin {
+        query: "select a from (values {a:1}) order by 99999999999999999999",
+        why: "semantic: an out-of-range ordinal panics",
+        rust: Rust::Errors(
+            "invalid integer: 99999999999999999999 at line 1, column 39:\ninvalid integer: 99999999999999999999 at line 1, column 39:",
+        ),
+    },
+    Pin {
+        query: "values (&upper)",
+        why: "semantic: a function reference used as a value panics",
+        rust: Rust::Errors("function reference used as a value at line 1, column 9:"),
+    },
+    Pin {
+        query: "fn f(g): g values f(&upper)",
+        why: "semantic: a function reference used as a value panics",
+        rust: Rust::Errors("function reference used as a value at line 1, column 10:"),
+    },
+    Pin {
+        query: "fn f(g): [g] values f(&upper)",
+        why: "semantic: a function reference used as a value panics",
+        rust: Rust::Errors("function reference used as a value at line 1, column 11:"),
+    },
+    Pin {
+        query: "select (values 1 | put x:=1) as y from (values {a:1})",
+        why: "semantic: an assignment in a SQL expression's pipe subquery panics",
+        rust: Rust::Errors(
+            "assignments in a pipe subquery of a SQL expression are not supported at line 1, column 24:",
+        ),
+    },
+    Pin {
+        query: "select (values 1 | cut x:=1) as y from (values {a:1})",
+        why: "semantic: an assignment in a SQL expression's pipe subquery panics",
+        rust: Rust::Errors(
+            "assignments in a pipe subquery of a SQL expression are not supported at line 1, column 24:",
+        ),
+    },
+    Pin {
+        query: "select (values {a:1} | rename b:=a) as y from (values {a:1})",
+        why: "semantic: an assignment in a SQL expression's pipe subquery panics",
+        rust: Rust::Errors(
+            "assignments in a pipe subquery of a SQL expression are not supported at line 1, column 31:\nno such field \"in\" at line 1, column 34:",
+        ),
+    },
+    Pin {
+        query: "select (values 1 | count() by k:=this) as y from (values {a:1})",
+        why: "semantic: an assignment in a SQL expression's pipe subquery panics",
+        rust: Rust::Errors(
+            "assignments in a pipe subquery of a SQL expression are not supported at line 1, column 31:\naggregate: output must call an aggregate function at line 1, column 20:\nno such field \"in\": . applied to int64 at line 1, column 34:",
+        ),
+    },
+    Pin {
+        query: "select * from (values {a:1}) where exists (values 1 | put x:=1)",
+        why: "semantic: an assignment in a SQL expression's pipe subquery panics",
+        rust: Rust::Errors(
+            "assignments in a pipe subquery of a SQL expression are not supported at line 1, column 59:",
+        ),
+    },
+    Pin {
+        query: "select * from (values {a:1}) order by (values 1 | put x:=1)",
+        why: "semantic: an assignment in a SQL expression's pipe subquery panics",
+        rust: Rust::Errors(
+            "assignments in a pipe subquery of a SQL expression are not supported at line 1, column 55:\nassignments in a pipe subquery of a SQL expression are not supported at line 1, column 55:",
+        ),
+    },
+    Pin {
+        query: "select [values 1 | put x:=1] as y from (values {a:1})",
+        why: "semantic: an assignment in a SQL expression's pipe subquery panics",
+        rust: Rust::Errors(
+            "assignments in a pipe subquery of a SQL expression are not supported at line 1, column 24:",
+        ),
+    },
+    Pin {
+        query: "fn f(x,x): x values f(1,2)",
+        why: "semantic: duplicate function parameters panic",
+        rust: Rust::Errors("duplicate parameter \"x\" at line 1, column 8:"),
+    },
+    Pin {
+        query: "values (lambda x,x: x)(1,2)",
+        why: "semantic: duplicate function parameters panic",
+        rust: Rust::Errors("duplicate parameter \"x\" at line 1, column 18:"),
+    },
+    Pin {
+        query: "select * from (values 1) order by 1",
+        why: "semantic: an ORDER BY ordinal over a dynamic select panics",
+        rust: Rust::Errors(
+            "the all-columns (*) pattern cannot be used for dynamic inputs at line 1, column 8:\ncolumn 1 is out of range at line 1, column 35:",
+        ),
+    },
+    Pin {
+        query: "select t.* from (values {a:1,b:2}) order by 1",
+        why: "semantic: an ORDER BY ordinal over a dynamic select panics",
+        rust: Rust::Errors("column 1 is out of range at line 1, column 45:"),
+    },
+    Pin {
+        query: "const x = (values 1 | pass) values x",
+        why: "semantic: compile-time evaluation of `pass` or `count` panics",
+        rust: Rust::Errors(
+            "compile-time evaluation of this expression requires the runtime (not yet ported) at line 1, column 12:",
+        ),
+    },
+    Pin {
+        query: "head (values 1 | pass)",
+        why: "semantic: compile-time evaluation of `pass` or `count` panics",
+        rust: Rust::Errors(
+            "compile-time evaluation of this expression requires the runtime (not yet ported) at line 1, column 7:",
+        ),
+    },
+    Pin {
+        query: "select (values 1 | count) as x from (values {a:1}) group by (values 1 | count)",
+        why: "semantic: comparing expressions panics on some operators",
+        rust: Rust::Sup("name:\"x\",value:{kind:\"ThisExpr\",chain:[{ID:\"g\""),
+    },
+    Pin {
+        query: "select (values 1 | pass) as x from (values {a:1}) group by (values 1 | pass)",
+        why: "semantic: comparing expressions panics on some operators",
+        rust: Rust::Sup("name:\"x\",value:{kind:\"ThisExpr\",chain:[{ID:\"g\""),
+    },
+    Pin {
+        query: "select map{1:2,3:4} as x from (values {a:1}) group by map{1:2}",
+        why: "semantic: comparing map expressions ignores their lengths",
+        rust: Rust::Sup("name:\"x\",value:{kind:\"MapExpr\""),
+    },
+    Pin {
+        query: "select map{1:2} as x from (values {a:1}) group by map{1:2,3:4}",
+        why: "semantic: comparing map expressions ignores their lengths",
+        rust: Rust::Dag(
+            ".body[5].exprs[0].elems[1].value.elems[0].value.kind",
+            "ThisExpr",
+            "MapExpr",
+        ),
+    },
+    Pin {
+        query: "where grep(is_error(this) ? 'a' : 'b', this)",
+        why: "semantic: an expression on each value that refers to `this` is folded (Go bug)",
+        rust: Rust::Dag(".body[1].expr.kind", "RegexpSearchExpr", "CallExpr"),
+    },
+    Pin {
+        query: "values {a:1} | values this[is_error(this) ? 'a' : 'b']",
+        why: "semantic: an expression on each value that refers to `this` is folded (Go bug)",
+        rust: Rust::Dag(".body[2].exprs[0].kind", "ThisExpr", "IndexExpr"),
+    },
+    Pin {
+        query: "values this[is_error(this) ? 'a' : 'b']",
+        why: "semantic: an expression on each value that refers to `this` is folded (Go bug)",
+        rust: Rust::Errors("indexed entity is not indexable at line 1, column 8:"),
+    },
+    Pin {
+        query: "values 1 | from f\"{is_error(this) ? 'a.json' : 'b.json'}\"",
+        why: "semantic: an expression on each value that refers to `this` is folded (Go bug)",
+        rust: Rust::Sup(
+            "{kind:\"RobotScan\",expr:{kind:\"CallExpr\",tag:\"cast\",args:[{kind:\"CondExpr\"",
+        ),
+    },
 ];
 
 /// The queries with a column name derived from a subquery, which Rust
@@ -723,26 +845,105 @@ fn holds_string(v: &Value, s: &str) -> bool {
     }
 }
 
-fn expected(query: &str) -> Option<&'static str> {
+/// The queries pinned in [`EXPECTED`], [`NEEDS_RUNTIME_QUERIES`] and
+/// [`SUBQUERY_NAMES`].
+fn pinned_queries() -> impl Iterator<Item = &'static str> {
     EXPECTED
         .iter()
-        .find(|(q, _)| *q == query)
-        .map(|(_, why)| *why)
+        .map(|p| p.query)
+        .chain(NEEDS_RUNTIME_QUERIES.iter().copied())
+        .chain(SUBQUERY_NAMES.iter().map(|(q, _)| *q))
 }
 
-/// The differences from Go's DAGs that port/DIVERGENCES.md lists.
-fn expected_dag_difference(
-    query: &str,
-    _path: &str,
-    _go: &str,
-    _rust: &str,
-) -> Option<&'static str> {
-    expected(query)
+fn is_pinned(query: &str) -> bool {
+    pinned_queries().any(|q| q == query)
 }
 
-/// The differences from Go's errors that port/DIVERGENCES.md lists.
-fn expected_error_difference(query: &str, _go: &str, _rust: &str) -> Option<&'static str> {
-    expected(query)
+fn expected(query: &str) -> Option<&'static Pin> {
+    EXPECTED.iter().find(|p| p.query == query)
+}
+
+/// A query whose result differs from Go's because of a Go bug that
+/// port/DIVERGENCES.md lists, by its section title (`why`), and what Rust
+/// does with it.
+struct Pin {
+    query: &'static str,
+    why: &'static str,
+    rust: Rust,
+}
+
+/// What Rust does with a [`Pin`]'s query.
+enum Rust {
+    /// It rejects it with these errors: the first line of each, joined by
+    /// newlines.
+    Errors(&'static str),
+    /// It makes a DAG that differs from Go's first at a path, where Go has
+    /// one value and Rust another.
+    Dag(&'static str, &'static str, &'static str),
+    /// Go panics or rejects it, and Rust makes a DAG whose SUP text
+    /// holds this string.
+    Sup(&'static str),
+}
+
+impl Pin {
+    fn mismatch(&self, got: String) -> Outcome {
+        Outcome::Mismatch(
+            "a pinned difference isn't the one pinned".into(),
+            format!("({}) got {got}", self.why),
+        )
+    }
+
+    fn check_errors(&self, err: &str) -> Outcome {
+        let got = error_lines(err);
+        match self.rust {
+            Rust::Errors(want) if want == got => Outcome::Expected(self.why),
+            _ => self.mismatch(format!("Rust::Errors({got:?})")),
+        }
+    }
+
+    fn check_dag(&self, path: &str, go: &str, rust: &str) -> Outcome {
+        match self.rust {
+            Rust::Dag(p, g, r) if p == path && g == go && r == rust => Outcome::Expected(self.why),
+            _ => self.mismatch(format!("Rust::Dag({path:?}, {go:?}, {rust:?})")),
+        }
+    }
+
+    fn check_holds(&self, dag: &Value) -> Outcome {
+        match self.rust {
+            Rust::Sup(s) if superdb::sup::format_value(dag).contains(s) => {
+                Outcome::Expected(self.why)
+            }
+            _ => self.mismatch("a DAG without the pinned string".into()),
+        }
+    }
+}
+
+/// The first line of each error in `msg`, joined by newlines.
+fn error_lines(msg: &str) -> String {
+    error_blocks(msg)
+        .iter()
+        .map(|b| b.lines().next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Reports whether `a` and `b` are the same apart from the types of
+/// unions, which change with any of an array's elements.
+fn same_values(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Union(_, x), Value::Union(_, y)) => same_values(x, y),
+        (Value::Record(fa), Value::Record(fb)) => {
+            fa.len() == fb.len()
+                && fa
+                    .iter()
+                    .zip(fb)
+                    .all(|(x, y)| x.0 == y.0 && same_values(&x.1, &y.1))
+        }
+        (Value::Array(_, xa), Value::Array(_, xb)) => {
+            xa.len() == xb.len() && xa.iter().zip(xb).all(|(x, y)| same_values(x, y))
+        }
+        _ => a == b,
+    }
 }
 
 /// Returns the path to the first place where `a` and `b` differ and the
@@ -753,7 +954,7 @@ fn first_difference(a: &Value, b: &Value, path: String) -> (String, String, Stri
             if fa.len() == fb.len() && fa.iter().zip(fb).all(|(x, y)| x.0 == y.0) =>
         {
             for ((name, x), (_, y)) in fa.iter().zip(fb) {
-                if x != y {
+                if !same_values(x, y) {
                     return first_difference(x, y, format!("{path}.{name}"));
                 }
             }
@@ -769,14 +970,14 @@ fn first_difference(a: &Value, b: &Value, path: String) -> (String, String, Stri
         }
         (Value::Array(_, xa), Value::Array(_, xb)) if xa.len() == xb.len() => {
             for (i, (x, y)) in xa.iter().zip(xb).enumerate() {
-                if x != y {
+                if !same_values(x, y) {
                     return first_difference(x, y, format!("{path}[{i}]"));
                 }
             }
         }
         (Value::Array(_, xa), Value::Array(_, xb)) => {
             for (i, (x, y)) in xa.iter().zip(xb).enumerate() {
-                if x != y {
+                if !same_values(x, y) {
                     return first_difference(x, y, format!("{path}[{i}]"));
                 }
             }
@@ -786,7 +987,7 @@ fn first_difference(a: &Value, b: &Value, path: String) -> (String, String, Stri
                 xb.len().to_string(),
             );
         }
-        (Value::Union(_, x), Value::Union(_, y)) if x != y => {
+        (Value::Union(_, x), Value::Union(_, y)) if !same_values(x, y) => {
             return first_difference(x, y, path);
         }
         _ => {}

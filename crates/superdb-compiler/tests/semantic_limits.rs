@@ -12,12 +12,18 @@ use superdb_compiler::{compiler, parser};
 /// A query nesting `shape` `n` times.  The innermost text refers to the
 /// input, so constant evaluation doesn't fold it.
 fn nested(shape: &str, n: usize) -> String {
+    const JOIN_FROM: &str = "select * from (values {a:1}) as t0 ";
     const PIPE: &str = "values {x:1,s:'a',b:true,r:{r:null}} | values ";
     let (prefix, open, mid, close, suffix) = match shape {
         "sql subqueries" => ("select ", "(select ", "1", ")", ""),
         "exists" => ("select ", "exists (select ", "1", ")", ""),
         "in subqueries" => ("select ", "1 in (select ", "1", ")", ""),
         "correlated subqueries" => ("select ", "(select ", "a", ")", " from (values {a:1})"),
+        // A chain of joins, which the AST nests to the left.
+        "joins" => (JOIN_FROM, "join (values {a:1}) as t on true ", "", "", ""),
+        "cross joins" => (JOIN_FROM, "cross join (values {a:1}) as t ", "", "", ""),
+        "comma joins" => (JOIN_FROM, ", (values {a:1}) as t ", "", "", ""),
+        "using joins" => (JOIN_FROM, "join (values {a:1}) as t using (a) ", "", "", ""),
         _ => {
             let (open, mid, close) = shape_parts(shape);
             (PIPE, open, mid, close, "")
@@ -65,6 +71,10 @@ const SHAPES: &[&str] = &[
     "exists",
     "in subqueries",
     "correlated subqueries",
+    "joins",
+    "cross joins",
+    "comma joins",
+    "using joins",
 ];
 
 /// Compiles `text` on a thread with a 2 MB stack, and clones, compares,

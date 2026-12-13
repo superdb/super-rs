@@ -826,7 +826,8 @@ impl Translator {
                 e
             }
             ast::JoinCond::JoinUsingCond(cond) => {
-                let Some(RelScope::JoinUsing(jus)) = self.sql_scope() else {
+                let scope = self.sql_scope();
+                let Some(RelScope::JoinUsing(jus)) = &scope else {
                     panic!("USING condition outside of join-using scope");
                 };
                 let jsch = jus.join.clone();
