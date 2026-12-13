@@ -36,3 +36,7 @@ empty consts.
 `rec.*` have values and type values of the recursive named type
 `type list={next:list|null}`, which a reader decodes into copies that must
 compare equal without recursing forever.
+
+`fused.*` are JSON read by SuperDB (`fused.json`), whose arrays of records
+with differing fields SuperDB fuses into values of super types, and which
+defuse to arrays of unions of the records' types (`fused.expected.sup`).

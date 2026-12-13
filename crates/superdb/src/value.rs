@@ -768,8 +768,12 @@ fn defuse_to(sctx: Option<&Context>, v: &Value, sub: &Type) -> Value {
                     Value::Union(_, inner) => inner,
                     v => v,
                 };
-                if members.iter().any(|m| inner.has_type(m)) {
-                    return Value::Union(sub.clone(), Box::new(defuse(sctx, inner)));
+                // The member is the type of the value defused on its own
+                // (e.g., for a record with super fields, the record of the
+                // fields' subtypes), else one of its kind.
+                let d = defuse(sctx, inner);
+                if members.iter().any(|m| d.has_type(m)) {
+                    return Value::Union(sub.clone(), Box::new(d));
                 }
                 let kind = inner.kind();
                 match members.iter().find(|m| m.kind() == kind && !m.is_named()) {
