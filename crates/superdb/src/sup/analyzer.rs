@@ -806,25 +806,36 @@ pub(crate) fn build_primitive(typ: &Type, text: &str) -> Result<Value> {
         literal::parse_float(text, bits)
             .ok_or_else(|| Error::msg(format!("invalid floating point: {text}")))
     };
-    // Go truncates an integer to the width of its type when it encodes it.
+    // An integer out of the range of its type is an error.  (Go keeps it
+    // and writes a value that doesn't fit its type; see
+    // port/DIVERGENCES.md.)
+    let range = || Error::msg(format!("value out of range for {}: {text}", p.name()));
     Ok(match p {
-        P::Uint8 => Value::Uint8(uint()? as u8),
-        P::Uint16 => Value::Uint16(uint()? as u16),
-        P::Uint32 => Value::Uint32(uint()? as u32),
+        P::Uint8 => Value::Uint8(uint()?.try_into().map_err(|_| range())?),
+        P::Uint16 => Value::Uint16(uint()?.try_into().map_err(|_| range())?),
+        P::Uint32 => Value::Uint32(uint()?.try_into().map_err(|_| range())?),
         P::Uint64 => Value::Uint64(uint()?),
-        P::Int8 => Value::Int8(int()? as i8),
-        P::Int16 => Value::Int16(int()? as i16),
-        P::Int32 => Value::Int32(int()? as i32),
+        P::Int8 => Value::Int8(int()?.try_into().map_err(|_| range())?),
+        P::Int16 => Value::Int16(int()?.try_into().map_err(|_| range())?),
+        P::Int32 => Value::Int32(int()?.try_into().map_err(|_| range())?),
         P::Int64 => Value::Int64(int()?),
+        // Durations and times out of the range of int64 nanoseconds are
+        // errors.  (Go's arithmetic wraps; see port/DIVERGENCES.md.)
         P::Duration => match literal::parse_duration(text) {
-            Some(d) => Value::Duration(d),
+            Some(d) => Value::Duration(
+                d.try_into()
+                    .map_err(|_| Error::msg(format!("duration overflow: {text}")))?,
+            ),
             None => return err(format!("invalid duration: {text}")),
         },
         P::Timestamp => match literal::parse_time(text) {
-            Some((_, true)) => {
+            Some(ts) if ts > i128::from(i64::MAX) => {
                 return err(format!("time overflow: {text} (max: 2262-04-11T23:47:16Z)"))
             }
-            Some((ts, false)) => Value::Timestamp(ts),
+            Some(ts) if ts < i128::from(i64::MIN) => {
+                return err(format!("time overflow: {text} (min: 1677-09-21T00:12:43Z)"))
+            }
+            Some(ts) => Value::Timestamp(ts as i64),
             None => return err(format!("invalid ISO time: {text}")),
         },
         P::Float16 => {

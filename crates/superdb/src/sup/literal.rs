@@ -111,9 +111,9 @@ pub(crate) fn parse_float(s: &str, bits: u32) -> Option<f64> {
 }
 
 /// Go's `time.Parse(time.RFC3339Nano, s)`: nanoseconds since the Unix
-/// epoch as Go's `Time.UnixNano` computes them (wrapping outside the years
-/// 1678 to 2262), and whether the time is after Go's `nano.MaxTs`.
-pub(crate) fn parse_time(s: &str) -> Option<(i64, bool)> {
+/// epoch, exactly (Go's `Time.UnixNano` wraps outside the years 1678 to
+/// 2262; see port/DIVERGENCES.md).
+pub(crate) fn parse_time(s: &str) -> Option<i128> {
     let b = s.as_bytes();
     let mut v = b;
     // getnum: one or two digits, or exactly two if fixed.
@@ -206,13 +206,7 @@ pub(crate) fn parse_time(s: &str) -> Option<(i64, bool)> {
     }
     let days = days_from_civil(year, month, day);
     let unix = days * 86_400 + hour * 3600 + min * 60 + sec - offset;
-    // Go's nano.MaxTs is the largest int64 of nanoseconds.
-    let (max_sec, max_nsec) = (i64::MAX / 1_000_000_000, i64::MAX % 1_000_000_000);
-    let overflow = (unix, nsec) > (max_sec, max_nsec);
-    Some((
-        unix.wrapping_mul(1_000_000_000).wrapping_add(nsec),
-        overflow,
-    ))
+    Some(i128::from(unix) * 1_000_000_000 + i128::from(nsec))
 }
 
 fn days_in(month: i64, year: i64) -> i64 {
@@ -247,8 +241,11 @@ const UNITS: [(&str, i64); 9] = [
     ("y", 365 * 86_400_000_000_000),
 ];
 
-/// Go's `nano.ParseDuration`, with Go's wrapping arithmetic on overflow.
-pub(crate) fn parse_duration(s: &str) -> Option<i64> {
+/// Go's `nano.ParseDuration`, but exact: nanoseconds as an `i128`, which
+/// may be out of the range of a duration (Go's arithmetic wraps on
+/// overflow; see port/DIVERGENCES.md).  The number of each unit is an
+/// int64, as Go parses it.
+pub(crate) fn parse_duration(s: &str) -> Option<i128> {
     let (negative, s) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s),
@@ -260,7 +257,7 @@ pub(crate) fn parse_duration(s: &str) -> Option<i64> {
     // leftmost-first, so a two-letter unit wins.
     let b = s.as_bytes();
     let mut k = 0;
-    let mut d: i64 = 0;
+    let mut d: i128 = 0;
     while k < b.len() {
         let n = b[k..]
             .iter()
@@ -268,13 +265,14 @@ pub(crate) fn parse_duration(s: &str) -> Option<i64> {
             .count();
         let num = &s[k..k + n];
         k += n;
-        let (unit_name, mut unit) = UNITS
+        let (unit_name, unit) = UNITS
             .iter()
             .copied()
             .find(|(name, _)| s[k..].starts_with(name))?;
+        let mut unit = i128::from(unit);
         k += unit_name.len();
         if let Some(val) = parse_int(num).filter(|_| !num.starts_with('+')) {
-            d = d.wrapping_add(val.wrapping_mul(unit));
+            d += i128::from(val) * unit;
             continue;
         }
         let parts: Vec<&str> = num.split('.').collect();
@@ -283,17 +281,17 @@ pub(crate) fn parse_duration(s: &str) -> Option<i64> {
         }
         if !parts[0].is_empty() {
             let whole = parse_int(parts[0])?;
-            d = d.wrapping_add(whole.wrapping_mul(unit));
+            d += i128::from(whole) * unit;
         }
         let frac = parts[1].trim_end_matches('0');
-        let mut extra: i64 = 0;
+        let mut extra: i128 = 0;
         for digit in frac.bytes() {
-            extra = extra.wrapping_add(i64::from(digit.wrapping_sub(b'0')).wrapping_mul(unit));
+            extra += i128::from(digit - b'0') * unit;
             unit /= 10;
         }
-        d = d.wrapping_add(extra.wrapping_add(5) / 10);
+        d += (extra + 5) / 10;
     }
-    Some(if negative { d.wrapping_neg() } else { d })
+    Some(if negative { -d } else { d })
 }
 
 /// Go's `^([.0-9]+(ns|us|ms|s|m|h|d|w|y))+$`.
@@ -597,7 +595,7 @@ mod tests {
         ];
         for (d, want) in cases {
             assert_eq!(format_duration(d), want, "{d}");
-            assert_eq!(parse_duration(want), Some(d), "{want}");
+            assert_eq!(parse_duration(want), Some(i128::from(d)), "{want}");
         }
     }
 
@@ -610,20 +608,45 @@ mod tests {
         assert_eq!(parse_duration("1h-5m"), None);
         assert_eq!(parse_duration("1.2.3s"), None);
         assert_eq!(parse_duration("5"), None);
+        // Exact past the range of a duration, where Go wraps.
+        assert_eq!(
+            parse_duration("2562048h"),
+            Some(2_562_048 * 3_600_000_000_000)
+        );
+        assert_eq!(
+            parse_duration("-2562048h"),
+            Some(-2_562_048 * 3_600_000_000_000)
+        );
+        assert_eq!(
+            parse_duration("9223372036854775807ns1ns"),
+            Some(i128::from(i64::MAX) + 1)
+        );
     }
 
     #[test]
     fn times_parse_as_go() {
-        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some((0, false)));
+        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(
             parse_time("2024-03-01T12:34:56.789Z"),
-            Some((1_709_296_496_789_000_000, false))
+            Some(1_709_296_496_789_000_000)
         );
-        assert_eq!(parse_time("1970-01-01T01:00:00+01:00"), Some((0, false)));
-        assert_eq!(parse_time("1970-01-01T1:00:00+01:00"), Some((0, false)));
+        assert_eq!(parse_time("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(parse_time("1970-01-01T1:00:00+01:00"), Some(0));
         assert_eq!(parse_time("2023-02-29T00:00:00Z"), None);
         assert_eq!(parse_time("2023-02-28T24:00:00Z"), None);
-        assert_eq!(parse_time("9999-01-01T00:00:00Z").map(|t| t.1), Some(true));
+        // Exact outside the range of a timestamp, where Go wraps.
+        assert_eq!(
+            parse_time("2262-04-11T23:47:16.854775808Z"),
+            Some(i128::from(i64::MAX) + 1)
+        );
+        assert_eq!(
+            parse_time("1677-09-21T00:12:43.145224191Z"),
+            Some(i128::from(i64::MIN) - 1)
+        );
+        assert_eq!(
+            parse_time("1600-01-01T00:00:00Z"),
+            Some(-11_676_096_000 * 1_000_000_000)
+        );
     }
 
     #[test]

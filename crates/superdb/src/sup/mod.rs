@@ -866,4 +866,90 @@ mod tests {
         );
         assert_eq!(format_timestamp(-1), "1969-12-31T23:59:59.999999999Z");
     }
+
+    /// Each value parses and formats as itself, and each error reads
+    /// with an error containing its message.
+    fn check_literals(ok: &[&str], bad: &[(&str, &str)]) {
+        let c = Context::new();
+        for text in ok {
+            let v = parse_value(&c, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(format_value(&v), *text);
+        }
+        for (text, want) in bad {
+            match parse_value(&c, text) {
+                Ok(v) => panic!("{text}: read as {}", format_value(&v)),
+                Err(e) => assert!(e.to_string().contains(want), "{text}: {e}"),
+            }
+        }
+    }
+
+    // Go keeps an integer out of the range of its type and writes it, so
+    // that its BSUP doesn't decode (port/DIVERGENCES.md).
+    #[test]
+    fn integers_out_of_range_are_errors() {
+        check_literals(
+            &[
+                "127::int8",
+                "-128::int8",
+                "32767::int16",
+                "-32768::int16",
+                "2147483647::int32",
+                "-2147483648::int32",
+                "9223372036854775807",
+                "-9223372036854775808",
+                "255::uint8",
+                "65535::uint16",
+                "4294967295::uint32",
+                "18446744073709551615::uint64",
+                "0::uint8",
+            ],
+            &[
+                ("128::int8", "value out of range for int8: 128"),
+                ("-129::int8", "value out of range for int8: -129"),
+                ("32768::int16", "out of range"),
+                ("-32769::int16", "out of range"),
+                ("2147483648::int32", "out of range"),
+                ("-2147483649::int32", "out of range"),
+                ("9223372036854775808::int64", "invalid integer"),
+                // Read as a float64 literal, which isn't an int64.
+                ("-9223372036854775809::int64", "cannot be used as \"int64\""),
+                ("256::uint8", "value out of range for uint8: 256"),
+                ("-1::uint8", "invalid unsigned integer"),
+                ("65536::uint16", "out of range"),
+                ("4294967296::uint32", "out of range"),
+                (
+                    "18446744073709551616::uint64",
+                    "cannot be used as \"uint64\"",
+                ),
+                ("-1::uint64", "invalid unsigned integer"),
+            ],
+        );
+    }
+
+    // Go's arithmetic wraps on overflow (port/DIVERGENCES.md).
+    #[test]
+    fn durations_and_times_out_of_range_are_errors() {
+        check_literals(
+            &[
+                "292y171d23h47m16.854775807s",
+                "-292y171d23h47m16.854775808s",
+                "2262-04-11T23:47:16.854775807Z",
+                "1677-09-21T00:12:43.145224192Z",
+            ],
+            &[
+                ("2562048h", "duration overflow: 2562048h"),
+                ("-2562048h", "duration overflow"),
+                ("292y171d23h47m16.854775808s", "duration overflow"),
+                ("-292y171d23h47m16.854775809s", "duration overflow"),
+                ("2562048h::duration", "duration overflow"),
+                (
+                    "1600-01-01T00:00:00Z",
+                    "time overflow: 1600-01-01T00:00:00Z",
+                ),
+                ("2262-04-11T23:47:16.854775808Z", "time overflow"),
+                ("1677-09-21T00:12:43.145224191Z", "time overflow"),
+                ("9999-01-01T00:00:00Z", "time overflow"),
+            ],
+        );
+    }
 }

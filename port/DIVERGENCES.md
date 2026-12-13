@@ -375,6 +375,46 @@ an entry says when that hasn't happened yet.
 - Where: `crates/superdb/src/sup/analyzer.rs`; Go's `sup/analyzer.go`.
   Not yet fixed in Go.
 
+## SUP integers out of the range of their types (Go bug)
+
+- What: Go's SUP reader keeps an integer out of the range of its type,
+  as in `128::int8`, `-129::int8`, `256::uint8`, `32768::int16`, or
+  `4294967296::uint32`, and writes it: `-s` prints `128::int8`, and BSUP
+  gets an int8 body of 128, which Rust's BSUP reader rejects ("integer
+  out of range for its type").  Rust's SUP reader fails with "value out
+  of range for int8: 128".  (It used to truncate as a cast does,
+  reading `128::int8` as `-128::int8`.)
+- Where: `crates/superdb/src/sup/analyzer.rs` (`build_primitive`); Go's
+  `sup/builder.go`.  The SUP harness lists the cases as known
+  differences.  Not yet fixed in Go.
+
+## SUP durations and times wrap on overflow (Go bug)
+
+- What: Go's arithmetic wraps when a duration or time is out of the
+  range of int64 nanoseconds.  `2562048h` reads as
+  `-292y171d23h34m33.709551616s`, `293y` as a negative duration, and
+  `1600-01-01T00:00:00Z` or `0001-01-01T00:00:00Z` as a time in 2184.
+  Rust fails with "duration overflow: 2562048h" and "time overflow:
+  1600-01-01T00:00:00Z (min: 1677-09-21T00:12:43Z)".  For times after
+  2262-04-11T23:47:16.854775807Z, both fail with Go's "time overflow"
+  message.
+- Where: `crates/superdb/src/sup/literal.rs` (`parse_duration`,
+  `parse_time`) and `analyzer.rs` (`build_primitive`); Go's
+  `pkg/nano/duration.go` and `sup/builder.go`.  The SUP harness lists
+  the cases as known differences.  Not yet fixed in Go.
+
+## Column frames lose a -0 that shares a dict with 0 (Go bug)
+
+- What: Go's column-frame encoder makes a dict of float values keyed
+  by Go's `==`, which equates 0 and -0, so a -0 after a 0 becomes 0:
+  `{x:0.}` then `{x:-0.}` round-trips through `-f bsup` as two 0s
+  (`-f bsup -rows` keeps the -0).  With a NaN in the same set,
+  `set[NaN,-0.,0.]` round-trips as `set[0.,NaN]`, losing an element
+  too.  Rust's column writer keys a dict of floats by their bits.
+- Where: `crates/superdb/src/bsup/colwriter.rs`; Go's `csup` dict
+  encoding.  The SUP harness reads Go's values from `-f bsup -rows`.
+  Not yet fixed in Go.
+
 ## SUP float formatting at the int64 limits
 
 - What: SUP formats a float with an integral value as an integer and a

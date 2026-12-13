@@ -2,7 +2,7 @@
 //! corpus.
 //!
 //! Each input is read by Go twice, as `super -i sup -s -` and as
-//! `super -i sup -f bsup -`, and by Rust with [`sup::Reader`].  When Go
+//! `super -i sup -f bsup -rows -`, and by Rust with [`sup::Reader`].  When Go
 //! succeeds, Rust must too, its values must equal those Go wrote as BSUP
 //! (read back with [`bsup::Reader`]), and [`sup::Formatter`] must format
 //! them byte for byte as Go's `-s` output.  When Go fails, Rust must fail
@@ -43,7 +43,32 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Cases where Go is wrong, by the name of the case in
 /// `tests/data/sup-cases.txt` and the DIVERGENCES.md entry that explains
 /// it.  Each must mismatch, so a fixed Go bug shows up here.
+const INT_RANGE: &str = "SUP integers out of the range of their types";
+const WRAP: &str = "SUP durations and times wrap on overflow";
+
 const EXPECTED: &[(&str, &str)] = &[
+    ("primitives: 200::int8", INT_RANGE),
+    ("numeric edges: 256::uint8", INT_RANGE),
+    ("numeric edges: -129::int8", INT_RANGE),
+    ("integers out of range: 128::int8", INT_RANGE),
+    ("integers out of range: -129::int8", INT_RANGE),
+    ("integers out of range: 32768::int16", INT_RANGE),
+    ("integers out of range: -32769::int16", INT_RANGE),
+    ("integers out of range: 2147483648::int32", INT_RANGE),
+    ("integers out of range: -2147483649::int32", INT_RANGE),
+    ("integers out of range: 256::uint8", INT_RANGE),
+    ("integers out of range: 65536::uint16", INT_RANGE),
+    ("integers out of range: 4294967296::uint32", INT_RANGE),
+    ("durations: 293y", WRAP),
+    ("durations out of range: 2562048h", WRAP),
+    ("durations out of range: -2562048h", WRAP),
+    ("durations out of range: 292y171d23h47m16.854775808s", WRAP),
+    ("durations out of range: -292y171d23h47m16.854775809s", WRAP),
+    ("durations out of range: 9223372036854775807ns1ns", WRAP),
+    ("durations out of range: 2562048h::duration", WRAP),
+    ("times: 0001-01-01T00:00:00Z", WRAP),
+    ("times out of range: 1600-01-01T00:00:00Z", WRAP),
+    ("times out of range: 1677-09-21T00:12:43.145224191Z", WRAP),
     (
         "long primitive",
         "SUP lexer fails on primitives longer than 64KB",
@@ -266,13 +291,24 @@ fn sup_files(src: &Path) -> Vec<Input> {
 fn file_cases(path: &Path) -> Vec<Input> {
     let text = std::fs::read_to_string(path).unwrap();
     let mut out: Vec<Input> = Vec::new();
+    // The name of the current case if each of its lines is an input.
+    let mut each: Option<&str> = None;
     for line in text.lines() {
         if let Some(name) = line.strip_prefix("=== ") {
+            each = name.strip_prefix("each ");
+            if each.is_none() {
+                out.push(Input {
+                    name: name.to_string(),
+                    data: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if let Some(name) = each {
             out.push(Input {
-                name: name.to_string(),
+                name: format!("{name}: {line}"),
                 data: Vec::new(),
             });
-            continue;
         }
         let Some(cur) = out.last_mut() else { continue };
         if let Some(esc) = line.strip_prefix("\\ ") {
@@ -539,7 +575,13 @@ fn compare(env: &Env, input: &Input) -> Outcome {
             .collect::<Vec<_>>(),
         Err(e) => return Outcome::Mismatch(format!("Go read it; Rust failed: {e}")),
     };
-    let bin = run(&env.sup, &["-i", "sup", "-f", "bsup", "-"], &input.data);
+    // Row frames: Go's column frames lose a -0 that a 0 shares a dict
+    // with (port/DIVERGENCES.md).
+    let bin = run(
+        &env.sup,
+        &["-i", "sup", "-f", "bsup", "-rows", "-"],
+        &input.data,
+    );
     if !bin.ok {
         return Outcome::Mismatch(format!("Go -f bsup failed: {}", bin.stderr));
     }
@@ -560,8 +602,7 @@ fn compare(env: &Env, input: &Input) -> Outcome {
         ));
     }
     for (k, (w, g)) in want.iter().zip(&vals).enumerate() {
-        // Debug text, for NaNs.
-        if w != g && format!("{w:?}") != format!("{g:?}") {
+        if !same_value(w, g) {
             return Outcome::Mismatch(format!(
                 "value {k}\n  go:   {}\n  rust: {}",
                 clip(&format!("{w:?}")),
@@ -577,6 +618,104 @@ fn compare(env: &Env, input: &Input) -> Outcome {
         ));
     }
     Outcome::Same { go_ok: true }
+}
+
+/// Whether `a` and `b` are equal, with floats compared by their bits (so
+/// a lost -0 sign counts), except that any two NaNs are the same.
+fn same_value(a: &Value, b: &Value) -> bool {
+    fn float(v: &Value) -> Option<u64> {
+        match v {
+            Value::Float16(x) | Value::Float32(x) => Some(f64::from(*x).to_bits()),
+            Value::Float64(x) => Some(x.to_bits()),
+            _ => None,
+        }
+    }
+    fn nan(v: &Value) -> bool {
+        match v {
+            Value::Float16(x) | Value::Float32(x) => x.is_nan(),
+            Value::Float64(x) => x.is_nan(),
+            _ => false,
+        }
+    }
+    // NaNs aren't equal to themselves, so compare the trees iteratively
+    // here instead of with ==, which also recurses.
+    let mut stack = vec![(a, b)];
+    while let Some((a, b)) = stack.pop() {
+        if nan(a) || nan(b) {
+            if !(nan(a) && nan(b) && std::mem::discriminant(a) == std::mem::discriminant(b)) {
+                return false;
+            }
+            continue;
+        }
+        if let (Some(x), Some(y)) = (float(a), float(b)) {
+            if x != y || std::mem::discriminant(a) != std::mem::discriminant(b) {
+                return false;
+            }
+            continue;
+        }
+        match (a, b) {
+            (Value::Record(x), Value::Record(y)) => {
+                if x.len() != y.len() || x.iter().zip(y.iter()).any(|((n, _), (m, _))| n != m) {
+                    return false;
+                }
+                stack.extend(x.iter().zip(y.iter()).map(|((_, x), (_, y))| (x, y)));
+            }
+            (Value::Array(t, x), Value::Array(u, y)) | (Value::Set(t, x), Value::Set(u, y)) => {
+                if t != u
+                    || x.len() != y.len()
+                    || std::mem::discriminant(a) != std::mem::discriminant(b)
+                {
+                    return false;
+                }
+                stack.extend(x.iter().zip(y.iter()));
+            }
+            (Value::Map(k, t, x), Value::Map(l, u, y)) => {
+                if k != l || t != u || x.len() != y.len() {
+                    return false;
+                }
+                for ((xk, xv), (yk, yv)) in x.iter().zip(y.iter()) {
+                    stack.push((xk, yk));
+                    stack.push((xv, yv));
+                }
+            }
+            (Value::Union(t, x), Value::Union(u, y)) if t == u => stack.push((x, y)),
+            (Value::Named(t, x), Value::Named(u, y)) if t == u => stack.push((x, y)),
+            (Value::Ref(t, x), Value::Ref(u, y)) if t == u => stack.push((x, y)),
+            (Value::Error(x), Value::Error(y)) => stack.push((x, y)),
+            (Value::Option(t, x), Value::Option(u, y)) => match (x, y) {
+                _ if t != u => return false,
+                (Some(x), Some(y)) => stack.push((x, y)),
+                (None, None) => {}
+                _ => return false,
+            },
+            (Value::Super(t, x, s), Value::Super(u, y, r)) => {
+                if t != u || s != r {
+                    return false;
+                }
+                stack.push((x, y));
+            }
+            (
+                Value::Record(_)
+                | Value::Array(..)
+                | Value::Set(..)
+                | Value::Map(..)
+                | Value::Union(..)
+                | Value::Named(..)
+                | Value::Ref(..)
+                | Value::Error(_)
+                | Value::Option(..)
+                | Value::Super(..),
+                _,
+            ) => return false,
+            // Leaves.
+            _ => {
+                if a != b {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn clip(s: &str) -> String {
