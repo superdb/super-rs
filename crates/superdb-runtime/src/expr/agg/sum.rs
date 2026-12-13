@@ -3,7 +3,7 @@
 use superdb_vector::types::Type;
 use superdb_vector::{Any, Kind, Null, under};
 
-use super::slow::{SlowMath, sum_values};
+use super::slow::{Op, SlowMath};
 use super::{AggFunc, Num, combine_nulls, extend, flatten_nums, numeric_state_type, sum_vec};
 use crate::context::Context;
 use crate::error::Result;
@@ -101,7 +101,7 @@ impl Sum {
     /// Go's `toSlow`: switches to the slow path.
     fn switch_to_slow(&mut self) -> &mut SlowMath {
         if self.slow.is_none() {
-            let mut slow = SlowMath::new(sum_values, self.n);
+            let mut slow = SlowMath::new(Op::Sum, self.n);
             if self.typ.is_some() {
                 slow.load(&self.fast_result());
             }

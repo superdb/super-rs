@@ -4,7 +4,7 @@
 use superdb_vector::types::{Primitive, Type};
 use superdb_vector::{Any, BytesTable, Kind, Null, StringVec, under};
 
-use super::slow::{SlowMath, max_values, min_values};
+use super::slow::{Op, SlowMath};
 use super::{AggFunc, Num, Nums, combine_nulls, extend, flatten_nums, numeric_state_type};
 use crate::context::Context;
 use crate::error::Result;
@@ -152,12 +152,8 @@ impl MinMax {
     /// Go's `toSlow`.
     fn switch_to_slow(&mut self) -> &mut SlowMath {
         if self.slow.is_none() {
-            let combine = if self.sign < 0 {
-                min_values
-            } else {
-                max_values
-            };
-            let mut slow = SlowMath::new(combine, self.n);
+            let op = if self.sign < 0 { Op::Min } else { Op::Max };
+            let mut slow = SlowMath::new(op, self.n);
             if let Some(state) = self.state.take() {
                 slow.load(&state.result());
             }

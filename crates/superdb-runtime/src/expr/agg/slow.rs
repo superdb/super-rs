@@ -11,107 +11,107 @@ use super::{TypedBytes, compare_nan_last_f64, extend, numeric_state_type};
 use crate::context::Context;
 use crate::expr::coerce::{is_float, is_number, is_signed, is_unsigned};
 
-/// A group's state: a number of a state type (see
-/// [`numeric_state_type`]) or a string.
+/// What a slow path computes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Sum,
+    Min,
+    Max,
+}
+
+/// A number as it was given: a signed integer (of any signed state type),
+/// an unsigned integer or a float.
+#[derive(Clone, Copy, Debug)]
+enum Num {
+    I(i64),
+    U(u64),
+    F(f64),
+}
+
+impl Num {
+    fn f64(self) -> f64 {
+        match self {
+            Num::I(v) => v as f64,
+            Num::U(v) => v as f64,
+            Num::F(v) => v,
+        }
+    }
+
+    /// Compares by numeric value, exactly between integers, with NaN
+    /// last (as Go's `compareNaNLast`).
+    fn compare(self, other: Num) -> i32 {
+        match (self, other) {
+            (Num::I(a), Num::I(b)) => ord(a.cmp(&b)),
+            (Num::U(a), Num::U(b)) => ord(a.cmp(&b)),
+            (Num::I(a), Num::U(b)) => {
+                if a < 0 {
+                    -1
+                } else {
+                    ord((a as u64).cmp(&b))
+                }
+            }
+            (Num::U(_), Num::I(_)) => -other.compare(self),
+            (a, b) => compare_nan_last_f64(a.f64(), b.f64()),
+        }
+    }
+}
+
+/// The numeric state of a group.  `typ` is the state type to which all
+/// its values promote (Go's `coerce.Promote`, without its overflow
+/// check).
 #[derive(Clone, Debug)]
-pub(crate) enum SlowVal {
-    Int(Type, i64),
-    Uint(Type, u64),
-    Float(Type, f64),
+struct NumState {
+    typ: Type,
+    acc: Acc,
+}
+
+/// A sum's integers are kept apart from its floats, signed ones apart
+/// from unsigned ones, so that the result depends only on the values and
+/// not on the order in which they arrive (or how parallel paths split
+/// them): Go's slow path instead promotes the state as each value arrives
+/// and skips values that can't be promoted.  A min or max keeps the
+/// extreme value as it was given and compares values by their numeric
+/// values.
+#[derive(Clone, Debug)]
+enum Acc {
+    Sum {
+        ints: Option<i64>,
+        uints: Option<u64>,
+        floats: Option<f64>,
+    },
+    Best(Num),
+}
+
+/// A group's state.
+#[derive(Clone, Debug)]
+enum SlowVal {
+    Num(NumState),
     Str(Vec<u8>),
 }
 
-impl SlowVal {
-    fn typ(&self) -> Type {
-        match self {
-            SlowVal::Int(t, _) | SlowVal::Uint(t, _) | SlowVal::Float(t, _) => t.clone(),
-            SlowVal::Str(_) => Type::STRING,
-        }
-    }
-
-    fn is_str(&self) -> bool {
-        matches!(self, SlowVal::Str(_))
-    }
-
-    fn to_typed(&self) -> TypedBytes {
-        let body = match self {
-            SlowVal::Int(_, v) => scode::encode_int(*v).to_vec(),
-            SlowVal::Uint(_, v) => scode::encode_uint(*v).to_vec(),
-            SlowVal::Float(t, v) => match t.under().primitive() {
-                Some(Primitive::Float16) => scode::encode_float16(*v as f32).to_vec(),
-                Some(Primitive::Float32) => scode::encode_float32(*v as f32).to_vec(),
-                _ => scode::encode_float64(*v).to_vec(),
-            },
-            SlowVal::Str(b) => b.clone(),
-        };
-        TypedBytes {
-            typ: self.typ(),
-            body,
-        }
-    }
-
-    /// Go's `toStateType`: the number converted to state type `typ`.
-    fn to_state_type(&self, typ: &Type) -> SlowVal {
-        if self.typ() == *typ {
-            return self.clone();
-        }
-        let id = typ.id();
-        if is_float(id) {
-            let f = match self {
-                SlowVal::Int(_, v) => *v as f64,
-                SlowVal::Uint(_, v) => *v as f64,
-                SlowVal::Float(_, v) => *v,
-                SlowVal::Str(_) => 0.0,
-            };
-            SlowVal::Float(typ.clone(), f)
-        } else if is_signed(id) {
-            let i = match self {
-                SlowVal::Int(_, v) => *v,
-                SlowVal::Uint(_, v) => *v as i64,
-                SlowVal::Float(_, v) => *v as i64,
-                SlowVal::Str(_) => 0,
-            };
-            SlowVal::Int(typ.clone(), i)
-        } else {
-            let u = match self {
-                SlowVal::Int(_, v) => *v as u64,
-                SlowVal::Uint(_, v) => *v,
-                SlowVal::Float(_, v) => *v as u64,
-                SlowVal::Str(_) => 0,
-            };
-            SlowVal::Uint(typ.clone(), u)
-        }
-    }
-
-    fn uint(&self) -> u64 {
-        match self {
-            SlowVal::Uint(_, v) => *v,
-            SlowVal::Int(_, v) => *v as u64,
-            SlowVal::Float(_, v) => *v as u64,
-            SlowVal::Str(_) => 0,
-        }
-    }
-}
-
-/// How a slow path combines two non-null values of the same state type.
-pub(crate) type Combine = fn(SlowVal, SlowVal) -> SlowVal;
-
 /// Go's `slowMath`: the slow path for sum, min, and max, used once values
 /// of different types (or partial errors) arrive.  Each group's state can
-/// have its own type.  Numeric values are promoted as needed; a group
-/// with both string and numeric values becomes an error.  Nulls, errors,
-/// and values of other types are ignored.
+/// have its own type.  A group with both string and numeric values becomes
+/// an error.  Nulls, errors, and values of other types are ignored.
+///
+/// Unlike Go's, the result doesn't depend on the order of the values
+/// (except for the rounding of float sums): a sum adds integers with the
+/// wrapping arithmetic of the binary + operator, signed and unsigned
+/// ones in two's complement when they promote to a signed type, and adds
+/// them to any floats last; a min or max returns the extreme value by
+/// numeric value, converted to the promoted type if it fits (an unsigned
+/// value too large for int64 stays a uint64).
 pub(crate) struct SlowMath {
-    combine: Combine,
+    op: Op,
     vals: Vec<Option<SlowVal>>,
     mixed: Vec<bool>,
     builder: Builder,
 }
 
 impl SlowMath {
-    pub(crate) fn new(combine: Combine, n: u32) -> SlowMath {
+    pub(crate) fn new(op: Op, n: u32) -> SlowMath {
         let mut s = SlowMath {
-            combine,
+            op,
             vals: Vec::new(),
             mixed: Vec::new(),
             builder: Builder::new(),
@@ -148,42 +148,64 @@ impl SlowMath {
         if val.typ == Type::NULL {
             return;
         }
-        let id = val.typ.id();
-        let val = if id == Primitive::String.id() {
-            SlowVal::Str(val.body)
-        } else {
-            let Some(typ) = numeric_state_type(&val.typ) else {
-                // Ignore errors and non-numeric types.
-                return;
-            };
-            let Some(num) = number(&val) else {
-                return;
-            };
-            num.to_state_type(&typ)
-        };
         let g = g as usize;
-        let Some(cur) = self.vals[g].take() else {
-            self.vals[g] = Some(val);
-            return;
-        };
-        if val.is_str() != cur.is_str() {
-            self.mixed[g] = true;
-            self.vals[g] = Some(cur);
+        if val.typ.id() == Primitive::String.id() {
+            match self.vals[g].take() {
+                None => self.vals[g] = Some(SlowVal::Str(val.body)),
+                Some(SlowVal::Num(n)) => {
+                    self.mixed[g] = true;
+                    self.vals[g] = Some(SlowVal::Num(n));
+                }
+                Some(SlowVal::Str(cur)) => {
+                    let keep_new = match self.op {
+                        Op::Sum => false,
+                        Op::Min => val.body < cur,
+                        Op::Max => val.body > cur,
+                    };
+                    self.vals[g] = Some(SlowVal::Str(if keep_new { val.body } else { cur }));
+                }
+            }
             return;
         }
-        let (cur, val) = if !val.is_str() && cur.typ() != val.typ() {
-            let Some(pid) = promote(&cur, &val) else {
-                // Skip values that can't be promoted (e.g., uint64
-                // overflow).
-                self.vals[g] = Some(cur);
-                return;
-            };
-            let typ = state_type_of_id(pid);
-            (cur.to_state_type(&typ), val.to_state_type(&typ))
-        } else {
-            (cur, val)
+        let Some(typ) = numeric_state_type(&val.typ) else {
+            // Ignore errors and non-numeric types.
+            return;
         };
-        self.vals[g] = Some((self.combine)(cur, val));
+        let Some(num) = number(&val) else {
+            return;
+        };
+        match self.vals[g].as_mut() {
+            None => {
+                let acc = match self.op {
+                    Op::Sum => {
+                        let mut acc = Acc::Sum {
+                            ints: None,
+                            uints: None,
+                            floats: None,
+                        };
+                        add(&mut acc, num);
+                        acc
+                    }
+                    _ => Acc::Best(num),
+                };
+                self.vals[g] = Some(SlowVal::Num(NumState { typ, acc }));
+            }
+            Some(SlowVal::Str(_)) => self.mixed[g] = true,
+            Some(SlowVal::Num(state)) => {
+                if state.typ != typ {
+                    state.typ = state_type_of_id(promote(state.typ.id(), typ.id()));
+                }
+                match &mut state.acc {
+                    acc @ Acc::Sum { .. } => add(acc, num),
+                    Acc::Best(best) => {
+                        let sign = if self.op == Op::Min { -1 } else { 1 };
+                        if num.compare(*best) == sign {
+                            *best = num;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Go's `markMixed`: marks groups as having mixed types, e.g., because
@@ -207,9 +229,10 @@ impl SlowMath {
                 }
                 None => b.write(&Type::NULL, &[]),
                 Some(SlowVal::Str(_)) if !keep_strings => b.write(&Type::NULL, &[]),
-                Some(v) => {
-                    let tb = v.to_typed();
-                    b.write(&tb.typ, &tb.body);
+                Some(SlowVal::Str(s)) => b.write(&Type::STRING, s),
+                Some(SlowVal::Num(state)) => {
+                    let (typ, body) = state.result();
+                    b.write(&typ, &body);
                 }
             }
         }
@@ -220,18 +243,83 @@ impl SlowMath {
     }
 }
 
+/// Adds `num` to a sum.
+fn add(acc: &mut Acc, num: Num) {
+    let Acc::Sum {
+        ints,
+        uints,
+        floats,
+    } = acc
+    else {
+        return;
+    };
+    match num {
+        Num::I(v) => *ints = Some(ints.unwrap_or(0).wrapping_add(v)),
+        Num::U(v) => *uints = Some(uints.unwrap_or(0).wrapping_add(v)),
+        Num::F(v) => *floats = Some(floats.map_or(v, |f| f + v)),
+    }
+}
+
+impl NumState {
+    /// The result's type and body.
+    fn result(&self) -> (Type, Vec<u8>) {
+        let id = self.typ.id();
+        let num = match self.acc {
+            Acc::Sum {
+                ints,
+                uints,
+                floats,
+            } => {
+                if is_float(id) {
+                    let mut f = floats;
+                    for v in [ints.map(|v| v as f64), uints.map(|v| v as f64)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        f = Some(f.map_or(v, |f| f + v));
+                    }
+                    Num::F(f.unwrap_or(0.0))
+                } else if is_signed(id) {
+                    let u = uints.unwrap_or(0) as i64;
+                    Num::I(ints.unwrap_or(0).wrapping_add(u))
+                } else {
+                    Num::U(uints.unwrap_or(0))
+                }
+            }
+            Acc::Best(best) => best,
+        };
+        // Convert to the promoted type (Go's `toStateType`).
+        let (typ, num) = match num {
+            _ if is_float(id) => (self.typ.clone(), Num::F(num.f64())),
+            Num::U(v) if is_signed(id) => match i64::try_from(v) {
+                Ok(i) => (self.typ.clone(), Num::I(i)),
+                // The real extreme, which int64 can't hold.
+                Err(_) => (Type::UINT64, Num::U(v)),
+            },
+            Num::I(v) if !is_signed(id) => (self.typ.clone(), Num::U(v as u64)),
+            num => (self.typ.clone(), num),
+        };
+        let body = match num {
+            Num::I(v) => scode::encode_int(v).to_vec(),
+            Num::U(v) => scode::encode_uint(v).to_vec(),
+            Num::F(v) => scode::encode_float64(v).to_vec(),
+        };
+        (typ, body)
+    }
+}
+
 /// The number of numeric value `val`, which is under any named type.
-fn number(val: &TypedBytes) -> Option<SlowVal> {
+fn number(val: &TypedBytes) -> Option<Num> {
     let id = val.typ.id();
     if !is_number(id) || val.typ.primitive().is_none() {
         return None;
     }
     Some(if is_float(id) {
-        SlowVal::Float(val.typ.clone(), scode::decode_float(&val.body))
+        Num::F(scode::decode_float(&val.body))
     } else if is_signed(id) {
-        SlowVal::Int(val.typ.clone(), scode::decode_int(&val.body))
+        Num::I(scode::decode_int(&val.body))
     } else {
-        SlowVal::Uint(val.typ.clone(), scode::decode_uint(&val.body))
+        Num::U(scode::decode_uint(&val.body))
     })
 }
 
@@ -243,13 +331,11 @@ fn state_type_of_id(id: u32) -> Type {
     }
 }
 
-/// Go's `coerce.Promote` for two numbers of state types: the ID of the
-/// type both promote to, or `None` if they can't be (an unsigned value too
-/// large for int64 with a signed one).
-fn promote(a: &SlowVal, b: &SlowVal) -> Option<u32> {
-    let (mut aid, mut bid) = (a.typ().id(), b.typ().id());
+/// Go's `coerce.Promote` for the IDs of two state types, without its
+/// check for an unsigned value too large for int64 (see [`SlowMath`]).
+fn promote(mut aid: u32, mut bid: u32) -> u32 {
     if aid == bid {
-        return Some(aid);
+        return aid;
     }
     if is_float(aid) {
         if !is_float(bid) {
@@ -259,18 +345,12 @@ fn promote(a: &SlowVal, b: &SlowVal) -> Option<u32> {
         aid = promote_float(aid);
     } else if is_signed(aid) {
         if is_unsigned(bid) {
-            if b.uint() > i64::MAX as u64 {
-                return None;
-            }
             bid = promote_int(bid);
         }
     } else if is_signed(bid) && is_unsigned(aid) {
-        if a.uint() > i64::MAX as u64 {
-            return None;
-        }
         aid = promote_int(aid);
     }
-    Some(aid.max(bid))
+    aid.max(bid)
 }
 
 /// Go's `promoteFloat`.
@@ -298,43 +378,108 @@ fn promote_int(id: u32) -> u32 {
     }
 }
 
-/// Go's `sumValues`.
-pub(crate) fn sum_values(a: SlowVal, b: SlowVal) -> SlowVal {
-    match (a, b) {
-        (SlowVal::Float(t, x), SlowVal::Float(_, y)) => SlowVal::Float(t, x + y),
-        (SlowVal::Int(t, x), SlowVal::Int(_, y)) => SlowVal::Int(t, x.wrapping_add(y)),
-        (SlowVal::Uint(t, x), SlowVal::Uint(_, y)) => SlowVal::Uint(t, x.wrapping_add(y)),
-        // Strings don't sum.
-        (a, _) => a,
-    }
-}
-
-/// Go's `minMaxValues(-1)`.
-pub(crate) fn min_values(a: SlowVal, b: SlowVal) -> SlowVal {
-    min_max(a, b, -1)
-}
-
-/// Go's `minMaxValues(1)`.
-pub(crate) fn max_values(a: SlowVal, b: SlowVal) -> SlowVal {
-    min_max(a, b, 1)
-}
-
-/// Keeps `b` if it compares to `a` as `sign` and `a` otherwise.
-fn min_max(a: SlowVal, b: SlowVal, sign: i32) -> SlowVal {
-    let c = match (&a, &b) {
-        (SlowVal::Float(_, x), SlowVal::Float(_, y)) => compare_nan_last_f64(*y, *x),
-        (SlowVal::Int(_, x), SlowVal::Int(_, y)) => ord(y.cmp(x)),
-        (SlowVal::Uint(_, x), SlowVal::Uint(_, y)) => ord(y.cmp(x)),
-        (SlowVal::Str(x), SlowVal::Str(y)) => ord(y.cmp(x)),
-        _ => 0,
-    };
-    if c == sign { b } else { a }
-}
-
 fn ord(o: Ordering) -> i32 {
     match o {
         Ordering::Less => -1,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use superdb_vector::{Float, Int, Uint, to_values};
+
+    use super::*;
+
+    fn int(v: i64) -> Any {
+        Int::new(Type::INT64, vec![v]).into()
+    }
+
+    fn uint(v: u64) -> Any {
+        Uint::new(Type::UINT64, vec![v]).into()
+    }
+
+    fn float(v: f64) -> Any {
+        Float::new(Type::FLOAT64, vec![v]).into()
+    }
+
+    fn run(rctx: &Arc<Context>, op: Op, vecs: &[Any]) -> String {
+        let mut s = SlowMath::new(op, 1);
+        for v in vecs {
+            s.consume(&[0], v);
+        }
+        let vals = to_values(&s.result(rctx, op != Op::Sum)).unwrap();
+        superdb::sup::Formatter::new().format(&vals[0])
+    }
+
+    /// Checks `op` over `vecs` in every order gives `want`.
+    fn check(op: Op, vecs: &[Any], want: &str) {
+        let rctx = Context::new(superdb::Context::new());
+        let mut vecs = vecs.to_vec();
+        for _ in 0..vecs.len() {
+            assert_eq!(run(&rctx, op, &vecs), want);
+            let mut rev = vecs.clone();
+            rev.reverse();
+            assert_eq!(run(&rctx, op, &rev), want);
+            vecs.rotate_left(1);
+        }
+    }
+
+    const BIG: u64 = u64::MAX;
+
+    #[test]
+    fn min_max_signed_unsigned() {
+        check(
+            Op::Max,
+            &[int(-1), uint(BIG)],
+            "18446744073709551615::uint64",
+        );
+        check(Op::Min, &[int(-1), uint(BIG)], "-1");
+        check(Op::Max, &[int(-1), uint(5)], "5");
+        check(Op::Min, &[int(7), uint(5)], "5");
+        check(
+            Op::Max,
+            &[int(i64::MAX), uint(i64::MAX as u64 + 1)],
+            "9223372036854775808::uint64",
+        );
+        check(
+            Op::Max,
+            &[int(-1), uint(BIG), float(1.5)],
+            "1.8446744073709552e+19",
+        );
+        check(Op::Min, &[int(-1), uint(BIG), float(1.5)], "-1.");
+    }
+
+    #[test]
+    fn sum_signed_unsigned() {
+        // Two's complement, as the binary + operator wraps.
+        check(Op::Sum, &[int(1), uint(BIG)], "0");
+        check(Op::Sum, &[int(-1), uint(BIG), uint(1)], "-1");
+        check(
+            Op::Sum,
+            &[int(i64::MAX), int(1), uint(BIG), uint(1)],
+            "-9223372036854775808",
+        );
+        check(Op::Sum, &[uint(BIG), uint(2)], "1::uint64");
+        check(Op::Sum, &[int(-1), uint(5), float(0.5)], "4.5");
+    }
+
+    fn string(v: &str) -> Any {
+        let mut s = superdb_vector::StringVec::new_empty(1);
+        s.append(v);
+        s.into()
+    }
+
+    #[test]
+    fn strings() {
+        check(Op::Min, &[string("b"), string("a"), string("c")], "\"a\"");
+        check(Op::Max, &[string("b"), string("a"), string("c")], "\"c\"");
+        check(Op::Sum, &[string("b"), string("a")], "null");
+        let mixed = "error(\"mixture of string and numeric values\")";
+        check(Op::Sum, &[int(1), string("a"), uint(1)], mixed);
+        check(Op::Min, &[int(1), string("a")], mixed);
     }
 }

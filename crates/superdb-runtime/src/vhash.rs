@@ -7,11 +7,12 @@
 //! Go's key types compare values, so it finds the same groups:
 //!
 //! * Values are equal when their serialized forms are, except that every
-//!   NaN of a float type is equal to every other (Go's `newFloatKey` keys
-//!   them all by Go's `math.NaN()`), at the top level and in the fields of
-//!   records (Go's `recordKey`) and under named types (Go's `namedKey`).
-//!   Elsewhere (in arrays, unions, ...) Go keys values by their serialized
-//!   form (`scodeKey`), and so does this table.
+//!   NaN of a float type is equal to every other at any depth.  Go's
+//!   `newFloatKey` keys them all by Go's `math.NaN()` at the top level, in
+//!   the fields of records (`recordKey`) and under named types
+//!   (`namedKey`), but elsewhere (in arrays, unions, ...) keys values by
+//!   their serialized form (`scodeKey`), so that NaNs with different bits
+//!   make different groups there (a Go bug; see DIVERGENCES.md).
 //! * Key IDs are assigned in order of first appearance.  (Go assigns them
 //!   in creation order, which is first appearance except when a probe hits
 //!   a salt collision, which depends on Go's random hash seed.)
@@ -138,45 +139,199 @@ impl Table {
 }
 
 /// Appends to `out` the body of a value of type `typ`, `body`, with each
-/// float that Go's key types compare by value normalized: a NaN becomes
-/// Go's NaN.
+/// float at any depth normalized: a NaN becomes Go's NaN.  The bodies of
+/// sets and maps are then normalized again, as NaNs that were different
+/// may now sort or compare differently.  (Values under super types are
+/// keyed by their encodings.)
 fn normalize(typ: &Type, body: &[u8], out: &mut Vec<u8>) {
-    superdb_vector::stack::grow(|| match view(typ) {
-        TypeView::Named(_, inner) => normalize(inner, body, out),
-        TypeView::Primitive(p @ (Primitive::Float16 | Primitive::Float32 | Primitive::Float64))
-            if !body.is_empty() && scode::decode_float(body).is_nan() =>
-        {
-            let nan = f64::from_bits(NAN_BITS);
-            let enc = match p {
-                Primitive::Float16 => scode::encode_float16(nan as f32),
-                Primitive::Float32 => scode::encode_float32(nan as f32),
-                _ => scode::encode_float64(nan),
-            };
-            out.extend_from_slice(&enc);
+    superdb_vector::stack::grow(|| {
+        if !has_float(typ) {
+            out.extend_from_slice(body);
+            return;
         }
-        TypeView::Record(fields) if fields.iter().any(|f| has_float(&f.ty)) => {
-            let mut it = scode::Iter::new(body);
-            let mut b = Vec::new();
-            for f in fields {
-                if it.done() {
-                    break;
-                }
-                b.clear();
-                normalize(&f.ty, it.next_body(), &mut b);
-                scode::append(out, &b);
+        match view(typ) {
+            TypeView::Named(_, inner) | TypeView::Error(inner) => normalize(inner, body, out),
+            TypeView::Primitive(
+                p @ (Primitive::Float16 | Primitive::Float32 | Primitive::Float64),
+            ) if !body.is_empty() && scode::decode_float(body).is_nan() => {
+                let nan = f64::from_bits(NAN_BITS);
+                let enc = match p {
+                    Primitive::Float16 => scode::encode_float16(nan as f32),
+                    Primitive::Float32 => scode::encode_float32(nan as f32),
+                    _ => scode::encode_float64(nan),
+                };
+                out.extend_from_slice(&enc);
             }
+            TypeView::Record(fields) => {
+                let mut it = scode::Iter::new(body);
+                for f in fields {
+                    if it.done() {
+                        break;
+                    }
+                    append_normalized(&f.ty, it.next_body(), out);
+                }
+            }
+            TypeView::Array(elem) => {
+                let mut it = scode::Iter::new(body);
+                while !it.done() {
+                    append_normalized(elem, it.next_body(), out);
+                }
+            }
+            TypeView::Set(elem) => {
+                let mut b = Vec::new();
+                let mut it = scode::Iter::new(body);
+                while !it.done() {
+                    append_normalized(elem, it.next_body(), &mut b);
+                }
+                out.extend_from_slice(&scode::normalize_set(&b));
+            }
+            TypeView::Map(key, val) => {
+                let mut b = Vec::new();
+                let mut it = scode::Iter::new(body);
+                while !it.done() {
+                    append_normalized(key, it.next_body(), &mut b);
+                    if it.done() {
+                        break;
+                    }
+                    append_normalized(val, it.next_body(), &mut b);
+                }
+                out.extend_from_slice(&scode::normalize_map(&b));
+            }
+            TypeView::Union(types) => {
+                let mut it = scode::Iter::new(body);
+                let tag_body = it.next_body();
+                let tag = scode::decode_uint(tag_body) as usize;
+                match types.get(tag) {
+                    Some(t) if !it.done() => {
+                        scode::append(out, tag_body);
+                        append_normalized(t, it.next_body(), out);
+                    }
+                    _ => out.extend_from_slice(body),
+                }
+            }
+            TypeView::Option(inner) => {
+                let mut it = scode::Iter::new(body);
+                let tag_body = it.next_body();
+                if it.done() {
+                    out.extend_from_slice(body);
+                } else {
+                    scode::append(out, tag_body);
+                    append_normalized(inner, it.next_body(), out);
+                }
+            }
+            _ => out.extend_from_slice(body),
         }
-        _ => out.extend_from_slice(body),
     })
 }
 
-/// Reports whether values of `typ` have floats that [`normalize`] looks
-/// at.
+/// Appends the normalized `body` of type `typ` to `out` as an element.
+fn append_normalized(typ: &Type, body: &[u8], out: &mut Vec<u8>) {
+    let mut b = Vec::new();
+    normalize(typ, body, &mut b);
+    scode::append(out, &b);
+}
+
+/// Reports whether values of `typ` can have floats that [`normalize`]
+/// looks at.
 fn has_float(typ: &Type) -> bool {
     superdb_vector::stack::grow(|| match view(typ) {
-        TypeView::Named(_, inner) => has_float(inner),
+        TypeView::Named(_, t)
+        | TypeView::Error(t)
+        | TypeView::Array(t)
+        | TypeView::Set(t)
+        | TypeView::Option(t) => has_float(t),
         TypeView::Primitive(Primitive::Float16 | Primitive::Float32 | Primitive::Float64) => true,
         TypeView::Record(fields) => fields.iter().any(|f| has_float(&f.ty)),
+        TypeView::Map(k, v) => has_float(k) || has_float(v),
+        TypeView::Union(types) => types.iter().any(has_float),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A NaN other than Go's.
+    const OTHER_NAN: u64 = 0x7FF8000000000002;
+
+    fn nan(bits: u64) -> Vec<u8> {
+        scode::encode_float64(f64::from_bits(bits)).to_vec()
+    }
+
+    /// A vector of type `typ` of values with `bodies`.
+    fn vec_of(sctx: &Context, typ: &Type, bodies: &[Vec<u8>]) -> Any {
+        let mut b = new_value_builder(typ);
+        for body in bodies {
+            b.write(body);
+        }
+        b.build(sctx)
+    }
+
+    fn container(elems: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for e in elems {
+            scode::append(&mut out, e);
+        }
+        out
+    }
+
+    fn ids(sctx: &Context, typ: &Type, bodies: &[Vec<u8>]) -> Vec<u32> {
+        let mut t = Table::new(vec![typ.clone()]);
+        let (ids, _) = t.find_or_insert(&[vec_of(sctx, typ, bodies)]).unwrap();
+        ids
+    }
+
+    #[test]
+    fn nans_in_containers() {
+        let sctx = Context::new();
+        let (a, b) = (nan(NAN_BITS), nan(OTHER_NAN));
+        let one = scode::encode_float64(1.0).to_vec();
+
+        let arr = sctx.lookup_type_array(&Type::FLOAT64);
+        let bodies = [
+            container(&[&a]),
+            container(&[&b]),
+            container(&[&one, &b]),
+            container(&[&one, &a]),
+        ];
+        assert_eq!(ids(&sctx, &arr, &bodies), [0, 0, 1, 1]);
+
+        // Arrays of records of NaNs.
+        let rec = sctx
+            .lookup_type_record(vec![superdb::Field::new("x", Type::FLOAT64)])
+            .unwrap();
+        let arr_rec = sctx.lookup_type_array(&rec);
+        let bodies = [
+            container(&[&container(&[&a])]),
+            container(&[&container(&[&b])]),
+        ];
+        assert_eq!(ids(&sctx, &arr_rec, &bodies), [0, 0]);
+
+        // Unions.
+        let union = sctx
+            .lookup_type_union(&[Type::FLOAT64, Type::STRING])
+            .unwrap();
+        let tag = scode::encode_uint(0).to_vec();
+        let bodies = [container(&[&tag, &a]), container(&[&tag, &b])];
+        assert_eq!(ids(&sctx, &union, &bodies), [0, 0]);
+
+        // Sets, where the NaNs become one element.
+        let set = sctx.lookup_type_set(&Type::FLOAT64);
+        let bodies = [
+            scode::normalize_set(&container(&[&a, &b])),
+            container(&[&a]),
+        ];
+        assert_eq!(ids(&sctx, &set, &bodies), [0, 0]);
+
+        // Different NaNs nested deeply.
+        let mut typ = Type::FLOAT64;
+        let (mut x, mut y) = (a.clone(), b.clone());
+        for _ in 0..2_000 {
+            typ = sctx.lookup_type_array(&typ);
+            x = container(&[&x]);
+            y = container(&[&y]);
+        }
+        assert_eq!(ids(&sctx, &typ, &[x, y]), [0, 0]);
+    }
 }

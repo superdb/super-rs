@@ -12,7 +12,15 @@ use crate::context::Context;
 use crate::error::Result;
 
 /// Go's `agg.MaxValueSize`: the most bytes of values a group's set holds.
+#[cfg(not(test))]
 const MAX_VALUE_SIZE: usize = 1024 * 1024 * 1024;
+/// A small limit for testing.
+#[cfg(test)]
+const MAX_VALUE_SIZE: usize = 64;
+
+/// The message of the result of a group whose set exceeds
+/// [`MAX_VALUE_SIZE`].
+const TOO_BIG: &str = "union: set of values larger than 1 GiB";
 
 /// The set of the distinct values of each group (Go's `union`).
 #[derive(Default)]
@@ -27,11 +35,21 @@ struct Union {
     order: Vec<Type>,
     types: HashMap<Type, HashSet<Vec<u8>>>,
     size: usize,
+    /// Whether the set's values exceeded [`MAX_VALUE_SIZE`], which makes
+    /// the result an error.  (Go instead discards values of its map's
+    /// random iteration order to stay under the limit.)  As the set's
+    /// size depends only on its distinct values, whether it exceeds the
+    /// limit doesn't depend on their order or on how partial results
+    /// split them.
+    too_big: bool,
 }
 
 impl Union {
     /// Go's `Update`.
     fn update(&mut self, typ: &Type, b: &[u8]) {
+        if self.too_big {
+            return;
+        }
         let m = match self.types.get_mut(typ) {
             Some(m) => m,
             None => {
@@ -41,33 +59,26 @@ impl Union {
         };
         if m.insert(b.to_vec()) {
             self.size += b.len();
-            while self.size > MAX_VALUE_SIZE {
-                // Go silently discards an entry (of its map's iteration
-                // order) to keep the size limit.
-                self.delete_one();
+            if self.size > MAX_VALUE_SIZE {
+                self.set_too_big();
             }
         }
     }
 
-    fn delete_one(&mut self) {
-        let Some(typ) = self.order.first().cloned() else {
-            self.size = 0;
-            return;
-        };
-        let m = self.types.get_mut(&typ).expect("type in order");
-        if let Some(key) = m.iter().next().cloned() {
-            self.size -= key.len();
-            m.remove(&key);
-        }
-        if m.is_empty() {
-            self.types.remove(&typ);
-            self.order.remove(0);
-        }
+    /// Marks the set as too big and frees its values.
+    fn set_too_big(&mut self) {
+        self.too_big = true;
+        self.order = Vec::new();
+        self.types = HashMap::new();
+        self.size = 0;
     }
 
     /// Go's `Result`: a set of the values, of the union of their types if
     /// there are several.
     fn result(&self, rctx: &Context) -> TypedBytes {
+        if self.too_big {
+            return error(rctx, TOO_BIG);
+        }
         if self.order.is_empty() {
             return TypedBytes {
                 typ: Type::NULL,
@@ -133,6 +144,13 @@ impl AggFunc for UnionAgg {
         if partial.kind() == Kind::Null {
             return Ok(());
         }
+        if partial.kind() == Kind::Error {
+            // A partial set that was too big.
+            for &g in groups {
+                self.unions[g as usize].set_too_big();
+            }
+            return Ok(());
+        }
         let (elem_groups, values) = expand_container(groups, partial)?;
         let typ = values.typ();
         let mut b = Builder::new();
@@ -160,5 +178,70 @@ impl AggFunc for UnionAgg {
 
     fn result_as_partial(&mut self, rctx: &Context) -> Any {
         self.result(rctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use superdb_vector::{Int, to_values};
+
+    use super::*;
+
+    fn result(u: &mut UnionAgg, rctx: &Context) -> Vec<String> {
+        let mut f = superdb::sup::Formatter::new();
+        let vals = to_values(&u.result(rctx)).unwrap();
+        vals.iter().map(|v| f.format(v)).collect()
+    }
+
+    #[test]
+    fn too_big() {
+        let rctx = Context::new(superdb::Context::new());
+        // Each int64 body here is 8 bytes, so 9 distinct values exceed
+        // the test limit of 64 bytes, in any order and however they're
+        // split into partials.
+        let vals: Vec<i64> = (0..9).map(|i| i64::MAX - i).collect();
+        let want = vec![format!("error(\"{TOO_BIG}\")"), "set[1]".to_string()];
+        for split in 0..vals.len() {
+            let mut whole = UnionAgg::default();
+            whole.resize(2);
+            let mut rev = vals.clone();
+            rev.rotate_left(split);
+            let groups = vec![0; vals.len()];
+            whole.consume(&groups, &Int::new(Type::INT64, rev.clone()).into());
+            whole.consume(&[1], &Int::new(Type::INT64, vec![1]).into());
+            assert_eq!(result(&mut whole, &rctx), want);
+
+            // Two partials, combined.
+            let (a, b) = rev.split_at(split);
+            let mut combined = UnionAgg::default();
+            combined.resize(2);
+            for part in [a, b] {
+                let mut p = UnionAgg::default();
+                p.resize(2);
+                p.consume(
+                    &vec![0; part.len()],
+                    &Int::new(Type::INT64, part.to_vec()).into(),
+                );
+                p.consume(&[1], &Int::new(Type::INT64, vec![1]).into());
+                let partial = p.result_as_partial(&rctx);
+                consume_partial(&mut combined, &partial);
+            }
+            assert_eq!(result(&mut combined, &rctx), want, "split at {split}");
+        }
+    }
+
+    /// Consumes a partial result of groups 0 and 1, one group at a time.
+    fn consume_partial(u: &mut UnionAgg, partial: &Any) {
+        for g in 0..2u32 {
+            let one = superdb_vector::pick(partial, &[g]);
+            superdb_vector::apply(
+                superdb_vector::APPLY_RIP_UNIONS,
+                &mut |vecs: &[Any]| {
+                    u.consume_as_partial(&[g], &vecs[0]).unwrap();
+                    Some(superdb_vector::Null::new(vecs[0].len()).into())
+                },
+                vec![one],
+            );
+        }
     }
 }
