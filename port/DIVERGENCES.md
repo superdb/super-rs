@@ -513,7 +513,12 @@ an entry says when that hasn't happened yet.
 ## SUP formats -0.0 as `0.` (Go bug)
 
 - What: `echo -0.0 | super -s -i json -` prints `0.`; `-j` prints
-  `-0`.  Found while comparing the JSON reader through SUP.  The Rust
-  JSON reader keeps -0.0 and its writer writes `-0`; Rust's SUP
-  formatter is superdb's, outside this port.
-- Where: Go's `sup` float formatting.  Not yet fixed in Go.
+  `-0`.  Found while comparing the JSON reader through SUP.  Go's
+  `formatFloat` takes a float equal to its conversion to int64 for an
+  integer, and -0 converts to 0.  The Rust JSON reader keeps -0.0, its
+  writer writes `-0`, and superdb's SUP formatter writes `-0.` (which
+  reads back as -0.0).
+- Where: `crates/superdb/src/sup/mod.rs` (`format_float`); Go's
+  `sup/formatter.go`.  The SUP harness (`crates/xtask/tests/sup.rs`,
+  `go_text`) computes Go's output from Rust's for these.  Not yet fixed
+  in Go.

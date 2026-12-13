@@ -193,6 +193,10 @@ pub(crate) fn format_float(v: f64, single: bool) -> String {
             "-Inf".into()
         };
     }
+    // Go formats -0 as `0.`, losing its sign (port/DIVERGENCES.md).
+    if v == 0.0 && v.is_sign_negative() {
+        return "-0.".into();
+    }
     // Go's f == float64(int64(f)), where the conversion saturates (as
     // on arm64, where the pinned Go runs; amd64 differs at the extremes).
     if single {
@@ -821,6 +825,12 @@ mod tests {
     #[test]
     fn floats() {
         assert_eq!(format_float(1.0, false), "1.");
+        // Go's formats -0 as `0.` (port/DIVERGENCES.md).
+        assert_eq!(format_float(-0.0, false), "-0.");
+        assert_eq!(format_float(-0.0, true), "-0.");
+        assert_eq!(format_float(0.0, false), "0.");
+        let v = parse_value(&Context::new(), "-0.").unwrap();
+        assert!(matches!(v, Value::Float64(x) if x == 0.0 && x.is_sign_negative()));
         assert_eq!(format_float(3.5, false), "3.5");
         assert_eq!(format_float(1234567.5, false), "1.2345675e+06");
         assert_eq!(format_float(123456.5, false), "123456.5");

@@ -405,7 +405,15 @@ fn rust_format(vals: &[Value]) -> Vec<u8> {
 /// * Go doesn't decorate an empty container at the top level, as in
 ///   `[]::[int8]`, which it formats as `[]` (except for a map whose key or
 ///   value type is a union, which formatMap decorates).
+/// * Go formats a float's -0 as `0.`.
 fn go_text(f: &mut sup::Formatter, v: &Value) -> String {
+    let unsigned;
+    let v = if has_negative_zero(v) {
+        unsigned = without_negative_zeros(v);
+        &unsigned
+    } else {
+        v
+    };
     let text = f.format(v);
     let union = |t: &Type| matches!(t.under(), Type::Union(_));
     let lost = match v {
@@ -421,6 +429,60 @@ fn go_text(f: &mut sup::Formatter, v: &Value) -> String {
     match text[start..].find("::") {
         Some(k) => text[..start + k].to_string(),
         None => text,
+    }
+}
+
+fn is_negative_zero(v: &Value) -> bool {
+    match v {
+        Value::Float16(x) | Value::Float32(x) => *x == 0.0 && x.is_sign_negative(),
+        Value::Float64(x) => *x == 0.0 && x.is_sign_negative(),
+        _ => false,
+    }
+}
+
+/// Whether `v` has a float -0 in it.
+fn has_negative_zero(v: &Value) -> bool {
+    match v {
+        Value::Record(fields) => fields.iter().any(|(_, v)| has_negative_zero(v)),
+        Value::Array(_, vals) | Value::Set(_, vals) => vals.iter().any(has_negative_zero),
+        Value::Map(_, _, entries) => entries
+            .iter()
+            .any(|(k, v)| has_negative_zero(k) || has_negative_zero(v)),
+        Value::Union(_, v)
+        | Value::Error(v)
+        | Value::Named(_, v)
+        | Value::Ref(_, v)
+        | Value::Option(_, Some(v))
+        | Value::Super(_, v, _) => has_negative_zero(v),
+        v => is_negative_zero(v),
+    }
+}
+
+/// `v` with each float -0 in it replaced by 0.
+fn without_negative_zeros(v: &Value) -> Value {
+    let w = without_negative_zeros;
+    let b = |v: &Value| Box::new(w(v));
+    match v {
+        Value::Float16(_) if is_negative_zero(v) => Value::Float16(0.0),
+        Value::Float32(_) if is_negative_zero(v) => Value::Float32(0.0),
+        Value::Float64(_) if is_negative_zero(v) => Value::Float64(0.0),
+        Value::Record(fields) => {
+            Value::Record(fields.iter().map(|(n, v)| (n.clone(), w(v))).collect())
+        }
+        Value::Array(t, vals) => Value::Array(t.clone(), vals.iter().map(w).collect()),
+        Value::Set(t, vals) => Value::Set(t.clone(), vals.iter().map(w).collect()),
+        Value::Map(k, t, entries) => Value::Map(
+            k.clone(),
+            t.clone(),
+            entries.iter().map(|(k, v)| (w(k), w(v))).collect(),
+        ),
+        Value::Union(t, v) => Value::Union(t.clone(), b(v)),
+        Value::Error(v) => Value::Error(b(v)),
+        Value::Named(n, v) => Value::Named(n.clone(), b(v)),
+        Value::Ref(r, v) => Value::Ref(r.clone(), b(v)),
+        Value::Option(t, Some(v)) => Value::Option(t.clone(), Some(b(v))),
+        Value::Super(t, v, s) => Value::Super(t.clone(), b(v), s.clone()),
+        v => v.clone(),
     }
 }
 
