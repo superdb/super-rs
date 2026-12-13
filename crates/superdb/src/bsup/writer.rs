@@ -137,10 +137,10 @@ impl<W: Write> Writer<W> {
     /// Writes `value`.
     pub fn write_value(&mut self, value: &Value) -> Result<()> {
         let ty = value.try_typ(&self.sctx)?;
-        value.check_types()?;
-        // Encoding the value as a row also checks it.
+        // Encoding the value as a row checks that its parts have the types
+        // their containers give them.
         self.scratch.clear();
-        value.encode_body(&mut self.scratch)?;
+        value.encode_checked(&mut self.scratch)?;
         if self.opts.column_frames && self.gather(value, &ty)? {
             self.columns.bytes += self.scratch.len();
         } else {
@@ -219,7 +219,7 @@ impl<W: Write> Writer<W> {
         let ty = value.try_typ(&self.sctx)?;
         let mut typedefs = TypeDefsEncoder::new();
         let mut body = Vec::new();
-        value.encode_body(&mut body)?;
+        value.encode_checked(&mut body)?;
         let mut values = Vec::new();
         put_uvarint(&mut values, u64::from(typedefs.lookup_type(&ty)?));
         put_uvarint(&mut values, body.len() as u64);
@@ -453,8 +453,15 @@ mod tests {
             dup.clone(),
             Value::Array(rt.clone(), vec![dup.clone()]),
             Value::Option(rt.clone(), Some(Box::new(dup.clone()))),
-            Value::Record(vec![("x".into(), Value::Array(rt.clone(), vec![dup]))]),
+            Value::Record(vec![(
+                "x".into(),
+                Value::Array(rt.clone(), vec![dup.clone()]),
+            )]),
             Value::Array(rt.clone(), vec![Value::String("s".into())]),
+            Value::Record(vec![("x".into(), dup.clone())]),
+            // A super(all) value's type isn't checked against its value's,
+            // so only the check for duplicate fields catches this one.
+            Value::Super(Type::ALL, Box::new(dup.clone()), rt.clone()),
         ];
         for column_frames in [false, true] {
             for v in &bad {

@@ -223,55 +223,6 @@ impl Value {
         }
     }
 
-    /// Checks that each part of the value is a value of the type its
-    /// container gives it (e.g., that each element of an array is a value
-    /// of the array's element type) and that no record has two fields
-    /// with the same name, which BSUP can't encode.  (The type of a
-    /// container value is the type it holds, not one derived from its
-    /// parts, so a value can be built whose parts don't agree with it.)
-    pub(crate) fn check_types(&self) -> Result<()> {
-        fn check(v: &Value, t: &Type) -> Result<()> {
-            if !v.has_type(t) {
-                return Err(Error::msg(format!(
-                    "value {v} isn't a value of type {t} of its container"
-                )));
-            }
-            v.check_types()
-        }
-        crate::stack::grow(|| match self {
-            Value::Record(fields) => {
-                let mut names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
-                names.sort_unstable();
-                if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
-                    return Err(Error::msg(format!("duplicate field: {:?}", w[0])));
-                }
-                fields.iter().try_for_each(|(_, v)| v.check_types())
-            }
-            Value::Array(t, vals) | Value::Set(t, vals) => {
-                vals.iter().try_for_each(|v| check(v, t))
-            }
-            Value::Map(k, t, entries) => entries
-                .iter()
-                .try_for_each(|(kv, v)| check(kv, k).and_then(|_| check(v, t))),
-            Value::Union(u, v) => {
-                let Type::Union(members) = u else {
-                    return Err(Error::msg(format!("union value of non-union type {u}")));
-                };
-                match members.iter().find(|m| v.has_type(m)) {
-                    Some(m) => check(v, m),
-                    None => Err(Error::msg(format!("value {v} isn't in union type {u}"))),
-                }
-            }
-            Value::Error(v) => v.check_types(),
-            Value::Named(n, v) => check(v, n.inner()),
-            Value::Ref(r, v) => check(v, &r.1),
-            Value::Option(t, Some(v)) => check(v, t),
-            Value::Super(f, v, _) if *f != Type::ALL => check(v, f),
-            Value::Super(_, v, _) => v.check_types(),
-            _ => Ok(()),
-        })
-    }
-
     /// Returns true if the value is a value of type `t`, without creating
     /// any types.
     pub fn has_type(&self, t: &Type) -> bool {
@@ -451,6 +402,31 @@ impl Value {
 
     /// Appends the body of the value to `buf`.
     pub fn encode_body(&self, buf: &mut Vec<u8>) -> Result<()> {
+        self.encode(buf, false)
+    }
+
+    /// Like [`Value::encode_body`], but checks as it encodes that each part
+    /// of the value is a value of the type its container gives it (e.g.,
+    /// that each element of an array is a value of the array's element
+    /// type) and that no record has two fields with the same name, which
+    /// BSUP can't encode.  (The type of a container value is the type it
+    /// holds, not one derived from its parts, so a value can be built whose
+    /// parts don't agree with it.)
+    pub(crate) fn encode_checked(&self, buf: &mut Vec<u8>) -> Result<()> {
+        self.encode(buf, true)
+    }
+
+    fn encode(&self, buf: &mut Vec<u8>, check: bool) -> Result<()> {
+        // A part that isn't a value of the type `t` its container gives it.
+        let fits = |v: &Value, t: &Type| {
+            if !check || v.has_type(t) {
+                return Ok(());
+            }
+            Err(Error::msg(format!(
+                "value {v} isn't a value of type {t} of its container"
+            )))
+        };
+        let put_value = |buf: &mut Vec<u8>, v: &Value| put_value(buf, v, check);
         crate::stack::grow(|| {
             match self {
                 Value::Uint8(v) => put_uint(buf, u64::from(*v)),
@@ -481,27 +457,32 @@ impl Value {
                         put_value(buf, v)?;
                     }
                 }
-                Value::Array(_, vals) => {
+                Value::Array(t, vals) => {
                     for v in vals {
+                        fits(v, t)?;
                         put_value(buf, v)?;
                     }
                 }
                 // A set or map with one element needs no sorting (which
                 // would take time quadratic in the depth of nested ones).
-                Value::Set(_, vals) if vals.len() < 2 => {
+                Value::Set(t, vals) if vals.len() < 2 => {
                     for v in vals {
+                        fits(v, t)?;
                         put_value(buf, v)?;
                     }
                 }
-                Value::Map(_, _, entries) if entries.len() < 2 => {
+                Value::Map(kt, vt, entries) if entries.len() < 2 => {
                     for (k, v) in entries {
+                        fits(k, kt)?;
+                        fits(v, vt)?;
                         put_value(buf, k)?;
                         put_value(buf, v)?;
                     }
                 }
-                Value::Set(_, vals) => {
+                Value::Set(t, vals) => {
                     let mut elems = Vec::with_capacity(vals.len());
                     for v in vals {
+                        fits(v, t)?;
                         let mut b = Vec::new();
                         put_value(&mut b, v)?;
                         elems.push(b);
@@ -512,9 +493,11 @@ impl Value {
                         buf.extend_from_slice(&e);
                     }
                 }
-                Value::Map(_, _, entries) => {
+                Value::Map(kt, vt, entries) => {
                     let mut kvs = Vec::with_capacity(entries.len());
                     for (k, v) in entries {
+                        fits(k, kt)?;
+                        fits(v, vt)?;
                         let mut kb = Vec::new();
                         put_value(&mut kb, k)?;
                         let mut vb = Vec::new();
@@ -546,15 +529,32 @@ impl Value {
                     }
                     put_uint(buf, u64::from(*k));
                 }
-                Value::Error(v) | Value::Named(_, v) | Value::Ref(_, v) => v.encode_body(buf)?,
-                Value::Option(_, v) => match v {
+                Value::Error(v) => v.encode(buf, check)?,
+                Value::Named(n, v) => {
+                    fits(v, n.inner())?;
+                    v.encode(buf, check)?
+                }
+                Value::Ref(r, v) => {
+                    fits(v, &r.1)?;
+                    v.encode(buf, check)?
+                }
+                Value::Option(t, v) => match v {
                     Some(v) => {
+                        fits(v, t)?;
                         put_body(buf, &[]);
                         put_value(buf, v)?;
                     }
                     None => put_body(buf, &[1]),
                 },
-                Value::Super(_, v, sub) => {
+                Value::Super(f, v, sub) => {
+                    if *f != Type::ALL {
+                        fits(v, f)?;
+                    } else if check {
+                        // The records of a super(all) value aren't
+                        // matched to a type, which would check their
+                        // field names.
+                        check_field_names(v)?;
+                    }
                     put_value(buf, v)?;
                     put_body(buf, &encode_type_value(sub)?);
                 }
@@ -932,7 +932,7 @@ fn sort_set(vals: Vec<Value>) -> Vec<Value> {
         .into_iter()
         .map(|v| {
             let mut b = Vec::new();
-            let _ = put_value(&mut b, &v);
+            let _ = put_value(&mut b, &v, false);
             // The canonical order of their types (see compare_types): a
             // union's tag, then named types, primitive types by ID, and
             // other types by kind.
@@ -1012,7 +1012,7 @@ pub(crate) fn normalize_set(vals: Vec<Value>) -> Result<Vec<Value>> {
     let mut keyed = Vec::with_capacity(vals.len());
     for v in vals {
         let mut b = Vec::new();
-        put_value(&mut b, &v)?;
+        put_value(&mut b, &v, false)?;
         keyed.push((b, v));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1030,7 +1030,7 @@ pub(crate) fn normalize_map(entries: Vec<(Value, Value)>) -> Result<Vec<(Value, 
     let mut keyed = Vec::with_capacity(entries.len());
     for (k, v) in entries {
         let mut b = Vec::new();
-        put_value(&mut b, &k)?;
+        put_value(&mut b, &k, false)?;
         keyed.push((b, (k, v)));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1038,11 +1038,45 @@ pub(crate) fn normalize_map(entries: Vec<(Value, Value)>) -> Result<Vec<(Value, 
     Ok(keyed.into_iter().map(|(_, e)| e).collect())
 }
 
-fn put_value(buf: &mut Vec<u8>, v: &Value) -> Result<()> {
+fn put_value(buf: &mut Vec<u8>, v: &Value, check: bool) -> Result<()> {
     let mut b = Vec::new();
-    v.encode_body(&mut b)?;
+    v.encode(&mut b, check)?;
     put_body(buf, &b);
     Ok(())
+}
+
+/// Fails if two fields of a record in `v`, outside its containers of
+/// other kinds (which match their parts to types, checking their names),
+/// have the same name.
+fn check_field_names(v: &Value) -> Result<()> {
+    crate::stack::grow(|| match v {
+        Value::Record(fields) => {
+            check_names(fields)?;
+            fields.iter().try_for_each(|(_, v)| check_field_names(v))
+        }
+        Value::Error(v) => check_field_names(v),
+        _ => Ok(()),
+    })
+}
+
+/// Fails if two of the fields have the same name, without allocating for
+/// a record of a few fields.
+fn check_names(fields: &[(String, Value)]) -> Result<()> {
+    let dup = |name: &str| Err(Error::msg(format!("duplicate field: {name:?}")));
+    if fields.len() <= 16 {
+        for (k, (a, _)) in fields.iter().enumerate() {
+            if fields[k + 1..].iter().any(|(b, _)| a == b) {
+                return dup(a);
+            }
+        }
+        return Ok(());
+    }
+    let mut names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
+    match names.windows(2).find(|w| w[0] == w[1]) {
+        Some(w) => dup(w[0]),
+        None => Ok(()),
+    }
 }
 
 fn put_ip(buf: &mut Vec<u8>, ip: &IpAddr) {
@@ -1608,9 +1642,15 @@ mod tests {
             vec![(key(40), Value::Int64(1)), (key(8), Value::Int64(2))],
         );
         let err = m.defuse(&sctx).unwrap_err();
-        assert!(err.to_string().contains("bad network prefix length 40"), "{err}");
+        assert!(
+            err.to_string().contains("bad network prefix length 40"),
+            "{err}"
+        );
         // Formatting shows the entries.
-        assert_eq!(crate::sup::format_value(&m), "map{10.0.0.0/40:1,10.0.0.0/8:2}");
+        assert_eq!(
+            crate::sup::format_value(&m),
+            "map{10.0.0.0/40:1,10.0.0.0/8:2}"
+        );
     }
 
     #[test]
