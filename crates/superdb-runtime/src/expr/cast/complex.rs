@@ -636,7 +636,7 @@ impl ComplexCaster<'_> {
             .map(|v| v.unwrap_or_else(|| Empty::new(Type::NULL).into()))
             .collect();
         let d = flatten_unions(&Arc::new(Dynamic::new(tags, vals)));
-        let mut values = merge_same_types_in_dynamic(sctx, &d);
+        let mut values = crate::expr::merge::merge_same_types(sctx, &Any::Dynamic(d));
         if let Any::Dynamic(d) = values {
             values = Union::from_dynamic(sctx, d).into();
         }
@@ -1203,79 +1203,6 @@ fn flatten(types: &[Type]) -> Vec<Type> {
         add(&mut out, t);
     }
     superdb::unique_types(out)
-}
-
-/// Go's `vbuild.MergeSameTypesInDynamic`: `d` with its vectors of the
-/// same type merged into one.
-fn merge_same_types_in_dynamic(sctx: &superdb::Context, d: &Arc<Dynamic>) -> Any {
-    let mut by_type: Vec<(Type, Vec<u32>)> = Vec::new();
-    for (i, vec) in d.values.iter().enumerate() {
-        let typ = vec.typ();
-        match by_type.iter_mut().find(|(t, _)| *t == typ) {
-            Some((_, idx)) => idx.push(i as u32),
-            None => by_type.push((typ, vec![i as u32])),
-        }
-    }
-    if by_type.len() == d.values.len() {
-        return Any::Dynamic(d.clone());
-    }
-    if by_type.len() == 1 {
-        return merge(sctx, &d.tags, &d.values);
-    }
-    let mut remap = vec![0u32; d.values.len()];
-    let mut new_vecs = Vec::new();
-    for (_, idx) in &by_type {
-        if idx.len() > 1 {
-            let mut tag_map = vec![-1i64; d.values.len()];
-            let mut vecs = Vec::with_capacity(idx.len());
-            for (i, &tag) in idx.iter().enumerate() {
-                remap[tag as usize] = new_vecs.len() as u32;
-                tag_map[tag as usize] = i as i64;
-                vecs.push(d.values[tag as usize].clone());
-            }
-            let tags: Vec<u32> = d
-                .tags
-                .iter()
-                .filter_map(|&t| u32::try_from(tag_map[t as usize]).ok())
-                .collect();
-            new_vecs.push(merge(sctx, &tags, &vecs));
-        } else {
-            remap[idx[0] as usize] = new_vecs.len() as u32;
-            new_vecs.push(d.values[idx[0] as usize].clone());
-        }
-    }
-    let tags = d.tags.iter().map(|&t| remap[t as usize]).collect();
-    Dynamic::new(tags, new_vecs).into()
-}
-
-/// Go's `vbuild.Merge`: the vectors `vecs`, which have the same type,
-/// merged into one in the order of `tags`.
-fn merge(sctx: &superdb::Context, tags: &[u32], vecs: &[Any]) -> Any {
-    let typ = vecs[0].typ();
-    let mut b = new_value_builder(&typ);
-    let mut sb = Builder::new();
-    let mut reverse: Vec<Vec<u32>> = vec![Vec::new(); vecs.len()];
-    let mut k = 0;
-    for (i, vec) in vecs.iter().enumerate() {
-        for slot in 0..vec.len() {
-            sb.truncate();
-            vec.serialize(&mut sb, slot);
-            b.write(scode::body(sb.bytes()));
-            reverse[i].push(k);
-            k += 1;
-        }
-    }
-    let out = b.build(sctx);
-    let mut counts = vec![0usize; vecs.len()];
-    let index: Vec<u32> = tags
-        .iter()
-        .map(|&tag| {
-            let i = reverse[tag as usize][counts[tag as usize]];
-            counts[tag as usize] += 1;
-            i
-        })
-        .collect();
-    pick(&out, &index)
 }
 
 /// Go's `super.BestUnionMatch`: the tag of the member of a union of

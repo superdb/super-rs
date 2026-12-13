@@ -1105,3 +1105,137 @@ differences.
   has no merge or fork yet; whoever ports them must give the merge's
   inputs (or the fork's branches) the buffering the joins have, and add
   this repro as a test.  Not yet fixed in Go.
+
+## functions: panics on arguments of named types (Go bug)
+
+- What: several functions read their arguments with `vector.IntValue`,
+  `StringValue`, `TypeValueValue` or `NetValue`, which panic on a
+  vector of a named type, or assert a vector type a named one hides.
+  - `super -s -c "type t=type values is(1, <int64>::t)"` panics; Rust
+    gives `true`.
+  - `super -s -c 'type s=string values named_type("x"::s, <int64>)'`
+    panics; Rust gives `<x>`.
+  - grok on `{p:"%{INT:i}"::n, s:"1"::n}` with `type n=string` panics;
+    Rust gives `{i:"1"}`.
+  - cidr_match on a net of a named type (`type nt=net`) panics; Rust
+    gives the match.
+  - defuse of `{a:[1::(int64|string)]::foo}` with
+    `type foo=[int64|string]` panics ("interface conversion:
+    vector.Any is *vector.Named, not *vector.Array"); Rust treats the
+    named type as a barrier and returns the value.
+- Why: a panic is a bug.  Rust reads these through helpers that look
+  through named vectors.
+- Where: `crates/superdb-runtime/src/expr/function/` (`types.rs`
+  `type_at`/`str_at`, `grok.rs`, `math/network.rs`) and
+  `expr/defuse.rs`; Go's `runtime/expr/function` and
+  `runtime/expr/defuse.go`.  Not yet fixed in Go.
+
+## functions: other panics and stack overflows (Go bug)
+
+- What, each fixed in Rust:
+  - `super -s -c 'values regexp("", "abc")'` and
+    `values regexp_replace("abc", "", "-")` panic (the cached pattern
+    starts as "" with no compiled regexp).  Rust gives `[""]` and
+    `"-a-b-c-"`.
+  - `super -s -c 'values network_of(10.1.2.3, 8::uint8)'` panics in
+    `vector.IntValue`.  Rust gives `10.0.0.0/8`.
+  - `super -s -c 'values cast(none, <missing>)'` panics.  Rust gives
+    `error({message:"cannot cast to missing",on:none})`.
+  - `super -s -c 'values defuse([]::[int64|string])'` overflows the
+    stack (read from a file, it panics with index out of range [-1]).
+    Rust gives `[]`.
+  - Casting to a recursive type recurses forever in `HasError`:
+    `echo '[{a:1,next:null},1]' | super -s -c 'type list={a:int64,next:list|null} values cast(this,<option([list])>)' -`.
+    Rust gives the list with an error element.
+  - upcast recurses forever on a nested named union: with
+    `type u=int64|{a:int64}` and input `{x:{a:1}::u}`,
+    `values upcast(this, <{x:{a:int64,b?:int64}}>)`.  Rust returns the
+    "upcast: value not a subtype of ..." error.
+  - unflatten panics when array elements are options and an index is
+    missing: `values unflatten([{path:[1],value:some(1)}])`.  Rust
+    gives `[none::int64,some(1)]`.
+  - grok patterns that refer to each other expand exponentially (48
+    definitions each `%{Pi-1}%{Pi-1}` exhaust memory).  Rust memoizes
+    the expansion and caps it at 4 MB with grok's "expression too
+    large" error.
+  - sum_type panics where `MustLookupTypeUnion` fails; Rust returns a
+    wrapped error.
+  - keys and values on an empty map view assert a `*vector.Map` that
+    `PushViewOrConst` returned as Empty (found by reading; no query
+    repro).
+- Why: a panic or a hang is a bug.
+- Where: `crates/superdb-runtime/src/expr/function/` and
+  `expr/cast/`, `expr/defuse.rs`; Go's `runtime/expr/function`,
+  `runtime/expr/cast`, `runtime/expr/defuse.go`.  Not yet fixed in Go.
+
+## functions: wrong results (Go bug)
+
+- What, each fixed in Rust:
+  - Casts to ip, net and type ignore a view's index, giving the whole
+    underlying vector:
+    `printf '{k:1,a:1.1.1.1}\n{k:2,a:2.2.2.2}\n{k:3,a:3.3.3.3}\n' | super -s -c 'where k!=1 | values a::ip' -`
+    prints three values.  Rust prints the two selected.
+  - strftime merges adjacent conversions and text into one Go layout:
+    `values strftime('_%e', 2024-03-05T00:00:00Z)` gives `" 65"`
+    (the year-day); Rust gives `"_ 5"`.  Also `'%Y_%e'` and `'_%v'`.
+  - `values abs(-128::int8)` gives `128::int8`, which is out of range
+    (its BSUP doesn't read back).  Rust returns the value unchanged, as
+    Go does for int64's minimum.
+  - parse_sup reuses one reader, keeping text buffered from earlier
+    strings: inputs `"1 2"`, `"3"`, `""` give `1`, an "unexpected EOF"
+    error on `"3"`, and `23`.  Rust gives `1`, `3`, `null`.
+  - defuse and superdefuse drop every map entry when the keys have one
+    type and the values several (`SubsetOfList` leaves the offsets
+    zero): on `map{"a":1::(int64|string),"b":"x"::(int64|string)}`,
+    `values defuse(this)` gives `map{}`.  Rust keeps the entries.
+  - downcast gives one result per element instead of per list when
+    every element fails: on rows `[1::(int64|string),2::(int64|string)]`
+    (twice) and `[]::[int64|string]`, `values downcast(this, <[string]>)`
+    gives four errors for three rows.  Rust gives one error per list
+    and `[]` for the empty one.
+  - downcast puts an error inside an option: on `{x?:"a"::(int64|string)}`,
+    `values downcast(this, <{x?:int64}>)` prints a garbage integer.
+    Rust returns the error.
+  - search skips a view's index on error and option vectors, which
+    would give a result of the wrong length (found by reading).
+- Where: `crates/superdb-runtime/src/expr/cast/`,
+  `expr/function/math/strftime.rs`, `expr/function/math.rs`,
+  `expr/function/string.rs`, `expr/defuse.rs`, `expr/downcast.rs`,
+  `expr/search.rs`.  Not yet fixed in Go.
+
+## cast: out-of-range numbers are errors (Go bug)
+
+- What: Go converts out-of-range floats to integers, durations and
+  timestamps with the platform's conversion (saturating on arm64,
+  wrapping on amd64), and reads out-of-range duration and time strings
+  the same way.  `values 9223372036854775808.::int64` gives
+  9223372036854775807, `"NaN"::float64::int64` gives 0, `"300y"::duration`
+  wraps negative, and `"1e30"::time` gives 2262-04-11T23:47:16.854775807Z.
+  Rust makes each a cast error.  One consequence:
+  `"9223372036854775807"::duration`, which Go reads as the float 2^63
+  and saturates, is an error in Rust.
+- Why: a platform-dependent result is a bug, and a value the input
+  doesn't hold is wrong.
+- Where: `crates/superdb-runtime/src/expr/cast/number.rs`,
+  `cast/string.rs`; Go's `runtime/expr/cast`.  Not yet fixed in Go.
+
+## math: results match Go on arm64
+
+- What: Go's math results depend on the platform (amd64 uses assembly
+  for exp and log; arm64 fuses multiply-adds), so the last bit of some
+  results differs between them.  Rust ports Go's math routines and
+  matches Go on arm64 bit for bit, on every platform; about 1% of
+  arguments may differ in the last bit from Go on amd64.
+- Why: one result on every platform.  Rust's libm differs from both.
+- Where: `crates/superdb-runtime/src/expr/function/math/gomath.rs`.
+
+## functions: not yet ported
+
+- What: parse_uri (Go wraps `net/url.Parse`), date strings in layouts
+  `dateparse` accepts beyond those `cast/dateparse.rs` lists, and
+  compare on values of super types are refused as not yet supported.
+  The regex crate implements Unicode 16 where Go 1.27 has Unicode 17,
+  so `\p{..}` of the four new scripts matches nothing.
+- Where: `crates/superdb-runtime/src/expr/function/string.rs`,
+  `expr/cast/dateparse.rs`, `expr/function/math/compare.rs`,
+  `expr/function/goregexp.rs`.
