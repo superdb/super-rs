@@ -789,3 +789,37 @@ differences.
   for them.
 - Why: a Rust string must be UTF-8.
 - Where: `File::line_of_pos` in `crates/superdb-compiler/src/srcfiles.rs`.
+
+## runtime: a SUP read error discards its batch's earlier values (Go bug, fixed in Rust)
+
+- What: when a SUP input fails to parse, Go's file scan returns the
+  error and none of the values before it in the same batch of 100
+  (`sbuf.puller.Pull` returns `nil, err`):
+  `printf '{x:1}\n{x:2}\n{x:' | super -s -dynamic -c pass -` prints only
+  `stdio:stdin: EOF`.  The Rust runtime returns `{x:1}` and `{x:2}`,
+  then the error.  (Without `-dynamic`, the static compile reads the
+  input first and fails with the same error, so no values are read.)
+- Why: as for jsonio above: the values before an error are good, and
+  the other readers return them.
+- Where: `ValuesReader` in `crates/superdb-runtime/src/exec.rs`; Go's
+  `sbuf/batch.go`.  Not yet fixed in Go.
+
+## runtime: merge deadlocks on a diamond DAG (Go bug, not yet ported)
+
+- What: when a fork's branches meet again at a merge and the branches
+  carry different values, Go hangs:
+  `seq 1 250 | super -s -c 'fork (where this>=120) (where this<120) | merge this' -`
+  never returns (nor with the branches swapped, given 200000 values).
+  The fork's router sends each batch to its branches in turn over
+  unbuffered channels.  The merge holds one branch's batch while it
+  waits for the other branch's first batch, so that branch's goroutine
+  stops pulling, and the router blocks sending it the next batch before
+  it reaches the other branch, which is waiting for it.
+- Why: a hang is a bug.  Joins don't hang this way: `pullRace` reads
+  both parents concurrently into unbounded buffers until one ends
+  (`fork (pass) (pass) | join on left.x=right.x` completes on 200000
+  records, buffering them all).
+- Where: Go's `runtime/op/merge.go` and `router.go`.  The Rust runtime
+  has no merge or fork yet; whoever ports them must give the merge's
+  inputs (or the fork's branches) the buffering the joins have, and add
+  this repro as a test.  Not yet fixed in Go.
