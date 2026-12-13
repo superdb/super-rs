@@ -155,6 +155,30 @@ enum Plan {
     Option(Box<Plan>),
 }
 
+/// Drops a plan without recursion, as plans can be as deep as types.
+impl Drop for Plan {
+    fn drop(&mut self) {
+        let mut work: Vec<Plan> = Vec::new();
+        let take = |plan: &mut Plan, work: &mut Vec<Plan>| match plan {
+            Plan::Record(ps) | Plan::Union(ps) => work.append(ps),
+            Plan::Array(p) | Plan::Set(p) | Plan::Option(p) => {
+                work.push(std::mem::replace(&mut **p, Plan::Copy))
+            }
+            Plan::Map(k, v) => {
+                work.push(std::mem::replace(&mut **k, Plan::Copy));
+                work.push(std::mem::replace(&mut **v, Plan::Copy));
+            }
+            Plan::Copy | Plan::Float(_) => {}
+        };
+        take(self, &mut work);
+        while let Some(mut plan) = work.pop() {
+            // Its children move to the worklist, so dropping it doesn't
+            // recurse.
+            take(&mut plan, &mut work);
+        }
+    }
+}
+
 impl Plan {
     fn new(typ: &Type) -> Plan {
         superdb_vector::stack::grow(|| {
@@ -404,5 +428,34 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(ids(&sctx, &typ, &bodies), vec![0; 200]);
         eprintln!("deep_floats: {:?}", start.elapsed());
+    }
+
+    /// Deep plans drop without overflowing the stack.
+    #[test]
+    fn deep_plans_drop() {
+        let sctx = Context::new();
+        let float = || Type::FLOAT64;
+        type Chain<'a> = Box<dyn Fn(&Type) -> Type + 'a>;
+        let mut chains: Vec<Chain> = vec![
+            Box::new(|t: &Type| {
+                sctx.lookup_type_record(vec![superdb::Field::new("a", t.clone())])
+                    .unwrap()
+            }),
+            Box::new(|t: &Type| sctx.lookup_type_array(t)),
+            Box::new(|t: &Type| sctx.lookup_type_set(t)),
+            Box::new(|t: &Type| {
+                let a = sctx.lookup_type_array(t);
+                sctx.lookup_type_union(&[a, Type::STRING]).unwrap()
+            }),
+        ];
+        for chain in chains.drain(..) {
+            let mut typ = float();
+            for _ in 0..10_000 {
+                typ = chain(&typ);
+            }
+            let plan = Plan::new(&typ);
+            assert!(!plan.is_copy());
+            drop(plan);
+        }
     }
 }

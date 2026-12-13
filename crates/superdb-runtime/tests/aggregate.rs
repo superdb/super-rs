@@ -74,6 +74,14 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
             "{k:3,lo:-2,hi:5}",
         ],
     ),
+    // The integer sum converts to a float when the first float arrives,
+    // signed and unsigned values together in two's complement.  (Go skips
+    // the uint64, giving -1.)
+    (
+        "aggregate r:=sum(x)",
+        "{x:-1} {x:18446744073709551615} {x:0.}",
+        &["{r:-2.}"],
+    ),
     // Go on arm64 fuses a multiply and an add into one instruction,
     // rounding once (1.2000000000000006); the port rounds twice, as Go
     // on amd64 does.
@@ -318,7 +326,7 @@ fn chunkings(input: &str) -> Vec<(Vec<String>, Vec<Vec<usize>>)> {
     if n >= 3 {
         let (a, b) = (n / 3, 2 * n / 3);
         let chunks = vec![chunk(&vals[..a]), chunk(&vals[a..b]), chunk(&vals[b..])];
-        out.push((chunks, vec![vec![2, 0, 1], vec![1, 2, 0]]));
+        out.push((chunks, vec![vec![0, 1, 2], vec![2, 0, 1], vec![1, 2, 0]]));
     }
     // Every value in a chunk of its own.
     if (2..=12).contains(&n) {
@@ -326,7 +334,7 @@ fn chunkings(input: &str) -> Vec<(Vec<String>, Vec<Vec<usize>>)> {
             .iter()
             .map(|v| chunk(std::slice::from_ref(v)))
             .collect();
-        out.push((chunks, vec![(0..n).rev().collect()]));
+        out.push((chunks, vec![(0..n).collect(), (0..n).rev().collect()]));
     }
     out
 }
@@ -595,11 +603,13 @@ fn big_ints() {
 
 /// Sums, mins and maxes of signed and unsigned values together, which
 /// don't depend on the order of the values in the port (see
-/// [`DIVERGENT`]).
+/// [`DIVERGENT`]), except for sums with floats, which don't run on
+/// chunks of their input.
 #[test]
 fn signed_and_unsigned() {
     for (q, input, _) in DIVERGENT {
-        check_all(&[q], &[input]);
+        let float_sum = q.contains("sum(") && input.contains('.');
+        check_all_with(&[q], &[input], !float_sum);
     }
     // Overflow of one type wraps, as in Go and as the binary + does.
     check_all(

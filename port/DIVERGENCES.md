@@ -1149,10 +1149,13 @@ differences.
     the first float arrives.  It depends on the order of the values and
     on how parallel paths split them, as float rounding already makes
     any float sum do, and also because integers wrap before they're
-    converted: with one partial per chunk, `{x:-1} {x:18446744073709551615}`
-    then `{x:0.}` sums to 1.8446744073709552e+19 unsplit (the
-    integers convert one at a time) but -2. split (the first partial's
-    integers wrap to -2 first).  Making that independent of the split
+    converted: `{x:-1} {x:18446744073709551615} {x:0.}` sums to -2.
+    in one aggregate (the integers wrap to -2 before the float arrives;
+    Go gives -1., skipping the uint64), but with one partial per chunk,
+    `{x:-1}` then `{x:18446744073709551615} {x:0.}` sums to
+    1.8446744073709552e+19 (the second partial converts the uint64 to a
+    float on its own, and the first partial's -1 is added to that).
+    Making that independent of the split
     would mean carrying unbounded integer sums in partial results, for
     inputs whose float sums depend on the split anyway.
 - Overflow of a sum of one type wraps, in Go and in the port, as the
