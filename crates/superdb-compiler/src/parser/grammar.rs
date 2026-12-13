@@ -5897,7 +5897,17 @@ impl Parser<'_> {
     //     body:SQLBodySetOp
     //     orderby:OptOrderByClause
     //     loff:OptSQLLimitOffset
+    //
+    // Memoized: an expression, a pipe operator and a table expression try
+    // a query at each parenthesis of nested ones, where it reads ahead
+    // through all of them, which takes time quadratic in the nesting
+    // (exponential in Go, where several of a pipe operator's alternatives
+    // parse it).
     fn SQLQuery(&mut self) -> Option<SQLQuery> {
+        self.memo(Rule::SQLQuery, |p| p.sql_query())
+    }
+
+    fn sql_query(&mut self) -> Option<SQLQuery> {
         self.act(|p, c| {
             let with = p.OptWithClause()?;
             let body = p.SQLBodySetOp()?;

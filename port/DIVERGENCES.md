@@ -120,9 +120,12 @@ differences.
   (`values f"{f"{f"{1}"}"}"`) takes about 3.8 times as long as the one
   inside it (10 levels take 166 s in Go), and parenthesized pipelines
   (`values 1 | ((((pass))))`), array types (`<[[[int64]]]>`) and
-  record types (`<{a:{a:int64}}>`) each about 2 to 2.7 times.  Rust
-  parses each in time linear in its depth: 6,400 nested f-strings in
-  about 30 ms in a release build.
+  record types (`<{a:{a:int64}}>`) each about 2 to 2.7 times, and an
+  unclosed `select * from (select * from (` repeated 40 times took
+  over four minutes.  Rust parses each in time linear in its depth:
+  6,400 nested f-strings in about 30 ms in a release build, and every
+  shape in `tests/parser_limits.rs`, closed or not, parses or fails in
+  under 100 ms at the depth limit.
 - How: the Rust grammar parses a shared prefix once in `BetweenExpr`
   and `ComparisonExpr` (the f-strings), `Type` (folding in
   `TypeUnion` and `TypeList`) and `Tuple` (with the next alternative
@@ -130,7 +133,9 @@ differences.
   `SQLQueryOrSetExpr`, and memoizes `LambdaExpr`, which reads ahead
   through all nested parentheses at each level, and the `!Literal`
   of `UnaryPlusOrMinus`, which parses a whole nested f-string at each
-  level.  Each change is commented in `grammar.rs`.  Reparsing gives the same match
+  level, and `SQLQuery`, which expressions, pipe operators and table
+  expressions each try at every parenthesis of nested ones.  Each
+  change is commented in `grammar.rs`.  Reparsing gives the same match
   and records the same failures, so ASTs and error positions are Go's;
   the memo replays the failures and errors that Go's reparse would
   record.  A memo hit takes constant time: the AST's enums hold their

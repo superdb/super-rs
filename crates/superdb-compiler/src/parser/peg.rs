@@ -76,6 +76,7 @@ pub(super) enum Rule {
     LambdaExpr,
     /// `Literal` in a not-predicate, whose value isn't used.
     NotLiteral,
+    SQLQuery,
 }
 
 /// The effects of parsing that a memoized result replays: the farthest

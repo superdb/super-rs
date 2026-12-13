@@ -36,6 +36,11 @@ fn parts(shape: &str) -> (&str, &str, &str, &str) {
         "casts" => ("values ", "cast(", "x", ", <int64>)"),
         "distinct counts" => ("aggregate ", "count(distinct ", "x", ")"),
         "lambda calls" => ("values ", "(lambda x: ", "x", ")(1)"),
+        // Unclosed, so that each level backtracks through those inside.
+        "unclosed parens" => ("values ", "(", "1", ""),
+        "unclosed pipes" => ("values 1 | ", "(", "pass", ""),
+        "unclosed tables" => ("select * from ", "(", "select 1", ""),
+        "unclosed subqueries" => ("select * from ", "(select * from (", "select 1", ""),
         _ => panic!("unknown shape {shape}"),
     }
 }
@@ -228,6 +233,10 @@ fn time_is_linear_in_nesting() {
         "casts",
         "distinct counts",
         "lambda calls",
+        "unclosed parens",
+        "unclosed pipes",
+        "unclosed tables",
+        "unclosed subqueries",
     ] {
         let small = time(shape, 500);
         let big = time(shape, 4000);
