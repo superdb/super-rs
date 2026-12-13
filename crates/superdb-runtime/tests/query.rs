@@ -81,28 +81,45 @@ fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 /// Values nested as deeply as the SUP reader takes (10,000 levels,
 /// counting the innermost value) and JSON as deeply as the JSON reader
-/// takes (4,096) pass through a query.
+/// takes (4,096) pass through a query, and through pass, head and tail,
+/// which pick from their vectors.
 #[test]
 fn deep_input() {
     let n = 9_999;
+    let nest = |open: &str, close: &str, n: usize| open.repeat(n) + "1" + &close.repeat(n);
     let cases = [
-        format!("{}1{}", "[".repeat(n), "]".repeat(n)),
-        format!("{}1{}", "{a:".repeat(n), "}".repeat(n)),
-        format!("{}1{}", "{a?:".repeat(9_000), "}".repeat(9_000)),
-        format!("{}1{}", "[".repeat(4_095), "]".repeat(4_095)),
-        format!("{}1{}", "{\"a\":".repeat(4_095), "}".repeat(4_095)),
+        nest("[", "]", n),
+        nest("{a:", "}", n),
+        nest("error(", ")", n),
+        nest("{a?:", "}", 9_000),
+        nest("[", "]", 4_095),
+        nest("{\"a\":", "}", 4_095),
     ];
-    for (i, input) in cases.into_iter().enumerate() {
-        let got = on_small_stack(move || {
-            let main = main_of(vec![file_scan(), output()]);
-            run(&main, &input).map(|out| (out.len(), input.len()))
-        });
-        let (out, input) = got.unwrap_or_else(|e| panic!("case {i}: {e}"));
-        // SUP output of a JSON object loses the quotes around "a".
-        assert!(
-            out > 0 && out <= input + 1,
-            "case {i}: {out} bytes of output"
-        );
+    // A name, the operator after the scan if any, and the values out.
+    type Case = (&'static str, fn() -> Option<dag::Op>, usize);
+    let ops: [Case; 4] = [
+        ("scan", || None, 2),
+        ("pass", || Some(dag::PassOp {}.into()), 2),
+        ("head 1", || Some(dag::HeadOp { count: 1 }.into()), 1),
+        ("tail 1", || Some(dag::TailOp { count: 1 }.into()), 1),
+    ];
+    for (i, value) in cases.into_iter().enumerate() {
+        for (name, op, want) in ops {
+            let input = format!("{value}\n{value}\n");
+            let got = on_small_stack(move || {
+                let body = [Some(file_scan()), op(), Some(output())];
+                let main = main_of(body.into_iter().flatten().collect());
+                run(&main, &input)
+            });
+            let out = got.unwrap_or_else(|e| panic!("case {i}, {name}: {e}"));
+            assert_eq!(out.lines().count(), want, "case {i}, {name}");
+            // SUP output of a JSON object loses the quotes around "a".
+            assert!(
+                out.len() <= value.len() * want + want,
+                "case {i}, {name}: {} bytes of output",
+                out.len()
+            );
+        }
     }
 }
 
@@ -140,6 +157,84 @@ fn deep_expression() {
     .unwrap()
     .join()
     .unwrap();
+}
+
+/// Builds the DAG `main` on a large stack, since superdb-dag recurses
+/// without growing it, and runs it on `input` on a default-sized one.
+fn run_deep(main: impl FnOnce() -> dag::Main + Send + 'static, input: &'static str) -> String {
+    std::thread::Builder::new()
+        .stack_size(512 << 20)
+        .spawn(move || {
+            let main = Arc::new(main());
+            let m = main.clone();
+            on_small_stack(move || run(&m, input)).unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// `where a.a.(...).a == 1`, as long a path as the parser allows, on
+/// records as deeply nested.
+#[test]
+fn deep_path() {
+    const N: usize = 9_999;
+    let input: &'static str =
+        Box::leak(format!("{}1{} 2", "{a:".repeat(N), "}".repeat(N)).into_boxed_str());
+    let out = run_deep(
+        || {
+            let path = dag::ThisExpr {
+                chain: vec![
+                    dag::ChainElem {
+                        id: "a".into(),
+                        noneish: false,
+                        nullish: false,
+                    };
+                    N
+                ],
+            };
+            let e = dag::BinaryExpr {
+                op: "==".into(),
+                lhs: Some(path.into()),
+                rhs: Some(dag::PrimitiveExpr { value: "1".into() }.into()),
+            };
+            let filter = dag::FilterOp {
+                expr: Some(e.into()),
+            };
+            main_of(vec![file_scan(), filter.into(), output()])
+        },
+        input,
+    );
+    assert_eq!(out.lines().count(), 1);
+}
+
+/// `values {a:{a:(...){a:this}}}`, a record expression nested as deeply
+/// as the parser allows.  (Compiling it checks whether each level is
+/// constant, which walks the levels under it, so the leaf isn't constant:
+/// a constant one is also evaluated at each level, which takes time
+/// quadratic in the depth, as in Go.)
+#[test]
+fn deep_record_expression() {
+    const N: usize = 10_000;
+    let out = run_deep(
+        || {
+            let mut e: dag::Expr = dag::ThisExpr { chain: vec![] }.into();
+            for _ in 0..N {
+                let field = dag::Field {
+                    name: "a".into(),
+                    value: Some(e),
+                };
+                e = dag::RecordExpr {
+                    elems: vec![field.into()],
+                }
+                .into();
+            }
+            let values = dag::ValuesOp { exprs: vec![e] };
+            main_of(vec![file_scan(), values.into(), output()])
+        },
+        "1",
+    );
+    assert_eq!(out.len(), N * 4 + 2);
 }
 
 /// `pull(true)` stops a query, as Go's `Query.Pull` does: it cancels

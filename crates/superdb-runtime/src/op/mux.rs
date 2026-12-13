@@ -304,4 +304,52 @@ mod tests {
         drop(mux);
         assert!(rctx.err().is_err());
     }
+
+    /// A leaf that sends endlessly, waiting in its send without watching
+    /// for cancellation (as a thread does between the moment it's parked
+    /// and when it sees the query canceled), so its output is pending
+    /// whenever the mux pulls.
+    struct Endless {
+        rctx: Arc<Context>,
+        outputs: Arc<Outputs>,
+    }
+
+    impl Puller for Endless {
+        fn pull(&mut self, _done: bool) -> Result<Option<Any>> {
+            loop {
+                let res = MuxResult {
+                    vec: Some(ints(vec![1])),
+                    label: "main".into(),
+                    err: None,
+                    pumped: false,
+                };
+                let wait = std::time::Duration::from_millis(50);
+                match self.outputs.tx.send_timeout(res, wait) {
+                    Ok(()) => return Ok(Some(ints(vec![1]))),
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => self.rctx.err()?,
+                    Err(_) => return Err(canceled()),
+                }
+            }
+        }
+    }
+
+    /// Once the query is canceled, the mux returns an error even with an
+    /// output pending, which select alone would pick half of the time.
+    #[test]
+    fn canceled_with_output_pending() {
+        let rctx = Context::new(superdb::Context::new());
+        let outputs = Arc::new(Outputs::new());
+        let leaf = Endless {
+            rctx: rctx.clone(),
+            outputs: outputs.clone(),
+        };
+        let mut mux = Mux::new(&rctx, outputs, vec![Box::new(leaf)]);
+        assert!(mux.pull(false).unwrap().is_some());
+        rctx.cancel();
+        for i in 0..64 {
+            // Let the leaf park in its send.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(mux.pull(false).is_err(), "pull {i} after cancel");
+        }
+    }
 }
