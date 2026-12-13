@@ -75,8 +75,8 @@ impl RustRuntime {
         Ok(args)
     }
 
-    /// Compiles `z`'s query with Go.  Returns the DAG, or the query's
-    /// error in `Err(Ok(..))`, or a failure to run the test in
+    /// Compiles `z`'s query with Go.  Returns the DAG as BSUP, or the
+    /// query's error in `Err(Ok(..))`, or a failure to run the test in
     /// `Err(Err(..))`.
     fn compile(
         &self,
@@ -84,7 +84,7 @@ impl RustRuntime {
         args: Vec<String>,
         dir: &std::path::Path,
         timeout: Duration,
-    ) -> Result<superdb_dag::Main, Result<String, String>> {
+    ) -> Result<Vec<u8>, Result<String, String>> {
         let stdin = match &z.input {
             Some(input) => {
                 let path = dir.join(".ztest-stdin");
@@ -105,8 +105,7 @@ impl RustRuntime {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(Ok(stderr.strip_suffix('\n').unwrap_or(&stderr).to_string()));
         }
-        superdb_dag::Main::from_bsup(&out.stdout)
-            .map_err(|e| Err(format!("reading the DAG from super compile: {e}")))
+        Ok(out.stdout)
     }
 }
 
@@ -122,8 +121,8 @@ impl SpqRunner for RustRuntime {
             }
         };
         let dir = crate::cleanup::TempDir::new("ztest-rust").map_err(|e| e.to_string())?;
-        let main = match self.compile(z, args, dir.path(), timeout) {
-            Ok(main) => main,
+        let dag = match self.compile(z, args, dir.path(), timeout) {
+            Ok(dag) => dag,
             Err(Ok(msg)) => {
                 return Ok(SpqResult {
                     output: Vec::new(),
@@ -139,11 +138,22 @@ impl SpqRunner for RustRuntime {
         let rctx = superdb_runtime::Context::new(superdb::Context::new());
         let (tx, rx) = crossbeam_channel::bounded(1);
         let thread_rctx = rctx.clone();
+        // superdb-dag reads, builds and drops a DAG recursively without
+        // growing the stack, so a deeply nested query (the parser allows
+        // 10,000 levels) needs a large one.  Remove this when superdb-dag
+        // grows its stack as the parser does.
         let handle = std::thread::Builder::new()
             .name("ztest-rust".into())
+            .stack_size(DAG_STACK_SIZE)
             .spawn(move || {
                 let res = catch_unwind(AssertUnwindSafe(|| {
-                    run_query(&thread_rctx, Arc::new(env), &main)
+                    match superdb_dag::Main::from_bsup(&dag) {
+                        Ok(main) => run_query(&thread_rctx, Arc::new(env), &main),
+                        Err(e) => (
+                            Vec::new(),
+                            Some(format!("reading the DAG from super compile: {e}")),
+                        ),
+                    }
                 }));
                 let _ = tx.send(res);
             })
@@ -169,6 +179,10 @@ impl SpqRunner for RustRuntime {
         }
     }
 }
+
+/// The stack of the thread that reads and runs a DAG (address space, not
+/// memory, until it's used).
+const DAG_STACK_SIZE: usize = 512 << 20;
 
 /// Runs `main` and returns its output as SUP and its error, if any, as
 /// Go's `runInternal` does.
@@ -200,7 +214,14 @@ struct SupWriter {
 
 impl Pusher for SupWriter {
     fn push(&mut self, vec: &Any) -> superdb_runtime::Result<()> {
-        for v in superdb_vector::to_values(vec) {
+        // As superdb_vector::to_values, but a value superdb can't decode
+        // (e.g., one nested more than superdb::MAX_DEPTH deep) is an
+        // error, not a panic.
+        let mut b = superdb_vector::scode::Builder::new();
+        for slot in 0..vec.len() {
+            let (typ, body) = superdb_vector::value_at(&mut b, vec, slot);
+            let v = superdb::Value::decode(&superdb::Context::new(), &typ, body)
+                .map_err(|e| superdb_runtime::Error::new(e.to_string()))?;
             self.out.extend_from_slice(self.f.format(&v).as_bytes());
             self.out.push(b'\n');
         }

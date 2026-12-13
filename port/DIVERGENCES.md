@@ -808,8 +808,9 @@ differences.
 
 - What: when a fork's branches meet again at a merge and the branches
   carry different values, Go hangs:
-  `seq 1 250 | super -s -c 'fork (where this>=120) (where this<120) | merge this' -`
-  never returns (nor with the branches swapped, given 200000 values).
+  `seq 1 200000 | sed 's/.*/{x:&}/' | super -s -c 'fork (where x>=150000) (where x<150000) | merge x' -`
+  never returns, nor with the branches swapped.  (At 250 values it
+  finishes.)
   The fork's router sends each batch to its branches in turn over
   unbuffered channels.  The merge holds one branch's batch while it
   waits for the other branch's first batch, so that branch's goroutine
