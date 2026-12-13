@@ -18,7 +18,7 @@ pub fn replace_groupings(t: &mut Translator, input: Expr, groupings: &[ExprLoc])
                 true,
             );
         }
-        match e {
+        match &e {
             Expr::This(this) => {
                 if let Some(first) = this.chain.first() {
                     // Go panics on a first element other than in, out, or g,
@@ -30,10 +30,10 @@ pub fn replace_groupings(t: &mut Translator, input: Expr, groupings: &[ExprLoc])
                             this.node,
                             format!("column {} must appear in GROUP BY clause", quote(last)),
                         ));
-                        return (Expr::This(this), true);
+                        return (e, true);
                     }
                 }
-                (Expr::This(this), false)
+                (e, false)
             }
             Expr::AggRef(r) => (
                 sem::new_this(r.node, sem::new_chain(&["g".to_string(), agg_tmp(r.index)])),
@@ -41,7 +41,7 @@ pub fn replace_groupings(t: &mut Translator, input: Expr, groupings: &[ExprLoc])
             ),
             // Go panics on an AggFunc since all of them should have been
             // turned into AggRefs before this is called.
-            e => (e, false),
+            _ => (e, false),
         }
     });
     for (loc, err) in errs {
@@ -56,14 +56,23 @@ pub fn expr_match(target: &Expr, exprs: &[ExprLoc]) -> Option<usize> {
 
 pub type ExprVisitor<'a> = dyn FnMut(Expr) -> (Expr, bool) + 'a;
 
-fn walk_opt(e: Option<sem::BExpr>, visit: &mut ExprVisitor) -> Option<sem::BExpr> {
-    e.map(|e| Box::new(expr_walk(*e, visit)))
+/// Walks `e` in place.  (sem::Expr implements `Drop`, so its parts can't
+/// be moved out of it.)
+fn walk_mut(e: &mut Expr, visit: &mut ExprVisitor) {
+    let old = std::mem::replace(e, Expr::bad());
+    *e = expr_walk(old, visit);
 }
 
-fn walk_box(mut e: sem::BExpr, visit: &mut ExprVisitor) -> sem::BExpr {
-    let inner = std::mem::replace(&mut *e, Expr::bad());
-    *e = expr_walk(inner, visit);
-    e
+fn walk_opt(e: &mut Option<sem::BExpr>, visit: &mut ExprVisitor) {
+    if let Some(e) = e {
+        walk_mut(e, visit);
+    }
+}
+
+fn walk_all(es: &mut [Expr], visit: &mut ExprVisitor) {
+    for e in es {
+        walk_mut(e, visit);
+    }
 }
 
 pub fn expr_walk(e: Expr, visit: &mut ExprVisitor) -> Expr {
@@ -71,154 +80,92 @@ pub fn expr_walk(e: Expr, visit: &mut ExprVisitor) -> Expr {
 }
 
 fn expr_walk_inner(e: Expr, visit: &mut ExprVisitor) -> Expr {
-    let (e, stop) = visit(e);
+    let (mut e, stop) = visit(e);
     if stop {
         return e;
     }
-    match e {
-        Expr::AggFunc(mut e) => {
-            e.expr = walk_opt(e.expr, visit);
-            e.params = e.params.into_iter().map(|p| expr_walk(p, visit)).collect();
-            e.filter = walk_opt(e.filter, visit);
-            Expr::AggFunc(e)
+    match &mut e {
+        Expr::AggFunc(e) => {
+            walk_opt(&mut e.expr, visit);
+            walk_all(&mut e.params, visit);
+            walk_opt(&mut e.filter, visit);
         }
-        Expr::Array(mut e) => {
-            e.elems = walk_array_elems(e.elems, visit);
-            Expr::Array(e)
+        Expr::Array(e) => walk_array_elems(&mut e.elems, visit),
+        Expr::Binary(e) => {
+            walk_mut(&mut e.lhs, visit);
+            walk_mut(&mut e.rhs, visit);
         }
-        Expr::Binary(mut e) => {
-            e.lhs = walk_box(e.lhs, visit);
-            e.rhs = walk_box(e.rhs, visit);
-            Expr::Binary(e)
+        Expr::Call(e) => walk_all(&mut e.args, visit),
+        Expr::Cond(e) => {
+            walk_mut(&mut e.cond, visit);
+            walk_mut(&mut e.then, visit);
+            walk_opt(&mut e.else_, visit);
         }
-        Expr::Call(mut e) => {
-            e.args = e.args.into_iter().map(|a| expr_walk(a, visit)).collect();
-            Expr::Call(e)
+        Expr::Dot(e) => walk_mut(&mut e.lhs, visit),
+        Expr::Index(e) => {
+            walk_mut(&mut e.expr, visit);
+            walk_mut(&mut e.index, visit);
         }
-        Expr::Cond(mut e) => {
-            e.cond = walk_box(e.cond, visit);
-            e.then = walk_box(e.then, visit);
-            e.else_ = walk_opt(e.else_, visit);
-            Expr::Cond(e)
+        Expr::IsNull(e) => walk_mut(&mut e.expr, visit),
+        Expr::TypeAssert(e) => {
+            walk_mut(&mut e.expr, visit);
+            walk_mut(&mut e.typ, visit);
         }
-        Expr::Dot(mut e) => {
-            e.lhs = walk_box(e.lhs, visit);
-            Expr::Dot(e)
+        Expr::Match(e) => {
+            walk_mut(&mut e.expr, visit);
+            for c in &mut e.cases {
+                walk_mut(&mut c.typ, visit);
+                walk_mut(&mut c.input, visit);
+                walk_mut(&mut c.expr, visit);
+            }
+            walk_opt(&mut e.else_input, visit);
+            walk_opt(&mut e.else_, visit);
         }
-        Expr::Index(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            e.index = walk_box(e.index, visit);
-            Expr::Index(e)
+        Expr::MapCall(e) => walk_mut(&mut e.expr, visit),
+        Expr::Map(e) => {
+            for ent in &mut e.entries {
+                walk_mut(&mut ent.key, visit);
+                walk_mut(&mut ent.value, visit);
+            }
         }
-        Expr::IsNull(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            Expr::IsNull(e)
+        Expr::Record(e) => {
+            for elem in &mut e.elems {
+                match elem {
+                    sem::RecordElem::Field(f) => walk_mut(&mut f.value, visit),
+                    sem::RecordElem::Spread(s) => walk_mut(&mut s.expr, visit),
+                }
+            }
         }
-        Expr::TypeAssert(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            e.typ = walk_box(e.typ, visit);
-            Expr::TypeAssert(e)
+        Expr::RegexpMatch(e) => walk_mut(&mut e.expr, visit),
+        Expr::RegexpSearch(e) => walk_mut(&mut e.expr, visit),
+        Expr::SearchTerm(e) => walk_mut(&mut e.expr, visit),
+        Expr::Set(e) => walk_array_elems(&mut e.elems, visit),
+        Expr::Slice(e) => {
+            walk_mut(&mut e.expr, visit);
+            walk_opt(&mut e.from, visit);
+            walk_opt(&mut e.to, visit);
         }
-        Expr::Match(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            e.cases = e
-                .cases
-                .into_iter()
-                .map(|c| sem::MatchCase {
-                    typ: expr_walk(c.typ, visit),
-                    input: expr_walk(c.input, visit),
-                    expr: expr_walk(c.expr, visit),
-                })
-                .collect();
-            e.else_input = walk_opt(e.else_input, visit);
-            e.else_ = walk_opt(e.else_, visit);
-            Expr::Match(e)
-        }
-        Expr::MapCall(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            Expr::MapCall(e)
-        }
-        Expr::Map(mut e) => {
-            e.entries = e
-                .entries
-                .into_iter()
-                .map(|ent| sem::Entry {
-                    key: expr_walk(ent.key, visit),
-                    value: expr_walk(ent.value, visit),
-                })
-                .collect();
-            Expr::Map(e)
-        }
-        Expr::Record(mut e) => {
-            e.elems = e
-                .elems
-                .into_iter()
-                .map(|elem| match elem {
-                    sem::RecordElem::Field(f) => sem::RecordElem::Field(sem::FieldElem {
-                        node: f.node,
-                        name: f.name,
-                        value: expr_walk(f.value, visit),
-                    }),
-                    sem::RecordElem::Spread(s) => sem::RecordElem::Spread(sem::SpreadElem {
-                        node: s.node,
-                        expr: expr_walk(s.expr, visit),
-                    }),
-                })
-                .collect();
-            Expr::Record(e)
-        }
-        Expr::RegexpMatch(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            Expr::RegexpMatch(e)
-        }
-        Expr::RegexpSearch(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            Expr::RegexpSearch(e)
-        }
-        Expr::SearchTerm(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            Expr::SearchTerm(e)
-        }
-        Expr::Set(mut e) => {
-            e.elems = walk_array_elems(e.elems, visit);
-            Expr::Set(e)
-        }
-        Expr::Slice(mut e) => {
-            e.expr = walk_box(e.expr, visit);
-            e.from = walk_opt(e.from, visit);
-            e.to = walk_opt(e.to, visit);
-            Expr::Slice(e)
-        }
-        Expr::Unary(mut e) => {
-            e.operand = walk_box(e.operand, visit);
-            Expr::Unary(e)
-        }
+        Expr::Unary(e) => walk_mut(&mut e.operand, visit),
         // Go doesn't traverse a subquery ("XXX This might need to be
         // traversed?").
-        e @ (Expr::AggRef(_)
+        Expr::AggRef(_)
         | Expr::Bad(_)
         | Expr::FuncRef(_)
         | Expr::Primitive(_)
         | Expr::Subquery(_)
         | Expr::This(_)
-        | Expr::Type(_)) => e,
+        | Expr::Type(_) => {}
     }
+    e
 }
 
-fn walk_array_elems(elems: Vec<sem::ArrayElem>, visit: &mut ExprVisitor) -> Vec<sem::ArrayElem> {
-    elems
-        .into_iter()
-        .map(|elem| match elem {
-            sem::ArrayElem::Spread(s) => sem::ArrayElem::Spread(sem::SpreadElem {
-                node: s.node,
-                expr: expr_walk(s.expr, visit),
-            }),
-            sem::ArrayElem::Expr(x) => sem::ArrayElem::Expr(sem::ExprElem {
-                node: x.node,
-                expr: expr_walk(x.expr, visit),
-            }),
-        })
-        .collect()
+fn walk_array_elems(elems: &mut [sem::ArrayElem], visit: &mut ExprVisitor) {
+    for elem in elems {
+        match elem {
+            sem::ArrayElem::Spread(s) => walk_mut(&mut s.expr, visit),
+            sem::ArrayElem::Expr(x) => walk_mut(&mut x.expr, visit),
+        }
+    }
 }
 
 /// Calls `visit` on each `this` expression in `e`.

@@ -612,7 +612,8 @@ impl Translator {
         noneish: bool,
         in_type: &Type,
     ) -> (sem::Expr, Type) {
-        if let sem::Expr::This(mut this) = lhs {
+        let mut lhs = lhs;
+        if let sem::Expr::This(this) = &mut lhs {
             sem::chain_append(&mut this.chain, &id.id.name, noneish);
             this.node = loc;
             // The appended element inherits nullish from the chain (e.g., c in
@@ -622,7 +623,7 @@ impl Translator {
             } else {
                 self.ck_deref(id.id.loc, in_type, &id.id.name, noneish)
             };
-            return (sem::Expr::This(this), typ);
+            return (lhs, typ);
         }
         let typ = self.ck_deref(id.id.loc, in_type, &id.id.name, noneish);
         (
@@ -1136,7 +1137,7 @@ impl Translator {
                     // We're calling a function that is a user-operator parameter.
                     // It must be bound to a function.
                     let (f, _) = self.resolve_thunk(&th, in_type);
-                    let sem::Expr::FuncRef(func_ref) = f else {
+                    let sem::Expr::FuncRef(func_ref) = &f else {
                         self.error(
                             call.loc,
                             format!(
@@ -1254,7 +1255,8 @@ impl Translator {
         }
         let rt = self.ck_map_result_type(&arg_types[0], &typ);
         let mut args = args;
-        if let sem::Expr::Call(call_expr) = e {
+        if let sem::Expr::Call(call_expr) = &e {
+            let call_expr = call_expr.clone();
             let expr = args.swap_remove(0);
             return (
                 sem::Expr::MapCall(sem::MapCallExpr {
@@ -1393,15 +1395,15 @@ impl Translator {
     /// a field reference returning an error if not.
     fn field(&mut self, f: &ast::Expr, in_type: &Type) -> (sem::Expr, Type) {
         let (e, typ) = self.expr(f, in_type);
-        match e {
+        match &e {
             sem::Expr::This(this) => {
                 if this.chain.is_empty() {
                     self.error(f.loc(), "cannot use 'this' as a field reference");
                     return (sem::Expr::bad(), self.unknown());
                 }
-                (sem::Expr::This(this), typ)
+                (e, typ)
             }
-            sem::Expr::Bad(b) => (sem::Expr::Bad(b), self.unknown()),
+            sem::Expr::Bad(_) => (e, self.unknown()),
             _ => {
                 self.error(f.loc(), "invalid expression used as a field");
                 (sem::Expr::bad(), self.unknown())

@@ -56,6 +56,14 @@ macro_rules! stack_safe {
                 })
             }
         }
+        impl Drop for $name {
+            fn drop(&mut self) {
+                if super::stack_low() {
+                    let v = std::mem::replace(self, $name::placeholder());
+                    stacker::grow(super::STACK_SEGMENT, move || drop(v));
+                }
+            }
+        }
     };
 }
 
@@ -116,6 +124,14 @@ stack_safe!(Expr {
     Unary,
     FuncRef
 });
+
+impl Expr {
+    /// A cheap value that `Drop` leaves in place of one it moves to a new
+    /// stack.
+    fn placeholder() -> Self {
+        Expr::bad()
+    }
+}
 
 pub type BExpr = Box<Expr>;
 
@@ -599,6 +615,14 @@ pub enum Op {
     Uniq(UniqOp),
     Unnest(UnnestOp),
     Values(ValuesOp),
+}
+
+impl Op {
+    /// A cheap value that `Drop` leaves in place of one it moves to a new
+    /// stack.
+    fn placeholder() -> Self {
+        Op::Pass(PassOp { node: NONE })
+    }
 }
 
 stack_safe!(Op {

@@ -281,9 +281,19 @@ pub fn is_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
+/// When less stack than this remains, recursion moves to a new segment.
+const STACK_RED_ZONE: usize = 128 * 1024;
+/// The size of a new stack segment.
+const STACK_SEGMENT: usize = 4 * 1024 * 1024;
+
 /// Runs `f` on a stack with room to recurse.
 pub fn grow<R>(f: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(128 * 1024, 4 * 1024 * 1024, f)
+    stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, f)
+}
+
+/// Whether less than [`STACK_RED_ZONE`] of stack remains.
+fn stack_low() -> bool {
+    stacker::remaining_stack().is_none_or(|r| r < STACK_RED_ZONE)
 }
 
 /// The funcs map's type (Go's `map[string]*funcDef`).

@@ -12,7 +12,24 @@ use superdb_compiler::{compiler, parser};
 /// A query nesting `shape` `n` times.  The innermost text refers to the
 /// input, so constant evaluation doesn't fold it.
 fn nested(shape: &str, n: usize) -> String {
-    let (open, mid, close) = match shape {
+    const PIPE: &str = "values {x:1,s:'a',b:true,r:{r:null}} | values ";
+    let (prefix, open, mid, close, suffix) = match shape {
+        "sql subqueries" => ("select ", "(select ", "1", ")", ""),
+        "exists" => ("select ", "exists (select ", "1", ")", ""),
+        "in subqueries" => ("select ", "1 in (select ", "1", ")", ""),
+        "correlated subqueries" => ("select ", "(select ", "a", ")", " from (values {a:1})"),
+        _ => {
+            let (open, mid, close) = shape_parts(shape);
+            (PIPE, open, mid, close, "")
+        }
+    };
+    format!("{prefix}{}{mid}{}{suffix}", open.repeat(n), close.repeat(n))
+}
+
+/// The parts of a pipe query nesting `shape`: the opening text of each
+/// level, the innermost text and the closing text of each level.
+fn shape_parts(shape: &str) -> (&'static str, &'static str, &'static str) {
+    match shape {
         "parens" => ("(", "x", ")"),
         "arrays" => ("[", "x", "]"),
         "records" => ("{a:", "x", "}"),
@@ -27,12 +44,7 @@ fn nested(shape: &str, n: usize) -> String {
         "subqueries" => ("(values ", "x", ")"),
         "fstrings" => ("f\"{", "x", "}\""),
         _ => panic!("unknown shape {shape}"),
-    };
-    format!(
-        "values {{x:1,s:'a',b:true,r:{{r:null}}}} | values {}{mid}{}",
-        open.repeat(n),
-        close.repeat(n)
-    )
+    }
 }
 
 const SHAPES: &[&str] = &[
@@ -49,6 +61,10 @@ const SHAPES: &[&str] = &[
     "conds",
     "subqueries",
     "fstrings",
+    "sql subqueries",
+    "exists",
+    "in subqueries",
+    "correlated subqueries",
 ];
 
 /// Compiles `text` on a thread with a 2 MB stack, and clones, compares,

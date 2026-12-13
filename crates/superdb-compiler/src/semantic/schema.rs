@@ -154,7 +154,7 @@ impl RelScope {
     }
 
     pub fn resolve_qualified(&self, table: &str, col: &str) -> (Option<Path>, Option<String>) {
-        match self {
+        super::grow(|| match self {
             RelScope::Dynamic(d) => {
                 if d.table == table {
                     return (Some(vec![col.to_string()]), None);
@@ -200,74 +200,77 @@ impl RelScope {
                 }
                 (None, None)
             }
-        }
+        })
     }
 
     pub fn resolve_unqualified(&self, col: &str) -> (Option<Path>, bool, Option<String>) {
-        match self {
-            RelScope::Dynamic(_) => (Some(vec![col.to_string()]), true, None),
-            RelScope::Join(j) => j.resolve_unqualified(col),
-            RelScope::JoinUsing(j) => {
-                if j.columns.iter().any(|c| c == col) {
-                    // avoid ambiguous column reference and return arbitrarily return left side
-                    let (left, dyn_, err) = j.join.left.resolve_unqualified(col);
+        super::grow(|| {
+            match self {
+                RelScope::Dynamic(_) => (Some(vec![col.to_string()]), true, None),
+                RelScope::Join(j) => j.resolve_unqualified(col),
+                RelScope::JoinUsing(j) => {
+                    if j.columns.iter().any(|c| c == col) {
+                        // avoid ambiguous column reference and return arbitrarily return left side
+                        let (left, dyn_, err) = j.join.left.resolve_unqualified(col);
+                        if err.is_some() {
+                            return (None, dyn_, err);
+                        }
+                        return (Some(prepend("left", left.unwrap_or_default())), dyn_, None);
+                    }
+                    j.join.resolve_unqualified(col)
+                }
+                RelScope::Select(s) => {
+                    let s = s.borrow();
+                    if let Some(out) = &s.out
+                        && !s.is_grouped()
+                    {
+                        let (path, dyn_, err) =
+                            RelScope::Static(out.clone()).resolve_unqualified(col);
+                        if err.is_some() {
+                            return (None, false, err);
+                        }
+                        if let Some(path) = path {
+                            return (Some(prepend("out", path)), dyn_, None);
+                        }
+                    }
+                    let (path, dyn_, err) = s.in_.resolve_unqualified(col);
+                    if let Some(path) = path {
+                        return (Some(prepend("in", path)), dyn_, None);
+                    }
+                    (None, false, err)
+                }
+                RelScope::Static(s) => {
+                    if s.bad {
+                        return (None, false, None);
+                    }
+                    if s.has(col) {
+                        return (Some(vec![col.to_string()]), false, None);
+                    }
+                    (None, false, None)
+                }
+                RelScope::Subquery(s) => {
+                    let (path, dyn_, err) = s.inner.resolve_unqualified(col);
                     if err.is_some() {
                         return (None, dyn_, err);
                     }
-                    return (Some(prepend("left", left.unwrap_or_default())), dyn_, None);
-                }
-                j.join.resolve_unqualified(col)
-            }
-            RelScope::Select(s) => {
-                let s = s.borrow();
-                if let Some(out) = &s.out
-                    && !s.is_grouped()
-                {
-                    let (path, dyn_, err) = RelScope::Static(out.clone()).resolve_unqualified(col);
+                    if path.is_some() {
+                        return (path, dyn_, None);
+                    }
+                    let (path, dyn_, err) = s.outer.resolve_unqualified(col);
                     if err.is_some() {
-                        return (None, false, err);
+                        return (None, dyn_, err);
                     }
-                    if let Some(path) = path {
-                        return (Some(prepend("out", path)), dyn_, None);
+                    if path.is_some() {
+                        return (
+                            None,
+                            dyn_,
+                            Some("correlated subqueries not currently supported".into()),
+                        );
                     }
+                    (None, false, None)
                 }
-                let (path, dyn_, err) = s.in_.resolve_unqualified(col);
-                if let Some(path) = path {
-                    return (Some(prepend("in", path)), dyn_, None);
-                }
-                (None, false, err)
             }
-            RelScope::Static(s) => {
-                if s.bad {
-                    return (None, false, None);
-                }
-                if s.has(col) {
-                    return (Some(vec![col.to_string()]), false, None);
-                }
-                (None, false, None)
-            }
-            RelScope::Subquery(s) => {
-                let (path, dyn_, err) = s.inner.resolve_unqualified(col);
-                if err.is_some() {
-                    return (None, dyn_, err);
-                }
-                if path.is_some() {
-                    return (path, dyn_, None);
-                }
-                let (path, dyn_, err) = s.outer.resolve_unqualified(col);
-                if err.is_some() {
-                    return (None, dyn_, err);
-                }
-                if path.is_some() {
-                    return (
-                        None,
-                        dyn_,
-                        Some("correlated subqueries not currently supported".into()),
-                    );
-                }
-                (None, false, None)
-            }
-        }
+        })
     }
 
     pub fn star(
