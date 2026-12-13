@@ -20,7 +20,7 @@ use crate::ast;
 
 pub struct SqlCte {
     pub node: ast::SQLCTE,
-    pub body: Option<Seq>,
+    pub body: Option<std::rc::Rc<Seq>>,
     pub table: Option<Rc<StaticTable>>,
 }
 

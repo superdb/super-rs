@@ -1755,8 +1755,7 @@ impl Translator {
         let mut body = body;
         let mut materialized = materialized;
         if !is_correlated(&body) {
-            let single_scan =
-                matches!(body.first(), Some(sem::Op::MaterializedScan(_))) && body.len() == 1;
+            let single_scan = matches!(sem::flat(&body)[..], [sem::Op::MaterializedScan(_)]);
             if !materialized && !single_scan {
                 body = self.subquery_materialized_scan(n, false, body, Some(out_type.clone()));
             }
@@ -2147,7 +2146,12 @@ fn quote_string(e: &ast::DoubleQuoteExpr) -> Option<String> {
 }
 
 fn is_correlated(seq: &sem::Seq) -> bool {
-    match &seq[0] {
+    // A failed from leaves the subquery empty, and its error reported.  Go
+    // indexes the empty seq and panics (see port/DIVERGENCES.md).
+    let Some(first) = sem::first_op(seq) else {
+        return false;
+    };
+    match first {
         sem::Op::CommitMetaScan(_)
         | sem::Op::DBMetaScan(_)
         | sem::Op::DeleteScan(_)

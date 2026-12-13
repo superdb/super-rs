@@ -976,7 +976,14 @@ differences.
   at all (see "an expression on each value that refers to `this` is
   folded").  No refusal is reported for an expression with an error
   already reported, by the checker, say (`const x = 1 == "a" values
-  x`), where Go reports only that error.
+  x`), where Go reports only that error.  An error the checker still
+  holds may yet be dropped (a conditional's branch, the HAVING and
+  ORDER BY demand pass), so a refusal of an expression with only such
+  an error waits until analysis ends and is reported then unless an
+  error within the expression was: `values 'a' | values (this=='a') ?
+  (values 1,2 | head is_error({a:1}.b) ? 1 : 2) : 'z'` is refused, not
+  given a head count of 0.  A failed `mustEval` always leaves an error
+  (a debug assertion checks it).
 - Why: temporary, until the runtime's evaluator replaces it.
 - Where: `Interp` and `maybe_eval` in
   `crates/superdb-compiler/src/semantic/evaluator.rs`.  `dag_corpus.rs`
@@ -1030,6 +1037,26 @@ differences.
   `tests/data/dag_edges.spq`, whose queries `tests/dag_corpus.rs`
   checks against Go's DAGs with Go's names put on one line;
   `tests/subquery_names.rs`.
+- Also: Go's translator rewrites `cut a` to `cut a:=a` in the AST before
+  it names the column, so its name for `values {(values {a:1} | cut a)}`
+  is "(  values {a:1}\n  | cut a:=a\n)".  Rust rewrites a copy, and
+  names the column as typed, "(values {a:1} | cut a)".  The one-line
+  form joins the formatter's lines; a newline decoded in an f-string's
+  text stays in the name, as in Go (`values {(values f"x\ny")}`), so
+  such a name isn't strictly one line.
+
+## semantic: a subquery whose from fails panics (Go bug)
+
+- What: when a subquery's `from` fails (`values (from /a/)`, `values
+  [from /a/]`, `where exists (from /a/)`, `values {(from /a/)}`), its
+  body is empty, and Go's `isCorrelated` indexes the empty body and
+  panics.  Rust reports the from's error, as Go does for `values (from
+  /a/ | values 1)`: "cannot use regular expression with from operator
+  on local file system".
+- Why: a panic on any input is a bug.
+- Where: `is_correlated` in
+  `crates/superdb-compiler/src/semantic/expr.rs`;
+  `tests/data/dag_edges.spq`.
 
 ## semantic: formatting some operators in a subquery's column name panics (Go bug)
 

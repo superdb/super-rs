@@ -101,7 +101,7 @@ impl<'a> Dagen<'a> {
     }
 
     fn seq(&mut self, seq: &Seq) -> DSeq {
-        seq.iter().map(|op| self.op(op)).collect()
+        sem::flat(seq).into_iter().map(|op| self.op(op)).collect()
     }
 
     fn op(&mut self, op: &Op) -> DOp {
@@ -110,6 +110,8 @@ impl<'a> Dagen<'a> {
 
     fn op_inner(&mut self, op: &Op) -> DOp {
         match op {
+            // Only seq calls op, and it splices shared ops.
+            Op::Shared(_) => unreachable!("shared op in dagen"),
             Op::CommitMetaScan(op) => dag::CommitMetaScan {
                 table: op.table,
                 commit: op.commit,

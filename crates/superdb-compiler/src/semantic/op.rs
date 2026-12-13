@@ -249,7 +249,7 @@ impl Translator {
         {
             let cb = c.borrow();
             if let (Some(body), Some(table)) = (&cb.body, &cb.table) {
-                return (body.clone(), table.clone());
+                return (shared_seq(body), table.clone());
             }
         }
         if self.cte_stack.iter().any(|x| Rc::ptr_eq(x, c)) {
@@ -264,10 +264,11 @@ impl Translator {
             body = self.new_materialized_scan(cnode.loc, &cnode.name.name, body, table.typ.clone());
         }
         self.cte_stack.pop();
+        let body = Rc::new(body);
         let mut cb = c.borrow_mut();
         cb.body = Some(body.clone());
         cb.table = Some(table.clone());
-        (body, table)
+        (shared_seq(&body), table)
     }
 
     pub fn new_materialized_scan(
@@ -1387,7 +1388,10 @@ impl Translator {
             ),
             ast::Op::JoinOp(o) => self.join_op(o, seq, std::slice::from_ref(in_type)),
             ast::Op::MergeOp(o) => {
-                let ok = matches!(seq.last(), Some(sem::Op::Fork(_) | sem::Op::Switch(_)));
+                let ok = matches!(
+                    sem::last_op(&seq),
+                    Some(sem::Op::Fork(_) | sem::Op::Switch(_))
+                );
                 if !ok {
                     self.error(o.loc, "merge operator must follow fork or switch");
                 }
@@ -3053,4 +3057,9 @@ fn has_chain_prefix(chain: &superdb_dag::Chain, prefix: &superdb_dag::Chain) -> 
         return false;
     }
     (0..prefix.len()).all(|k| chain[k].id == prefix[k].id)
+}
+
+/// A seq of the one op that shares body (see `sem::Op::Shared`).
+fn shared_seq(body: &Rc<Seq>) -> Seq {
+    vec![sem::Op::Shared(sem::SharedOp { seq: body.clone() })]
 }

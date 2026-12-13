@@ -9,6 +9,7 @@ use super::sem::{ArrayElem, Assignment, Expr, Op, RecordElem, Seq, SortExpr};
 
 /// eqSeq performs a deep-equal comparison of a and b.
 pub fn eq_seq(a: &Seq, b: &Seq) -> bool {
+    let (a, b) = (super::sem::flat(a), super::sem::flat(b));
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| eq_op(a, b))
 }
 

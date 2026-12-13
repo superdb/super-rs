@@ -197,7 +197,7 @@ struct Evaluator<'a> {
 impl Evaluator<'_> {
     fn seq(&mut self, seq: &Seq) -> bool {
         let save = self.const_this;
-        for op in seq {
+        for op in super::sem::flat(seq) {
             self.const_this = self.op(op);
         }
         let const_this = self.const_this;
@@ -211,6 +211,12 @@ impl Evaluator<'_> {
 
     fn op_inner(&mut self, op: &Op) -> bool {
         match op {
+            Op::Shared(s) => {
+                for op in super::sem::flat(&s.seq) {
+                    self.const_this = self.op(op);
+                }
+                self.const_this
+            }
             Op::FileScan(_)
             | Op::HTTPScan(_)
             | Op::TableScan(_)
@@ -453,6 +459,9 @@ impl Translator {
         for (loc, err) in errs {
             self.error(loc, err);
         }
+        if val.is_none() {
+            self.must_eval_failed = true;
+        }
         val
     }
 
@@ -517,18 +526,21 @@ impl Translator {
         };
         match cx.expr(e) {
             Ok(v) => (Some(Val::new(&self.sctx, v)), Vec::new(), false, is_const),
-            // An expression with an error already reported (e.g. by the
-            // checker) needs no word that its evaluation is refused.
-            Err(_) if self.has_error_within(e.node()) => (None, Vec::new(), false, is_const),
-            Err(Unsupported(what)) => (
-                None,
-                vec![(
-                    e.node(),
-                    format!("compile-time evaluation of {what} {NEEDS_RUNTIME}"),
-                )],
-                true,
-                is_const,
-            ),
+            Err(Unsupported(what)) => {
+                let n = e.node();
+                let msg = format!("compile-time evaluation of {what} {NEEDS_RUNTIME}");
+                // An expression with an error already reported needs no
+                // word that its evaluation is refused.  One the checker
+                // holds may yet be dropped, so the refusal waits to see.
+                if self.reporter.has_error_within(n) {
+                    (None, Vec::new(), false, is_const)
+                } else if self.holds_error_within(n) {
+                    self.pending_refusals.push((n, msg));
+                    (None, Vec::new(), false, is_const)
+                } else {
+                    (None, vec![(n, msg)], true, is_const)
+                }
+            }
         }
     }
 }
@@ -732,10 +744,9 @@ impl Interp<'_> {
             ("len", [Value::String(s)]) => Value::Int64(s.chars().count() as i64),
             ("len", [Value::Array(_, e) | Value::Set(_, e)]) => Value::Int64(e.len() as i64),
             ("error", [v]) => Value::Error(Box::new(v.clone())),
-            // A value of a named type may be an error underneath.
-            ("is_error", [v]) if !matches!(v, Value::Named(..)) => {
-                Value::Bool(matches!(v, Value::Error(_)))
-            }
+            // No value of a named type gets here: a cast to one is refused,
+            // and a literal can't name a type.
+            ("is_error", [v]) => Value::Bool(matches!(v, Value::Error(_))),
             (tag, _) => return Err(Unsupported(format!("function {tag}"))),
         })
     }

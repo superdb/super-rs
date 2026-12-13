@@ -360,6 +360,11 @@ const NEEDS_RUNTIME_QUERIES: &[&str] = &[
     "values a | from f\"{trim(' a ')}.json\"",
     "values grep(trim(\" a \"), this)",
     "values {a:1} | values this[trim(\" a \")]",
+    "values 'a' | values (this=='a') ? (values 1,2 | head is_error({a:1}.b) ? 1 : 2) : 'z'",
+    "values 'a' | values (this=='a') ? (values 1,2 | head len(f\"{1.5}{is_error({a:1}.b)}\")) : 'z'",
+    "values 'a' | values (this=='a') ? (const x = f\"{1.5}{is_error({a:1}.b)}\" values x) : 'z'",
+    "values 'a' | where true ? grep(f\"{1.5}{is_error({a:1}.b)}\", this) : false",
+    "values {a:1} | values (this.a==1) ? this[f\"{1.5}{is_error({a:1}.b)}\"] : 1",
 ];
 
 /// The outcome for a query on which Rust reports `msg`, whose line `line`
@@ -715,6 +720,52 @@ const EXPECTED: &[Pin] = &[
         why: "semantic: an expression on each value that refers to `this` is folded (Go bug)",
         rust: Rust::Sup(
             "{kind:\"RobotScan\",expr:{kind:\"CallExpr\",tag:\"cast\",args:[{kind:\"CondExpr\"",
+        ),
+    },
+    Pin {
+        query: "values {(values {a:1} | cut a)}",
+        why: "semantic: column names derived from subqueries are on one line (Go bug)",
+        rust: Rust::Dag(
+            ".body[1].exprs[0].elems[0].name",
+            "\"(  values {a:1}\\n  | cut a:=a\\n)\"",
+            "\"(values {a:1} | cut a)\"",
+        ),
+    },
+    Pin {
+        query: "values {(values f\"x\\ny\")}",
+        why: "semantic: column names derived from subqueries are on one line (Go bug)",
+        rust: Rust::Dag(
+            ".body[1].exprs[0].elems[0].name",
+            "\"(  values f\\\"x\\ny\\\"\\n)\"",
+            "\"(values f\\\"x\\ny\\\")\"",
+        ),
+    },
+    Pin {
+        query: "values (from /a/)",
+        why: "semantic: a subquery whose from fails panics",
+        rust: Rust::Errors(
+            "cannot use regular expression with from operator on local file system at line 1, column 14:",
+        ),
+    },
+    Pin {
+        query: "values [from /a/]",
+        why: "semantic: a subquery whose from fails panics",
+        rust: Rust::Errors(
+            "cannot use regular expression with from operator on local file system at line 1, column 14:",
+        ),
+    },
+    Pin {
+        query: "where exists (from /a/)",
+        why: "semantic: a subquery whose from fails panics",
+        rust: Rust::Errors(
+            "cannot use regular expression with from operator on local file system at line 1, column 20:",
+        ),
+    },
+    Pin {
+        query: "values {(from /a/)}",
+        why: "semantic: a subquery whose from fails panics",
+        rust: Rust::Errors(
+            "cannot use regular expression with from operator on local file system at line 1, column 15:",
         ),
     },
 ];

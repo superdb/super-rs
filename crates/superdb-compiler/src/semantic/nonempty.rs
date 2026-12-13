@@ -14,7 +14,7 @@ impl Translator {
     }
 
     fn produces_values(&self, seq: &Seq, mut non_empty: bool) -> bool {
-        for op in seq {
+        for op in super::sem::flat(seq) {
             non_empty = self.produces_value(op, non_empty);
         }
         non_empty
@@ -26,6 +26,7 @@ impl Translator {
                 self.produces_values(&self.materialized_defs[o.tag].body, false)
             }
             Op::NullScan(_) => true,
+            Op::Shared(s) => self.produces_values(&s.seq, non_empty),
             // An aggregate without keys produces one value even with no
             // input, and with keys, a value per group.
             Op::Aggregate(o) => o.keys.is_empty() || non_empty,

@@ -397,12 +397,21 @@ impl Translator {
         }
     }
 
-    /// Reports whether an error was reported within node `n`, or is held
-    /// on the checker's stack of errors to report.
-    pub fn has_error_within(&self, n: Node) -> bool {
+    /// Reports whether the checker holds an error within node `n` on its
+    /// stack of errors to report.
+    pub fn holds_error_within(&self, n: Node) -> bool {
         let within = |loc: &Node| n.pos() >= 0 && loc.pos() >= n.pos() && loc.pos() <= n.end();
-        self.reporter.has_error_within(n)
-            || self.checker.estack.iter().flatten().any(|e| within(&e.loc))
+        self.checker.estack.iter().flatten().any(|e| within(&e.loc))
+    }
+
+    /// Reports each pending refusal (see `pending_refusals`) whose
+    /// expression has no reported error.
+    pub fn report_pending_refusals(&mut self) {
+        for (n, msg) in std::mem::take(&mut self.pending_refusals) {
+            if !self.reporter.has_error_within(n) {
+                self.error(n, msg);
+            }
+        }
     }
 
     pub fn flush_errs(&mut self, errs: ErrList) {
@@ -442,26 +451,27 @@ impl Translator {
 
     pub fn ck_seq(&mut self, typ: &Type, seq: &[Op]) -> Type {
         let mut typ = typ.clone();
-        let mut seq = seq;
+        let ops = super::sem::flat(seq);
+        let mut seq = ops.as_slice();
         while !seq.is_empty() {
             typ = defuse(&typ);
             if seq.len() >= 2
-                && let Op::Join(join) = &seq[1]
+                && let Op::Join(join) = seq[1]
             {
-                if let Op::Fork(fork) = &seq[0] {
+                if let Op::Fork(fork) = seq[0] {
                     let types = self.ck_fork(&typ, fork);
                     typ = self.ck_join(&types, join);
                     seq = &seq[2..];
                     continue;
                 }
-                if let Op::Switch(sw) = &seq[0] {
+                if let Op::Switch(sw) = seq[0] {
                     let types = self.ck_switch(&typ, sw);
                     typ = self.ck_join(&types, join);
                     seq = &seq[2..];
                     continue;
                 }
             }
-            typ = self.ck_op(&typ, &seq[0]);
+            typ = self.ck_op(&typ, seq[0]);
             seq = &seq[1..];
         }
         typ
@@ -474,6 +484,7 @@ impl Translator {
     fn ck_op_inner(&mut self, typ: &Type, op: &Op) -> Type {
         let unknown = Type::ANY;
         match op {
+            Op::Shared(s) => self.ck_seq(typ, &s.seq),
             Op::FileScan(o) => o.typ.clone().unwrap_or(unknown),
             Op::TableScan(o) => o.typ.clone().unwrap_or(unknown),
             Op::HTTPScan(o) => o.typ.clone().unwrap_or(unknown),

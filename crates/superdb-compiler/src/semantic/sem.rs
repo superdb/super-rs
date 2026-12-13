@@ -615,6 +615,52 @@ pub enum Op {
     Uniq(UniqOp),
     Unnest(UnnestOp),
     Values(ValuesOp),
+    /// Stands for the ops of a shared seq, spliced in its place.  Go shares
+    /// a CTE's body by pointer among its references (and the CTEs built on
+    /// it); copying it instead makes a chain of CTEs quadratic.  Walkers
+    /// see the spliced ops through [`flat`].
+    Shared(SharedOp),
+}
+
+/// A seq shared by reference (see [`Op::Shared`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedOp {
+    pub seq: std::rc::Rc<Seq>,
+}
+
+/// The ops of seq, with the ops of each shared op spliced in its place.
+/// Shared ops nest as deep as a chain of CTEs, so this doesn't recurse.
+pub fn flat(seq: &[Op]) -> Vec<&Op> {
+    let mut out = Vec::with_capacity(seq.len());
+    let mut stack = vec![seq.iter()];
+    while let Some(it) = stack.last_mut() {
+        match it.next() {
+            None => {
+                stack.pop();
+            }
+            Some(Op::Shared(s)) => stack.push(s.seq.iter()),
+            Some(op) => out.push(op),
+        }
+    }
+    out
+}
+
+/// The first op of seq as [`flat`] gives it.
+pub fn first_op(seq: &[Op]) -> Option<&Op> {
+    let mut op = seq.first()?;
+    while let Op::Shared(s) = op {
+        op = s.seq.first()?;
+    }
+    Some(op)
+}
+
+/// The last op of seq as [`flat`] gives it.
+pub fn last_op(seq: &[Op]) -> Option<&Op> {
+    let mut op = seq.last()?;
+    while let Op::Shared(s) = op {
+        op = s.seq.last()?;
+    }
+    Some(op)
 }
 
 impl Op {
@@ -662,7 +708,8 @@ stack_safe!(Op {
     Top,
     Uniq,
     Unnest,
-    Values
+    Values,
+    Shared
 });
 
 pub type Seq = Vec<Op>;
@@ -999,6 +1046,7 @@ impl Op {
             Op::Uniq(o) => o.node,
             Op::Unnest(o) => o.node,
             Op::Values(o) => o.node,
+            Op::Shared(_) => NONE,
         }
     }
 

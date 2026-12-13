@@ -81,9 +81,14 @@ const SHAPES: &[&str] = &[
 /// drops and, if `marshal`, marshals its DAG there.  Returns false if it
 /// doesn't parse.
 fn compile_on_small_stack(text: String, marshal: bool) -> bool {
+    compile_on_stack(text, marshal, 2 << 20)
+}
+
+/// compile_on_small_stack on a stack of `size` bytes.
+fn compile_on_stack(text: String, marshal: bool, size: usize) -> bool {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
-        .stack_size(2 << 20)
+        .stack_size(size)
         .spawn(move || {
             let Ok(ast) = parser::parse_text(&text) else {
                 tx.send(false).unwrap();
@@ -118,6 +123,21 @@ fn deepest_queries_compile_on_a_small_stack() {
             assert!(n > 0, "{shape}: no depth parses");
         }
         assert!(n >= parser::MAX_DEPTH / 8, "{shape}: only {n} levels parse");
+    }
+}
+
+/// A chain of joins nests its scopes and forks two levels a join, which a
+/// release build's small frames recurse through on 2 MB, so they're
+/// compiled on a stack small enough to overflow in either build.
+#[test]
+fn join_chains_compile_on_a_tiny_stack() {
+    for shape in ["joins", "cross joins", "comma joins", "using joins"] {
+        let mut n = parser::MAX_DEPTH;
+        while !compile_on_stack(nested(shape, n), false, 256 << 10) {
+            n /= 2;
+            assert!(n > 0, "{shape}: no depth parses");
+        }
+        assert!(n >= parser::MAX_DEPTH / 2, "{shape}: only {n} levels parse");
     }
 }
 

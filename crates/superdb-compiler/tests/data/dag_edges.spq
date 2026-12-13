@@ -99,3 +99,20 @@ from "http://a.com/x" (method f"{is_error(this) ? 'GET' : 'POST'}")
 const x = 1 == "a" values x
 const x = 1 ? 1 : 2 values x
 from f"{'a'+'b'}.json"
+values 'a' | values (this=='a') ? (values 1,2 | head is_error({a:1}.b) ? 1 : 2) : 'z'
+values 'a' | values (this=='a') ? (values 1,2 | head len(f"{1.5}{is_error({a:1}.b)}")) : 'z'
+values 'a' | values (this=='a') ? (const x = f"{1.5}{is_error({a:1}.b)}" values x) : 'z'
+values 'a' | where true ? grep(f"{1.5}{is_error({a:1}.b)}", this) : false
+values {a:1} | values (this.a==1) ? this[f"{1.5}{is_error({a:1}.b)}"] : 1
+values (a like (a like (a like 'x')))
+values (from /a/)
+values [from /a/]
+where exists (from /a/)
+values {(from /a/)}
+values {(values {a:1} | cut a)}
+values {(values f"x\ny")}
+with t as (select 1 as a) select * from t join t as u on t.a=u.a
+with t as (select 1 as a), u as (select * from t), v as (select * from u join t on true) select * from v, u
+with t as materialized (select 1 as a) select (select a from t) as x, exists (select * from t) as y
+with t as (values 1 | fork (values 2) (values 3)) select * from t
+with t as (select 1 as a) values (from t), (from t)

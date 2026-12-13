@@ -61,6 +61,13 @@ pub fn analyze(p: &AST, env: &Environment, ext_input: bool) -> Result<dag::Main,
     let (mut seq, _) = t.seq(&parsed, Type::NULL);
     let errs = t.pop_errs();
     t.flush_errs(errs);
+    t.report_pending_refusals();
+    // A failed mustEval that left no error would give a DAG that silently
+    // differs from Go's.
+    debug_assert!(
+        !t.must_eval_failed || t.reporter.check().is_err(),
+        "mustEval failed without an error"
+    );
     t.reporter.check()?;
     if !has_source(&seq) {
         // No database is attached so this is a local query and there's no
@@ -130,16 +137,16 @@ fn fuse_input_expr(e: &mut dag::Expr) {
 
 /// Go's `HasSource`.
 pub fn has_source(seq: &sem::Seq) -> bool {
-    let Some(first) = seq.first() else {
+    let Some(first) = sem::first_op(seq) else {
         return false;
     };
     use sem::Op::*;
-    match first {
+    grow(|| match first {
         FileScan(_) | HTTPScan(_) | TableScan(_) | DBMetaScan(_) | TableMetaScan(_)
         | CommitMetaScan(_) | DeleteScan(_) | MaterializedScan(_) | NullScan(_) => true,
         Fork(op) => op.paths.iter().all(has_source),
         _ => false,
-    }
+    })
 }
 
 /// Go's `reporter`: collects errors in the source files' error list.
@@ -209,6 +216,14 @@ pub struct Translator {
     /// them (see port/DIVERGENCES.md), so the translator remembers them to
     /// resolve such a reference without another error.
     pub failed_type_names: std::collections::HashSet<String>,
+    /// Refusals of the local interpreter (see evaluator.rs) held back
+    /// because the checker holds an error within the expression.  The
+    /// checker may yet drop that error, so when analysis finishes, each
+    /// refusal whose expression has no reported error is reported.
+    pub pending_refusals: Vec<(Node, String)>,
+    /// Whether a mustEval failed, which must leave an error behind (see
+    /// `analyze`).
+    pub must_eval_failed: bool,
 }
 
 impl Translator {
@@ -227,6 +242,8 @@ impl Translator {
             materialized_defs: Vec::new(),
             agg_arg_type: None,
             failed_type_names: std::collections::HashSet::new(),
+            pending_refusals: Vec::new(),
+            must_eval_failed: false,
         }
     }
 
