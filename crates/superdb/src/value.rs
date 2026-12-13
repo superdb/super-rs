@@ -921,11 +921,16 @@ pub(crate) fn defuse_type(sctx: &Context, t: &Type) -> Option<Type> {
 
 /// Returns the element type of a container whose element type was `t` and
 /// whose elements, now defused, are `vals`: the union of their types (or
-/// their type if they have one), or none if there are no elements.
-/// Without a context, it's `t`.
+/// their type if they have one).  Without a context, it's `t`.
 fn defused_elem(sctx: Option<&Context>, t: &Type, vals: &[Value]) -> Type {
+    // The element type of an empty container is none if it has a super
+    // type in it, as in Go, and is kept otherwise (e.g., the key type of a
+    // map whose value type is a super type).
     if vals.is_empty() {
-        return Type::NONE;
+        return match has_super(t) {
+            true => Type::NONE,
+            false => t.clone(),
+        };
     }
     let Some(sctx) = sctx else {
         return t.clone();
@@ -1653,8 +1658,6 @@ mod tests {
         }
     }
 
-    /// Go decodes an empty IP body as its zero netip.Addr, which it
-    /// formats as `invalid IP`; Rust rejects it.
     /// A map whose defused keys can't be encoded (to sort them) is an
     /// error, not a map without its entries.
     #[test]
@@ -1682,6 +1685,52 @@ mod tests {
         );
     }
 
+    /// A ref value is a value only of its own ref type, not of a ref type
+    /// with another table or key type.
+    #[test]
+    fn ref_values_have_their_own_types() {
+        let sctx = Context::new();
+        let (a, b) = ([1; 16], [2; 16]);
+        let t = sctx.lookup_type_ref(&a, &Type::INT64);
+        let v = match &t {
+            Type::Ref(r) => Value::Ref(r.clone(), Box::new(Value::Int64(1))),
+            _ => unreachable!(),
+        };
+        assert!(v.has_type(&t));
+        assert!(!v.has_type(&sctx.lookup_type_ref(&b, &Type::INT64)));
+        assert!(!v.has_type(&sctx.lookup_type_ref(&a, &Type::STRING)));
+        assert!(!v.has_type(&Type::INT64));
+    }
+
+    /// An empty container of values of super types defuses to one of
+    /// none, as in Go, not one of the fused type.
+    #[test]
+    fn defusing_empty_containers() {
+        let sctx = Context::new();
+        for (text, want) in [
+            ("{a:[]::[super(int64|null)]}", "{a:[none]}"),
+            ("{a:set[]::set[super(int64|null)]}", "{a:set[none]}"),
+            (
+                "{a:map{}::map{string:super(int64|null)}}",
+                "{a:map{string:none}}",
+            ),
+            (
+                "{a:map{}::map{super(int64|null):[string]}}",
+                "{a:map{none:[string]}}",
+            ),
+            (
+                "{a:map{}::map{{x:string}:{y:super(int64|null)}}}",
+                "{a:map{{x:string}:none}}",
+            ),
+        ] {
+            let v = crate::sup::parse_value(&sctx, text).unwrap();
+            let t = v.defuse(&sctx).unwrap().typ(&sctx);
+            assert_eq!(crate::sup::format_type(&t), want, "{text}");
+        }
+    }
+
+    /// Go decodes an empty IP body as its zero netip.Addr, which it
+    /// formats as `invalid IP`; Rust rejects it.
     #[test]
     fn empty_ip_is_an_error() {
         let sctx = Context::new();

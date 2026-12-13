@@ -418,6 +418,11 @@ map{}::map{int64:string}
 {a:[super(1::(int64|null),<int64>)]}
 === defuse one value
 {a:[]::[super(int64|null)]}
+=== each defuse empty containers
+{a:set[]::set[super(int64|null)]}
+{a:map{}::map{string:super(int64|null)}}
+{a:map{}::map{super(int64|null):[string]}}
+{a:map{}::map{{x:string}:{y:super(int64|null)}}}
 === defuse drops missing fields
 {a:super(missing::(int64|missing),<missing>),b:1}
 === truncated decorator [1]::[int64

@@ -442,7 +442,9 @@ impl Fmt {
             self.build(&quote_hexy(quoted_type_name(name)));
             return;
         }
-        if !empty && ty.self_describing(&mut self.implied) && !is_typed_none {
+        // (Go also requires that the value not be a typed none here, but the
+        // option type of one isn't self-describing.)
+        if !empty && ty.self_describing(&mut self.implied) {
             return;
         }
         self.build("::");
