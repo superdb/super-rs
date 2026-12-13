@@ -7,6 +7,7 @@
 //! [`List`] keeps its text and files behind an `Arc` that its errors share.
 
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
 
 /// An input to [`concat`]: plain query text or a file to read.  (Go's
@@ -24,21 +25,43 @@ pub enum Input {
     },
 }
 
+/// Go's `*fs.PathError` for `op` on the file `name`: Go's message for an
+/// OS error is the C library's in lower case, without Rust's "(os error
+/// N)".
+fn go_path_error(op: &str, name: &str, e: std::io::Error) -> std::io::Error {
+    let mut msg = e.to_string();
+    if e.raw_os_error().is_some() {
+        if let Some(i) = msg.rfind(" (os error ") {
+            msg.truncate(i);
+        }
+        if let Some(c) = msg.chars().next() {
+            msg.replace_range(..c.len_utf8(), &c.to_lowercase().to_string());
+        }
+    }
+    std::io::Error::new(e.kind(), format!("{op} {name}: {msg}"))
+}
+
 impl Input {
-    /// Returns the input's text.  An error reading a file names it, as
-    /// Go's (from `os.ReadFile`) does.
+    /// Returns the input's text.  An error reading a file says what failed
+    /// and names the file, as Go's (from `os.ReadFile`) does, e.g., `open
+    /// x.spq: no such file or directory`.
     fn load(&self) -> std::io::Result<String> {
         match self {
             Input::Plain { text, .. } => Ok(text.clone()),
             Input::File { name } => {
-                let named = |kind, msg: &dyn fmt::Display| {
-                    std::io::Error::new(kind, format!("{name}: {msg}"))
-                };
-                let bytes = std::fs::read(name).map_err(|e| named(e.kind(), &e))?;
+                let mut bytes = Vec::new();
+                std::fs::File::open(name)
+                    .map_err(|e| go_path_error("open", name, e))?
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| go_path_error("read", name, e))?;
                 // Go reads bytes; a Rust string must be UTF-8, so a file
                 // that isn't is an error here (see port/DIVERGENCES.md).
-                String::from_utf8(bytes)
-                    .map_err(|e| named(std::io::ErrorKind::InvalidData, &e.utf8_error()))
+                String::from_utf8(bytes).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{name}: {}", e.utf8_error()),
+                    )
+                })
             }
         }
     }
@@ -391,10 +414,13 @@ mod tests {
             name: missing.clone(),
         }])
         .unwrap_err();
-        assert!(
-            err.to_string().starts_with(&format!("{missing}: ")),
-            "{err}"
+        assert_eq!(
+            err.to_string(),
+            format!("open {missing}: no such file or directory")
         );
+        let name = dir.display().to_string();
+        let err = concat(&[Input::File { name: name.clone() }]).unwrap_err();
+        assert_eq!(err.to_string(), format!("read {name}: is a directory"));
         let latin1 = dir.join("latin1.spq");
         std::fs::write(&latin1, b"values '\xe9'").unwrap();
         let name = latin1.display().to_string();
