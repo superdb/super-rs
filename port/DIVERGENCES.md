@@ -87,14 +87,29 @@ an entry says when that hasn't happened yet.
 - Where: `crates/superdb/src/types.rs` (`NamedType`),
   `crates/superdb/src/sup/`.
 
-## Type decoding is depth-bounded
+## Nesting is depth-bounded
 
-- What: decoding a type value or a typedefs table fails past
-  `MAX_TYPE_DEPTH` (2000) levels of nesting.  Go recurses without a
-  bound.
-- Why: a malformed or hostile input shouldn't overflow the stack.
-- Where: `crates/superdb/src/context.rs` (`decode_type_value`),
-  `crates/superdb/src/typedefs.rs` (`TypeDefsMapper`, `MAX_TYPE_DEPTH`).
+- What: values and types nest at most `superdb::MAX_DEPTH` (10,000)
+  deep, the bound of Go's BSUP vector decoder (`MaxLocatorDepth`).
+  Deeper SUP fails to parse ("values or types nested more than 10000
+  deep"), and deeper BSUP (type values, typedefs, row values, and
+  vectors) fails to decode.  Go has no bound but that one (its
+  goroutine stacks grow to 1 GB).
+- Why: a hostile input shouldn't take unbounded stack.  Everything
+  that recurses on a value or type grows the stack as it goes
+  (`superdb::stack::grow`, on `stacker`), and values, types, and the
+  SUP parser's trees are dropped without recursing, so anything within
+  the bound works on a small stack: `crates/superdb/tests/deep.rs`
+  runs values nested 9,998 deep through SUP and BSUP on a 2 MB thread.
+- Also: Go's SUP lexer takes time quadratic in nesting when it peeks
+  at a primitive (it buffers to the next space or comma, so on
+  `error(error(...))` it scans to the end at every level).  Rust's
+  stops at delimiters too.
+- Where: `crates/superdb/src/lib.rs` (`MAX_DEPTH`),
+  `crates/superdb/src/sup/parser.rs` (`Parser::nested`),
+  `crates/superdb/src/sup/lexer.rs` (`peek_primitive`),
+  `crates/superdb/src/typedefs.rs` (`MAX_TYPE_DEPTH`),
+  `crates/superdb/src/bsup/column.rs` (`MAX_DEPTH`).
 
 ## Rebinding a typedef name returns an error
 
@@ -359,15 +374,6 @@ an entry says when that hasn't happened yet.
   expected", "bad option type: option(option(int64))").
 - Where: `crates/superdb/src/sup/analyzer.rs`; Go's `sup/analyzer.go`.
   Not yet fixed in Go.
-
-## SUP nesting is depth-bounded
-
-- What: the SUP parser fails with "values or types nested more than
-  5000 deep" (`superdb::MAX_DEPTH`).  Go's has no bound.
-- Why: a hostile input shouldn't take unbounded stack.  The parser
-  and analyzer grow the stack as they go (`stacker`), so the bound is
-  only a limit on input.
-- Where: `crates/superdb/src/sup/parser.rs` (`Parser::nested`).
 
 ## SUP float formatting at the int64 limits
 

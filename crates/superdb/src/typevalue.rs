@@ -47,81 +47,83 @@ pub(crate) fn encode_named(named: &NamedType) -> Result<Vec<u8>> {
 }
 
 fn append(buf: &mut Vec<u8>, ty: &Type, defs: &mut HashMap<String, Type>) -> Result<()> {
-    match ty {
-        Type::Primitive(p) => buf.push(p.id() as u8),
-        Type::Named(named) => {
-            if let Some(prev) = defs.get(named.name()) {
-                if prev != named.inner() {
-                    return Err(Error::Redefined(named.name().to_string()));
+    crate::stack::grow(|| {
+        match ty {
+            Type::Primitive(p) => buf.push(p.id() as u8),
+            Type::Named(named) => {
+                if let Some(prev) = defs.get(named.name()) {
+                    if prev != named.inner() {
+                        return Err(Error::Redefined(named.name().to_string()));
+                    }
+                    buf.push(TV_NAME_REF);
+                    put_name(buf, named.name());
+                } else {
+                    defs.insert(named.name().to_string(), named.inner().clone());
+                    buf.push(TV_NAME_DEF);
+                    put_name(buf, named.name());
+                    append(buf, named.inner(), defs)?;
                 }
-                buf.push(TV_NAME_REF);
-                put_name(buf, named.name());
-            } else {
-                defs.insert(named.name().to_string(), named.inner().clone());
-                buf.push(TV_NAME_DEF);
-                put_name(buf, named.name());
-                append(buf, named.inner(), defs)?;
             }
-        }
-        Type::Record(fields) => {
-            buf.push(TV_RECORD);
-            put_uvarint(buf, fields.len() as u64);
-            for f in fields.iter() {
-                put_name(buf, &f.name);
-                append(buf, &f.ty, defs)?;
+            Type::Record(fields) => {
+                buf.push(TV_RECORD);
+                put_uvarint(buf, fields.len() as u64);
+                for f in fields.iter() {
+                    put_name(buf, &f.name);
+                    append(buf, &f.ty, defs)?;
+                }
             }
-        }
-        Type::Array(t) => {
-            buf.push(TV_ARRAY);
-            append(buf, t, defs)?;
-        }
-        Type::Set(t) => {
-            buf.push(TV_SET);
-            append(buf, t, defs)?;
-        }
-        Type::Map(kv) => {
-            buf.push(TV_MAP);
-            append(buf, &kv.0, defs)?;
-            append(buf, &kv.1, defs)?;
-        }
-        Type::Union(types) => {
-            buf.push(TV_UNION);
-            put_uvarint(buf, types.len() as u64);
-            for t in types.iter() {
+            Type::Array(t) => {
+                buf.push(TV_ARRAY);
                 append(buf, t, defs)?;
             }
-        }
-        Type::Enum(symbols) => {
-            buf.push(TV_ENUM);
-            put_uvarint(buf, symbols.len() as u64);
-            for s in symbols.iter() {
-                put_name(buf, s);
+            Type::Set(t) => {
+                buf.push(TV_SET);
+                append(buf, t, defs)?;
+            }
+            Type::Map(kv) => {
+                buf.push(TV_MAP);
+                append(buf, &kv.0, defs)?;
+                append(buf, &kv.1, defs)?;
+            }
+            Type::Union(types) => {
+                buf.push(TV_UNION);
+                put_uvarint(buf, types.len() as u64);
+                for t in types.iter() {
+                    append(buf, t, defs)?;
+                }
+            }
+            Type::Enum(symbols) => {
+                buf.push(TV_ENUM);
+                put_uvarint(buf, symbols.len() as u64);
+                for s in symbols.iter() {
+                    put_name(buf, s);
+                }
+            }
+            Type::Error(t) => {
+                buf.push(TV_ERROR);
+                append(buf, t, defs)?;
+            }
+            Type::Super(t) => {
+                buf.push(TV_SUPER);
+                append(buf, t, defs)?;
+            }
+            Type::Ref(r) => {
+                buf.push(TV_REF);
+                buf.extend_from_slice(&r.0);
+                append(buf, &r.1, defs)?;
+            }
+            Type::Option(t) => {
+                buf.push(TV_OPTION);
+                append(buf, t, defs)?;
+            }
+            Type::Decimal(d) => {
+                buf.push(TV_DECIMAL);
+                put_uvarint(buf, u64::from(d.0));
+                put_uvarint(buf, u64::from(d.1));
             }
         }
-        Type::Error(t) => {
-            buf.push(TV_ERROR);
-            append(buf, t, defs)?;
-        }
-        Type::Super(t) => {
-            buf.push(TV_SUPER);
-            append(buf, t, defs)?;
-        }
-        Type::Ref(r) => {
-            buf.push(TV_REF);
-            buf.extend_from_slice(&r.0);
-            append(buf, &r.1, defs)?;
-        }
-        Type::Option(t) => {
-            buf.push(TV_OPTION);
-            append(buf, t, defs)?;
-        }
-        Type::Decimal(d) => {
-            buf.push(TV_DECIMAL);
-            put_uvarint(buf, u64::from(d.0));
-            put_uvarint(buf, u64::from(d.1));
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Decodes the type value in `buf`, which must hold exactly one type value,

@@ -72,3 +72,70 @@ pub(crate) struct TypeDecl {
     pub(crate) name: String,
     pub(crate) typ: AstType,
 }
+// The ASTs are dropped iteratively, so deeply nested ones don't overflow
+// the stack.
+
+impl Drop for AstType {
+    fn drop(&mut self) {
+        fn take(t: &mut AstType) -> AstType {
+            std::mem::replace(t, AstType::Nil)
+        }
+        fn parts(t: &mut AstType, out: &mut Vec<AstType>) {
+            match t {
+                AstType::Record(fields) => {
+                    out.extend(std::mem::take(fields).into_iter().map(|f| f.typ))
+                }
+                AstType::Union(types) => out.append(types),
+                AstType::Map(k, v) => {
+                    out.push(take(k));
+                    out.push(take(v));
+                }
+                AstType::Array(t)
+                | AstType::Set(t)
+                | AstType::Error(t)
+                | AstType::Super(t)
+                | AstType::TableRef(_, t)
+                | AstType::Option(t) => out.push(take(t)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        parts(self, &mut out);
+        while let Some(mut t) = out.pop() {
+            parts(&mut t, &mut out);
+        }
+    }
+}
+
+impl Drop for AstValue {
+    fn drop(&mut self) {
+        fn take(v: &mut AstValue) -> AstValue {
+            std::mem::replace(v, AstValue::Nil)
+        }
+        fn parts(v: &mut AstValue, out: &mut Vec<AstValue>) {
+            match v {
+                AstValue::Record(fields) => {
+                    out.extend(std::mem::take(fields).into_iter().map(|f| f.value))
+                }
+                AstValue::Array(vals) | AstValue::Set(vals) => out.append(vals),
+                AstValue::Map(entries) => {
+                    for (k, v) in std::mem::take(entries) {
+                        out.push(k);
+                        out.push(v);
+                    }
+                }
+                AstValue::Error(v)
+                | AstValue::Some(v)
+                | AstValue::Super(v, _)
+                | AstValue::Decorated(v, _)
+                | AstValue::Decls(_, v) => out.push(take(v)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        parts(self, &mut out);
+        while let Some(mut v) = out.pop() {
+            parts(&mut v, &mut out);
+        }
+    }
+}

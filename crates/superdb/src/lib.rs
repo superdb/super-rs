@@ -80,14 +80,14 @@ pub use typedefs::{
 };
 pub use types::{
     compare_types, unique_types, Field, Interned, Kind, NamedType, Primitive, Type, TypeDecimal,
-    TypeEnum, TypeMap, TypeRecord, TypeUnion, TypeWrapped, FIRST_COMPLEX_ID,
+    TypeEnum, TypeMap, TypeParts, TypeRecord, TypeRef, TypeUnion, TypeWrapped, FIRST_COMPLEX_ID,
 };
 pub use typevalue::{decode_type_value, encode_type_value};
 pub use value::Value;
 
 /// The deepest nesting of values (and of types) that `superdb` decodes or
 /// parses.  Deeper input is an error rather than a stack overflow.
-pub const MAX_DEPTH: usize = 5000;
+pub const MAX_DEPTH: usize = 10_000;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

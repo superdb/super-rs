@@ -17,7 +17,6 @@ use crate::varint::{decode_int, decode_uint, put_body, put_int, put_uint, Cursor
 /// or the union type of a union value), the value holds that type.  (Go's
 /// `super.Value` is a type and a body; this is a tree whose complex types
 /// are created in a [`Context`] when they're asked for.)
-#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     #[allow(missing_docs)]
     Uint8(u8),
@@ -120,51 +119,107 @@ impl Value {
     /// no type there: if a record value has two fields with the same name,
     /// or if a type in the value binds a name `sctx` binds to another type.
     pub fn try_typ(&self, sctx: &Context) -> Result<Type> {
-        Ok(match self {
-            Value::Uint8(_) => Type::UINT8,
-            Value::Uint16(_) => Type::UINT16,
-            Value::Uint32(_) => Type::UINT32,
-            Value::Uint64(_) => Type::UINT64,
-            Value::Int8(_) => Type::INT8,
-            Value::Int16(_) => Type::INT16,
-            Value::Int32(_) => Type::INT32,
-            Value::Int64(_) => Type::INT64,
-            Value::Duration(_) => Type::DURATION,
-            Value::Timestamp(_) => Type::TIMESTAMP,
-            Value::Float16(_) => Type::FLOAT16,
-            Value::Float32(_) => Type::FLOAT32,
-            Value::Float64(_) => Type::FLOAT64,
-            Value::Bool(_) => Type::BOOL,
-            Value::Bytes(_) => Type::BYTES,
-            Value::String(_) => Type::STRING,
-            Value::Ip(_) => Type::IP,
-            Value::Net(..) => Type::NET,
-            Value::Uuid(_) => Type::UUID,
-            Value::Type(_) => Type::TYPE,
-            Value::Null => Type::NULL,
-            Value::Missing => Type::MISSING,
-            Value::None => Type::NONE,
-            Value::Record(fields) => {
-                let mut tf = Vec::with_capacity(fields.len());
-                for (name, v) in fields {
-                    tf.push(Field::new(name.clone(), v.try_typ(sctx)?));
+        crate::stack::grow(|| {
+            Ok(match self {
+                Value::Uint8(_) => Type::UINT8,
+                Value::Uint16(_) => Type::UINT16,
+                Value::Uint32(_) => Type::UINT32,
+                Value::Uint64(_) => Type::UINT64,
+                Value::Int8(_) => Type::INT8,
+                Value::Int16(_) => Type::INT16,
+                Value::Int32(_) => Type::INT32,
+                Value::Int64(_) => Type::INT64,
+                Value::Duration(_) => Type::DURATION,
+                Value::Timestamp(_) => Type::TIMESTAMP,
+                Value::Float16(_) => Type::FLOAT16,
+                Value::Float32(_) => Type::FLOAT32,
+                Value::Float64(_) => Type::FLOAT64,
+                Value::Bool(_) => Type::BOOL,
+                Value::Bytes(_) => Type::BYTES,
+                Value::String(_) => Type::STRING,
+                Value::Ip(_) => Type::IP,
+                Value::Net(..) => Type::NET,
+                Value::Uuid(_) => Type::UUID,
+                Value::Type(_) => Type::TYPE,
+                Value::Null => Type::NULL,
+                Value::Missing => Type::MISSING,
+                Value::None => Type::NONE,
+                Value::Record(fields) => {
+                    let mut tf = Vec::with_capacity(fields.len());
+                    for (name, v) in fields {
+                        tf.push(Field::new(name.clone(), v.try_typ(sctx)?));
+                    }
+                    sctx.lookup_type_record(tf)?
                 }
-                sctx.lookup_type_record(tf)?
-            }
-            Value::Array(elem, _) => sctx.lookup_type_array(&sctx.translate_type(elem)?),
-            Value::Set(elem, _) => sctx.lookup_type_set(&sctx.translate_type(elem)?),
-            Value::Map(k, v, _) => {
-                sctx.lookup_type_map(&sctx.translate_type(k)?, &sctx.translate_type(v)?)
-            }
-            Value::Union(t, _) | Value::Enum(t, _) | Value::Reserved(t, _) => {
-                sctx.translate_type(t)?
-            }
-            Value::Error(v) => sctx.lookup_type_error(&v.try_typ(sctx)?),
-            Value::Named(n, _) => sctx.translate_type(&Type::Named(n.clone()))?,
-            Value::Ref(r, _) => sctx.translate_type(&Type::Ref(r.clone()))?,
-            Value::Option(t, _) => sctx.try_lookup_type_option(&sctx.translate_type(t)?)?,
-            Value::Super(t, ..) => sctx.lookup_type_super(t)?,
+                Value::Array(elem, _) => sctx.lookup_type_array(&sctx.translate_type(elem)?),
+                Value::Set(elem, _) => sctx.lookup_type_set(&sctx.translate_type(elem)?),
+                Value::Map(k, v, _) => {
+                    sctx.lookup_type_map(&sctx.translate_type(k)?, &sctx.translate_type(v)?)
+                }
+                Value::Union(t, _) | Value::Enum(t, _) | Value::Reserved(t, _) => {
+                    sctx.translate_type(t)?
+                }
+                Value::Error(v) => sctx.lookup_type_error(&v.try_typ(sctx)?),
+                Value::Named(n, _) => sctx.translate_type(&Type::Named(n.clone()))?,
+                Value::Ref(r, _) => sctx.translate_type(&Type::Ref(r.clone()))?,
+                Value::Option(t, _) => sctx.try_lookup_type_option(&sctx.translate_type(t)?)?,
+                Value::Super(t, ..) => sctx.lookup_type_super(t)?,
+            })
         })
+    }
+
+    /// Moves the value out of `self`, leaving null.
+    pub(crate) fn take(&mut self) -> Value {
+        std::mem::replace(self, Value::Null)
+    }
+
+    /// True if the value has no values as parts.
+    fn is_leaf(&self) -> bool {
+        match self {
+            Value::Record(fields) => fields.is_empty(),
+            Value::Array(_, vals) | Value::Set(_, vals) => vals.is_empty(),
+            Value::Map(_, _, entries) => entries.is_empty(),
+            Value::Union(..)
+            | Value::Error(_)
+            | Value::Named(..)
+            | Value::Ref(..)
+            | Value::Option(_, Some(_))
+            | Value::Super(..) => false,
+            _ => true,
+        }
+    }
+
+    /// Moves the values that are parts of the value and have parts of
+    /// their own into `out`, dropping the others.
+    fn take_parts(&mut self, out: &mut Vec<Value>) {
+        let keep = |v: &Value| !v.is_leaf();
+        match self {
+            Value::Record(fields) => out.extend(
+                std::mem::take(fields)
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .filter(keep),
+            ),
+            Value::Array(_, vals) | Value::Set(_, vals) => {
+                out.extend(std::mem::take(vals).into_iter().filter(keep))
+            }
+            Value::Map(_, _, entries) => {
+                for (k, v) in std::mem::take(entries) {
+                    out.extend([k, v].into_iter().filter(keep));
+                }
+            }
+            Value::Union(_, v)
+            | Value::Error(v)
+            | Value::Named(_, v)
+            | Value::Ref(_, v)
+            | Value::Option(_, Some(v))
+            | Value::Super(_, v, _)
+                if !v.is_leaf() =>
+            {
+                out.push(v.take())
+            }
+            _ => {}
+        }
     }
 
     /// Checks that each part of the value is a value of the type its
@@ -219,7 +274,7 @@ impl Value {
     /// Returns true if the value is a value of type `t`, without creating
     /// any types.
     pub fn has_type(&self, t: &Type) -> bool {
-        match (self, t) {
+        crate::stack::grow(|| match (self, t) {
             (Value::Record(fields), Type::Record(tf)) => {
                 fields.len() == tf.len()
                     && fields
@@ -250,7 +305,7 @@ impl Value {
             ) => false,
             (v, Type::Primitive(p)) => v.primitive() == Some(*p),
             _ => false,
-        }
+        })
     }
 
     /// Returns the primitive type of a value of a primitive type.
@@ -317,14 +372,16 @@ impl Value {
 
     /// Returns the value inside union, named, ref, option, and super values.
     pub fn under(&self) -> &Value {
-        match self {
-            Value::Union(_, v)
-            | Value::Named(_, v)
-            | Value::Ref(_, v)
-            | Value::Option(_, Some(v))
-            | Value::Super(_, v, _) => v.under(),
-            v => v,
+        let mut v = self;
+        while let Value::Union(_, x)
+        | Value::Named(_, x)
+        | Value::Ref(_, x)
+        | Value::Option(_, Some(x))
+        | Value::Super(_, x, _) = v
+        {
+            v = x;
         }
+        v
     }
 
     /// Returns the value with each value of a super type replaced by the
@@ -355,7 +412,7 @@ impl Value {
     /// Returns the kind of the value's type (that of a named type's
     /// underlying type), which needs no context.
     fn kind(&self) -> Kind {
-        match self {
+        crate::stack::grow(|| match self {
             Value::Record(_) => Kind::Record,
             Value::Array(..) => Kind::Array,
             Value::Set(..) => Kind::Set,
@@ -369,7 +426,7 @@ impl Value {
             Value::Super(..) => Kind::Super,
             Value::Reserved(t, _) => t.kind(),
             _ => Kind::Primitive,
-        }
+        })
     }
 
     /// Returns the symbol of an enum value.
@@ -390,102 +447,117 @@ impl Value {
 
     /// Appends the body of the value to `buf`.
     pub fn encode_body(&self, buf: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Value::Uint8(v) => put_uint(buf, u64::from(*v)),
-            Value::Uint16(v) => put_uint(buf, u64::from(*v)),
-            Value::Uint32(v) => put_uint(buf, u64::from(*v)),
-            Value::Uint64(v) => put_uint(buf, *v),
-            Value::Int8(v) => put_int(buf, i64::from(*v)),
-            Value::Int16(v) => put_int(buf, i64::from(*v)),
-            Value::Int32(v) => put_int(buf, i64::from(*v)),
-            Value::Int64(v) | Value::Duration(v) | Value::Timestamp(v) => put_int(buf, *v),
-            Value::Float16(v) => buf.extend_from_slice(&f32_to_f16(*v).to_le_bytes()),
-            Value::Float32(v) => buf.extend_from_slice(&v.to_le_bytes()),
-            Value::Float64(v) => buf.extend_from_slice(&v.to_le_bytes()),
-            Value::Bool(v) => buf.push(u8::from(*v)),
-            Value::Bytes(b) => buf.extend_from_slice(b),
-            Value::String(s) => buf.extend_from_slice(s.as_bytes()),
-            Value::Ip(ip) => put_ip(buf, ip),
-            Value::Net(ip, prefix) => {
-                let (addr, mask) = net_bytes(ip, *prefix)?;
-                buf.extend_from_slice(&addr);
-                buf.extend_from_slice(&mask);
-            }
-            Value::Uuid(u) => buf.extend_from_slice(u),
-            Value::Type(t) => buf.extend_from_slice(&encode_type_value(t)?),
-            Value::Null | Value::Missing | Value::None => {}
-            Value::Record(fields) => {
-                for (_, v) in fields {
-                    put_value(buf, v)?;
+        crate::stack::grow(|| {
+            match self {
+                Value::Uint8(v) => put_uint(buf, u64::from(*v)),
+                Value::Uint16(v) => put_uint(buf, u64::from(*v)),
+                Value::Uint32(v) => put_uint(buf, u64::from(*v)),
+                Value::Uint64(v) => put_uint(buf, *v),
+                Value::Int8(v) => put_int(buf, i64::from(*v)),
+                Value::Int16(v) => put_int(buf, i64::from(*v)),
+                Value::Int32(v) => put_int(buf, i64::from(*v)),
+                Value::Int64(v) | Value::Duration(v) | Value::Timestamp(v) => put_int(buf, *v),
+                Value::Float16(v) => buf.extend_from_slice(&f32_to_f16(*v).to_le_bytes()),
+                Value::Float32(v) => buf.extend_from_slice(&v.to_le_bytes()),
+                Value::Float64(v) => buf.extend_from_slice(&v.to_le_bytes()),
+                Value::Bool(v) => buf.push(u8::from(*v)),
+                Value::Bytes(b) => buf.extend_from_slice(b),
+                Value::String(s) => buf.extend_from_slice(s.as_bytes()),
+                Value::Ip(ip) => put_ip(buf, ip),
+                Value::Net(ip, prefix) => {
+                    let (addr, mask) = net_bytes(ip, *prefix)?;
+                    buf.extend_from_slice(&addr);
+                    buf.extend_from_slice(&mask);
                 }
-            }
-            Value::Array(_, vals) => {
-                for v in vals {
-                    put_value(buf, v)?;
+                Value::Uuid(u) => buf.extend_from_slice(u),
+                Value::Type(t) => buf.extend_from_slice(&encode_type_value(t)?),
+                Value::Null | Value::Missing | Value::None => {}
+                Value::Record(fields) => {
+                    for (_, v) in fields {
+                        put_value(buf, v)?;
+                    }
                 }
-            }
-            Value::Set(_, vals) => {
-                let mut elems = Vec::with_capacity(vals.len());
-                for v in vals {
+                Value::Array(_, vals) => {
+                    for v in vals {
+                        put_value(buf, v)?;
+                    }
+                }
+                // A set or map with one element needs no sorting (which
+                // would take time quadratic in the depth of nested ones).
+                Value::Set(_, vals) if vals.len() < 2 => {
+                    for v in vals {
+                        put_value(buf, v)?;
+                    }
+                }
+                Value::Map(_, _, entries) if entries.len() < 2 => {
+                    for (k, v) in entries {
+                        put_value(buf, k)?;
+                        put_value(buf, v)?;
+                    }
+                }
+                Value::Set(_, vals) => {
+                    let mut elems = Vec::with_capacity(vals.len());
+                    for v in vals {
+                        let mut b = Vec::new();
+                        put_value(&mut b, v)?;
+                        elems.push(b);
+                    }
+                    elems.sort();
+                    elems.dedup();
+                    for e in elems {
+                        buf.extend_from_slice(&e);
+                    }
+                }
+                Value::Map(_, _, entries) => {
+                    let mut kvs = Vec::with_capacity(entries.len());
+                    for (k, v) in entries {
+                        let mut kb = Vec::new();
+                        put_value(&mut kb, k)?;
+                        let mut vb = Vec::new();
+                        put_value(&mut vb, v)?;
+                        kvs.push((kb, vb));
+                    }
+                    // Sort stably by key and keep the first entry of each key.
+                    kvs.sort_by(|a, b| a.0.cmp(&b.0));
+                    kvs.dedup_by(|a, b| a.0 == b.0);
+                    for (k, v) in kvs {
+                        buf.extend_from_slice(&k);
+                        buf.extend_from_slice(&v);
+                    }
+                }
+                Value::Union(t, v) => {
+                    let tag = match t {
+                        Type::Union(members) => members.iter().position(|m| v.has_type(m)),
+                        _ => None,
+                    }
+                    .ok_or_else(|| Error::msg(format!("value {v} is not a member of union {t}")))?;
                     let mut b = Vec::new();
-                    put_value(&mut b, v)?;
-                    elems.push(b);
-                }
-                elems.sort();
-                elems.dedup();
-                for e in elems {
-                    buf.extend_from_slice(&e);
-                }
-            }
-            Value::Map(_, _, entries) => {
-                let mut kvs = Vec::with_capacity(entries.len());
-                for (k, v) in entries {
-                    let mut kb = Vec::new();
-                    put_value(&mut kb, k)?;
-                    let mut vb = Vec::new();
-                    put_value(&mut vb, v)?;
-                    kvs.push((kb, vb));
-                }
-                // Sort stably by key and keep the first entry of each key.
-                kvs.sort_by(|a, b| a.0.cmp(&b.0));
-                kvs.dedup_by(|a, b| a.0 == b.0);
-                for (k, v) in kvs {
-                    buf.extend_from_slice(&k);
-                    buf.extend_from_slice(&v);
-                }
-            }
-            Value::Union(t, v) => {
-                let tag = match t {
-                    Type::Union(members) => members.iter().position(|m| v.has_type(m)),
-                    _ => None,
-                }
-                .ok_or_else(|| Error::msg(format!("value {v} is not a member of union {t}")))?;
-                let mut b = Vec::new();
-                put_uint(&mut b, tag as u64);
-                put_body(buf, &b);
-                put_value(buf, v)?;
-            }
-            Value::Enum(t, k) => {
-                if !matches!(t, Type::Enum(symbols) if (*k as usize) < symbols.len()) {
-                    return Err(Error::msg("enum index out of range"));
-                }
-                put_uint(buf, u64::from(*k));
-            }
-            Value::Error(v) | Value::Named(_, v) | Value::Ref(_, v) => v.encode_body(buf)?,
-            Value::Option(_, v) => match v {
-                Some(v) => {
-                    put_body(buf, &[]);
+                    put_uint(&mut b, tag as u64);
+                    put_body(buf, &b);
                     put_value(buf, v)?;
                 }
-                None => put_body(buf, &[1]),
-            },
-            Value::Super(_, v, sub) => {
-                put_value(buf, v)?;
-                put_body(buf, &encode_type_value(sub)?);
+                Value::Enum(t, k) => {
+                    if !matches!(t, Type::Enum(symbols) if (*k as usize) < symbols.len()) {
+                        return Err(Error::msg("enum index out of range"));
+                    }
+                    put_uint(buf, u64::from(*k));
+                }
+                Value::Error(v) | Value::Named(_, v) | Value::Ref(_, v) => v.encode_body(buf)?,
+                Value::Option(_, v) => match v {
+                    Some(v) => {
+                        put_body(buf, &[]);
+                        put_value(buf, v)?;
+                    }
+                    None => put_body(buf, &[1]),
+                },
+                Value::Super(_, v, sub) => {
+                    put_value(buf, v)?;
+                    put_body(buf, &encode_type_value(sub)?);
+                }
+                Value::Reserved(_, b) => buf.extend_from_slice(b),
             }
-            Value::Reserved(_, b) => buf.extend_from_slice(b),
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Decodes the body of a value of type `ty`, decoding type values into
@@ -496,15 +568,21 @@ impl Value {
 }
 
 /// Returns true if `t` has a super type outside the body of a named type.
+///
+/// Each type finds out once, so this takes constant time but the first
+/// time it's asked of a type.
 pub(crate) fn has_super(t: &Type) -> bool {
-    match t {
+    use crate::types::Flag::HasSuper;
+    crate::stack::grow(|| match t {
         Type::Super(_) => true,
-        Type::Record(fields) => fields.iter().any(|f| has_super(&f.ty)),
-        Type::Array(x) | Type::Set(x) | Type::Error(x) | Type::Option(x) => has_super(x),
-        Type::Map(kv) => has_super(&kv.0) || has_super(&kv.1),
-        Type::Union(types) => types.iter().any(has_super),
+        Type::Record(a) => a.flag(HasSuper, |fields| fields.iter().any(|f| has_super(&f.ty))),
+        Type::Array(a) | Type::Set(a) | Type::Error(a) | Type::Option(a) => {
+            a.flag(HasSuper, has_super)
+        }
+        Type::Map(a) => a.flag(HasSuper, |kv| has_super(&kv.0) || has_super(&kv.1)),
+        Type::Union(a) => a.flag(HasSuper, |types| types.iter().any(has_super)),
         _ => false,
-    }
+    })
 }
 
 /// [`Value::defuse`] in `sctx`, or [`Value::defuse_for_display`] if it's
@@ -648,6 +726,9 @@ fn wrap_elems(sctx: Option<&Context>, e: &Type, vals: Vec<Value>) -> Vec<Value> 
 /// fused element type, and its elements are sorted by their kinds and then
 /// their encodings.
 fn sort_set(vals: Vec<Value>) -> Vec<Value> {
+    if vals.len() < 2 {
+        return vals;
+    }
     let mut keyed: Vec<((u8, Vec<u8>), Value)> = vals
         .into_iter()
         .map(|v| {
@@ -673,74 +754,79 @@ fn sort_set(vals: Vec<Value>) -> Vec<Value> {
 /// Converts `v`, a value of a super type's fused type, to a value of its subtype
 /// `sub`.
 fn defuse_to(sctx: Option<&Context>, v: &Value, sub: &Type) -> Value {
-    if v.has_type(sub) {
-        return defuse(sctx, v);
-    }
-    match (v, sub) {
-        (Value::Super(_, inner, s), _) => defuse_to(sctx, &defuse_to(sctx, inner, s), sub),
-        (Value::Union(_, inner), _) if !matches!(sub, Type::Union(_)) => {
-            defuse_to(sctx, inner, sub)
+    crate::stack::grow(|| {
+        if v.has_type(sub) {
+            return defuse(sctx, v);
         }
-        (_, Type::Union(members)) => {
-            let inner = match v {
-                Value::Union(_, inner) => inner,
-                v => v,
-            };
-            if members.iter().any(|m| inner.has_type(m)) {
-                return Value::Union(sub.clone(), Box::new(defuse(sctx, inner)));
+        match (v, sub) {
+            (Value::Super(_, inner, s), _) => defuse_to(sctx, &defuse_to(sctx, inner, s), sub),
+            (Value::Union(_, inner), _) if !matches!(sub, Type::Union(_)) => {
+                defuse_to(sctx, inner, sub)
             }
-            let kind = inner.kind();
-            match members.iter().find(|m| m.kind() == kind && !m.is_named()) {
-                Some(m) => Value::Union(sub.clone(), Box::new(defuse_to(sctx, inner, m))),
-                None => defuse(sctx, inner),
+            (_, Type::Union(members)) => {
+                let inner = match v {
+                    Value::Union(_, inner) => inner,
+                    v => v,
+                };
+                if members.iter().any(|m| inner.has_type(m)) {
+                    return Value::Union(sub.clone(), Box::new(defuse(sctx, inner)));
+                }
+                let kind = inner.kind();
+                match members.iter().find(|m| m.kind() == kind && !m.is_named()) {
+                    Some(m) => Value::Union(sub.clone(), Box::new(defuse_to(sctx, inner, m))),
+                    None => defuse(sctx, inner),
+                }
             }
-        }
-        (Value::Record(fields), Type::Record(sf)) => Value::Record(
-            sf.iter()
-                .filter_map(|f| {
-                    fields
-                        .iter()
-                        .find(|(n, _)| *n == f.name)
-                        .map(|(n, v)| (n.clone(), defuse_to(sctx, v, &f.ty)))
-                })
-                .collect(),
-        ),
-        (Value::Array(_, vals), Type::Array(e)) => Value::Array(
-            (**e).clone(),
-            vals.iter().map(|v| defuse_to(sctx, v, e)).collect(),
-        ),
-        (Value::Set(_, vals), Type::Set(e)) => Value::Set(
-            (**e).clone(),
-            vals.iter().map(|v| defuse_to(sctx, v, e)).collect(),
-        ),
-        (Value::Map(_, _, entries), Type::Map(kv)) => Value::Map(
-            kv.0.clone(),
-            kv.1.clone(),
-            entries
-                .iter()
-                .map(|(k, v)| (defuse_to(sctx, k, &kv.0), defuse_to(sctx, v, &kv.1)))
-                .collect(),
-        ),
-        (Value::Option(_, Some(x)), Type::Option(t)) => {
-            Value::Option((**t).clone(), Some(Box::new(defuse_to(sctx, x, t))))
-        }
-        (Value::Option(_, None), Type::Option(t)) => Value::Option((**t).clone(), None),
-        (Value::Option(_, Some(x)), _) => defuse_to(sctx, x, sub),
-        (Value::Error(x), Type::Error(t)) => Value::Error(Box::new(defuse_to(sctx, x, t))),
-        (Value::Enum(Type::Enum(symbols), k), Type::Enum(sub_symbols)) => {
-            let name = &symbols[*k as usize];
-            match sub_symbols.iter().position(|s| s == name) {
-                Some(k) => Value::Enum(sub.clone(), k as u32),
-                None => v.clone(),
+            (Value::Record(fields), Type::Record(sf)) => Value::Record(
+                sf.iter()
+                    .filter_map(|f| {
+                        fields
+                            .iter()
+                            .find(|(n, _)| *n == f.name)
+                            .map(|(n, v)| (n.clone(), defuse_to(sctx, v, &f.ty)))
+                    })
+                    .collect(),
+            ),
+            (Value::Array(_, vals), Type::Array(e)) => Value::Array(
+                (**e).clone(),
+                vals.iter().map(|v| defuse_to(sctx, v, e)).collect(),
+            ),
+            (Value::Set(_, vals), Type::Set(e)) => Value::Set(
+                (**e).clone(),
+                vals.iter().map(|v| defuse_to(sctx, v, e)).collect(),
+            ),
+            (Value::Map(_, _, entries), Type::Map(kv)) => Value::Map(
+                kv.0.clone(),
+                kv.1.clone(),
+                entries
+                    .iter()
+                    .map(|(k, v)| (defuse_to(sctx, k, &kv.0), defuse_to(sctx, v, &kv.1)))
+                    .collect(),
+            ),
+            (Value::Option(_, Some(x)), Type::Option(t)) => {
+                Value::Option((**t).clone(), Some(Box::new(defuse_to(sctx, x, t))))
             }
+            (Value::Option(_, None), Type::Option(t)) => Value::Option((**t).clone(), None),
+            (Value::Option(_, Some(x)), _) => defuse_to(sctx, x, sub),
+            (Value::Error(x), Type::Error(t)) => Value::Error(Box::new(defuse_to(sctx, x, t))),
+            (Value::Enum(Type::Enum(symbols), k), Type::Enum(sub_symbols)) => {
+                let name = &symbols[*k as usize];
+                match sub_symbols.iter().position(|s| s == name) {
+                    Some(k) => Value::Enum(sub.clone(), k as u32),
+                    None => v.clone(),
+                }
+            }
+            _ => defuse(sctx, v),
         }
-        _ => defuse(sctx, v),
-    }
+    })
 }
 
 /// Sorts the values of a set by their encodings and removes duplicates,
 /// as the set's BSUP body has them (Go's `NormalizeSet`).
 pub(crate) fn normalize_set(vals: Vec<Value>) -> Result<Vec<Value>> {
+    if vals.len() < 2 {
+        return Ok(vals);
+    }
     let mut keyed = Vec::with_capacity(vals.len());
     for v in vals {
         let mut b = Vec::new();
@@ -756,6 +842,9 @@ pub(crate) fn normalize_set(vals: Vec<Value>) -> Result<Vec<Value>> {
 /// first entry of each key, as the map's BSUP body has them (Go's
 /// `NormalizeMap`).
 pub(crate) fn normalize_map(entries: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>> {
+    if entries.len() < 2 {
+        return Ok(entries);
+    }
     let mut keyed = Vec::with_capacity(entries.len());
     for (k, v) in entries {
         let mut b = Vec::new();
@@ -798,88 +887,90 @@ fn net_bytes(ip: &IpAddr, prefix: u8) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((addr, mask))
 }
 
-const MAX_VALUE_DEPTH: usize = 2000;
-
 fn decode(sctx: &Context, ty: &Type, body: &[u8], depth: usize) -> Result<Value> {
-    if depth > MAX_VALUE_DEPTH {
-        return Err(Error::malformed("value nested too deeply"));
-    }
-    let depth = depth + 1;
-    Ok(match ty {
-        Type::Primitive(p) => decode_primitive(sctx, *p, body)?,
-        Type::Record(fields) => {
-            let mut c = Cursor::new(body);
-            let mut out = Vec::with_capacity(fields.len());
-            for f in fields.iter() {
-                out.push((f.name.clone(), decode(sctx, &f.ty, c.body()?, depth)?));
+    crate::stack::grow(|| {
+        if depth > crate::MAX_DEPTH {
+            return Err(Error::malformed("value nested too deeply"));
+        }
+        let depth = depth + 1;
+        Ok(match ty {
+            Type::Primitive(p) => decode_primitive(sctx, *p, body)?,
+            Type::Record(fields) => {
+                let mut c = Cursor::new(body);
+                let mut out = Vec::with_capacity(fields.len());
+                for f in fields.iter() {
+                    out.push((f.name.clone(), decode(sctx, &f.ty, c.body()?, depth)?));
+                }
+                check_end(&c)?;
+                Value::Record(out)
             }
-            check_end(&c)?;
-            Value::Record(out)
-        }
-        Type::Array(elem) | Type::Set(elem) => {
-            let mut c = Cursor::new(body);
-            let mut out = Vec::new();
-            while !c.is_empty() {
-                out.push(decode(sctx, elem, c.body()?, depth)?);
+            Type::Array(elem) | Type::Set(elem) => {
+                let mut c = Cursor::new(body);
+                let mut out = Vec::new();
+                while !c.is_empty() {
+                    out.push(decode(sctx, elem, c.body()?, depth)?);
+                }
+                if matches!(ty, Type::Array(_)) {
+                    Value::Array((**elem).clone(), out)
+                } else {
+                    Value::Set((**elem).clone(), out)
+                }
             }
-            if matches!(ty, Type::Array(_)) {
-                Value::Array((**elem).clone(), out)
-            } else {
-                Value::Set((**elem).clone(), out)
+            Type::Map(kv) => {
+                let mut c = Cursor::new(body);
+                let mut out = Vec::new();
+                while !c.is_empty() {
+                    let k = decode(sctx, &kv.0, c.body()?, depth)?;
+                    let v = decode(sctx, &kv.1, c.body()?, depth)?;
+                    out.push((k, v));
+                }
+                Value::Map(kv.0.clone(), kv.1.clone(), out)
             }
-        }
-        Type::Map(kv) => {
-            let mut c = Cursor::new(body);
-            let mut out = Vec::new();
-            while !c.is_empty() {
-                let k = decode(sctx, &kv.0, c.body()?, depth)?;
-                let v = decode(sctx, &kv.1, c.body()?, depth)?;
-                out.push((k, v));
+            Type::Union(types) => {
+                let mut c = Cursor::new(body);
+                let tag = decode_uint(c.body()?)?;
+                let member = types
+                    .get(tag as usize)
+                    .ok_or_else(|| Error::malformed(format!("union tag {tag} out of range")))?;
+                let v = decode(sctx, member, c.body()?, depth)?;
+                check_end(&c)?;
+                Value::Union(ty.clone(), Box::new(v))
             }
-            Value::Map(kv.0.clone(), kv.1.clone(), out)
-        }
-        Type::Union(types) => {
-            let mut c = Cursor::new(body);
-            let tag = decode_uint(c.body()?)?;
-            let member = types
-                .get(tag as usize)
-                .ok_or_else(|| Error::malformed(format!("union tag {tag} out of range")))?;
-            let v = decode(sctx, member, c.body()?, depth)?;
-            check_end(&c)?;
-            Value::Union(ty.clone(), Box::new(v))
-        }
-        Type::Enum(symbols) => {
-            let k = decode_uint(body)?;
-            if k >= symbols.len() as u64 {
-                return Err(Error::malformed("enum index out of range"));
+            Type::Enum(symbols) => {
+                let k = decode_uint(body)?;
+                if k >= symbols.len() as u64 {
+                    return Err(Error::malformed("enum index out of range"));
+                }
+                Value::Enum(ty.clone(), k as u32)
             }
-            Value::Enum(ty.clone(), k as u32)
-        }
-        Type::Error(t) => Value::Error(Box::new(decode(sctx, t, body, depth)?)),
-        Type::Named(n) => Value::Named(n.clone(), Box::new(decode(sctx, n.inner(), body, depth)?)),
-        Type::Ref(r) => Value::Ref(r.clone(), Box::new(decode(sctx, &r.1, body, depth)?)),
-        Type::Option(t) => {
-            let mut c = Cursor::new(body);
-            let tag = decode_uint(c.body()?)?;
-            let v = match tag {
-                0 => Some(Box::new(decode(sctx, t, c.body()?, depth)?)),
-                1 => None,
-                _ => return Err(Error::malformed("bad option tag")),
-            };
-            check_end(&c)?;
-            Value::Option((**t).clone(), v)
-        }
-        Type::Super(t) => {
-            let mut c = Cursor::new(body);
-            let vbody = c.body()?;
-            let sub = decode_type_value(sctx, c.body()?)?;
-            check_end(&c)?;
-            // A value of super(all) is a value of its subtype.
-            let as_type = if **t == Type::ALL { &sub } else { &**t };
-            let v = decode(sctx, as_type, vbody, depth)?;
-            Value::Super((**t).clone(), Box::new(v), sub)
-        }
-        Type::Decimal(..) => Value::Reserved(ty.clone(), body.to_vec()),
+            Type::Error(t) => Value::Error(Box::new(decode(sctx, t, body, depth)?)),
+            Type::Named(n) => {
+                Value::Named(n.clone(), Box::new(decode(sctx, n.inner(), body, depth)?))
+            }
+            Type::Ref(r) => Value::Ref(r.clone(), Box::new(decode(sctx, &r.1, body, depth)?)),
+            Type::Option(t) => {
+                let mut c = Cursor::new(body);
+                let tag = decode_uint(c.body()?)?;
+                let v = match tag {
+                    0 => Some(Box::new(decode(sctx, t, c.body()?, depth)?)),
+                    1 => None,
+                    _ => return Err(Error::malformed("bad option tag")),
+                };
+                check_end(&c)?;
+                Value::Option((**t).clone(), v)
+            }
+            Type::Super(t) => {
+                let mut c = Cursor::new(body);
+                let vbody = c.body()?;
+                let sub = decode_type_value(sctx, c.body()?)?;
+                check_end(&c)?;
+                // A value of super(all) is a value of its subtype.
+                let as_type = if **t == Type::ALL { &sub } else { &**t };
+                let v = decode(sctx, as_type, vbody, depth)?;
+                Value::Super((**t).clone(), Box::new(v), sub)
+            }
+            Type::Decimal(..) => Value::Reserved(ty.clone(), body.to_vec()),
+        })
     })
 }
 
@@ -1090,6 +1181,159 @@ pub(crate) fn quote_string(s: &mut String, v: &str) {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&crate::sup::format_value(self))
+    }
+}
+
+// Value's Clone, PartialEq, and Debug are those that derive would make,
+// but they grow the stack as they recurse, so a deeply nested value
+// doesn't overflow it.
+
+impl Clone for Value {
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Value {
+        crate::stack::grow(|| match self {
+            Value::Uint8(a0) => Value::Uint8(a0.clone()),
+            Value::Uint16(a0) => Value::Uint16(a0.clone()),
+            Value::Uint32(a0) => Value::Uint32(a0.clone()),
+            Value::Uint64(a0) => Value::Uint64(a0.clone()),
+            Value::Int8(a0) => Value::Int8(a0.clone()),
+            Value::Int16(a0) => Value::Int16(a0.clone()),
+            Value::Int32(a0) => Value::Int32(a0.clone()),
+            Value::Int64(a0) => Value::Int64(a0.clone()),
+            Value::Duration(a0) => Value::Duration(a0.clone()),
+            Value::Timestamp(a0) => Value::Timestamp(a0.clone()),
+            Value::Float16(a0) => Value::Float16(a0.clone()),
+            Value::Float32(a0) => Value::Float32(a0.clone()),
+            Value::Float64(a0) => Value::Float64(a0.clone()),
+            Value::Bool(a0) => Value::Bool(a0.clone()),
+            Value::Bytes(a0) => Value::Bytes(a0.clone()),
+            Value::String(a0) => Value::String(a0.clone()),
+            Value::Ip(a0) => Value::Ip(a0.clone()),
+            Value::Net(a0, a1) => Value::Net(a0.clone(), a1.clone()),
+            Value::Uuid(a0) => Value::Uuid(a0.clone()),
+            Value::Type(a0) => Value::Type(a0.clone()),
+            Value::Null => Value::Null,
+            Value::Missing => Value::Missing,
+            Value::None => Value::None,
+            Value::Record(a0) => Value::Record(a0.clone()),
+            Value::Array(a0, a1) => Value::Array(a0.clone(), a1.clone()),
+            Value::Set(a0, a1) => Value::Set(a0.clone(), a1.clone()),
+            Value::Map(a0, a1, a2) => Value::Map(a0.clone(), a1.clone(), a2.clone()),
+            Value::Union(a0, a1) => Value::Union(a0.clone(), a1.clone()),
+            Value::Enum(a0, a1) => Value::Enum(a0.clone(), a1.clone()),
+            Value::Error(a0) => Value::Error(a0.clone()),
+            Value::Named(a0, a1) => Value::Named(a0.clone(), a1.clone()),
+            Value::Ref(a0, a1) => Value::Ref(a0.clone(), a1.clone()),
+            Value::Option(a0, a1) => Value::Option(a0.clone(), a1.clone()),
+            Value::Super(a0, a1, a2) => Value::Super(a0.clone(), a1.clone(), a2.clone()),
+            Value::Reserved(a0, a1) => Value::Reserved(a0.clone(), a1.clone()),
+        })
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        crate::stack::grow(|| match (self, other) {
+            (Value::Uint8(a0), Value::Uint8(b0)) => a0 == b0,
+            (Value::Uint16(a0), Value::Uint16(b0)) => a0 == b0,
+            (Value::Uint32(a0), Value::Uint32(b0)) => a0 == b0,
+            (Value::Uint64(a0), Value::Uint64(b0)) => a0 == b0,
+            (Value::Int8(a0), Value::Int8(b0)) => a0 == b0,
+            (Value::Int16(a0), Value::Int16(b0)) => a0 == b0,
+            (Value::Int32(a0), Value::Int32(b0)) => a0 == b0,
+            (Value::Int64(a0), Value::Int64(b0)) => a0 == b0,
+            (Value::Duration(a0), Value::Duration(b0)) => a0 == b0,
+            (Value::Timestamp(a0), Value::Timestamp(b0)) => a0 == b0,
+            (Value::Float16(a0), Value::Float16(b0)) => a0 == b0,
+            (Value::Float32(a0), Value::Float32(b0)) => a0 == b0,
+            (Value::Float64(a0), Value::Float64(b0)) => a0 == b0,
+            (Value::Bool(a0), Value::Bool(b0)) => a0 == b0,
+            (Value::Bytes(a0), Value::Bytes(b0)) => a0 == b0,
+            (Value::String(a0), Value::String(b0)) => a0 == b0,
+            (Value::Ip(a0), Value::Ip(b0)) => a0 == b0,
+            (Value::Net(a0, a1), Value::Net(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Uuid(a0), Value::Uuid(b0)) => a0 == b0,
+            (Value::Type(a0), Value::Type(b0)) => a0 == b0,
+            (Value::Null, Value::Null) => true,
+            (Value::Missing, Value::Missing) => true,
+            (Value::None, Value::None) => true,
+            (Value::Record(a0), Value::Record(b0)) => a0 == b0,
+            (Value::Array(a0, a1), Value::Array(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Set(a0, a1), Value::Set(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Map(a0, a1, a2), Value::Map(b0, b1, b2)) => a0 == b0 && a1 == b1 && a2 == b2,
+            (Value::Union(a0, a1), Value::Union(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Enum(a0, a1), Value::Enum(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Error(a0), Value::Error(b0)) => a0 == b0,
+            (Value::Named(a0, a1), Value::Named(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Ref(a0, a1), Value::Ref(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Option(a0, a1), Value::Option(b0, b1)) => a0 == b0 && a1 == b1,
+            (Value::Super(a0, a1, a2), Value::Super(b0, b1, b2)) => {
+                a0 == b0 && a1 == b1 && a2 == b2
+            }
+            (Value::Reserved(a0, a1), Value::Reserved(b0, b1)) => a0 == b0 && a1 == b1,
+            _ => false,
+        })
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::stack::grow(|| match self {
+            Value::Uint8(a0) => f.debug_tuple("Uint8").field(a0).finish(),
+            Value::Uint16(a0) => f.debug_tuple("Uint16").field(a0).finish(),
+            Value::Uint32(a0) => f.debug_tuple("Uint32").field(a0).finish(),
+            Value::Uint64(a0) => f.debug_tuple("Uint64").field(a0).finish(),
+            Value::Int8(a0) => f.debug_tuple("Int8").field(a0).finish(),
+            Value::Int16(a0) => f.debug_tuple("Int16").field(a0).finish(),
+            Value::Int32(a0) => f.debug_tuple("Int32").field(a0).finish(),
+            Value::Int64(a0) => f.debug_tuple("Int64").field(a0).finish(),
+            Value::Duration(a0) => f.debug_tuple("Duration").field(a0).finish(),
+            Value::Timestamp(a0) => f.debug_tuple("Timestamp").field(a0).finish(),
+            Value::Float16(a0) => f.debug_tuple("Float16").field(a0).finish(),
+            Value::Float32(a0) => f.debug_tuple("Float32").field(a0).finish(),
+            Value::Float64(a0) => f.debug_tuple("Float64").field(a0).finish(),
+            Value::Bool(a0) => f.debug_tuple("Bool").field(a0).finish(),
+            Value::Bytes(a0) => f.debug_tuple("Bytes").field(a0).finish(),
+            Value::String(a0) => f.debug_tuple("String").field(a0).finish(),
+            Value::Ip(a0) => f.debug_tuple("Ip").field(a0).finish(),
+            Value::Net(a0, a1) => f.debug_tuple("Net").field(a0).field(a1).finish(),
+            Value::Uuid(a0) => f.debug_tuple("Uuid").field(a0).finish(),
+            Value::Type(a0) => f.debug_tuple("Type").field(a0).finish(),
+            Value::Null => f.write_str("Null"),
+            Value::Missing => f.write_str("Missing"),
+            Value::None => f.write_str("None"),
+            Value::Record(a0) => f.debug_tuple("Record").field(a0).finish(),
+            Value::Array(a0, a1) => f.debug_tuple("Array").field(a0).field(a1).finish(),
+            Value::Set(a0, a1) => f.debug_tuple("Set").field(a0).field(a1).finish(),
+            Value::Map(a0, a1, a2) => f.debug_tuple("Map").field(a0).field(a1).field(a2).finish(),
+            Value::Union(a0, a1) => f.debug_tuple("Union").field(a0).field(a1).finish(),
+            Value::Enum(a0, a1) => f.debug_tuple("Enum").field(a0).field(a1).finish(),
+            Value::Error(a0) => f.debug_tuple("Error").field(a0).finish(),
+            Value::Named(a0, a1) => f.debug_tuple("Named").field(a0).field(a1).finish(),
+            Value::Ref(a0, a1) => f.debug_tuple("Ref").field(a0).field(a1).finish(),
+            Value::Option(a0, a1) => f.debug_tuple("Option").field(a0).field(a1).finish(),
+            Value::Super(a0, a1, a2) => f
+                .debug_tuple("Super")
+                .field(a0)
+                .field(a1)
+                .field(a2)
+                .finish(),
+            Value::Reserved(a0, a1) => f.debug_tuple("Reserved").field(a0).field(a1).finish(),
+        })
+    }
+}
+
+/// Drops the parts of a value iteratively, so a deeply nested value doesn't
+/// overflow the stack as the derived drop would.  (So a `Value` can't be
+/// taken apart by moving its parts out in a pattern: match on a reference
+/// and use [`std::mem::take`] or [`Value::take`] instead.)
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut parts = Vec::new();
+        self.take_parts(&mut parts);
+        while let Some(mut v) = parts.pop() {
+            v.take_parts(&mut parts);
+        }
     }
 }
 

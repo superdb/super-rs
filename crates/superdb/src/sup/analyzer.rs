@@ -37,6 +37,30 @@ enum Typed {
 }
 
 impl Typed {
+    /// Moves the typed value out of `self`, leaving a null.
+    fn take(&mut self) -> Typed {
+        std::mem::replace(self, Typed::Null(Type::NULL))
+    }
+
+    fn take_parts(&mut self, out: &mut Vec<Typed>) {
+        match self {
+            Typed::Record(_, vals) | Typed::Array(_, vals) | Typed::Set(_, vals) => {
+                out.append(vals)
+            }
+            Typed::Map(_, entries) => {
+                for (k, v) in std::mem::take(entries) {
+                    out.push(k);
+                    out.push(v);
+                }
+            }
+            Typed::Union(_, v)
+            | Typed::Error(_, v)
+            | Typed::Super(_, v, _)
+            | Typed::Option(_, Some(v)) => out.push(v.take()),
+            _ => {}
+        }
+    }
+
     fn typ(&self) -> &Type {
         match self {
             Typed::Primitive(t, _)
@@ -354,30 +378,29 @@ impl<'a> Analyzer<'a> {
         if typ.is_super_all() {
             return Ok(self.create_any(val));
         }
-        let val = match val {
-            // As with cast in the runtime, decorating a union value with a
-            // non-union type decorates the union's underlying value, e.g.,
-            // the elements of [1,none] (which are normalized to the union
-            // (int64|none)) decorated with option(int64) become option
-            // values.
-            Typed::Union(_, v) => return self.decorate(*v, typ),
-            v => v,
-        };
+        let mut val = val;
+        // As with cast in the runtime, decorating a union value with a
+        // non-union type decorates the union's underlying value, e.g., the
+        // elements of [1,none] (which are normalized to the union
+        // (int64|none)) decorated with option(int64) become option values.
+        if let Typed::Union(_, v) = &mut val {
+            return self.decorate(v.take(), typ);
+        }
         if let Type::Option(inner) = under {
-            return match val {
+            return match &mut val {
                 Typed::Option(_, None) => Ok(Typed::Option(typ.clone(), None)),
                 Typed::Option(_, Some(v)) => {
-                    let v = self.decorate(*v, inner)?;
+                    let v = self.decorate(v.take(), inner)?;
                     Ok(Typed::Option(typ.clone(), Some(Box::new(v))))
                 }
                 Typed::None(_) => Ok(Typed::Option(typ.clone(), None)),
-                v => {
-                    let v = self.decorate(v, inner)?;
+                _ => {
+                    let v = self.decorate(val, inner)?;
                     Ok(Typed::Option(typ.clone(), Some(Box::new(v))))
                 }
             };
         }
-        match val {
+        match &mut val {
             Typed::Missing(_) => {
                 if *under != Type::MISSING {
                     return err(format!(
@@ -407,20 +430,20 @@ impl<'a> Analyzer<'a> {
                 }
                 Ok(Typed::Null(typ.clone()))
             }
-            Typed::Primitive(t, text) => self.decorate_primitive(&t, text, typ),
-            Typed::Record(t, fields) => self.decorate_record(&t, fields, typ),
+            Typed::Primitive(t, text) => self.decorate_primitive(t, std::mem::take(text), typ),
+            Typed::Record(t, fields) => self.decorate_record(t, std::mem::take(fields), typ),
             Typed::Array(_, elems) => {
                 let Type::Array(inner) = under else {
                     return err(format!("set decorator not an array: {}", qtype(typ)));
                 };
-                let elems = self.decorate_all(elems, inner)?;
+                let elems = self.decorate_all(std::mem::take(elems), inner)?;
                 Ok(Typed::Array(typ.clone(), elems))
             }
             Typed::Set(_, elems) => {
                 let Type::Set(inner) = under else {
                     return err(format!("set decorator not a set: {}", qtype(typ)));
                 };
-                let elems = self.decorate_all(elems, inner)?;
+                let elems = self.decorate_all(std::mem::take(elems), inner)?;
                 Ok(Typed::Set(typ.clone(), elems))
             }
             Typed::Map(_, entries) => {
@@ -428,7 +451,7 @@ impl<'a> Analyzer<'a> {
                     return err(format!("map decorator not a map: {}", qtype(typ)));
                 };
                 let mut out = Vec::with_capacity(entries.len());
-                for (k, v) in entries {
+                for (k, v) in std::mem::take(entries) {
                     out.push((self.decorate(k, &kv.0)?, self.decorate(v, &kv.1)?));
                 }
                 Ok(Typed::Map(typ.clone(), out))
@@ -440,13 +463,13 @@ impl<'a> Analyzer<'a> {
                         qtype(typ)
                     ));
                 }
-                Ok(Typed::TypeValue(typ.clone(), t))
+                Ok(Typed::TypeValue(typ.clone(), t.clone()))
             }
             Typed::Error(_, v) => {
                 let Type::Error(inner) = under else {
                     return err(format!("error decorator not an error type: {}", qtype(typ)));
                 };
-                let v = self.decorate(*v, inner)?;
+                let v = self.decorate(v.take(), inner)?;
                 Ok(Typed::Error(typ.clone(), Box::new(v)))
             }
             Typed::Super(..) => err(format!("super values cannot be decorated: {}", qtype(typ))),
@@ -466,7 +489,7 @@ impl<'a> Analyzer<'a> {
             // Go panics decorating an enum value with another type.
             Typed::Enum(t, _) => err(format!(
                 "type mismatch: {} cannot be used as {}",
-                qtype(&t),
+                qtype(t),
                 qtype(typ)
             )),
             Typed::Union(..) => unreachable!("union values are handled above"),
@@ -488,13 +511,16 @@ impl<'a> Analyzer<'a> {
         if val.typ() == decorator {
             return Ok(val);
         }
-        let val = match val {
-            // An anonymous union inside another union is unflattened by
-            // deunioning its value, which then goes in the flat parent.  A
-            // named union (or a ref with a union key) isn't.
-            Typed::Union(t, v) if !matches!(t, Type::Named(_) | Type::Ref(_)) => *v,
-            v => v,
-        };
+        let mut val = val;
+        // An anonymous union inside another union is unflattened by
+        // deunioning its value, which then goes in the flat parent.  A
+        // named union (or a ref with a union key) isn't.
+        if let Typed::Union(t, v) = &mut val {
+            if !matches!(t, Type::Named(_) | Type::Ref(_)) {
+                let inner = v.take();
+                val = inner;
+            }
+        }
         let typ = val.typ().clone();
         match members.iter().position(|m| *m == typ) {
             Some(_) => Ok(Typed::Union(decorator.clone(), Box::new(val))),
@@ -671,93 +697,95 @@ fn build(val: &Typed) -> Result<Value> {
 /// Builds `val` as a value of `typ`, which is `val`'s type or the type
 /// under one of the named and ref types around it.
 fn build_as(val: &Typed, typ: &Type) -> Result<Value> {
-    if let Type::Named(n) = typ {
-        let inner = build_as(val, n.inner())?;
-        return Ok(Value::Named(n.clone(), Box::new(inner)));
-    }
-    if let Type::Ref(r) = typ {
-        let inner = build_as(val, &r.1)?;
-        return Ok(Value::Ref(r.clone(), Box::new(inner)));
-    }
-    Ok(match val {
-        Typed::Primitive(_, text) => build_primitive(typ, text)?,
-        Typed::Record(_, vals) => {
-            let Type::Record(fields) = typ else {
-                unreachable!()
-            };
-            let mut out = Vec::with_capacity(vals.len());
-            for (f, v) in fields.iter().zip(vals) {
-                if *v.typ().under() == Type::MISSING {
-                    return err(format!("missing value assigned to field {}", f.name));
+    crate::stack::grow(|| {
+        if let Type::Named(n) = typ {
+            let inner = build_as(val, n.inner())?;
+            return Ok(Value::Named(n.clone(), Box::new(inner)));
+        }
+        if let Type::Ref(r) = typ {
+            let inner = build_as(val, &r.1)?;
+            return Ok(Value::Ref(r.clone(), Box::new(inner)));
+        }
+        Ok(match val {
+            Typed::Primitive(_, text) => build_primitive(typ, text)?,
+            Typed::Record(_, vals) => {
+                let Type::Record(fields) = typ else {
+                    unreachable!()
+                };
+                let mut out = Vec::with_capacity(vals.len());
+                for (f, v) in fields.iter().zip(vals) {
+                    if *v.typ().under() == Type::MISSING {
+                        return err(format!("missing value assigned to field {}", f.name));
+                    }
+                    out.push((f.name.clone(), build(v)?));
                 }
-                out.push((f.name.clone(), build(v)?));
+                Value::Record(out)
             }
-            Value::Record(out)
-        }
-        Typed::Array(_, vals) | Typed::Set(_, vals) => {
-            let elem = match typ {
-                Type::Array(t) | Type::Set(t) => (**t).clone(),
-                _ => unreachable!(),
-            };
-            let mut out = Vec::with_capacity(vals.len());
-            for v in vals {
-                out.push(build(v)?);
-            }
-            if matches!(val, Typed::Set(..)) {
-                Value::Set(elem, crate::value::normalize_set(out)?)
-            } else {
-                Value::Array(elem, out)
-            }
-        }
-        Typed::Map(_, entries) => {
-            let Type::Map(kv) = typ else { unreachable!() };
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                out.push((build(k)?, build(v)?));
-            }
-            Value::Map(
-                kv.0.clone(),
-                kv.1.clone(),
-                crate::value::normalize_map(out)?,
-            )
-        }
-        Typed::Union(_, v) => Value::Union(typ.clone(), Box::new(build(v)?)),
-        Typed::Enum(_, name) => {
-            let Type::Enum(symbols) = typ else {
-                return err("enum value is not of type enum");
-            };
-            match symbols.iter().position(|s| s == name) {
-                Some(k) => Value::Enum(typ.clone(), k as u32),
-                None => {
-                    return err(format!(
-                        "symbol {} not a member of {}",
-                        quote(name),
-                        format_type(typ)
-                    ))
+            Typed::Array(_, vals) | Typed::Set(_, vals) => {
+                let elem = match typ {
+                    Type::Array(t) | Type::Set(t) => (**t).clone(),
+                    _ => unreachable!(),
+                };
+                let mut out = Vec::with_capacity(vals.len());
+                for v in vals {
+                    out.push(build(v)?);
+                }
+                if matches!(val, Typed::Set(..)) {
+                    Value::Set(elem, crate::value::normalize_set(out)?)
+                } else {
+                    Value::Array(elem, out)
                 }
             }
-        }
-        Typed::TypeValue(_, t) => Value::Type(t.clone()),
-        Typed::Error(_, v) => Value::Error(Box::new(build(v)?)),
-        Typed::Super(_, v, sub) => {
-            let Type::Super(inner) = typ else {
-                unreachable!()
-            };
-            Value::Super((**inner).clone(), Box::new(build(v)?), sub.clone())
-        }
-        Typed::Option(_, v) => {
-            let Type::Option(inner) = typ else {
-                unreachable!()
-            };
-            let v = match v {
-                Some(v) => Some(Box::new(build(v)?)),
-                None => None,
-            };
-            Value::Option((**inner).clone(), v)
-        }
-        Typed::Missing(_) => Value::Missing,
-        Typed::None(_) => Value::None,
-        Typed::Null(_) => Value::Null,
+            Typed::Map(_, entries) => {
+                let Type::Map(kv) = typ else { unreachable!() };
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    out.push((build(k)?, build(v)?));
+                }
+                Value::Map(
+                    kv.0.clone(),
+                    kv.1.clone(),
+                    crate::value::normalize_map(out)?,
+                )
+            }
+            Typed::Union(_, v) => Value::Union(typ.clone(), Box::new(build(v)?)),
+            Typed::Enum(_, name) => {
+                let Type::Enum(symbols) = typ else {
+                    return err("enum value is not of type enum");
+                };
+                match symbols.iter().position(|s| s == name) {
+                    Some(k) => Value::Enum(typ.clone(), k as u32),
+                    None => {
+                        return err(format!(
+                            "symbol {} not a member of {}",
+                            quote(name),
+                            format_type(typ)
+                        ))
+                    }
+                }
+            }
+            Typed::TypeValue(_, t) => Value::Type(t.clone()),
+            Typed::Error(_, v) => Value::Error(Box::new(build(v)?)),
+            Typed::Super(_, v, sub) => {
+                let Type::Super(inner) = typ else {
+                    unreachable!()
+                };
+                Value::Super((**inner).clone(), Box::new(build(v)?), sub.clone())
+            }
+            Typed::Option(_, v) => {
+                let Type::Option(inner) = typ else {
+                    unreachable!()
+                };
+                let v = match v {
+                    Some(v) => Some(Box::new(build(v)?)),
+                    None => None,
+                };
+                Value::Option((**inner).clone(), v)
+            }
+            Typed::Missing(_) => Value::Missing,
+            Typed::None(_) => Value::None,
+            Typed::Null(_) => Value::Null,
+        })
     })
 }
 
@@ -851,4 +879,15 @@ pub(crate) fn build_primitive(typ: &Type, text: &str) -> Result<Value> {
         }
         _ => return err(format!("unknown primitive: {}", format_type(typ))),
     })
+}
+/// Drops the parts of a typed value iteratively, so a deeply nested one
+/// doesn't overflow the stack.
+impl Drop for Typed {
+    fn drop(&mut self) {
+        let mut parts = Vec::new();
+        self.take_parts(&mut parts);
+        while let Some(mut t) = parts.pop() {
+            t.take_parts(&mut parts);
+        }
+    }
 }

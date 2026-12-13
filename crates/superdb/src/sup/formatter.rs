@@ -6,12 +6,13 @@
 //! its element type, and so on), so the formatter derives each type it
 //! needs from the value as a [`Ty`], which takes no [`crate::Context`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{format_duration, format_float, format_timestamp, lexer};
 use std::cmp::Ordering;
 
+use crate::types::Flag::{Implied, Short};
 use crate::types::{compare_types, format_uuid, Kind, NamedType, Primitive, Type, TypeRef};
 use crate::value::{has_super, Value};
 
@@ -92,34 +93,56 @@ impl<'a> Ty<'a> {
         matches!(self.under(), Ty::Opt(_) | Ty::T(Type::Option(_)))
     }
 
-    /// Go's `Implied`.
-    fn implied(self) -> bool {
-        match self {
+    /// Go's `Implied`.  `memo` holds the answers for the record and
+    /// error values (by address) of the value being formatted, so asking
+    /// at each level of a deep value takes linear time.
+    fn implied(self, memo: &mut HashMap<usize, bool>) -> bool {
+        crate::stack::grow(|| match self {
             Ty::Prim(p) => implied_primitive(p),
             Ty::Named(_) | Ty::Ref(_) | Ty::Opt(_) => false,
             Ty::T(t) => implied_type(t),
-            Ty::Rec(fields) => fields.iter().all(|(_, v)| Ty::of(v).implied()),
-            Ty::Err(x) => Ty::of(x).implied(),
+            Ty::Rec(fields) => {
+                let key = fields.as_ptr() as usize;
+                if let Some(&b) = memo.get(&key) {
+                    return b;
+                }
+                let b = fields.iter().all(|(_, v)| Ty::of(v).implied(memo));
+                memo.insert(key, b);
+                b
+            }
+            Ty::Err(x) => {
+                let key = x as *const Value as usize;
+                if let Some(&b) = memo.get(&key) {
+                    return b;
+                }
+                let b = Ty::of(x).implied(memo);
+                memo.insert(key, b);
+                b
+            }
             Ty::Arr(t) | Ty::Set(t) => implied_type(t),
             Ty::Map(k, v) => implied_type(k) && implied_type(v),
             Ty::Sup(_) => true,
-        }
+        })
     }
 
     /// Go's `SelfDescribing`.
-    fn self_describing(self) -> bool {
-        if self.implied() {
-            return true;
-        }
-        match self {
-            Ty::Rec(_) | Ty::Err(_) | Ty::Arr(_) | Ty::Set(_) | Ty::Map(..) => true,
-            Ty::T(t) => matches!(
-                t,
-                Type::Record(_) | Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Error(_)
-            ),
-            Ty::Named(n) => !n.inner().is_named() && Ty::of_type(n.inner()).self_describing(),
-            _ => false,
-        }
+    fn self_describing(self, memo: &mut HashMap<usize, bool>) -> bool {
+        crate::stack::grow(|| {
+            if self.implied(memo) {
+                return true;
+            }
+            match self {
+                Ty::Rec(_) | Ty::Err(_) | Ty::Arr(_) | Ty::Set(_) | Ty::Map(..) => true,
+                Ty::T(t) => matches!(
+                    t,
+                    Type::Record(_) | Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Error(_)
+                ),
+                Ty::Named(n) => {
+                    !n.inner().is_named() && Ty::of_type(n.inner()).self_describing(memo)
+                }
+                _ => false,
+            }
+        })
     }
 }
 
@@ -147,9 +170,9 @@ fn implied_primitive(p: Primitive) -> bool {
 fn implied_type(t: &Type) -> bool {
     crate::stack::grow(|| match t {
         Type::Primitive(p) => implied_primitive(*p),
-        Type::Record(fields) => fields.iter().all(|f| implied_type(&f.ty)),
-        Type::Array(t) | Type::Set(t) | Type::Error(t) => implied_type(t),
-        Type::Map(kv) => implied_type(&kv.0) && implied_type(&kv.1),
+        Type::Record(a) => a.flag(Implied, |fields| fields.iter().all(|f| implied_type(&f.ty))),
+        Type::Array(a) | Type::Set(a) | Type::Error(a) => a.flag(Implied, implied_type),
+        Type::Map(a) => a.flag(Implied, |kv| implied_type(&kv.0) && implied_type(&kv.1)),
         Type::Super(_) => true,
         _ => false,
     })
@@ -165,14 +188,16 @@ fn is_short(t: &Type) -> bool {
             r.1.under(),
             Type::Record(_) | Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Union(_)
         ),
-        Type::Record(fields) => {
+        Type::Record(a) => a.flag(Short, |fields| {
             fields.len() <= 4 && fields.iter().all(|f| is_short(&f.ty) && f.name.len() <= 12)
+        }),
+        Type::Array(a) | Type::Set(a) | Type::Error(a) | Type::Super(a) | Type::Option(a) => {
+            a.flag(Short, is_short)
         }
-        Type::Array(t) | Type::Set(t) | Type::Error(t) | Type::Super(t) | Type::Option(t) => {
-            is_short(t)
-        }
-        Type::Map(kv) => is_short(&kv.0) && is_short(&kv.1),
-        Type::Union(types) => types.len() <= 6 && types.iter().all(is_short),
+        Type::Map(a) => a.flag(Short, |kv| is_short(&kv.0) && is_short(&kv.1)),
+        Type::Union(a) => a.flag(Short, |types| {
+            types.len() <= 6 && types.iter().all(is_short)
+        }),
         Type::Enum(_) => false,
     })
 }
@@ -229,6 +254,8 @@ pub(super) struct Fmt {
     tab: usize,
     newline: &'static str,
     pub(super) out: String,
+    /// The memo of [`Ty::implied`] for the value being formatted.
+    implied: HashMap<usize, bool>,
 }
 
 impl Fmt {
@@ -237,6 +264,7 @@ impl Fmt {
             tab: pretty,
             newline: if pretty > 0 { "\n" } else { "" },
             out: String::new(),
+            implied: HashMap::new(),
         }
     }
 
@@ -395,7 +423,7 @@ impl Fmt {
 
     /// Go's `formatter.decorate`.
     fn decorate(&mut self, ty: Ty, empty: bool, is_typed_none: bool, indent: usize) {
-        if (!empty && ty.implied())
+        if (!empty && ty.implied(&mut self.implied))
             || (empty && inner_empty_type(ty))
             || (ty.is_option() && ty.name().is_none() && !is_typed_none)
         {
@@ -406,7 +434,7 @@ impl Fmt {
             self.build(&quote_hexy(quoted_type_name(name)));
             return;
         }
-        if !empty && ty.self_describing() && !is_typed_none {
+        if !empty && ty.self_describing(&mut self.implied) && !is_typed_none {
             return;
         }
         self.build("::");
@@ -443,7 +471,7 @@ impl Fmt {
     /// Formats a defused type (on one line, as formatting its type would
     /// with no indentation).
     fn defused_type(&mut self, d: &Defused, parens: bool) {
-        match d {
+        crate::stack::grow(|| match d {
             Defused::T(t) => {
                 let mut f = Fmt::new(0);
                 f.ty(0, Ty::of_type(t), parens);
@@ -498,7 +526,7 @@ impl Fmt {
             }
             Defused::Option(t) => self.defused_wrapped("option(", t, ")"),
             Defused::Error(t) => self.defused_wrapped("error(", t, ")"),
-        }
+        })
     }
 
     fn defused_wrapped(&mut self, open: &str, d: &Defused, close: &str) {
@@ -866,7 +894,7 @@ impl<'a> Defused<'a> {
     /// A copy of a `Defused` whose parts that aren't types are viewed
     /// again (`Defused` holds no `Clone` parts but types).
     fn shallow(&self) -> Defused<'a> {
-        match self {
+        crate::stack::grow(|| match self {
             Defused::T(t) => Defused::T(t),
             Defused::Record(f) => {
                 Defused::Record(f.iter().map(|(n, d)| (*n, d.shallow())).collect())
@@ -877,7 +905,7 @@ impl<'a> Defused<'a> {
             Defused::Union(m) => Defused::Union(m.iter().map(Defused::shallow).collect()),
             Defused::Option(x) => Defused::Option(Box::new(x.shallow())),
             Defused::Error(x) => Defused::Error(Box::new(x.shallow())),
-        }
+        })
     }
 
     fn kind(&self) -> Kind {
@@ -895,56 +923,58 @@ impl<'a> Defused<'a> {
 
     /// Go's `CompareTypes` (see [`crate::types::compare_types`]).
     fn cmp(a: &Defused, b: &Defused) -> Ordering {
-        if let (Defused::T(x), Defused::T(y)) = (a, b) {
-            return compare_types(x, y);
-        }
-        let named = |d: &Defused| matches!(d, Defused::T(Type::Named(_)));
-        match (named(a), named(b)) {
-            (true, false) => return Ordering::Less,
-            (false, true) => return Ordering::Greater,
-            _ => {}
-        }
-        let kind = a.kind().cmp(&b.kind());
-        if kind.is_ne() {
-            return kind;
-        }
-        let each = |x: &[Defused], y: &[Defused]| {
-            x.len().cmp(&y.len()).then_with(|| {
-                x.iter()
-                    .zip(y)
-                    .map(|(s, t)| Defused::cmp(s, t))
-                    .find(|o| o.is_ne())
-                    .unwrap_or(Ordering::Equal)
-            })
-        };
-        match (a.view(), b.view()) {
-            (Defused::Record(x), Defused::Record(y)) => x
-                .len()
-                .cmp(&y.len())
-                .then_with(|| {
+        crate::stack::grow(|| {
+            if let (Defused::T(x), Defused::T(y)) = (a, b) {
+                return compare_types(x, y);
+            }
+            let named = |d: &Defused| matches!(d, Defused::T(Type::Named(_)));
+            match (named(a), named(b)) {
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                _ => {}
+            }
+            let kind = a.kind().cmp(&b.kind());
+            if kind.is_ne() {
+                return kind;
+            }
+            let each = |x: &[Defused], y: &[Defused]| {
+                x.len().cmp(&y.len()).then_with(|| {
                     x.iter()
-                        .zip(&y)
-                        .map(|(f, g)| f.0.cmp(g.0))
+                        .zip(y)
+                        .map(|(s, t)| Defused::cmp(s, t))
                         .find(|o| o.is_ne())
                         .unwrap_or(Ordering::Equal)
                 })
-                .then_with(|| {
-                    x.iter()
-                        .zip(&y)
-                        .map(|(f, g)| Defused::cmp(&f.1, &g.1))
-                        .find(|o| o.is_ne())
-                        .unwrap_or(Ordering::Equal)
-                }),
-            (Defused::Array(x), Defused::Array(y))
-            | (Defused::Set(x), Defused::Set(y))
-            | (Defused::Option(x), Defused::Option(y))
-            | (Defused::Error(x), Defused::Error(y)) => Defused::cmp(&x, &y),
-            (Defused::Map(k, v), Defused::Map(l, w)) => {
-                Defused::cmp(&k, &l).then_with(|| Defused::cmp(&v, &w))
+            };
+            match (a.view(), b.view()) {
+                (Defused::Record(x), Defused::Record(y)) => x
+                    .len()
+                    .cmp(&y.len())
+                    .then_with(|| {
+                        x.iter()
+                            .zip(&y)
+                            .map(|(f, g)| f.0.cmp(g.0))
+                            .find(|o| o.is_ne())
+                            .unwrap_or(Ordering::Equal)
+                    })
+                    .then_with(|| {
+                        x.iter()
+                            .zip(&y)
+                            .map(|(f, g)| Defused::cmp(&f.1, &g.1))
+                            .find(|o| o.is_ne())
+                            .unwrap_or(Ordering::Equal)
+                    }),
+                (Defused::Array(x), Defused::Array(y))
+                | (Defused::Set(x), Defused::Set(y))
+                | (Defused::Option(x), Defused::Option(y))
+                | (Defused::Error(x), Defused::Error(y)) => Defused::cmp(&x, &y),
+                (Defused::Map(k, v), Defused::Map(l, w)) => {
+                    Defused::cmp(&k, &l).then_with(|| Defused::cmp(&v, &w))
+                }
+                (Defused::Union(x), Defused::Union(y)) => each(&x, &y),
+                _ => Ordering::Equal,
             }
-            (Defused::Union(x), Defused::Union(y)) => each(&x, &y),
-            _ => Ordering::Equal,
-        }
+        })
     }
 }
 

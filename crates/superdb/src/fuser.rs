@@ -102,16 +102,18 @@ impl Fuser {
     }
 
     fn fuse2(&mut self, a: &Type, b: &Type) -> Type {
-        if a == b {
-            return a.clone();
-        }
-        let key = (a.clone(), b.clone());
-        if let Some(t) = self.fused.get(&key) {
-            return t.clone();
-        }
-        let t = self.fuse1(a, b);
-        self.fused.insert(key, t.clone());
-        t
+        crate::stack::grow(|| {
+            if a == b {
+                return a.clone();
+            }
+            let key = (a.clone(), b.clone());
+            if let Some(t) = self.fused.get(&key) {
+                return t.clone();
+            }
+            let t = self.fuse1(a, b);
+            self.fused.insert(key, t.clone());
+            t
+        })
     }
 
     fn fuse1(&mut self, a: &Type, b: &Type) -> Type {
@@ -212,51 +214,53 @@ impl Fuser {
     }
 
     fn normalize1(&mut self, t: &Type) -> Type {
-        if let Type::Super(inner) = t {
-            return self.normalize(inner);
-        }
-        if is_any(t) {
-            return Type::ANY;
-        }
-        match t {
-            Type::Record(fields) => {
-                let fields = fields
-                    .iter()
-                    .map(|f| Field::new(f.name.clone(), self.normalize(&f.ty)))
-                    .collect();
-                self.sctx.must_lookup_type_record(fields)
+        crate::stack::grow(|| {
+            if let Type::Super(inner) = t {
+                return self.normalize(inner);
             }
-            Type::Array(x) => {
-                let t = self.normalize(x);
-                self.sctx.lookup_type_array(&t)
+            if is_any(t) {
+                return Type::ANY;
             }
-            Type::Set(x) => {
-                let t = self.normalize(x);
-                self.sctx.lookup_type_set(&t)
-            }
-            Type::Map(kv) => {
-                let k = self.normalize(&kv.0);
-                let v = self.normalize(&kv.1);
-                self.sctx.lookup_type_map(&k, &v)
-            }
-            Type::Union(members) => {
-                let mut types = Vec::new();
-                for m in members.iter() {
-                    let m = self.normalize(m);
-                    self.extend_union(&mut types, &m, Combine::Fuse);
+            match t {
+                Type::Record(fields) => {
+                    let fields = fields
+                        .iter()
+                        .map(|f| Field::new(f.name.clone(), self.normalize(&f.ty)))
+                        .collect();
+                    self.sctx.must_lookup_type_record(fields)
                 }
-                union_of(&self.sctx, types)
+                Type::Array(x) => {
+                    let t = self.normalize(x);
+                    self.sctx.lookup_type_array(&t)
+                }
+                Type::Set(x) => {
+                    let t = self.normalize(x);
+                    self.sctx.lookup_type_set(&t)
+                }
+                Type::Map(kv) => {
+                    let k = self.normalize(&kv.0);
+                    let v = self.normalize(&kv.1);
+                    self.sctx.lookup_type_map(&k, &v)
+                }
+                Type::Union(members) => {
+                    let mut types = Vec::new();
+                    for m in members.iter() {
+                        let m = self.normalize(m);
+                        self.extend_union(&mut types, &m, Combine::Fuse);
+                    }
+                    union_of(&self.sctx, types)
+                }
+                Type::Option(x) => {
+                    let t = self.normalize(x);
+                    option(&self.sctx, t)
+                }
+                Type::Error(x) => {
+                    let t = self.normalize(x);
+                    self.sctx.lookup_type_error(&t)
+                }
+                _ => t.clone(),
             }
-            Type::Option(x) => {
-                let t = self.normalize(x);
-                option(&self.sctx, t)
-            }
-            Type::Error(x) => {
-                let t = self.normalize(x);
-                self.sctx.lookup_type_error(&t)
-            }
-            _ => t.clone(),
-        }
+        })
     }
 
     fn merge(&mut self, sup: &Type, sub: &Type) -> Type {
@@ -270,95 +274,97 @@ impl Fuser {
     }
 
     fn merge1(&mut self, sup: &Type, sub: &Type) -> Type {
-        if is_any(sup) || union_has_any(sup) {
-            // A value fused into any is a value of super(all), which
-            // carries the value's own type.
-            return self.sctx.super_all();
-        }
-        if sup == sub {
-            return sup.clone();
-        }
-        if let Type::Super(inner) = sup {
-            let t = self.merge(inner, sub);
-            return to_super(&self.sctx, t);
-        }
-        if let Type::Super(inner) = sub {
-            let t = self.merge(sup, inner);
-            return to_super(&self.sctx, t);
-        }
-        if let Type::Union(members) = sub {
-            if !matches!(sup, Type::Union(_)) {
-                // The members of sub were fused into the single type sup.
-                let mut s = sup.clone();
-                for m in members.iter() {
-                    s = no_super(&self.merge(&s, m));
-                }
-                return to_super(&self.sctx, s);
+        crate::stack::grow(|| {
+            if is_any(sup) || union_has_any(sup) {
+                // A value fused into any is a value of super(all), which
+                // carries the value's own type.
+                return self.sctx.super_all();
             }
-        }
-        match (sup, sub) {
-            (Type::Record(sf), Type::Record(bf)) => {
-                let mut fields: Vec<Field> = sf.to_vec();
-                for g in bf.iter() {
-                    if let Some(k) = sf.iter().position(|f| f.name == g.name) {
-                        fields[k].ty = self.merge(&fields[k].ty, &g.ty);
+            if sup == sub {
+                return sup.clone();
+            }
+            if let Type::Super(inner) = sup {
+                let t = self.merge(inner, sub);
+                return to_super(&self.sctx, t);
+            }
+            if let Type::Super(inner) = sub {
+                let t = self.merge(sup, inner);
+                return to_super(&self.sctx, t);
+            }
+            if let Type::Union(members) = sub {
+                if !matches!(sup, Type::Union(_)) {
+                    // The members of sub were fused into the single type sup.
+                    let mut s = sup.clone();
+                    for m in members.iter() {
+                        s = no_super(&self.merge(&s, m));
                     }
+                    return to_super(&self.sctx, s);
                 }
-                // A field of sup that's not in sub is missing from sub's
-                // values.
-                for (k, f) in sf.iter().enumerate() {
-                    if !bf.iter().any(|g| g.name == f.name) {
-                        fields[k].ty = self.merge(&fields[k].ty, &Type::MISSING);
+            }
+            match (sup, sub) {
+                (Type::Record(sf), Type::Record(bf)) => {
+                    let mut fields: Vec<Field> = sf.to_vec();
+                    for g in bf.iter() {
+                        if let Some(k) = sf.iter().position(|f| f.name == g.name) {
+                            fields[k].ty = self.merge(&fields[k].ty, &g.ty);
+                        }
                     }
+                    // A field of sup that's not in sub is missing from sub's
+                    // values.
+                    for (k, f) in sf.iter().enumerate() {
+                        if !bf.iter().any(|g| g.name == f.name) {
+                            fields[k].ty = self.merge(&fields[k].ty, &Type::MISSING);
+                        }
+                    }
+                    let t = self.sctx.must_lookup_type_record(fields);
+                    if !order_preserved(sf, bf) {
+                        return to_super(&self.sctx, t);
+                    }
+                    t
                 }
-                let t = self.sctx.must_lookup_type_record(fields);
-                if !order_preserved(sf, bf) {
-                    return to_super(&self.sctx, t);
+                (Type::Array(x), Type::Array(y)) => {
+                    let t = self.merge_elem(x, y);
+                    to_super(&self.sctx, self.sctx.lookup_type_array(&t))
                 }
-                t
-            }
-            (Type::Array(x), Type::Array(y)) => {
-                let t = self.merge_elem(x, y);
-                to_super(&self.sctx, self.sctx.lookup_type_array(&t))
-            }
-            (Type::Set(x), Type::Set(y)) => {
-                let t = self.merge_elem(x, y);
-                to_super(&self.sctx, self.sctx.lookup_type_set(&t))
-            }
-            (Type::Map(x), Type::Map(y)) => {
-                let k = self.merge_elem(&x.0, &y.0);
-                let v = self.merge_elem(&x.1, &y.1);
-                to_super(&self.sctx, self.sctx.lookup_type_map(&k, &v))
-            }
-            (Type::Union(members), _) => {
-                let mut types = members.to_vec();
-                self.extend_union(&mut types, sub, Combine::Merge);
-                if types.len() == 1 {
-                    return types.pop().unwrap();
+                (Type::Set(x), Type::Set(y)) => {
+                    let t = self.merge_elem(x, y);
+                    to_super(&self.sctx, self.sctx.lookup_type_set(&t))
                 }
-                to_super(&self.sctx, make_union(&self.sctx, types))
-            }
-            (Type::Enum(x), Type::Enum(y)) => {
-                let added: Vec<String> = y.iter().filter(|s| !x.contains(s)).cloned().collect();
-                if added.is_empty() {
-                    return sup.clone();
+                (Type::Map(x), Type::Map(y)) => {
+                    let k = self.merge_elem(&x.0, &y.0);
+                    let v = self.merge_elem(&x.1, &y.1);
+                    to_super(&self.sctx, self.sctx.lookup_type_map(&k, &v))
                 }
-                let mut symbols = x.to_vec();
-                symbols.extend(added);
-                to_super(&self.sctx, self.sctx.lookup_type_enum(symbols))
+                (Type::Union(members), _) => {
+                    let mut types = members.to_vec();
+                    self.extend_union(&mut types, sub, Combine::Merge);
+                    if types.len() == 1 {
+                        return types.pop().unwrap();
+                    }
+                    to_super(&self.sctx, make_union(&self.sctx, types))
+                }
+                (Type::Enum(x), Type::Enum(y)) => {
+                    let added: Vec<String> = y.iter().filter(|s| !x.contains(s)).cloned().collect();
+                    if added.is_empty() {
+                        return sup.clone();
+                    }
+                    let mut symbols = x.to_vec();
+                    symbols.extend(added);
+                    to_super(&self.sctx, self.sctx.lookup_type_enum(symbols))
+                }
+                (Type::Error(x), Type::Error(y)) => {
+                    let t = self.merge(x, y);
+                    to_super(&self.sctx, self.sctx.lookup_type_error(&t))
+                }
+                (Type::Option(x), Type::Option(y)) => {
+                    let t = no_super(&self.merge(x, y));
+                    to_super(&self.sctx, option(&self.sctx, t))
+                }
+                // A named type is a barrier to fusion, as is any other pairing
+                // the supertype doesn't allow.
+                _ => sup.clone(),
             }
-            (Type::Error(x), Type::Error(y)) => {
-                let t = self.merge(x, y);
-                to_super(&self.sctx, self.sctx.lookup_type_error(&t))
-            }
-            (Type::Option(x), Type::Option(y)) => {
-                let t = no_super(&self.merge(x, y));
-                to_super(&self.sctx, option(&self.sctx, t))
-            }
-            // A named type is a barrier to fusion, as is any other pairing
-            // the supertype doesn't allow.
-            _ => sup.clone(),
-        }
+        })
     }
 
     fn merge_elem(&mut self, a: &Type, b: &Type) -> Type {
@@ -375,50 +381,52 @@ impl Fuser {
     /// most one unnamed type of each complex kind and no unions.  A type of
     /// the same complex kind as a member is combined with it.
     fn extend_union(&mut self, types: &mut Vec<Type>, t: &Type, combine: Combine) {
-        match t {
-            Type::Named(n) => {
-                if !types
-                    .iter()
-                    .any(|m| matches!(m, Type::Named(x) if x.name() == n.name()))
-                {
-                    types.push(t.clone());
+        crate::stack::grow(|| {
+            match t {
+                Type::Named(n) => {
+                    if !types
+                        .iter()
+                        .any(|m| matches!(m, Type::Named(x) if x.name() == n.name()))
+                    {
+                        types.push(t.clone());
+                    }
+                    return;
                 }
-                return;
-            }
-            // A ref type is likewise a barrier to fusion, so distinct ref
-            // types are members of the union.
-            Type::Ref(_) => {
-                if !types.contains(t) {
-                    types.push(t.clone());
+                // A ref type is likewise a barrier to fusion, so distinct ref
+                // types are members of the union.
+                Type::Ref(_) => {
+                    if !types.contains(t) {
+                        types.push(t.clone());
+                    }
+                    return;
                 }
-                return;
-            }
-            Type::Union(members) => {
-                for m in members.iter() {
-                    self.extend_union(types, m, combine);
+                Type::Union(members) => {
+                    for m in members.iter() {
+                        self.extend_union(types, m, combine);
+                    }
+                    return;
                 }
-                return;
+                Type::Super(inner) => return self.extend_union(types, inner, combine),
+                _ => {}
             }
-            Type::Super(inner) => return self.extend_union(types, inner, combine),
-            _ => {}
-        }
-        let kind = t.kind();
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..types.len() {
-            if types[i] == *t {
-                return;
+            let kind = t.kind();
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..types.len() {
+                if types[i] == *t {
+                    return;
+                }
+                if kind != Kind::Primitive && kind == types[i].kind() && !is_barrier(&types[i]) {
+                    let m = types[i].clone();
+                    let c = match combine {
+                        Combine::Fuse => self.fuse2(&m, t),
+                        Combine::Merge => self.merge(&m, t),
+                    };
+                    types[i] = no_super(&c);
+                    return;
+                }
             }
-            if kind != Kind::Primitive && kind == types[i].kind() && !is_barrier(&types[i]) {
-                let m = types[i].clone();
-                let c = match combine {
-                    Combine::Fuse => self.fuse2(&m, t),
-                    Combine::Merge => self.merge(&m, t),
-                };
-                types[i] = no_super(&c);
-                return;
-            }
-        }
-        types.push(no_super(t));
+            types.push(no_super(t));
+        })
     }
 }
 
@@ -471,10 +479,10 @@ fn union_has_any(t: &Type) -> bool {
 }
 
 fn no_super(t: &Type) -> Type {
-    match t {
+    crate::stack::grow(|| match t {
         Type::Super(inner) => (**inner).clone(),
         _ => t.clone(),
-    }
+    })
 }
 
 fn to_super(sctx: &Context, t: Type) -> Type {
@@ -528,72 +536,74 @@ impl FieldOrderer {
     }
 
     fn vote(&mut self, sup: &Type, sub: &Type) {
-        let sub = no_super(sub);
-        if let Type::Union(members) = &sub {
-            if !matches!(sup, Type::Union(_)) {
-                for m in members.iter() {
-                    self.vote(sup, m);
-                }
-                return;
-            }
-        }
-        match sup {
-            Type::Record(sf) => {
-                let Type::Record(bf) = &sub else { return };
-                self.vote_record(sup, sf, bf);
-                for g in bf.iter() {
-                    if let Some(f) = sf.iter().find(|f| f.name == g.name) {
-                        self.vote(&f.ty, &g.ty);
-                    }
-                }
-            }
-            Type::Array(x) => {
-                if let Type::Array(y) = &sub {
-                    self.vote(x, y);
-                }
-            }
-            Type::Set(x) => {
-                if let Type::Set(y) = &sub {
-                    self.vote(x, y);
-                }
-            }
-            Type::Map(x) => {
-                if let Type::Map(y) = &sub {
-                    self.vote(&x.0, &y.0);
-                    self.vote(&x.1, &y.1);
-                }
-            }
-            Type::Error(x) => {
-                if let Type::Error(y) = &sub {
-                    self.vote(x, y);
-                }
-            }
-            Type::Option(x) => {
-                if let Type::Option(y) = &sub {
-                    self.vote(x, y);
-                }
-            }
-            Type::Union(members) => {
-                if let Type::Union(sm) = &sub {
-                    for m in sm.iter() {
+        crate::stack::grow(|| {
+            let sub = no_super(sub);
+            if let Type::Union(members) = &sub {
+                if !matches!(sup, Type::Union(_)) {
+                    for m in members.iter() {
                         self.vote(sup, m);
                     }
                     return;
                 }
-                if is_barrier(&sub) || sub.kind() == Kind::Primitive {
-                    return;
-                }
-                for m in members.iter() {
-                    if m.kind() == sub.kind() && !is_barrier(m) {
-                        self.vote(m, &sub);
-                        return;
+            }
+            match sup {
+                Type::Record(sf) => {
+                    let Type::Record(bf) = &sub else { return };
+                    self.vote_record(sup, sf, bf);
+                    for g in bf.iter() {
+                        if let Some(f) = sf.iter().find(|f| f.name == g.name) {
+                            self.vote(&f.ty, &g.ty);
+                        }
                     }
                 }
+                Type::Array(x) => {
+                    if let Type::Array(y) = &sub {
+                        self.vote(x, y);
+                    }
+                }
+                Type::Set(x) => {
+                    if let Type::Set(y) = &sub {
+                        self.vote(x, y);
+                    }
+                }
+                Type::Map(x) => {
+                    if let Type::Map(y) = &sub {
+                        self.vote(&x.0, &y.0);
+                        self.vote(&x.1, &y.1);
+                    }
+                }
+                Type::Error(x) => {
+                    if let Type::Error(y) = &sub {
+                        self.vote(x, y);
+                    }
+                }
+                Type::Option(x) => {
+                    if let Type::Option(y) = &sub {
+                        self.vote(x, y);
+                    }
+                }
+                Type::Union(members) => {
+                    if let Type::Union(sm) = &sub {
+                        for m in sm.iter() {
+                            self.vote(sup, m);
+                        }
+                        return;
+                    }
+                    if is_barrier(&sub) || sub.kind() == Kind::Primitive {
+                        return;
+                    }
+                    for m in members.iter() {
+                        if m.kind() == sub.kind() && !is_barrier(m) {
+                            self.vote(m, &sub);
+                            return;
+                        }
+                    }
+                }
+                // Named and ref types are barriers to fusion so their bodies
+                // aren't reordered.
+                _ => {}
             }
-            // Named and ref types are barriers to fusion so their bodies
-            // aren't reordered.
-            _ => {}
-        }
+        })
     }
 
     fn vote_record(&mut self, sup: &Type, sf: &[Field], bf: &[Field]) {
@@ -615,49 +625,51 @@ impl FieldOrderer {
     }
 
     fn reorder(&mut self, t: &Type) -> Type {
-        if let Some(out) = self.memo.get(t) {
-            return out.clone();
-        }
-        let out = match t {
-            Type::Record(fields) => {
-                let mut fields: Vec<Field> = fields
-                    .iter()
-                    .map(|f| Field::new(f.name.clone(), self.reorder(&f.ty)))
-                    .collect();
-                if let Some(margins) = self.votes.get(t) {
-                    fields = rank(margins, fields);
+        crate::stack::grow(|| {
+            if let Some(out) = self.memo.get(t) {
+                return out.clone();
+            }
+            let out = match t {
+                Type::Record(fields) => {
+                    let mut fields: Vec<Field> = fields
+                        .iter()
+                        .map(|f| Field::new(f.name.clone(), self.reorder(&f.ty)))
+                        .collect();
+                    if let Some(margins) = self.votes.get(t) {
+                        fields = rank(margins, fields);
+                    }
+                    self.sctx.must_lookup_type_record(fields)
                 }
-                self.sctx.must_lookup_type_record(fields)
-            }
-            Type::Array(x) => {
-                let t = self.reorder(x);
-                self.sctx.lookup_type_array(&t)
-            }
-            Type::Set(x) => {
-                let t = self.reorder(x);
-                self.sctx.lookup_type_set(&t)
-            }
-            Type::Map(kv) => {
-                let k = self.reorder(&kv.0);
-                let v = self.reorder(&kv.1);
-                self.sctx.lookup_type_map(&k, &v)
-            }
-            Type::Error(x) => {
-                let t = self.reorder(x);
-                self.sctx.lookup_type_error(&t)
-            }
-            Type::Option(x) => {
-                let t = self.reorder(x);
-                option(&self.sctx, t)
-            }
-            Type::Union(members) => {
-                let members: Vec<Type> = members.iter().map(|m| self.reorder(m)).collect();
-                make_union(&self.sctx, members)
-            }
-            _ => t.clone(),
-        };
-        self.memo.insert(t.clone(), out.clone());
-        out
+                Type::Array(x) => {
+                    let t = self.reorder(x);
+                    self.sctx.lookup_type_array(&t)
+                }
+                Type::Set(x) => {
+                    let t = self.reorder(x);
+                    self.sctx.lookup_type_set(&t)
+                }
+                Type::Map(kv) => {
+                    let k = self.reorder(&kv.0);
+                    let v = self.reorder(&kv.1);
+                    self.sctx.lookup_type_map(&k, &v)
+                }
+                Type::Error(x) => {
+                    let t = self.reorder(x);
+                    self.sctx.lookup_type_error(&t)
+                }
+                Type::Option(x) => {
+                    let t = self.reorder(x);
+                    option(&self.sctx, t)
+                }
+                Type::Union(members) => {
+                    let members: Vec<Type> = members.iter().map(|m| self.reorder(m)).collect();
+                    make_union(&self.sctx, members)
+                }
+                _ => t.clone(),
+            };
+            self.memo.insert(t.clone(), out.clone());
+            out
+        })
     }
 }
 

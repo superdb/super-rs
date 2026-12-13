@@ -710,12 +710,12 @@ impl<'r> Parser<'r> {
         if !no_eof(self.lexer.match_byte(b','))? {
             return Ok(None);
         }
-        let tv = no_eof(self.match_type_value())?;
+        let mut tv = no_eof(self.match_type_value())?;
         if !no_eof(self.lexer.match_byte(b')'))? {
             return Ok(None);
         }
-        let typ = match tv {
-            Some(AstValue::TypeValue(t)) => t,
+        let typ = match &mut tv {
+            Some(AstValue::TypeValue(t)) => std::mem::replace(t, AstType::Nil),
             _ => AstType::Nil,
         };
         let val = val.unwrap_or(AstValue::Nil);

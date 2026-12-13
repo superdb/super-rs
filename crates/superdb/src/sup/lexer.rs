@@ -463,6 +463,11 @@ impl<'r> Lexer<'r> {
 
     /// Go's `peekPrimitive`: the longest primitive literal at the cursor,
     /// which the cursor isn't advanced past.  It may be empty.
+    ///
+    /// Like Go, it first buffers the input up to the next space or comma,
+    /// but it also stops at a bracket, brace, parenthesis, quote, `|`, `<`,
+    /// or `>`, none of which is in a primitive literal.  (Go doesn't, so it
+    /// takes time quadratic in the nesting of, e.g., `error(error(...))`.)
     pub(crate) fn peek_primitive(&mut self) -> LexResult<String> {
         let mut off = 0;
         let mut err = None;
@@ -472,7 +477,12 @@ impl<'r> Lexer<'r> {
                 break;
             }
             let (r, n) = decode_rune(&self.cursor()[off..]);
-            if is_space(r) || r == ',' {
+            if is_space(r)
+                || matches!(
+                    r,
+                    ',' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '|' | '<' | '>'
+                )
+            {
                 break;
             }
             off += n;

@@ -328,7 +328,7 @@ fn generated() -> Vec<Input> {
     add("long primitive", format!("0x{}\n", "ab".repeat(40000)));
     add("long string", format!("\"{}\"\n", "x".repeat(200000)));
     add("long identifier", format!("{{{}:1}}\n", "a".repeat(100000)));
-    for depth in [100, 400] {
+    for depth in [100, 400, 2000, 9000] {
         add(
             &format!("arrays {depth} deep"),
             format!("{}1{}\n", "[".repeat(depth), "]".repeat(depth)),
