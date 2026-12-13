@@ -401,6 +401,19 @@ fn generated_cases() -> Vec<Input> {
     ] {
         add(&format!("error line: {name}"), data.into_bytes(), flags);
     }
+    // A batch whose first value's first non-whitespace byte isn't in the
+    // read buffer when the batch starts: Go counts the blank lines before
+    // it once.  With 524,283 x's, the string, its newline and two blank
+    // lines end the 512 KiB buffer and the `{` is past it; with one x
+    // fewer, the `{` is its last byte and Go counts them twice.
+    let refill = |pad: usize| format!("\"{}\"\n\n\n{dup}\n", "x".repeat(pad)).into_bytes();
+    for pad in [524_282, 524_283, 524_284] {
+        add(
+            &format!("error line: dup after a refill, {pad} x's"),
+            refill(pad),
+            &["-inputcap", "1"],
+        );
+    }
     // Nesting.
     let deep = |n: usize, inner: &str| "[".repeat(n) + inner + &"]".repeat(n) + "\n";
     add("depth 100", deep(100, "1").into_bytes(), &[]);
@@ -600,12 +613,26 @@ fn rust_read(input: &Input) -> (Vec<Value>, Option<String>) {
     }
 }
 
-/// The batches Go's reader splits `input` into, as Go's `readBatch` does:
-/// for each, the index of its first value and the number of newlines in
-/// the whitespace before that value.  The last batch may be one an error
-/// ends before any value.  Also the number of values before the value
-/// reader's error, if it has one.
-fn batches(input: &Input) -> (Vec<(usize, usize)>, Option<usize>) {
+/// How Go's reader splits an input into values and batches, and where
+/// its first error is, found without Rust's [`Reader`].
+struct Split {
+    /// For each batch (as Go's `readBatch` makes them), the index of its
+    /// first value and how many newlines Go's `preorderErr` counts twice
+    /// for it: the newlines before the first value when its first
+    /// non-whitespace byte is already in the read buffer as the batch
+    /// starts (Go's `lineNumber` counts them in the batch's start line).
+    /// The last batch may be one an error ends before any value.
+    batches: Vec<(usize, usize)>,
+    /// The index of the first value that fails to parse, found by reading
+    /// each value on its own.
+    parse_error: Option<usize>,
+    /// The number of values before the value reader's error, if it has
+    /// one.
+    reader_error: Option<usize>,
+}
+
+/// Splits `input` as Go's reader does (see [`Split`]).
+fn split(input: &Input) -> Split {
     let (input_cap, opts) = reader_opts(input);
     let input_cap = if input_cap == 0 {
         DEFAULT_INPUT_CAP
@@ -617,16 +644,23 @@ fn batches(input: &Input) -> (Vec<(usize, usize)>, Option<usize>) {
         n => n,
     };
     let mut r = ValReader::new(&input.data[..]);
-    let mut out = Vec::new();
+    let mut out = Split {
+        batches: Vec::new(),
+        parse_error: None,
+        reader_error: None,
+    };
     let mut idx = 0;
     loop {
         let mut bytes = 0;
+        let doubled = r.line_number() - r.position_line();
         for n in 0..input_cap {
             match r.next() {
                 Ok(Some(b)) => {
                     if n == 0 {
-                        let ws = b.iter().take_while(|c| b" \t\r\n".contains(c));
-                        out.push((idx, ws.filter(|&&c| c == b'\n').count()));
+                        out.batches.push((idx, doubled));
+                    }
+                    if out.parse_error.is_none() && fails_alone(b) {
+                        out.parse_error = Some(idx);
                     }
                     idx += 1;
                     bytes += b.len();
@@ -634,14 +668,27 @@ fn batches(input: &Input) -> (Vec<(usize, usize)>, Option<usize>) {
                         break;
                     }
                 }
-                Ok(None) => return (out, None),
+                Ok(None) => return out,
                 Err(_) => {
                     if n == 0 {
-                        out.push((idx, 0));
+                        out.batches.push((idx, 0));
                     }
-                    return (out, Some(idx));
+                    out.reader_error = Some(idx);
+                    return out;
                 }
             }
+        }
+    }
+}
+
+/// Whether reading the value `b` (from [`ValReader`]) on its own fails.
+fn fails_alone(b: &[u8]) -> bool {
+    let mut r = Reader::new(b, 0, ReaderOpts::default());
+    loop {
+        match r.read() {
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
         }
     }
 }
@@ -654,15 +701,15 @@ enum GoBug {
     DiscardedValues,
     /// Go counts the newlines before a batch's first value twice in the
     /// line number of an error found while parsing a value of the batch,
-    /// in batches after the first (whose read buffer is empty when the
-    /// batch starts).
+    /// when that value's first non-whitespace byte is in the read buffer as
+    /// the batch starts.
     ErrorLine,
 }
 
 /// Go's output for `input` computed from Rust's (`n` values and `err`):
 /// how many of the values Go returns, Go's error, and the Go bugs that make
-/// them differ.  Fails if Rust doesn't return every value before an error
-/// that the value reader finds.
+/// them differ.  Fails if Rust's error isn't in the value [`split`] finds
+/// it in, which Rust's values must all precede.
 fn go_expected(
     input: &Input,
     n: usize,
@@ -671,32 +718,52 @@ fn go_expected(
     let Some(err) = err else {
         return Ok((n, None, Vec::new()));
     };
-    let (batches, before_err) = batches(input);
-    let (i, &(first, newlines)) = batches
+    let split = split(input);
+    // Errors the value reader finds (rather than the parser) have the right
+    // line in Go.
+    let from_parser = !err.ends_with(": invalid JSON value")
+        && !err.ends_with(": value exceeded max buffer size");
+    // The parser's first error comes first unless the value reader fails
+    // before reaching its value.
+    let want = match (split.parse_error, split.reader_error) {
+        (Some(p), Some(r)) if r <= p => (false, r),
+        (Some(p), _) => (true, p),
+        (None, Some(r)) => (false, r),
+        (None, None) => {
+            return Err(format!(
+                "  Rust's error {err:?} where the reference finds none"
+            ));
+        }
+    };
+    if (from_parser, n) != want {
+        return Err(format!(
+            "  Rust returned {n} values and {} error, where the reference finds a {} \
+             error in value {}",
+            if from_parser {
+                "a parse"
+            } else {
+                "a value reader"
+            },
+            if want.0 { "parse" } else { "value reader" },
+            want.1
+        ));
+    }
+    let &(first, doubled) = split
+        .batches
         .iter()
-        .enumerate()
         .rev()
-        .find(|(_, (first, _))| *first <= n)
+        .find(|(first, _)| *first <= n)
         .expect("a batch with the error");
     let mut bugs = Vec::new();
     if first < n {
         bugs.push(GoBug::DiscardedValues);
     }
-    // Errors the value reader finds (rather than the parser) have the right
-    // line in Go.
-    let from_parser = !err.ends_with(": invalid JSON value")
-        && !err.ends_with(": value exceeded max buffer size");
-    if !from_parser && before_err != Some(n) {
-        return Err(format!(
-            "  Rust returned {n} values before a value reader error after {before_err:?}"
-        ));
-    }
     let mut go_err = err.clone();
-    if from_parser && i > 0 && newlines > 0 {
+    if from_parser && doubled > 0 {
         let rest = err.strip_prefix("line ").unwrap();
         let (line, msg) = rest.split_once(": ").unwrap();
         let line: usize = line.parse().unwrap();
-        go_err = format!("line {}: {msg}", line + newlines);
+        go_err = format!("line {}: {msg}", line + doubled);
         bugs.push(GoBug::ErrorLine);
     }
     Ok((first, Some(go_err), bugs))

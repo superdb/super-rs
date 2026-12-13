@@ -115,12 +115,12 @@ impl<R: Read> ValReader<R> {
 
     /// Returns the line number of the read position: of the start of the
     /// bytes the next call to `next` returns, whitespace included.
-    pub(crate) fn position_line(&self) -> usize {
+    pub fn position_line(&self) -> usize {
         self.line + 1
     }
 
     /// Returns the line number of the next value.
-    pub(crate) fn line_number(&self) -> usize {
+    pub fn line_number(&self) -> usize {
         // The first character of a new line is often a newline, which
         // throws off the line count, so count the newlines before the first
         // non-whitespace character.

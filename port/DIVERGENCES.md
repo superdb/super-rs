@@ -321,21 +321,26 @@ an entry says when that hasn't happened yet.
 ## jsonio: error line numbers count blank lines twice (Go bug, fixed in Rust)
 
 - What: for an error the parser finds in a value (a duplicate field, a
-  bad escape, an out-of-range number), Go reports a line too far by the
-  number of newlines before the first value of the value's batch, in
-  every batch but the first.  `printf '1\n\n\n{"a":1,"a":2}\n' | super
-  -i json -inputcap 1 -s -` says `line 7: duplicate field "a"` (the
-  value is on line 4, after three newlines); with the default batch size, where it's in the
-  first batch, Go says `line 4`.  Rust reports the value's line.
+  bad escape, an out-of-range number), Go can report a line too far by
+  the number of newlines before the first value of the value's batch.
+  `printf '1\n\n\n{"a":1,"a":2}\n' | super -i json -inputcap 1 -s -`
+  says `line 7: duplicate field "a"` (the value is on line 4, after
+  three newlines); with the default batch size, where it's in the first
+  batch, Go says `line 4`.  Rust reports the value's line.
 - Why: Go's `preorderErr` adds the newlines in the batch's bytes to the
-  batch's start line, which already counts the newlines before the
-  first value when they're in the read buffer (always, after the first
-  batch).  Rust starts from the line of the start of the batch's bytes.
+  batch's start line.  The start line (`lineNumber`) already counts the
+  newlines before the batch's first value when that value's first
+  non-whitespace byte is in the read buffer as the batch starts: never
+  in the first batch (the buffer is empty), usually in later ones, but
+  not when the 512 KiB buffer ends before that byte.  With
+  `-inputcap 1`, a string of 524,283 `x`s, then `\n\n\n{"a":1,"a":2}\n`
+  gives `line 4` in Go, and with 524,282 `x`s, `line 7`.  Rust starts
+  from the line of the start of the batch's bytes.
 - Where: `crates/superdb-sio/src/jsonio/reader.rs` (`preorder_err`) and
-  `stream.rs`; Go's `sio/jsonio/reader.go`.  The interop harness
-  computes Go's line from Rust's and its own split of the input into
-  batches, and expects exactly that ("error line" cases).  Not yet
-  fixed in Go.
+  `stream.rs`; Go's `sio/jsonio/reader.go`.  The interop harness splits
+  the input into batches as Go does, tracking Go's start line with the
+  value reader, computes Go's line from Rust's, and expects exactly
+  that ("error line" cases).  Not yet fixed in Go.
 
 ## jsonio: an error discards its batch's earlier values (Go bug, fixed in Rust)
 
@@ -356,15 +361,22 @@ an entry says when that hasn't happened yet.
 
 - What: Go's JSON reader keeps a string's bytes as they are, invalid
   UTF-8 included, and its SUP writer shows each invalid byte as
-  `�`.  Rust replaces each invalid byte with U+FFFD as it reads,
+  `\ufffd`.  Rust replaces each invalid byte with U+FFFD as it reads,
   so the value differs from Go's (SUP shows a real U+FFFD).  JSON
-  output is the same because Go's JSON writer makes the same
-  replacement.
+  output is the same for strings because Go's JSON writer makes the
+  same replacement.
   Object keys are converted the same way before the duplicate check,
-  so keys that differ only in invalid bytes (`{"\xff":1,"\xfe":2}`) are
-  an error in Rust (`duplicate field "\xfe"`), where Go keeps them as
-  distinct fields (or map keys with `-json.maps`).  Map entries are
-  sorted by the converted keys.
+  so keys that are equal only after conversion are an error in Rust
+  (`duplicate field ...`, quoting the second key as read), where Go
+  keeps them as distinct fields (or map keys with `-json.maps`):
+  - keys that differ only in invalid bytes: `{"\xff":1,"\xfe":2}`;
+  - an invalid byte against a valid U+FFFD (bytes `ef bf bd`):
+    `{"\xff":1,"\xef\xbf\xbd":2}`;
+  - a truncated sequence against other invalid bytes:
+    `{"\xf0\x9f":1,"\xff\xfe":2}` (each becomes two U+FFFDs).
+  Map entries (`-json.maps`) are sorted by the converted keys, so with
+  invalid UTF-8 keys their order, and the JSON output, can differ from
+  Go's, which sorts by the bytes as read.
 - Why: `superdb::Value::String` holds a Rust `String`, which must be
   valid UTF-8, and a record can't have two fields with one name.
 - Where: `crates/superdb-sio/src/jsonio/builder.rs` (`to_string`,

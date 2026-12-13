@@ -49,6 +49,8 @@ pub struct Reader<R> {
     sctx: Context,
     /// An error to return after the values before it.
     err: Option<Error>,
+    /// Set once there's an error: as in Go, the stream ends with it.
+    done: bool,
 }
 
 impl<R: Read> Reader<R> {
@@ -72,12 +74,14 @@ impl<R: Read> Reader<R> {
             pending: VecDeque::new(),
             sctx: Context::new(),
             err: None,
+            done: false,
         }
     }
 
     /// Returns the next batch of values, or `None` at the end of the input
     /// (Go's `Pull`).  A batch with an error returns the values before the
-    /// error, then the error on the next call.
+    /// error, then the error on the next call.  After an error, the input
+    /// ends.
     pub fn pull(&mut self) -> Result<Option<Vec<Value>>, Error> {
         if !self.pending.is_empty() {
             return Ok(Some(self.pending.drain(..).collect()));
@@ -85,12 +89,16 @@ impl<R: Read> Reader<R> {
         if let Some(err) = self.err.take() {
             return Err(err);
         }
+        if self.done {
+            return Ok(None);
+        }
         let Some(batch) = self.stream.next() else {
             return Ok(None);
         };
         let (values, err) = self.build(&batch.table, batch.start);
         // A parse error comes before the error that ended the batch.
         self.err = err.or(batch.err.map(Error::from));
+        self.done = self.err.is_some();
         if values.is_empty() {
             return match self.err.take() {
                 Some(err) => Err(err),
@@ -167,7 +175,15 @@ mod tests {
     /// The values and the error, if any, of reading `input` in batches of
     /// `input_cap` values.
     fn read_with_cap(input: &[u8], input_cap: usize) -> (Vec<Value>, Option<String>) {
-        let mut r = Reader::new(input, input_cap, ReaderOpts::default());
+        read_with_opts(input, input_cap, false)
+    }
+
+    fn read_with_opts(input: &[u8], input_cap: usize, maps: bool) -> (Vec<Value>, Option<String>) {
+        let opts = ReaderOpts {
+            maps,
+            ..Default::default()
+        };
+        let mut r = Reader::new(input, input_cap, opts);
         let mut vals = Vec::new();
         loop {
             match r.read() {
@@ -175,6 +191,47 @@ mod tests {
                 Ok(None) => return (vals, None),
                 Err(e) => return (vals, Some(e.to_string())),
             }
+        }
+    }
+
+    /// What `read` returns for `input`, reading on after an error, until it
+    /// returns `None` twice (or 20 calls).
+    fn read_on(input: &[u8], input_cap: usize) -> Vec<Result<Option<Value>, String>> {
+        let mut r = Reader::new(input, input_cap, ReaderOpts::default());
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            let res = r.read().map_err(|e| e.to_string());
+            let end = matches!(res, Ok(None));
+            out.push(res);
+            if end && out.iter().filter(|r| matches!(r, Ok(None))).count() == 2 {
+                break;
+            }
+        }
+        out
+    }
+
+    // As in Go, the stream ends after any error.
+    #[test]
+    fn errors_are_final() {
+        let dup = Err("line 2: duplicate field \"a\"".to_string());
+        for cap in [0, 1, 2, 3] {
+            assert_eq!(
+                read_on(b"1\n{\"a\":1,\"a\":2}\n3\n4\n5\n", cap),
+                vec![Ok(Some(Value::Int64(1))), dup.clone(), Ok(None), Ok(None)],
+                "input cap {cap}"
+            );
+        }
+        for cap in [0, 1, 2] {
+            assert_eq!(
+                read_on(b"1\nx\n3\n", cap),
+                vec![
+                    Ok(Some(Value::Int64(1))),
+                    Err("line 2: invalid JSON value".to_string()),
+                    Ok(None),
+                    Ok(None)
+                ],
+                "input cap {cap}"
+            );
         }
     }
 
@@ -200,6 +257,26 @@ mod tests {
             read_with_cap(b"1\n2\n3\nx\n", 2),
             (ints(3), Some("line 4: invalid JSON value".to_string()))
         );
+        // With -json.maps, the values before the error are maps.
+        let mut input = object("a", &[]);
+        input.extend(object("b", &[]));
+        input.extend_from_slice(b"{\"x\":1,\"x\":2}\n");
+        for cap in [0, 1, 2, 3] {
+            let (vals, err) = read_with_opts(&input, cap, true);
+            assert_eq!(
+                err.as_deref(),
+                Some("line 3: duplicate field \"x\""),
+                "input cap {cap}"
+            );
+            assert_eq!(vals.len(), 2, "input cap {cap}");
+            if cap != 1 {
+                // With one value a batch, no batch has enough objects to be maps.
+                assert!(
+                    vals.iter().all(|v| matches!(v, Value::Map(..))),
+                    "input cap {cap}"
+                );
+            }
+        }
     }
 
     // Go counts the newlines before a batch's first value twice; see
@@ -259,6 +336,11 @@ mod tests {
         assert_eq!(
             read_all(b"{\"a\xff\":1,\"a\xef\xbf\xbd\":2}", false),
             Err("line 1: duplicate field \"a\u{fffd}\"".to_string())
+        );
+        // A truncated sequence becomes a U+FFFD for each byte.
+        assert_eq!(
+            read_all(b"{\"\xf0\x9f\":1,\"\xff\xfe\":2}", false),
+            Err("line 1: duplicate field \"\\xff\\xfe\"".to_string())
         );
         let mut input = object("a", &[]);
         input.extend(object("b", &[b"\xfe", b"\xfd"]));
