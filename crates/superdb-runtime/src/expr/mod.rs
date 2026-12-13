@@ -3,6 +3,8 @@
 //! | Module         | Go source                                        |
 //! |----------------|--------------------------------------------------|
 //! | this module    | `eval.go` (`Evaluator`, `Catch*`), `This` in `dot.go` |
+//! | [`call`]       | `Call` in `eval.go`                              |
+//! | [`function`]   | the `function` package                           |
 //! | [`compare`]    | `compare.go`, `gencomparefuncs.go` (generated), and the parts of `runtime/sam/expr/coerce` it uses |
 //! | [`dot`]        | `dot.go`                                         |
 //! | [`literal`]    | `literal.go`                                     |
@@ -10,9 +12,11 @@
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
 
+pub mod call;
 pub mod coerce;
 pub mod compare;
 pub mod dot;
+pub mod function;
 pub mod literal;
 pub mod logic;
 pub mod recordexpr;
@@ -38,6 +42,12 @@ pub use superdefuse::{SuperChecker, SuperDefuse};
 pub trait Evaluator: Send {
     /// Evaluates the expression on `this`.
     fn eval(&mut self, this: &Any) -> Any;
+
+    /// The value of a [`Literal`], for rungen to see (Go's type assertion
+    /// to `*Literal`).
+    fn literal(&self) -> Option<&superdb::Value> {
+        None
+    }
 }
 
 /// A boxed evaluator.
