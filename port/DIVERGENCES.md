@@ -127,6 +127,29 @@ differences.
   `MAX_FUSED_TYPE_DEPTH`),
   `crates/superdb/src/bsup/column.rs` (`MAX_DEPTH`).
 
+## TypeDefs loops: shared parts and named types reached twice (Go bug)
+
+- What: Go's `TypeDefs.loops`, which finds the named types in loops
+  before a table's types are mapped into a context, walks a type again
+  each time it's reached, so it takes time exponential in the depth of
+  a type whose parts are shared: `r1={a:r0,b:r0}`, `r2={a:r1,b:r1}`,
+  and so on, under a named type.  Forty levels are a table of a few
+  hundred bytes that Go would take days to read.  It counts a named type
+  reached twice through shared parts as part of a loop, which it isn't.
+  It also walks the whole type under each named type of a chain, which
+  takes time quadratic in the chain's length.
+- Rust: each type is walked once in a walk, a named type is in a loop
+  only if it's reached again while its own inner type is being walked,
+  and the mapper remembers the types found to reach no loop, so reading
+  a table takes time linear in its size.  Likewise `has_any` and
+  `contains_super` walk each part of a type once, binding a named type
+  doesn't follow a chain of named types it knows ends, and the context
+  finds a declared name by its position.
+- Where: `crates/superdb/src/typedefs.rs` (`conncomps`, `loops`),
+  `crates/superdb/src/context.rs` (`has_any`, `contains_super`,
+  `named_cycle`, `declared_at`), `crates/superdb/tests/deep.rs`
+  (`shared_parts`, `long_named_chains`).
+
 ## Rebinding a typedef name returns an error
 
 - What: `TypeDefsBuilder` returns `Error::Redefined` when a typedef

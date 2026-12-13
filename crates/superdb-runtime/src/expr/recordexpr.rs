@@ -90,7 +90,10 @@ impl RecordExpr {
             }
         }
         // The record type fails if a field's type can't be translated into
-        // the context (e.g., it's nested too deeply).
+        // the context, which happens only for a type nested more deeply
+        // than readers take, so a query on values that were read can't
+        // fail here.  It's an error value rather than a panic in case a
+        // type ever gets here some other way.
         match self.rctx.sctx.lookup_type_record(fields.fields) {
             Ok(typ) => Record::new(typ, fields.vecs, vecs[0].len()).into(),
             Err(err) => {

@@ -310,10 +310,14 @@ fn nested_supers(sctx: &Context, n: usize) -> Value {
 const LIMIT: Duration = Duration::from_secs(2);
 
 fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    timed_within(what, LIMIT, f)
+}
+
+fn timed_within<T>(what: &str, limit: Duration, f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let t = f();
     let took = start.elapsed();
-    assert!(took < LIMIT, "{what} took {took:?}");
+    assert!(took < limit, "{what} took {took:?}");
     t
 }
 
@@ -428,13 +432,7 @@ fn wrappers_at_the_limit() {
             let got = Value::decode(&sctx, &t, &want).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(body(&got) == want, "{name}");
             for column_frames in [false, true] {
-                let bytes = write_all(std::slice::from_ref(&v), column_frames);
-                // Reading a chain of named types this long takes time
-                // quadratic in its length (TypeDefs::loops, as in Go).
-                if name.starts_with("named") {
-                    continue;
-                }
-                let vals = read_all(&bytes);
+                let vals = read_all(&write_all(std::slice::from_ref(&v), column_frames));
                 assert!(
                     body(&vals[0]) == want,
                     "{name} in column frames: {column_frames}"
@@ -448,4 +446,105 @@ fn wrappers_at_the_limit() {
             assert!(err.contains("nested more than 10000 deep"), "{name}: {err}");
         });
     }
+}
+
+/// A chain of `n` named types over int64 built in a typedef table (`n0` is
+/// int64, `n1` is `n0`, and so on) and the ID of the last.
+fn named_chain_table(n: usize) -> (superdb::TypeDefs, u32) {
+    let mut b = superdb::TypeDefsBuilder::new();
+    let mut id = superdb::Primitive::Int64.id();
+    for i in 0..n {
+        let (nid, patch) = b.declare_type_named(&format!("n{i}")).unwrap();
+        b.bind_type_named(patch, id);
+        id = nid;
+    }
+    (b.type_defs().clone(), id)
+}
+
+/// The limit on steps on the longest chains of types readers take, which
+/// take a second or two in a debug build, and took minutes or more when
+/// they took time quadratic in the length of a chain.
+const LONG: Duration = Duration::from_secs(30);
+
+/// A chain of named types as deep as readers take goes through the
+/// mapping of a typedef table, a type value, and translation in time
+/// linear in its length, and so does a chain built in a context.
+#[test]
+fn long_named_chains() {
+    on_small_stack(|| {
+        let n = 4 * MAX_TYPE_DEPTH + 4;
+        let (defs, top) = named_chain_table(n);
+        let sctx = Context::new();
+        let mut m = superdb::TypeDefsMapper::new(&sctx, std::sync::Arc::new(defs));
+        let t = timed_within("mapping", LONG, || m.lookup_type(top)).expect("a type");
+        let tv = superdb::encode_type_value(&t).unwrap();
+        let other = Context::new();
+        let decoded = timed_within("decoding the type value", LONG, || {
+            superdb::decode_type_value(&other, &tv)
+        })
+        .unwrap();
+        assert!(decoded.to_string() == format!("n{}", n - 1));
+        let third = Context::new();
+        timed_within("translating", LONG, || third.translate_type(&t)).unwrap();
+        let fourth = Context::new();
+        timed_within("building", LONG, || {
+            let mut t = Type::INT64;
+            for i in 0..n {
+                t = fourth.lookup_type_named(&format!("n{i}"), &t).unwrap();
+            }
+        });
+    });
+}
+
+/// Typedef tables whose types share their parts at each level, `r1` =
+/// `{a:r0,b:r0}`, `r2` = `{a:r1,b:r1}`, and so on, under a named type or
+/// with a named type at each level, map in time linear in their size, not
+/// in the number of paths through them.  (A named type reached twice
+/// through shared parts isn't in a loop.)
+#[test]
+fn shared_parts() {
+    for (levels, named_levels) in [(40, false), (20_000, true)] {
+        let mut b = superdb::TypeDefsBuilder::new();
+        let mut id = superdb::Primitive::Int64.id();
+        for i in 0..levels {
+            id = b.bind_type_record(&["a", "b"], &[id, id]);
+            if named_levels || i == levels - 1 {
+                let (nid, patch) = b.declare_type_named(&format!("n{i}")).unwrap();
+                b.bind_type_named(patch, id);
+                id = nid;
+            }
+        }
+        let defs = std::sync::Arc::new(b.type_defs().clone());
+        on_small_stack(move || {
+            let sctx = Context::new();
+            let mut m = superdb::TypeDefsMapper::new(&sctx, defs);
+            let t = timed_within("mapping", LONG, || m.lookup_type(id)).expect("a type");
+            assert!(t.to_string() == format!("n{}", levels - 1));
+        });
+    }
+}
+
+/// A value whose type is as deep as a writer takes, written in a frame
+/// with a value of another type, makes a fused type in the frame's header
+/// deeper than that (a union of the two types), which readers take.
+#[test]
+fn fused_deeper_than_values() {
+    on_small_stack(|| {
+        let sctx = Context::new();
+        let (mut v, mut t) = (Value::Int64(1), Type::INT64);
+        for i in 0..MAX_TYPE_DEPTH {
+            t = sctx.lookup_type_named(&format!("n{i}"), &t).unwrap();
+            let Type::Named(n) = &t else { unreachable!() };
+            v = Value::Named(n.clone(), Box::new(v));
+        }
+        let vals = [v, Value::String("s".into())];
+        let want: Vec<String> = vals.iter().map(|v| Formatter::new().format(v)).collect();
+        for column_frames in [false, true] {
+            let got: Vec<String> = read_all(&write_all(&vals, column_frames))
+                .iter()
+                .map(|v| Formatter::new().format(v))
+                .collect();
+            assert!(got == want, "column frames: {column_frames}");
+        }
+    });
 }
