@@ -41,13 +41,14 @@ enum Outcome {
     SameDag,
     /// Both reject it with the same message.
     SameError,
-    /// Go panics; Rust rejects it.
+    /// Go panics on a query port/DIVERGENCES.md lists; Rust rejects it.
     GoPanics(String),
     /// A difference listed in port/DIVERGENCES.md.
     Expected(&'static str),
-    /// Rust rejects it because compile-time evaluation needs the runtime,
-    /// which isn't ported yet (the semantic pass's local interpreter is
-    /// minimal).  These are reported but don't fail the test.
+    /// Rust rejects a query in [`NEEDS_RUNTIME_QUERIES`] because
+    /// compile-time evaluation needs the runtime, which isn't ported yet
+    /// (the semantic pass's local interpreter is minimal), and its other
+    /// errors are Go's.  These are reported but don't fail the test.
     NeedsRuntime(String),
     /// Anything else, with its category and details.
     Mismatch(String, String),
@@ -113,6 +114,7 @@ fn check(sup: &std::ffi::OsStr, texts: &[&str], sources: &[&str], name: &str, op
     let next = Mutex::new(0);
     let nthreads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     std::thread::scope(|s| {
+        let sources = &sources;
         for _ in 0..nthreads {
             std::thread::Builder::new()
                 .stack_size(64 << 20)
@@ -124,7 +126,7 @@ fn check(sup: &std::ffi::OsStr, texts: &[&str], sources: &[&str], name: &str, op
                             *next - 1
                         };
                         let Some(q) = texts.get(i) else { break };
-                        let r = compare(sup, q, optimize);
+                        let r = compare(sup, q, sources[i], optimize);
                         results.lock().unwrap()[i] = Some(r);
                     }
                 })
@@ -194,7 +196,7 @@ fn check(sup: &std::ffi::OsStr, texts: &[&str], sources: &[&str], name: &str, op
     );
 }
 
-fn compare(sup: &std::ffi::OsStr, query: &str, optimize: bool) -> Outcome {
+fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> Outcome {
     let mut cmd = Command::new(sup);
     cmd.args(["compile", "-dag", "-dynamic", "-f", "bsup"]);
     if optimize {
@@ -214,7 +216,7 @@ fn compare(sup: &std::ffi::OsStr, query: &str, optimize: bool) -> Outcome {
     if let Err(RustErr::Compile(msg)) = &rust
         && let Some(line) = msg.lines().find(|l| l.contains(NEEDS_RUNTIME))
     {
-        return Outcome::NeedsRuntime(line.to_string());
+        return needs_runtime(query, source, msg, line, &out);
     }
     if !out.status.success() {
         let go_err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -227,9 +229,13 @@ fn compare(sup: &std::ffi::OsStr, query: &str, optimize: bool) -> Outcome {
                 ),
             },
             Ok(_) => Outcome::Mismatch("Go rejects, Rust accepts".into(), go_err),
-            Err(_) if go_err.starts_with("panic:") => {
-                Outcome::GoPanics(go_err.lines().next().unwrap().to_string())
-            }
+            Err(_) if go_err.starts_with("panic:") => match expected(query) {
+                Some(_) => Outcome::GoPanics(go_err.lines().next().unwrap().to_string()),
+                None => Outcome::Mismatch(
+                    "Go panics on a query DIVERGENCES.md doesn't list".into(),
+                    go_err.lines().next().unwrap().to_string(),
+                ),
+            },
             Err(e) => {
                 let rust_err = format!("{e}\n");
                 if rust_err == go_err {
@@ -275,6 +281,93 @@ fn compare(sup: &std::ffi::OsStr, query: &str, optimize: bool) -> Outcome {
 /// The tail of the semantic pass's error for an expression its local
 /// interpreter can't evaluate at compile time.
 const NEEDS_RUNTIME: &str = "requires the runtime (not yet ported)";
+
+/// The queries, by source, that Rust rejects because compile-time
+/// evaluation needs the runtime (see port/DIVERGENCES.md).  Pinned so a
+/// change that sends another query here fails the test.
+const NEEDS_RUNTIME_QUERIES: &[&str] = &[
+    "compiler/semantic/ztests/const-join.yaml#0",
+    "compiler/semantic/ztests/const-subquery-backward.yaml#0",
+    "compiler/semantic/ztests/const-subquery.yaml#0",
+    "compiler/semantic/ztests/const-to-func.yaml#0",
+    "compiler/ztests/const-named-type.yaml#0",
+    "compiler/ztests/let.yaml#6",
+    "compiler/ztests/let.yaml#7",
+    "runtime/ztests/expr/const-option.yaml#0",
+    "runtime/ztests/expr/dot-map.yaml#2",
+    "runtime/ztests/expr/function/now.yaml#0",
+    "runtime/ztests/expr/function/upcast.yaml#5",
+    "runtime/ztests/expr/in.yaml#3",
+    "runtime/ztests/expr/shape-map.yaml#0",
+    "runtime/ztests/expr/type-map.yaml#0",
+    "book/src/super-sql/declarations/constants.md:40",
+    "book/src/super-sql/types/map.md:67",
+    "superdb-compiler/tests/data/dag_edges.spq:26",
+    "superdb-compiler/tests/data/dag_edges.spq:27",
+    "superdb-compiler/tests/data/dag_edges.spq:28",
+];
+
+/// The outcome for a query on which Rust reports `msg`, whose line `line`
+/// says it needs the runtime: the query must be pinned, and Rust's other
+/// errors must be among Go's, if Go rejects it.
+fn needs_runtime(
+    query: &str,
+    source: &str,
+    msg: &str,
+    line: &str,
+    go: &std::process::Output,
+) -> Outcome {
+    if !NEEDS_RUNTIME_QUERIES.contains(&source) {
+        return Outcome::Mismatch(
+            "needs the runtime but isn't in NEEDS_RUNTIME_QUERIES".into(),
+            format!("{source}: {line}"),
+        );
+    }
+    if !go.status.success() {
+        let go_err = String::from_utf8_lossy(&go.stderr).into_owned();
+        if go_err.starts_with("panic:") {
+            if expected(query).is_none() {
+                return Outcome::Mismatch(
+                    "Go panics on a query DIVERGENCES.md doesn't list".into(),
+                    go_err.lines().next().unwrap().to_string(),
+                );
+            }
+        } else {
+            let go_errs = error_blocks(&go_err);
+            let extra: Vec<_> = error_blocks(msg)
+                .into_iter()
+                .filter(|b| !b.contains(NEEDS_RUNTIME) && !go_errs.contains(b))
+                .collect();
+            if !extra.is_empty() {
+                return Outcome::Mismatch(
+                    "needs the runtime, with errors Go doesn't report".into(),
+                    format!("\n  go:   {go_err:?}\n  rust: {msg:?}"),
+                );
+            }
+        }
+    }
+    Outcome::NeedsRuntime(line.to_string())
+}
+
+/// Splits an error message into its errors: a line with a position
+/// (" at line N, column M:") and the two lines that show it, or a line
+/// alone.
+fn error_blocks(msg: &str) -> Vec<String> {
+    let lines: Vec<&str> = msg.lines().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let n = if lines[i].contains(" at line ") && lines[i].ends_with(':') {
+            3
+        } else {
+            1
+        };
+        let end = (i + n).min(lines.len());
+        blocks.push(lines[i..end].join("\n"));
+        i = end;
+    }
+    blocks
+}
 
 enum RustErr {
     Compile(String),
@@ -343,6 +436,79 @@ fn path_category(path: &str) -> String {
 /// port/DIVERGENCES.md lists (by its section titles).  The queries are in
 /// data/dag_edges.spq.
 const EXPECTED: &[(&str, &str)] = &[
+    ("drop this", "semantic: `drop this` panics"),
+    (
+        "select a from (values {a:1}) group by 99999999999999999999",
+        "semantic: an out-of-range ordinal panics",
+    ),
+    (
+        "select a from (values {a:1}) order by 99999999999999999999",
+        "semantic: an out-of-range ordinal panics",
+    ),
+    (
+        "values (&upper)",
+        "semantic: a function reference used as a value panics",
+    ),
+    (
+        "fn f(g): g values f(&upper)",
+        "semantic: a function reference used as a value panics",
+    ),
+    (
+        "fn f(g): [g] values f(&upper)",
+        "semantic: a function reference used as a value panics",
+    ),
+    (
+        "select (values 1 | put x:=1) as y from (values {a:1})",
+        "semantic: an assignment in a SQL expression's pipe subquery panics",
+    ),
+    (
+        "select (values 1 | cut x:=1) as y from (values {a:1})",
+        "semantic: an assignment in a SQL expression's pipe subquery panics",
+    ),
+    (
+        "select (values {a:1} | rename b:=a) as y from (values {a:1})",
+        "semantic: an assignment in a SQL expression's pipe subquery panics",
+    ),
+    (
+        "select (values 1 | count() by k:=this) as y from (values {a:1})",
+        "semantic: an assignment in a SQL expression's pipe subquery panics",
+    ),
+    (
+        "select * from (values {a:1}) where exists (values 1 | put x:=1)",
+        "semantic: an assignment in a SQL expression's pipe subquery panics",
+    ),
+    (
+        "select * from (values {a:1}) order by (values 1 | put x:=1)",
+        "semantic: an assignment in a SQL expression's pipe subquery panics",
+    ),
+    (
+        "select [values 1 | put x:=1] as y from (values {a:1})",
+        "semantic: an assignment in a SQL expression's pipe subquery panics",
+    ),
+    (
+        "fn f(x,x): x values f(1,2)",
+        "semantic: duplicate function parameters panic",
+    ),
+    (
+        "values (lambda x,x: x)(1,2)",
+        "semantic: duplicate function parameters panic",
+    ),
+    (
+        "select * from (values 1) order by 1",
+        "semantic: an ORDER BY ordinal over a dynamic select panics",
+    ),
+    (
+        "select t.* from (values {a:1,b:2}) order by 1",
+        "semantic: an ORDER BY ordinal over a dynamic select panics",
+    ),
+    (
+        "const x = (values 1 | pass) values x",
+        "semantic: compile-time evaluation of `pass` or `count` panics",
+    ),
+    (
+        "head (values 1 | pass)",
+        "semantic: compile-time evaluation of `pass` or `count` panics",
+    ),
     (
         "select (values 1 | count) as x from (values {a:1}) group by (values 1 | count)",
         "semantic: comparing expressions panics on some operators",

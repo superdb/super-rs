@@ -2143,6 +2143,7 @@ impl Translator {
     }
 
     fn func_decl(&mut self, d: &Arc<ast::FuncDecl>) {
+        self.check_lambda_params(&d.lambda);
         let id = self.resolver.new_func_decl(
             &d.name.name,
             Arc::new(d.lambda.clone()),
@@ -2150,6 +2151,21 @@ impl Translator {
         );
         if let Err(err) = self.bind_symbol(&d.name.name, Entry::FuncDecl(id)) {
             self.error(d.name.loc, err);
+        }
+    }
+
+    /// Reports each duplicate parameter of a function or lambda, as
+    /// op_decl does for an operator's.  (Go doesn't check, and panics
+    /// when the function is called.)
+    pub fn check_lambda_params(&mut self, lambda: &ast::LambdaExpr) {
+        let mut m = HashSet::new();
+        for formal in &lambda.params {
+            if !m.insert(&formal.name) {
+                self.error(
+                    formal.loc,
+                    format!("duplicate parameter {}", quote(&formal.name)),
+                );
+            }
         }
     }
 

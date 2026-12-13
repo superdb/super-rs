@@ -222,6 +222,7 @@ impl Translator {
                 (out, Type::BOOL)
             }
             ast::Expr::LambdaExpr(e) => {
+                self.check_lambda_params(e);
                 let id = self
                     .resolver
                     .new_func_decl("lambda", e.clone(), self.scope.clone());
@@ -1053,6 +1054,7 @@ impl Translator {
                 self.sem_call_by_name(call, &f.name, args, arg_types, in_type)
             }
             ast::Expr::LambdaExpr(f) => {
+                self.check_lambda_params(f);
                 let (args, arg_types) = self.exprs(&call.args, in_type);
                 let id = self
                     .resolver
@@ -1371,7 +1373,12 @@ impl Translator {
 
     fn lval(&mut self, e: &ast::Expr) -> sem::Expr {
         if self.sql_scope().is_some() {
-            panic!("lval in SQL scope");
+            // Go panics here (see port/DIVERGENCES.md).
+            self.error(
+                e.loc(),
+                "assignments in a pipe subquery of a SQL expression are not supported",
+            );
+            return sem::Expr::bad();
         }
         let unknown = self.unknown();
         if let ast::Expr::IDExpr(id) = e {

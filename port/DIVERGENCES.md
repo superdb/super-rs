@@ -838,6 +838,66 @@ differences.
 - Where: `is_ordinal` in `crates/superdb-compiler/src/semantic/sql.rs`;
   `tests/data/dag_edges.spq`.
 
+## semantic: a function reference used as a value panics (Go bug)
+
+- What: Go's dagen panics on a `sem.FuncRef` that reaches an expression
+  position, as in `values (&upper)`, `fn f(g): g values f(&upper)` or
+  `fn f(g): [g] values f(&upper)`.  Rust reports "function reference
+  used as a value".
+- Why: a panic on any input is a bug.
+- Where: `Dagen::expr` in
+  `crates/superdb-compiler/src/semantic/dagen.rs`;
+  `tests/data/dag_edges.spq`.
+
+## semantic: an assignment in a SQL expression's pipe subquery panics (Go bug)
+
+- What: Go's `lval` panics when the SQL scope is set, and a pipe
+  subquery inside a SQL expression inherits it, so any assignment there
+  panics: `select (values 1 | put x:=1) as y from (values {a:1})`, and
+  likewise with `cut`, `rename`, `count() by k:=this`, `where exists
+  (...)`, `order by (...)` and `[values 1 | put x:=1]`.  Rust reports
+  "assignments in a pipe subquery of a SQL expression are not
+  supported".
+- Why: a panic on any input is a bug.
+- Where: `lval` in `crates/superdb-compiler/src/semantic/expr.rs`;
+  `tests/data/dag_edges.spq`.
+
+## semantic: duplicate function parameters panic (Go bug)
+
+- What: Go accepts `fn f(x,x): x` and `lambda x,x: x`, and panics with
+  "duplicate field" when one is called (`fn f(x,x): x values f(1,2)`,
+  `values (lambda x,x: x)(1,2)`).  Rust reports "duplicate parameter",
+  as Go does for `op f x, x:`, where the function or lambda is
+  declared.
+- Why: a panic on any input is a bug.
+- Where: `check_lambda_params` in
+  `crates/superdb-compiler/src/semantic/op.rs`, `resolve_call` in
+  `resolver.rs`; `tests/data/dag_edges.spq`.
+
+## semantic: an ORDER BY ordinal over a dynamic select panics (Go bug)
+
+- What: Go dereferences a nil table when an ORDER BY ordinal refers to
+  the output of a select whose columns aren't known
+  (`select t.* from (values {a:1,b:2}) order by 1`).  Rust reports
+  "column 1 is out of range".  (`select * from (values 1) order by 1`
+  panics in Go the same way; Rust reports its earlier error, that `*`
+  can't be used for dynamic inputs.)
+- Why: a panic on any input is a bug.
+- Where: `resolve_ordinal_outer` in
+  `crates/superdb-compiler/src/semantic/sql.rs`;
+  `tests/data/dag_edges.spq`.
+
+## semantic: compile-time evaluation of `pass` or `count` panics (Go bug)
+
+- What: Go's evaluator panics on a `pass` or `count` operator in a
+  constant subquery (`const x = (values 1 | pass) values x`,
+  `head (values 1 | pass)`).  Rust's local interpreter reports that the
+  expression needs the runtime; the runtime's evaluator, when it lands,
+  must not panic either.
+- Why: a panic on any input is a bug.
+- Where: `Interp` in `crates/superdb-compiler/src/semantic/evaluator.rs`;
+  `tests/data/dag_edges.spq`.
+
 ## semantic: compile-time evaluation is partial until the runtime lands
 
 - What: Go evaluates constant expressions (`const`, `let`, type query

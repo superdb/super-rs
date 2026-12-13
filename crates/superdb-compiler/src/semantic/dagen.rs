@@ -523,8 +523,14 @@ impl<'a> Dagen<'a> {
                 operand: Some(self.expr(&e.operand)),
             }
             .into(),
-            // Go panics on these; they can't appear in a DAG.
-            Expr::AggRef(_) | Expr::FuncRef(_) => panic!("dagen: unexpected {e:?}"),
+            // Go panics on a function reference used as a value (see
+            // port/DIVERGENCES.md).
+            Expr::FuncRef(f) => {
+                self.error(f.node, "function reference used as a value");
+                dag::BadExpr {}.into()
+            }
+            // Go panics on this; it can't appear in a DAG.
+            Expr::AggRef(_) => panic!("dagen: unexpected {e:?}"),
         }
     }
 

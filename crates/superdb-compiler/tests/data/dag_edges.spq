@@ -8,3 +8,21 @@ select (values 1 | count) as x from (values {a:1}) group by (values 1 | count)
 select (values 1 | pass) as x from (values {a:1}) group by (values 1 | pass)
 select map{1:2,3:4} as x from (values {a:1}) group by map{1:2}
 select map{1:2} as x from (values {a:1}) group by map{1:2,3:4}
+values (&upper)
+fn f(g): g values f(&upper)
+fn f(g): [g] values f(&upper)
+select (values 1 | put x:=1) as y from (values {a:1})
+select (values 1 | cut x:=1) as y from (values {a:1})
+select (values {a:1} | rename b:=a) as y from (values {a:1})
+select (values 1 | count() by k:=this) as y from (values {a:1})
+select * from (values {a:1}) where exists (values 1 | put x:=1)
+select * from (values {a:1}) order by (values 1 | put x:=1)
+select [values 1 | put x:=1] as y from (values {a:1})
+fn f(x,x): x values f(1,2)
+values (lambda x,x: x)(1,2)
+op f x, x: (values x) f 1, 2
+select * from (values 1) order by 1
+select t.* from (values {a:1,b:2}) order by 1
+const x = (values 1 | pass) values x
+head (values 1 | pass)
+values (a like (a like (a like 'x')))

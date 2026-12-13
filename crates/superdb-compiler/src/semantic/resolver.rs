@@ -207,7 +207,11 @@ impl Translator {
             exprs.push(arg.clone());
             fields.push(Field::new(decl_params[k].clone(), arg_types[k].clone()));
         }
-        let arg_type = self.sctx.must_lookup_type_record(fields);
+        // Duplicate parameters were reported where the function was
+        // declared (Go panics here).
+        let Ok(arg_type) = self.sctx.lookup_type_record(fields) else {
+            return (sem::Expr::bad(), self.unknown());
+        };
         if decl_params.len() == params.len() {
             // No need to specialize this call since no function args are being passed.
             let (tag, typ) = self.lookup_fixed(id, &arg_type);
