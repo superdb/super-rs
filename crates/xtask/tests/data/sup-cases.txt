@@ -349,3 +349,10 @@ set[]::set[string]
 map{}::map{int64:string}
 {a:[]::[int8]}
 []
+=== defuse depends on the batch
+{a:[]::[super(int64|null)]}
+{a:[super(1::(int64|null),<int64>)]}
+=== defuse one value
+{a:[]::[super(int64|null)]}
+=== defuse drops missing fields
+{a:super(missing::(int64|missing),<missing>),b:1}

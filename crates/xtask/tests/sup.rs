@@ -25,7 +25,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use superdb::{Context, Value, bsup, sup};
+use superdb::{Context, Type, Value, bsup, sup};
 
 /// Writes to stderr past the test harness's capture, so it's seen even
 /// when the test passes.
@@ -67,6 +67,10 @@ const EXPECTED: &[(&str, &str)] = &[
     ),
     ("nil error", "SUP analyzer panics on incomplete input"),
     ("nested option", "SUP analyzer panics on incomplete input"),
+    (
+        "defuse depends on the batch",
+        "SUP output defuses batches of values",
+    ),
     (
         "array of named union in a named record",
         "SUP union elements in a container of a known type",
@@ -388,35 +392,36 @@ fn rust_format(vals: &[Value]) -> Vec<u8> {
     let mut f = sup::Formatter::new();
     let mut out = String::new();
     for v in vals {
-        out.push_str(&f.format(v));
+        out.push_str(&go_text(&mut f, v));
         out.push('\n');
     }
     out.into_bytes()
 }
 
-/// Go's output for Rust's `out`, for the Go formatter bugs that Rust
-/// fixes and whose Go output can be computed from Rust's (see
+/// Go's SUP text of `v`, as formatted by `f`, for the Go formatter bugs
+/// that Rust fixes and whose Go output can be computed from Rust's (see
 /// port/DIVERGENCES.md):
 ///
 /// * Go doesn't decorate an empty container at the top level, as in
-///   `[]::[int8]`, which it formats as `[]`.
-fn go_model(out: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(out);
-    let mut model = String::new();
-    for line in text.split_inclusive('\n') {
-        let mut line = line;
-        for empty in ["[]::", "set[]::", "map{}::"] {
-            if let Some(rest) = line.strip_prefix(empty)
-                && (rest.starts_with('[') || rest.starts_with("set[") || rest.starts_with("map{"))
-            {
-                model.push_str(&empty[..empty.len() - 2]);
-                line = if line.ends_with('\n') { "\n" } else { "" };
-                break;
-            }
-        }
-        model.push_str(line);
+///   `[]::[int8]`, which it formats as `[]` (except for a map whose key or
+///   value type is a union, which formatMap decorates).
+fn go_text(f: &mut sup::Formatter, v: &Value) -> String {
+    let text = f.format(v);
+    let union = |t: &Type| matches!(t.under(), Type::Union(_));
+    let lost = match v {
+        Value::Array(_, vals) | Value::Set(_, vals) => vals.is_empty(),
+        Value::Map(k, t, entries) => entries.is_empty() && !union(k) && !union(t),
+        _ => false,
+    };
+    if !lost {
+        return text;
     }
-    model.into_bytes()
+    // The value is the last line, after any declarations.
+    let start = text.rfind('\n').map_or(0, |k| k + 1);
+    match text[start..].find("::") {
+        Some(k) => text[..start + k].to_string(),
+        None => text,
+    }
 }
 
 /// Go's error message, without the input's name.
@@ -502,7 +507,7 @@ fn compare(env: &Env, input: &Input) -> Outcome {
             ));
         }
     }
-    let got = go_model(&rust_format(&vals));
+    let got = rust_format(&vals);
     if got != text.stdout {
         return Outcome::Mismatch(format!(
             "formatting\n{}",

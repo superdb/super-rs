@@ -10,7 +10,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{format_duration, format_float, format_timestamp, lexer};
-use crate::types::{NamedType, Primitive, Type};
+use std::cmp::Ordering;
+
+use crate::types::{compare_types, Kind, NamedType, Primitive, Type};
 use crate::value::{has_super, Value};
 
 /// The type of a value as the formatter sees it: either a type or the type
@@ -244,9 +246,15 @@ impl Fmt {
         // Go decorates an empty container as if it weren't empty, so the
         // type of an empty array of int8, say, is lost (see
         // port/DIVERGENCES.md).
+        // (An empty map whose key or value type is a union is decorated
+        // by formatMap as it is.)
         let empty = match v {
             Value::Array(_, vals) | Value::Set(_, vals) => vals.is_empty(),
-            Value::Map(_, _, entries) => entries.is_empty(),
+            Value::Map(k, t, entries) => {
+                entries.is_empty()
+                    && !ElemHelper::new(k).is_union()
+                    && !ElemHelper::new(t).is_union()
+            }
             _ => false,
         };
         self.decorate(ty, empty, is_option_none(v), 0);
@@ -392,12 +400,90 @@ impl Fmt {
                 Ty::T(Type::Option(t)) => t,
                 _ => unreachable!("typed none of a non-option type"),
             };
+            // A value defused for display keeps the type of a none, whose
+            // super types defuse to their fused types.
+            if has_super(inner) {
+                if let Some(d) = Defused::of(inner) {
+                    if matches!(d, Defused::Union(_) | Defused::T(Type::Union(_))) {
+                        self.build("option");
+                    }
+                    self.defused_type(&d, true);
+                    return;
+                }
+            }
             if matches!(inner, Type::Union(_)) {
                 self.build("option");
             }
             ty = Ty::of_type(inner);
         }
         self.ty(indent, ty, true);
+    }
+
+    /// Formats a defused type (on one line, as formatting its type would
+    /// with no indentation).
+    fn defused_type(&mut self, d: &Defused, parens: bool) {
+        match d {
+            Defused::T(t) => {
+                let mut f = Fmt::new(0);
+                f.ty(0, Ty::of_type(t), parens);
+                self.build(&f.out);
+            }
+            Defused::Record(fields) => {
+                self.build("{");
+                for (k, (name, t)) in fields.iter().enumerate() {
+                    if k > 0 {
+                        self.build(",");
+                    }
+                    self.build(&quoted_name(name));
+                    match t {
+                        Defused::Option(t) => {
+                            self.build("?:");
+                            self.defused_type(t, false);
+                        }
+                        Defused::T(Type::Option(t)) => {
+                            self.build("?:");
+                            self.defused_type(&Defused::T(t), false);
+                        }
+                        t => {
+                            self.build(":");
+                            self.defused_type(t, false);
+                        }
+                    }
+                }
+                self.build("}");
+            }
+            Defused::Array(t) => self.defused_wrapped("[", t, "]"),
+            Defused::Set(t) => self.defused_wrapped("set[", t, "]"),
+            Defused::Map(k, v) => {
+                self.build("map{");
+                self.defused_type(k, false);
+                self.build(":");
+                self.defused_type(v, false);
+                self.build("}");
+            }
+            Defused::Union(types) => {
+                if parens {
+                    self.build("(");
+                }
+                for (k, t) in types.iter().enumerate() {
+                    if k > 0 {
+                        self.build("|");
+                    }
+                    self.defused_type(t, false);
+                }
+                if parens {
+                    self.build(")");
+                }
+            }
+            Defused::Option(t) => self.defused_wrapped("option(", t, ")"),
+            Defused::Error(t) => self.defused_wrapped("error(", t, ")"),
+        }
+    }
+
+    fn defused_wrapped(&mut self, open: &str, d: &Defused, close: &str) {
+        self.build(open);
+        self.defused_type(d, false);
+        self.build(close);
     }
 
     /// Go's `formatRecord`.
@@ -666,6 +752,172 @@ impl Fmt {
     }
 }
 
+/// A type with each super type replaced by its fused type, as Go's
+/// `SuperDefuse.defuseType` makes it, but without a context (see
+/// [`Value::defuse_for_display`]): `T` is a type with no super type in
+/// it.
+enum Defused<'a> {
+    T(&'a Type),
+    Record(Vec<(&'a str, Defused<'a>)>),
+    Array(Box<Defused<'a>>),
+    Set(Box<Defused<'a>>),
+    Map(Box<Defused<'a>>, Box<Defused<'a>>),
+    Union(Vec<Defused<'a>>),
+    Option(Box<Defused<'a>>),
+    Error(Box<Defused<'a>>),
+}
+
+impl<'a> Defused<'a> {
+    /// Returns the defused type of `t`, or `None` if it has `super(all)` in
+    /// it.
+    fn of(t: &'a Type) -> Option<Defused<'a>> {
+        if !has_super(t) {
+            return Some(Defused::T(t));
+        }
+        let wrap = |x: &'a Type| Defused::of(x).map(Box::new);
+        crate::stack::grow(|| {
+            Some(match t {
+                Type::Super(x) if **x == Type::ALL => return None,
+                Type::Super(x) => return Defused::of(x),
+                Type::Record(fields) => Defused::Record(
+                    fields
+                        .iter()
+                        .map(|f| Some((f.name.as_str(), Defused::of(&f.ty)?)))
+                        .collect::<Option<_>>()?,
+                ),
+                Type::Array(x) => Defused::Array(wrap(x)?),
+                Type::Set(x) => Defused::Set(wrap(x)?),
+                Type::Map(kv) => Defused::Map(wrap(&kv.0)?, wrap(&kv.1)?),
+                Type::Option(x) => Defused::Option(wrap(x)?),
+                Type::Error(x) => Defused::Error(wrap(x)?),
+                Type::Union(types) => {
+                    // Go's Flatten and LookupTypeUnion: the members of
+                    // member unions, deduplicated, in canonical order.
+                    let mut members = Vec::new();
+                    for t in types.iter() {
+                        match Defused::of(t)? {
+                            Defused::Union(m) => members.extend(m),
+                            Defused::T(Type::Union(m)) => members.extend(m.iter().map(Defused::T)),
+                            d => members.push(d),
+                        }
+                    }
+                    members.sort_by(Defused::cmp);
+                    members.dedup_by(|a, b| Defused::cmp(a, b).is_eq());
+                    if members.len() == 1 {
+                        return members.pop();
+                    }
+                    Defused::Union(members)
+                }
+                t => Defused::T(t),
+            })
+        })
+    }
+
+    /// The parts of a type, as a `Defused` one level deep.
+    fn view(&self) -> Defused<'a> {
+        let t = |x: &'a Type| Box::new(Defused::T(x));
+        match self {
+            Defused::T(Type::Record(fields)) => Defused::Record(
+                fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), Defused::T(&f.ty)))
+                    .collect(),
+            ),
+            Defused::T(Type::Array(x)) => Defused::Array(t(x)),
+            Defused::T(Type::Set(x)) => Defused::Set(t(x)),
+            Defused::T(Type::Map(kv)) => Defused::Map(t(&kv.0), t(&kv.1)),
+            Defused::T(Type::Option(x)) => Defused::Option(t(x)),
+            Defused::T(Type::Error(x)) => Defused::Error(t(x)),
+            Defused::T(Type::Union(m)) => Defused::Union(m.iter().map(Defused::T).collect()),
+            d => d.shallow(),
+        }
+    }
+
+    /// A copy of a `Defused` whose parts that aren't types are viewed
+    /// again (`Defused` holds no `Clone` parts but types).
+    fn shallow(&self) -> Defused<'a> {
+        match self {
+            Defused::T(t) => Defused::T(t),
+            Defused::Record(f) => {
+                Defused::Record(f.iter().map(|(n, d)| (*n, d.shallow())).collect())
+            }
+            Defused::Array(x) => Defused::Array(Box::new(x.shallow())),
+            Defused::Set(x) => Defused::Set(Box::new(x.shallow())),
+            Defused::Map(k, v) => Defused::Map(Box::new(k.shallow()), Box::new(v.shallow())),
+            Defused::Union(m) => Defused::Union(m.iter().map(Defused::shallow).collect()),
+            Defused::Option(x) => Defused::Option(Box::new(x.shallow())),
+            Defused::Error(x) => Defused::Error(Box::new(x.shallow())),
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match self {
+            Defused::T(t) => t.kind(),
+            Defused::Record(_) => Kind::Record,
+            Defused::Array(_) => Kind::Array,
+            Defused::Set(_) => Kind::Set,
+            Defused::Map(..) => Kind::Map,
+            Defused::Union(_) => Kind::Union,
+            Defused::Option(_) => Kind::Option,
+            Defused::Error(_) => Kind::Error,
+        }
+    }
+
+    /// Go's `CompareTypes` (see [`crate::types::compare_types`]).
+    fn cmp(a: &Defused, b: &Defused) -> Ordering {
+        if let (Defused::T(x), Defused::T(y)) = (a, b) {
+            return compare_types(x, y);
+        }
+        let named = |d: &Defused| matches!(d, Defused::T(Type::Named(_)));
+        match (named(a), named(b)) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        let kind = a.kind().cmp(&b.kind());
+        if kind.is_ne() {
+            return kind;
+        }
+        let each = |x: &[Defused], y: &[Defused]| {
+            x.len().cmp(&y.len()).then_with(|| {
+                x.iter()
+                    .zip(y)
+                    .map(|(s, t)| Defused::cmp(s, t))
+                    .find(|o| o.is_ne())
+                    .unwrap_or(Ordering::Equal)
+            })
+        };
+        match (a.view(), b.view()) {
+            (Defused::Record(x), Defused::Record(y)) => x
+                .len()
+                .cmp(&y.len())
+                .then_with(|| {
+                    x.iter()
+                        .zip(&y)
+                        .map(|(f, g)| f.0.cmp(g.0))
+                        .find(|o| o.is_ne())
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| {
+                    x.iter()
+                        .zip(&y)
+                        .map(|(f, g)| Defused::cmp(&f.1, &g.1))
+                        .find(|o| o.is_ne())
+                        .unwrap_or(Ordering::Equal)
+                }),
+            (Defused::Array(x), Defused::Array(y))
+            | (Defused::Set(x), Defused::Set(y))
+            | (Defused::Option(x), Defused::Option(y))
+            | (Defused::Error(x), Defused::Error(y)) => Defused::cmp(&x, &y),
+            (Defused::Map(k, v), Defused::Map(l, w)) => {
+                Defused::cmp(&k, &l).then_with(|| Defused::cmp(&v, &w))
+            }
+            (Defused::Union(x), Defused::Union(y)) => each(&x, &y),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
 /// Go's `innerEmptyType`.  A value defused for display keeps the fused
 /// element type of a container, which defuses to none when it's empty.
 fn inner_empty_type(ty: Ty) -> bool {
@@ -736,6 +988,10 @@ impl<'a> ElemHelper<'a> {
     /// As Go does for a value of a union type, the member is decorated.
     fn known(&self, known: bool) -> bool {
         known && self.members.is_none()
+    }
+
+    fn is_union(&self) -> bool {
+        self.members.is_some()
     }
 
     fn needs_decoration(&self) -> bool {

@@ -380,3 +380,17 @@ an entry says when that hasn't happened yet.
   `9223372036854775808.` formats as `9223372036854775807.`.  On amd64
   Go formats it as `9.223372036854776e+18`.
 - Where: `crates/superdb/src/sup/mod.rs` (`format_float`).
+
+## SUP output defuses batches of values (Go bug)
+
+- What: Go's `super -s` defuses the values of super types in its output
+  a batch (vector) at a time, so the type of a defused container can
+  depend on the other values in the batch.  Alone,
+  `{a:[]::[super(int64|null)]}` is written as `{a:[]}` (an empty array
+  defuses to `[none]`), but followed by
+  `{a:[super(1::(int64|null),<int64>)]}` it's written as
+  `{a:[]::[int64]}`.  `Value::defuse` and SUP formatting defuse each
+  value alone, as Go does a batch of one value.
+- Where: `crates/superdb/src/value.rs` (`defuse`); Go's
+  `runtime/expr/superdefuse.go`.  The SUP harness lists the case as a
+  known difference.  Not yet fixed in Go.

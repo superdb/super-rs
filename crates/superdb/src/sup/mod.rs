@@ -705,6 +705,10 @@ mod tests {
             ("[1::(int64|string)]", "[1]::[int64|string]"),
             ("[]", "[]"),
             ("[]::[int8]", "[]::[int8]"),
+            (
+                "map{}::map{(int64|string):(int64|string)}",
+                "map{}::map{int64|string:int64|string}",
+            ),
             (r#"map{2:"b",1:"a"}"#, r#"map{1:"a",2:"b"}"#),
             ("1::(int64|string)", "1::(int64|string)"),
             (r#""b"::enum(a,b)"#, r#""b"::enum(a,b)"#),
@@ -739,6 +743,49 @@ mod tests {
         ];
         for (text, want) in errs {
             assert_eq!(reformat(text), Err(want.to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn defuse_as_go() {
+        // Go's superdefuse (runtime/ztests/expr/function/superdefuse.yaml
+        // at e57d93de1): fields that defuse to missing are dropped, and a
+        // value of a union type defuses to its member's value.
+        let cases = [
+            (
+                "[{a:super(missing::(int64|missing),<missing>)},{a:super(missing::(string|missing),<missing>)}]",
+                "[{},{}]",
+                "<[{}]>",
+            ),
+            ("[super(1::(int64|null),<int64>),2]", "[1,2]", "<[int64]>"),
+            (
+                r#"[super(1::(int64|null),<int64>),2,"foo"]"#,
+                r#"[1,2,"foo"]"#,
+                "<[int64|string]>",
+            ),
+            (
+                r#"set[super(1::(int64|null),<int64>),2,"foo"]"#,
+                r#"set[1,2,"foo"]"#,
+                "<set[int64|string]>",
+            ),
+            (
+                "{x?:none::option(super(int64|string))}",
+                "{x?:none::option(int64|string)}",
+                "<{x?:int64|string}>",
+            ),
+            (
+                "{x?:super(1::(int64|string),<int64>)}",
+                "{x?:1}",
+                "<{x?:int64}>",
+            ),
+        ];
+        for (text, want, want_type) in cases {
+            let sctx = Context::new();
+            let v = parse_value(&sctx, text).unwrap();
+            let d = v.defuse(&sctx);
+            assert_eq!(format_value(&d), want, "{text}");
+            assert_eq!(format_value(&v), want, "{text} for display");
+            assert_eq!(format!("<{}>", d.typ(&sctx)), want_type, "{text}");
         }
     }
 
