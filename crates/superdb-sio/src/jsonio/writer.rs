@@ -323,8 +323,12 @@ fn format_primitive(v: &Value) -> String {
         _ => {}
     }
     let s = superdb::sup::format_value(v);
-    let Some(name) = primitive_type_name(v) else {
-        return s;
+    let name = match v {
+        Value::Reserved(t, _) => t.to_string(),
+        v => match primitive_type_name(v) {
+            Some(name) => name.to_string(),
+            None => return s,
+        },
     };
     match s.strip_suffix(&format!("::{name}")) {
         Some(s) => s.to_string(),
@@ -636,5 +640,19 @@ mod tests {
             marshal_string("a\"\\\x08\x0c\n\r\t\x01\x7f<>&\u{2028}\u{2029}é"),
             "\"a\\\"\\\\\\b\\f\\n\\r\\t\\u0001\x7f<>&\\u2028\\u2029é\""
         );
+    }
+
+    // Go's mapKey formats a key of a primitive type without its decoration,
+    // reserved types (int128, decimal) included.
+    #[test]
+    fn map_keys() {
+        let int128 = Value::Reserved(
+            superdb::Type::Primitive(superdb::Primitive::Int128),
+            vec![1],
+        );
+        assert_eq!(map_key(&int128), "0x01");
+        assert_eq!(map_key(&Value::Uint8(8)), "8");
+        assert_eq!(map_key(&Value::Duration(300_000_000_000)), "5m");
+        assert_eq!(map_key(&Value::String("s".into())), "s");
     }
 }
