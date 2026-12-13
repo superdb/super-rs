@@ -168,6 +168,9 @@ impl Puller for Mux {
             self.start();
         }
         while self.running != 0 {
+            // Go's select picks at random between a pending output and
+            // cancellation; checking first makes a canceled query stop.
+            self.rctx.err()?;
             let res = select! {
                 recv(self.outputs.rx) -> res => res.expect("the mux holds a sender"),
                 recv(self.rctx.done()) -> _ => return Err(canceled()),

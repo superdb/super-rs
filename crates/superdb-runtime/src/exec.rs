@@ -271,11 +271,19 @@ impl Query {
 }
 
 impl Puller for Query {
-    /// Returns the next output.  A query that reached a part of the
-    /// runtime not ported yet fails (see [`Context::unsupported`]).
+    /// Returns the next output.  `pull(true)` stops the query by canceling
+    /// it, as Go's `Query.Pull` does.  A query that reached a part of the
+    /// runtime not ported yet fails (see [`Context::unsupported`]) and is
+    /// canceled, so its threads stop.
     fn pull(&mut self, done: bool) -> Result<Option<Any>> {
+        if done {
+            self.rctx.cancel();
+        }
         let res = self.mux.pull(done);
-        self.rctx.check_unsupported()?;
+        if let Err(err) = self.rctx.check_unsupported() {
+            self.rctx.cancel();
+            return Err(err);
+        }
         res
     }
 }

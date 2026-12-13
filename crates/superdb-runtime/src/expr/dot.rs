@@ -245,12 +245,23 @@ impl DotExpr {
 
 impl Evaluator for DotExpr {
     fn eval(&mut self, this: &Any) -> Any {
-        let vec = self.entity.eval(this);
-        apply_all(
-            APPLY_RIP_SUPERS | APPLY_RIP_UNIONS | APPLY_RIP_OPTIONS,
-            |vecs| self.eval1(&vecs[0]),
-            vec![vec],
-        )
+        // A chain of field accesses (a.b.c...) evaluates recursively.
+        superdb_vector::stack::grow(|| {
+            let vec = self.entity.eval(this);
+            apply_all(
+                APPLY_RIP_SUPERS | APPLY_RIP_UNIONS | APPLY_RIP_OPTIONS,
+                |vecs| self.eval1(&vecs[0]),
+                vec![vec],
+            )
+        })
+    }
+}
+
+impl Drop for DotExpr {
+    /// Drops a chain of field accesses without overflowing the stack.
+    fn drop(&mut self) {
+        let entity = std::mem::replace(&mut self.entity, Box::new(This));
+        superdb_vector::stack::grow(|| drop(entity))
     }
 }
 

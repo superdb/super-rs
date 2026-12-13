@@ -62,6 +62,10 @@ impl FileScan {
         };
         self.eos = false;
         self.input_values_remaining = 0;
+        // Go's done doesn't reset nextPath, so after a stop partway
+        // through the paths, its next stream starts at the path where the
+        // last one stopped.  Starting over is what a new stream needs.
+        // (Unreachable in P1: only a subquery reuses a scan.)
         self.next_path = 0;
         res
     }

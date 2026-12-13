@@ -14,12 +14,12 @@ use superdb_vector::{Any, Error as ErrorVec, Null, to_value};
 use crate::context::{Context, unsupported_error};
 use crate::error::{Error, Result};
 use crate::exec::Environment;
-use crate::expr::BoxEval;
 use crate::expr::compare::Compare;
 use crate::expr::dot::{DotEntity, DotExpr, new_dotted_expr};
 use crate::expr::literal::Literal;
 use crate::expr::logic::{And, Not, Or};
 use crate::expr::recordexpr::{RecordElem, RecordExpr};
+use crate::expr::{BoxEval, Grow};
 use crate::op::{Count, FileScan, Filter, Head, Output, Outputs, Tail, Values};
 use crate::vio::{BoxPuller, VecPuller};
 
@@ -133,7 +133,7 @@ impl Builder {
                     .collect::<Result<Vec<_>>>()?;
                 Box::new(Values::new(need(parent)?, exprs))
             }
-            o => return Err(unsupported_error(&format!("DAG operator {}", op_name(o)))),
+            o => return Err(unsupported_error(&format!("DAG operator {}", o.kind()))),
         };
         Ok(Some(p))
     }
@@ -147,6 +147,22 @@ impl Builder {
 
     /// Go's `compileVamExpr`.
     pub fn compile_expr(&mut self, e: &dag::Expr) -> Result<BoxEval> {
+        use dag::Expr;
+        // Expressions nest as deeply as the parser allows, and so do
+        // their evaluators (see Grow).
+        superdb_vector::stack::grow(|| {
+            let evaluator = self.compile_expr_of(e)?;
+            Ok(match e {
+                Expr::BinaryExpr(_)
+                | Expr::UnaryExpr(_)
+                | Expr::DotExpr(_)
+                | Expr::RecordExpr(_) => Grow::boxed(evaluator),
+                _ => evaluator,
+            })
+        })
+    }
+
+    fn compile_expr_of(&mut self, e: &dag::Expr) -> Result<BoxEval> {
         use dag::Expr;
         match e {
             Expr::BinaryExpr(e) => self.compile_binary(e),
@@ -163,7 +179,7 @@ impl Builder {
             Expr::UnaryExpr(e) => self.compile_unary(e),
             e => Err(unsupported_error(&format!(
                 "vector expression type {}",
-                expr_name(e)
+                e.kind()
             ))),
         }
     }
@@ -298,7 +314,7 @@ fn is_entry(seq: &dag::Seq, file_scan_is_entry: bool) -> bool {
 /// Go's `dag.IsConst`.
 fn is_const(e: &dag::Expr) -> bool {
     use dag::Expr;
-    match e {
+    superdb_vector::stack::grow(|| match e {
         Expr::PrimitiveExpr(_) => true,
         Expr::RecordExpr(e) => e.elems.iter().all(|elem| match elem {
             dag::RecordElem::Field(f) => f.value.as_ref().is_some_and(is_const),
@@ -310,7 +326,7 @@ fn is_const(e: &dag::Expr) -> bool {
             entry.key.as_ref().is_some_and(is_const) && entry.value.as_ref().is_some_and(is_const)
         }),
         _ => false,
-    }
+    })
 }
 
 fn is_const_vector_elems(elems: &[dag::VectorElem]) -> bool {
@@ -318,16 +334,4 @@ fn is_const_vector_elems(elems: &[dag::VectorElem]) -> bool {
         dag::VectorElem::VectorValue(v) => v.expr.as_ref().is_some_and(is_const),
         dag::VectorElem::Spread(_) => false,
     })
-}
-
-/// The Go type name of a DAG operator, for error messages.
-fn op_name(o: &dag::Op) -> String {
-    let s = format!("{o:?}");
-    s.split(['(', ' ', '{']).next().unwrap_or("").to_string()
-}
-
-/// The Go type name of a DAG expression, for error messages.
-fn expr_name(e: &dag::Expr) -> String {
-    let s = format!("{e:?}");
-    s.split(['(', ' ', '{']).next().unwrap_or("").to_string()
 }

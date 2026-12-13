@@ -43,6 +43,35 @@ pub trait Evaluator: Send {
 /// A boxed evaluator.
 pub type BoxEval = Box<dyn Evaluator>;
 
+/// An evaluator whose evaluation and drop, which recurse through the
+/// evaluators of its operands, grow the stack as needed, so expressions
+/// nested as deeply as the parser allows (10,000 levels) neither
+/// overflow a thread's stack when they run nor when they're dropped.
+/// rungen wraps the evaluators of expressions with operands in one.
+pub struct Grow(Option<BoxEval>);
+
+impl Grow {
+    /// Wraps `e`.
+    pub fn boxed(e: BoxEval) -> BoxEval {
+        Box::new(Grow(Some(e)))
+    }
+}
+
+impl Evaluator for Grow {
+    fn eval(&mut self, this: &Any) -> Any {
+        let e = self.0.as_mut().expect("not dropped");
+        superdb_vector::stack::grow(|| e.eval(this))
+    }
+}
+
+impl Drop for Grow {
+    fn drop(&mut self) {
+        if let Some(e) = self.0.take() {
+            superdb_vector::stack::grow(|| drop(e))
+        }
+    }
+}
+
 /// The value of `this` (Go's `This`).
 pub struct This;
 
