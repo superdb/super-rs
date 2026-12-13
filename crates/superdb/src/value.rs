@@ -167,6 +167,55 @@ impl Value {
         })
     }
 
+    /// Checks that each part of the value is a value of the type its
+    /// container gives it (e.g., that each element of an array is a value
+    /// of the array's element type) and that no record has two fields
+    /// with the same name, which BSUP can't encode.  (The type of a
+    /// container value is the type it holds, not one derived from its
+    /// parts, so a value can be built whose parts don't agree with it.)
+    pub(crate) fn check_types(&self) -> Result<()> {
+        fn check(v: &Value, t: &Type) -> Result<()> {
+            if !v.has_type(t) {
+                return Err(Error::msg(format!(
+                    "value {v} isn't a value of type {t} of its container"
+                )));
+            }
+            v.check_types()
+        }
+        crate::stack::grow(|| match self {
+            Value::Record(fields) => {
+                let mut names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+                names.sort_unstable();
+                if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+                    return Err(Error::msg(format!("duplicate field: {:?}", w[0])));
+                }
+                fields.iter().try_for_each(|(_, v)| v.check_types())
+            }
+            Value::Array(t, vals) | Value::Set(t, vals) => {
+                vals.iter().try_for_each(|v| check(v, t))
+            }
+            Value::Map(k, t, entries) => entries
+                .iter()
+                .try_for_each(|(kv, v)| check(kv, k).and_then(|_| check(v, t))),
+            Value::Union(u, v) => {
+                let Type::Union(members) = u else {
+                    return Err(Error::msg(format!("union value of non-union type {u}")));
+                };
+                match members.iter().find(|m| v.has_type(m)) {
+                    Some(m) => check(v, m),
+                    None => Err(Error::msg(format!("value {v} isn't in union type {u}"))),
+                }
+            }
+            Value::Error(v) => v.check_types(),
+            Value::Named(n, v) => check(v, n.inner()),
+            Value::Ref(r, v) => check(v, &r.1),
+            Value::Option(t, Some(v)) => check(v, t),
+            Value::Super(f, v, _) if *f != Type::ALL => check(v, f),
+            Value::Super(_, v, _) => v.check_types(),
+            _ => Ok(()),
+        })
+    }
+
     /// Returns true if the value is a value of type `t`, without creating
     /// any types.
     pub fn has_type(&self, t: &Type) -> bool {

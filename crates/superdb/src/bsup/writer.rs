@@ -136,6 +136,7 @@ impl<W: Write> Writer<W> {
     /// Writes `value`.
     pub fn write_value(&mut self, value: &Value) -> Result<()> {
         let ty = value.try_typ(&self.sctx)?;
+        value.check_types()?;
         // Encoding the value as a row also checks it.
         self.scratch.clear();
         value.encode_body(&mut self.scratch)?;
@@ -434,6 +435,39 @@ mod tests {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct S {
         a: i64,
+    }
+
+    #[test]
+    fn parts_must_have_their_containers_types() {
+        // In row frames as in column frames, a value whose parts don't
+        // have the types its containers give them (here, a record with
+        // two fields named "a" or a string in an array of records) can't
+        // be written, since its encoding would be corrupt.
+        let sctx = Context::new();
+        let rt = sctx
+            .lookup_type_record(vec![crate::Field::new("a", Type::INT64)])
+            .unwrap();
+        let dup = Value::Record(vec![
+            ("a".into(), Value::Int64(1)),
+            ("a".into(), Value::Int64(2)),
+        ]);
+        let bad = [
+            dup.clone(),
+            Value::Array(rt.clone(), vec![dup.clone()]),
+            Value::Option(rt.clone(), Some(Box::new(dup.clone()))),
+            Value::Record(vec![("x".into(), Value::Array(rt.clone(), vec![dup]))]),
+            Value::Array(rt.clone(), vec![Value::String("s".into())]),
+        ];
+        for column_frames in [false, true] {
+            for v in &bad {
+                let opts = WriterOptions {
+                    column_frames,
+                    ..WriterOptions::default()
+                };
+                let mut w = Writer::with_options(Vec::new(), opts);
+                assert!(w.write_value(v).is_err(), "{v:?} in {column_frames}");
+            }
+        }
     }
 
     #[test]
