@@ -466,11 +466,34 @@ an entry says when that hasn't happened yet.
   `{a:[]::[super(int64|null)]}` is written as `{a:[]}` (an empty array
   defuses to `[none]`), but followed by
   `{a:[super(1::(int64|null),<int64>)]}` it's written as
-  `{a:[]::[int64]}`.  `Value::defuse` and SUP formatting defuse each
-  value alone, as Go does a batch of one value.
+  `{a:[]::[int64]}`.  The same happens inside one value, since the
+  elements of a container are a vector too:
+  `[[]::[super(int64|null)],[super(1::(int64|null),<int64>)]]` is
+  written as `[[]::[int64],[1]]`.  `Value::defuse` and SUP formatting
+  defuse each value, and each part of a value, apart from the others,
+  so Rust writes `[[],[1]]`.
 - Where: `crates/superdb/src/value.rs` (`defuse`); Go's
   `runtime/expr/superdefuse.go`.  The SUP harness lists the case as a
   known difference.  Not yet fixed in Go.
+
+## Defusing a map loses its entries (Go bug)
+
+- What: Go's `defuse` (and so `super -s` output) of a map whose keys or
+  values are of super types reads each key and value as a value of the
+  map's type instead of its key or value type, so
+  `map{"k":super(1::(int64|string),<int64>),"j":super("a"::(int64|string),<string>)}`
+  is written as `map{}::map{string:int64|string}`, without its entries.
+  Rust writes `map{"j":"a","k":1}`.
+- Where: `crates/superdb/src/value.rs` (`Defuser::defuse`); Go's
+  `runtime/sam/expr/function/defuse.go` (the `TypeMap` case, which also
+  tags union members with `u.TagOf(u)`).  Not yet fixed in Go.
+
+## SUP durations with two minus signs (Go bug)
+
+- What: Go's SUP reader takes `--1s` as `-1s`.  Rust fails with a
+  syntax error, as it does for `--1`.
+- Where: `crates/superdb/src/sup/literal.rs` (`parse_duration`); Go's
+  `pkg/nano/duration.go` (`ParseDuration`).  Not yet fixed in Go.
 
 ## jsonio: sonic misreads top-level strings on 64-byte boundaries (Go bug, fixed in Rust)
 

@@ -418,6 +418,12 @@ map{}::map{int64:string}
 {a:[super(1::(int64|null),<int64>)]}
 === defuse one value
 {a:[]::[super(int64|null)]}
+=== defuse depends on the elements
+[[]::[super(int64|null)],[super(1::(int64|null),<int64>)]]
+=== defuse a map
+map{"k":super(1::(int64|string),<int64>),"j":super("a"::(int64|string),<string>)}
+=== two minus signs
+--1s
 === each defuse empty containers
 {a:set[]::set[super(int64|null)]}
 {a:map{}::map{string:super(int64|null)}}

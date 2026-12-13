@@ -141,6 +141,12 @@ const EXPECTED: &[(&str, &str)] = &[
         "SUP output defuses batches of values",
     ),
     (
+        "defuse depends on the elements",
+        "SUP output defuses batches of values",
+    ),
+    ("defuse a map", "Defusing a map loses its entries"),
+    ("two minus signs", "SUP durations with two minus signs"),
+    (
         "array of named union in a named record",
         "SUP union elements in a container of a known type",
     ),
