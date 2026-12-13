@@ -1234,8 +1234,5 @@ differences.
 - What: parse_uri (Go wraps `net/url.Parse`), date strings in layouts
   `dateparse` accepts beyond those `cast/dateparse.rs` lists, and
   compare on values of super types are refused as not yet supported.
-  The regex crate implements Unicode 16 where Go 1.27 has Unicode 17,
-  so `\p{..}` of the four new scripts matches nothing.
 - Where: `crates/superdb-runtime/src/expr/function/string.rs`,
-  `expr/cast/dateparse.rs`, `expr/function/math/compare.rs`,
-  `expr/function/goregexp.rs`.
+  `expr/cast/dateparse.rs`, `expr/function/math/compare.rs`.

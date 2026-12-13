@@ -12,10 +12,17 @@
 //!   letter or digit), so Go's escapes (octal, `\Q...\E`, any escaped
 //!   punctuation such as `\<`) and the `regex` crate's extra class syntax
 //!   (nested classes, `&&`, `--`, `~~`) don't collide.
-//! - `\p{Name}` is resolved as Go resolves it (general categories, their
-//!   aliases, and scripts, with Go's name canonicalization) and written as
-//!   `\p{gc=..}` or `\p{sc=..}`, since the `regex` crate's bare `\p{Greek}`
-//!   is the script extension, not the script.
+//! - Every class (`[...]`, `\pN`, `\p{Name}`, `\d`, `[:alpha:]`) is
+//!   computed here as Go computes it, from Go's Unicode tables
+//!   ([`gounicode`](super::gounicode), Unicode 17.0 for Go 1.27), and
+//!   written as explicit ranges, so it doesn't depend on the `regex`
+//!   crate's Unicode version (or its `\p{Greek}`, which is the script
+//!   extension, not the script).
+//! - Case folding (`(?i)`) is done here too, with Go's `unicode.SimpleFold`
+//!   orbits: a literal becomes the class of its orbit, and classes are
+//!   folded as Go folds them (e.g., `(?i)\w` matches U+212A, the Kelvin
+//!   sign, and `(?i)\p{Lo}` isn't folded at all), so the `regex` crate's
+//!   own case folding is never used.
 //! - Capture groups are unnamed in the translation: Go allows names the
 //!   `regex` crate doesn't (e.g., a leading digit) and duplicates, so names
 //!   are kept here for [`Regexp::replace_all`]'s `$name`.
@@ -25,14 +32,13 @@
 //!   repeated atom is wrapped in `(?:...)`.
 //!
 //! Matching semantics (leftmost-first, submatches, empty matches in
-//! `ReplaceAll`) are the same.  Known gaps: Unicode tables differ by
-//! version (Go 1.27 has Unicode 17.0, the `regex` crate 16.0, so the
-//! scripts new in 17.0 match nothing here), and Go's limits on expression
-//! size and nesting (`expression too large`, `expression nests too
-//! deeply`) are approximated.
+//! `ReplaceAll`) are the same.  Known gap: Go's limits on expression size
+//! and nesting (`expression too large`, `expression nests too deeply`) are
+//! approximated.
 
 use std::fmt;
-use std::sync::LazyLock;
+
+use super::gounicode::{self, MAX_RUNE};
 
 /// Go's `syntax.ErrorCode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,13 +258,13 @@ impl Regexp {
 /// Go's `extract`: the name and number (if it's a number) of the group
 /// that a `$` reference at the start of `s` refers to, and the rest of `s`.
 fn extract(s: &str) -> Option<(&str, Option<usize>, &str)> {
-    static NAME: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\A[\p{L}\p{Nd}_]*").expect("valid"));
     let (brace, s) = match s.strip_prefix('{') {
         Some(rest) => (true, rest),
         None => (false, s),
     };
-    let i = NAME.find(s).map_or(0, |m| m.end());
+    let i = s
+        .find(|c: char| !gounicode::is_letter(c) && !gounicode::is_digit(c) && c != '_')
+        .unwrap_or(s.len());
     if i == 0 {
         return None;
     }
@@ -322,12 +328,13 @@ struct Flags {
 }
 
 impl Flags {
-    /// The `regex` crate's flag group setting `i`, `m` and `s` as these
-    /// flags do (`U` is applied to each repetition instead).
+    /// The `regex` crate's flag group setting `m` and `s` as these flags
+    /// do (`U` is applied to each repetition instead, and `i` to each
+    /// literal and class).
     fn rust(self) -> String {
         let mut on = String::new();
         let mut off = String::new();
-        for (set, c) in [(self.fold, 'i'), (self.multiline, 'm'), (self.dotnl, 's')] {
+        for (set, c) in [(self.multiline, 'm'), (self.dotnl, 's')] {
             if set {
                 on.push(c);
             } else {
@@ -387,6 +394,89 @@ fn is_alnum(c: u32) -> bool {
     char::from_u32(c).is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
+/// A class that matches nothing.
+const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
+
+/// A set of code points as Go's parser keeps one: a list of ranges.
+type Class = Vec<(u32, u32)>;
+
+/// Go's `cleanClass`: sorts the ranges and merges overlapping and
+/// abutting ones.
+fn clean_class(mut c: Class) -> Class {
+    c.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut out: Class = Vec::with_capacity(c.len());
+    for (lo, hi) in c {
+        match out.last_mut() {
+            Some(last) if lo <= last.1 + 1 => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Go's `negateClass` (of a clean class).
+fn negate_class(c: &[(u32, u32)]) -> Class {
+    let mut out = Vec::with_capacity(c.len() + 1);
+    let mut next = 0;
+    for &(lo, hi) in c {
+        if next < lo {
+            out.push((next, lo - 1));
+        }
+        next = hi + 1;
+    }
+    if next <= MAX_RUNE {
+        out.push((next, MAX_RUNE));
+    }
+    out
+}
+
+/// Go's `appendFoldedRange`: appends `lo`-`hi` and the case-fold orbits of
+/// its code points to `c`.
+fn append_folded_range(c: &mut Class, lo: u32, hi: u32) {
+    c.push((lo, hi));
+    gounicode::for_each_folding(lo, hi, |r| {
+        let mut f = gounicode::simple_fold(r);
+        while f != r {
+            if !(lo..=hi).contains(&f) {
+                c.push((f, f));
+            }
+            f = gounicode::simple_fold(f);
+        }
+    });
+}
+
+/// Go's `appendFoldedClass` (into a new class).
+fn fold_class(c: &[(u32, u32)]) -> Class {
+    let mut out = Vec::with_capacity(c.len());
+    for &(lo, hi) in c {
+        append_folded_range(&mut out, lo, hi);
+    }
+    clean_class(out)
+}
+
+/// A clean class for the `regex` crate.  Surrogates, which Go's parser
+/// accepts but which can't occur in valid UTF-8, are dropped.
+fn render_class(c: &[(u32, u32)]) -> String {
+    let mut out = String::from("[");
+    for &(lo, hi) in c {
+        for (lo, hi) in [(lo, hi.min(0xD7FF)), (lo.max(0xE000), hi)] {
+            if lo > hi {
+                continue;
+            }
+            if lo == hi {
+                out.push_str(&format!("\\x{{{lo:X}}}"));
+            } else {
+                out.push_str(&format!("\\x{{{lo:X}}}-\\x{{{hi:X}}}"));
+            }
+        }
+    }
+    if out.len() == 1 {
+        return NOTHING.to_string();
+    }
+    out.push(']');
+    out
+}
+
 /// A literal character for the `regex` crate.
 fn lit(c: u32) -> String {
     match char::from_u32(c) {
@@ -398,29 +488,30 @@ fn lit(c: u32) -> String {
     }
 }
 
-/// A class that matches nothing.
-const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
-
-/// A class item for the range `lo`-`hi`, whose ends may be surrogates.
-fn class_range(mut lo: u32, mut hi: u32) -> String {
-    if (0xD800..=0xDFFF).contains(&lo) {
-        lo = 0xE000;
-    }
-    if (0xD800..=0xDFFF).contains(&hi) {
-        hi = 0xD7FF;
-    }
-    if lo > hi {
-        return NOTHING.to_string();
-    }
-    if lo == hi {
-        return format!("\\x{{{lo:X}}}");
-    }
-    format!("\\x{{{lo:X}}}-\\x{{{hi:X}}}")
-}
-
 impl Parser<'_> {
     fn err(&self, code: ErrorCode, expr: &str) -> SyntaxError {
         SyntaxError::new(code, expr)
+    }
+
+    /// Go's `literal`: `c`, or its case-fold orbit under `(?i)`.
+    fn literal(&mut self, c: u32) {
+        let text = if self.flags.fold && gounicode::simple_fold(c) != c {
+            render_class(&fold_class(&[(c, c)]))
+        } else {
+            lit(c)
+        };
+        self.push_atom(text);
+    }
+
+    /// Go's `appendGroup`: the code points of a Perl or POSIX class,
+    /// folded under `(?i)`.
+    fn group(&self, (negate, class): Group) -> Class {
+        let class = if self.flags.fold {
+            fold_class(class)
+        } else {
+            class.to_vec()
+        };
+        if negate { negate_class(&class) } else { class }
     }
 
     fn push_atom(&mut self, text: String) {
@@ -476,7 +567,7 @@ impl Parser<'_> {
                 b'{' => match parse_repeat(t) {
                     None => {
                         // If the repeat cannot be parsed, { is a literal.
-                        self.push_atom(lit('{' as u32));
+                        self.literal('{' as u32);
                         pos += 1;
                     }
                     Some((min, max, n)) => {
@@ -503,7 +594,7 @@ impl Parser<'_> {
                 b'\\' => pos += self.parse_backslash(t)?,
                 _ => {
                     let (c, n) = next_rune(t);
-                    self.push_atom(lit(c));
+                    self.literal(c);
                     pos += n;
                 }
             }
@@ -710,7 +801,7 @@ impl Parser<'_> {
                         None => (rest, t.len()),
                     };
                     for c in lit_text.chars() {
-                        self.push_atom(lit(c as u32));
+                        self.literal(c as u32);
                     }
                     return Ok(n);
                 }
@@ -721,16 +812,17 @@ impl Parser<'_> {
                 return Ok(2);
             }
         }
-        if let Some((text, n)) = self.parse_unicode_class(t)? {
-            self.push_atom(text);
+        if let Some((class, n)) = self.parse_unicode_class(t)? {
+            self.push_atom(render_class(&clean_class(class)));
             return Ok(n);
         }
-        if let Some(text) = perl_class(t) {
-            self.push_atom(text.to_string());
+        if let Some(group) = perl_group(t) {
+            let class = clean_class(self.group(group));
+            self.push_atom(render_class(&class));
             return Ok(2);
         }
         let (c, n) = self.parse_escape(t)?;
-        self.push_atom(lit(c));
+        self.literal(c);
         Ok(n)
     }
 
@@ -818,9 +910,10 @@ impl Parser<'_> {
         }
     }
 
-    /// Go's `parseUnicodeClass`: a `\p` or `\P` class at the start of `s`
-    /// and its length, or `None` if `s` doesn't start with one.
-    fn parse_unicode_class(&self, s: &str) -> Result<Option<(String, usize)>, SyntaxError> {
+    /// Go's `parseUnicodeClass`: the code points of a `\p` or `\P` class
+    /// at the start of `s` and its length, or `None` if `s` doesn't start
+    /// with one.
+    fn parse_unicode_class(&self, s: &str) -> Result<Option<(Class, usize)>, SyntaxError> {
         let b = s.as_bytes();
         if b.len() < 2 || b[0] != b'\\' || (b[1] != b'p' && b[1] != b'P') {
             return Ok(None);
@@ -842,60 +935,29 @@ impl Parser<'_> {
             negate = !negate;
             name = rest;
         }
-        let canon = canonical_name(name);
-        let text = match canon.as_str() {
-            "Any" => {
-                if negate {
-                    NOTHING.to_string()
-                } else {
-                    r"[\x{0}-\x{10FFFF}]".to_string()
-                }
-            }
-            "Ascii" => {
-                if negate {
-                    r"[^\x{0}-\x{7F}]".to_string()
-                } else {
-                    r"[\x{0}-\x{7F}]".to_string()
-                }
-            }
-            "Assigned" => {
-                if negate {
-                    r"\p{gc=Cn}".to_string()
-                } else {
-                    r"\P{gc=Cn}".to_string()
-                }
-            }
-            canon => {
-                let Ok(k) = UNICODE_NAMES.binary_search_by(|(n, _)| n.cmp(&canon)) else {
-                    return Err(self.err(ErrorCode::InvalidCharRange, seq));
-                };
-                let prop = UNICODE_NAMES[k].1;
-                if RUST_UNKNOWN.contains(&prop) {
-                    // Surrogates, which can't occur in a string, and the
-                    // scripts the regex crate's Unicode version lacks.
-                    if negate {
-                        r"[\x{0}-\x{10FFFF}]".to_string()
-                    } else {
-                        NOTHING.to_string()
-                    }
-                } else if negate {
-                    format!(r"\P{{{prop}}}")
-                } else {
-                    format!(r"\p{{{prop}}}")
-                }
-            }
+        let Some((table, fold, tnegate)) = gounicode::unicode_class(&canonical_name(name)) else {
+            return Err(self.err(ErrorCode::InvalidCharRange, seq));
         };
-        Ok(Some((text, seq.len())))
+        let mut class = gounicode::table_ranges(table);
+        if self.flags.fold && fold {
+            class = fold_class(&class);
+        }
+        if negate != tnegate {
+            class = negate_class(&class);
+        }
+        Ok(Some((class, seq.len())))
     }
 
     /// Go's `parseClass`: returns the length of `s` consumed.
     fn parse_class(&mut self, s: &str) -> Result<usize, SyntaxError> {
         let mut pos = 1;
-        let mut out = String::from("[");
-        if s.as_bytes().get(1) == Some(&b'^') {
-            out.push('^');
+        // Go's Perl flags include ClassNL, so a negated class can match
+        // a newline.
+        let negate = s.as_bytes().get(1) == Some(&b'^');
+        if negate {
             pos += 1;
         }
+        let mut class = Class::new();
         let mut first = true;
         loop {
             let t = &s[pos..];
@@ -909,22 +971,22 @@ impl Parser<'_> {
                 && let Some(i) = t[2..].find(":]")
             {
                 let name = &t[..i + 4];
-                if !POSIX_CLASSES.contains(&name) {
+                let Some(group) = posix_group(name) else {
                     return Err(self.err(ErrorCode::InvalidCharRange, name));
-                }
-                out.push_str(name);
+                };
+                class.extend(self.group(group));
                 pos += name.len();
                 continue;
             }
             // Look for Unicode character group like \p{Han}.
-            if let Some((text, n)) = self.parse_unicode_class(t)? {
-                out.push_str(&text);
+            if let Some((c, n)) = self.parse_unicode_class(t)? {
+                class.extend(c);
                 pos += n;
                 continue;
             }
             // Look for Perl character class symbols.
-            if let Some(text) = perl_class(t) {
-                out.push_str(text);
+            if let Some(group) = perl_group(t) {
+                class.extend(self.group(group));
                 pos += 2;
                 continue;
             }
@@ -942,11 +1004,18 @@ impl Parser<'_> {
                     return Err(self.err(ErrorCode::InvalidCharRange, &t[..n]));
                 }
             }
-            out.push_str(&class_range(lo, hi));
+            if self.flags.fold {
+                append_folded_range(&mut class, lo, hi);
+            } else {
+                class.push((lo, hi));
+            }
             pos += n;
         }
-        out.push(']');
-        self.push_atom(out);
+        let mut class = clean_class(class);
+        if negate {
+            class = negate_class(&class);
+        }
+        self.push_atom(render_class(&class));
         Ok(pos + 1)
     }
 
@@ -1052,54 +1121,56 @@ fn parse_int(b: &[u8]) -> Option<(i64, usize)> {
     Some((v, n))
 }
 
-/// Go's Perl class escapes, as ASCII classes.
-fn perl_class(s: &str) -> Option<&'static str> {
+/// A Perl or POSIX class (Go's `charGroup`): whether it's negated and
+/// its code points.
+type Group = (bool, &'static [(u32, u32)]);
+
+/// Go's `perlGroup`: the Perl class escape at the start of `s`.
+fn perl_group(s: &str) -> Option<Group> {
+    const DIGIT: &[(u32, u32)] = &[(0x30, 0x39)];
+    const SPACE: &[(u32, u32)] = &[(0x9, 0xA), (0xC, 0xD), (0x20, 0x20)];
+    const WORD: &[(u32, u32)] = &[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)];
     let b = s.as_bytes();
     if b.len() < 2 || b[0] != b'\\' {
         return None;
     }
     Some(match b[1] {
-        b'd' => "[0-9]",
-        b'D' => "[^0-9]",
-        b's' => r"[\t\n\f\r ]",
-        b'S' => r"[^\t\n\f\r ]",
-        b'w' => "[0-9A-Z_a-z]",
-        b'W' => "[^0-9A-Z_a-z]",
+        b'd' => (false, DIGIT),
+        b'D' => (true, DIGIT),
+        b's' => (false, SPACE),
+        b'S' => (true, SPACE),
+        b'w' => (false, WORD),
+        b'W' => (true, WORD),
         _ => return None,
     })
 }
 
-/// Go's POSIX classes, which the `regex` crate defines the same way.
-const POSIX_CLASSES: &[&str] = &[
-    "[:alnum:]",
-    "[:^alnum:]",
-    "[:alpha:]",
-    "[:^alpha:]",
-    "[:ascii:]",
-    "[:^ascii:]",
-    "[:blank:]",
-    "[:^blank:]",
-    "[:cntrl:]",
-    "[:^cntrl:]",
-    "[:digit:]",
-    "[:^digit:]",
-    "[:graph:]",
-    "[:^graph:]",
-    "[:lower:]",
-    "[:^lower:]",
-    "[:print:]",
-    "[:^print:]",
-    "[:punct:]",
-    "[:^punct:]",
-    "[:space:]",
-    "[:^space:]",
-    "[:upper:]",
-    "[:^upper:]",
-    "[:word:]",
-    "[:^word:]",
-    "[:xdigit:]",
-    "[:^xdigit:]",
-];
+/// Go's `posixGroup`: the POSIX class `name` (e.g., `[:^alpha:]`).
+fn posix_group(name: &str) -> Option<Group> {
+    let inner = name.strip_prefix("[:")?.strip_suffix(":]")?;
+    let (negate, inner) = match inner.strip_prefix('^') {
+        Some(rest) => (true, rest),
+        None => (false, inner),
+    };
+    let class: &'static [(u32, u32)] = match inner {
+        "alnum" => &[(0x30, 0x39), (0x41, 0x5A), (0x61, 0x7A)],
+        "alpha" => &[(0x41, 0x5A), (0x61, 0x7A)],
+        "ascii" => &[(0x0, 0x7F)],
+        "blank" => &[(0x9, 0x9), (0x20, 0x20)],
+        "cntrl" => &[(0x0, 0x1F), (0x7F, 0x7F)],
+        "digit" => &[(0x30, 0x39)],
+        "graph" => &[(0x21, 0x7E)],
+        "lower" => &[(0x61, 0x7A)],
+        "print" => &[(0x20, 0x7E)],
+        "punct" => &[(0x21, 0x2F), (0x3A, 0x40), (0x5B, 0x60), (0x7B, 0x7E)],
+        "space" => &[(0x9, 0xD), (0x20, 0x20)],
+        "upper" => &[(0x41, 0x5A)],
+        "word" => &[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
+        "xdigit" => &[(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)],
+        _ => return None,
+    };
+    Some((negate, class))
+}
 
 /// Go's `canonicalName`: a leading uppercase letter, then lowercase
 /// letters, without underscores, spaces, and hyphens.
@@ -1118,276 +1189,6 @@ fn canonical_name(name: &str) -> String {
     }
     out
 }
-
-/// The properties of [`UNICODE_NAMES`] the `regex` crate rejects.
-const RUST_UNKNOWN: &[&str] = &[
-    "gc=Cs",
-    "sc=Beria_Erfe",
-    "sc=Sidetic",
-    "sc=Tai_Yo",
-    "sc=Tolong_Siki",
-];
-
-/// The names Go's `\p{...}` accepts (canonicalized) and the `regex`
-/// crate's property for each, generated from Go 1.27's
-/// `unicode.Categories`, `unicode.CategoryAliases` and `unicode.Scripts`.
-/// Sorted for binary search.
-static UNICODE_NAMES: &[(&str, &str)] = &[
-    ("Adlam", "sc=Adlam"),
-    ("Ahom", "sc=Ahom"),
-    ("Anatolianhieroglyphs", "sc=Anatolian_Hieroglyphs"),
-    ("Arabic", "sc=Arabic"),
-    ("Armenian", "sc=Armenian"),
-    ("Avestan", "sc=Avestan"),
-    ("Balinese", "sc=Balinese"),
-    ("Bamum", "sc=Bamum"),
-    ("Bassavah", "sc=Bassa_Vah"),
-    ("Batak", "sc=Batak"),
-    ("Bengali", "sc=Bengali"),
-    ("Beriaerfe", "sc=Beria_Erfe"),
-    ("Bhaiksuki", "sc=Bhaiksuki"),
-    ("Bopomofo", "sc=Bopomofo"),
-    ("Brahmi", "sc=Brahmi"),
-    ("Braille", "sc=Braille"),
-    ("Buginese", "sc=Buginese"),
-    ("Buhid", "sc=Buhid"),
-    ("C", "gc=C"),
-    ("Canadianaboriginal", "sc=Canadian_Aboriginal"),
-    ("Carian", "sc=Carian"),
-    ("Casedletter", "gc=LC"),
-    ("Caucasianalbanian", "sc=Caucasian_Albanian"),
-    ("Cc", "gc=Cc"),
-    ("Cf", "gc=Cf"),
-    ("Chakma", "sc=Chakma"),
-    ("Cham", "sc=Cham"),
-    ("Cherokee", "sc=Cherokee"),
-    ("Chorasmian", "sc=Chorasmian"),
-    ("Closepunctuation", "gc=Pe"),
-    ("Cn", "gc=Cn"),
-    ("Cntrl", "gc=Cc"),
-    ("Co", "gc=Co"),
-    ("Combiningmark", "gc=M"),
-    ("Common", "sc=Common"),
-    ("Connectorpunctuation", "gc=Pc"),
-    ("Control", "gc=Cc"),
-    ("Coptic", "sc=Coptic"),
-    ("Cs", "gc=Cs"),
-    ("Cuneiform", "sc=Cuneiform"),
-    ("Currencysymbol", "gc=Sc"),
-    ("Cypriot", "sc=Cypriot"),
-    ("Cyprominoan", "sc=Cypro_Minoan"),
-    ("Cyrillic", "sc=Cyrillic"),
-    ("Dashpunctuation", "gc=Pd"),
-    ("Decimalnumber", "gc=Nd"),
-    ("Deseret", "sc=Deseret"),
-    ("Devanagari", "sc=Devanagari"),
-    ("Digit", "gc=Nd"),
-    ("Divesakuru", "sc=Dives_Akuru"),
-    ("Dogra", "sc=Dogra"),
-    ("Duployan", "sc=Duployan"),
-    ("Egyptianhieroglyphs", "sc=Egyptian_Hieroglyphs"),
-    ("Elbasan", "sc=Elbasan"),
-    ("Elymaic", "sc=Elymaic"),
-    ("Enclosingmark", "gc=Me"),
-    ("Ethiopic", "sc=Ethiopic"),
-    ("Finalpunctuation", "gc=Pf"),
-    ("Format", "gc=Cf"),
-    ("Garay", "sc=Garay"),
-    ("Georgian", "sc=Georgian"),
-    ("Glagolitic", "sc=Glagolitic"),
-    ("Gothic", "sc=Gothic"),
-    ("Grantha", "sc=Grantha"),
-    ("Greek", "sc=Greek"),
-    ("Gujarati", "sc=Gujarati"),
-    ("Gunjalagondi", "sc=Gunjala_Gondi"),
-    ("Gurmukhi", "sc=Gurmukhi"),
-    ("Gurungkhema", "sc=Gurung_Khema"),
-    ("Han", "sc=Han"),
-    ("Hangul", "sc=Hangul"),
-    ("Hanifirohingya", "sc=Hanifi_Rohingya"),
-    ("Hanunoo", "sc=Hanunoo"),
-    ("Hatran", "sc=Hatran"),
-    ("Hebrew", "sc=Hebrew"),
-    ("Hiragana", "sc=Hiragana"),
-    ("Imperialaramaic", "sc=Imperial_Aramaic"),
-    ("Inherited", "sc=Inherited"),
-    ("Initialpunctuation", "gc=Pi"),
-    ("Inscriptionalpahlavi", "sc=Inscriptional_Pahlavi"),
-    ("Inscriptionalparthian", "sc=Inscriptional_Parthian"),
-    ("Javanese", "sc=Javanese"),
-    ("Kaithi", "sc=Kaithi"),
-    ("Kannada", "sc=Kannada"),
-    ("Katakana", "sc=Katakana"),
-    ("Kawi", "sc=Kawi"),
-    ("Kayahli", "sc=Kayah_Li"),
-    ("Kharoshthi", "sc=Kharoshthi"),
-    ("Khitansmallscript", "sc=Khitan_Small_Script"),
-    ("Khmer", "sc=Khmer"),
-    ("Khojki", "sc=Khojki"),
-    ("Khudawadi", "sc=Khudawadi"),
-    ("Kiratrai", "sc=Kirat_Rai"),
-    ("L", "gc=L"),
-    ("Lao", "sc=Lao"),
-    ("Latin", "sc=Latin"),
-    ("Lc", "gc=LC"),
-    ("Lepcha", "sc=Lepcha"),
-    ("Letter", "gc=L"),
-    ("Letternumber", "gc=Nl"),
-    ("Limbu", "sc=Limbu"),
-    ("Lineara", "sc=Linear_A"),
-    ("Linearb", "sc=Linear_B"),
-    ("Lineseparator", "gc=Zl"),
-    ("Lisu", "sc=Lisu"),
-    ("Ll", "gc=Ll"),
-    ("Lm", "gc=Lm"),
-    ("Lo", "gc=Lo"),
-    ("Lowercaseletter", "gc=Ll"),
-    ("Lt", "gc=Lt"),
-    ("Lu", "gc=Lu"),
-    ("Lycian", "sc=Lycian"),
-    ("Lydian", "sc=Lydian"),
-    ("M", "gc=M"),
-    ("Mahajani", "sc=Mahajani"),
-    ("Makasar", "sc=Makasar"),
-    ("Malayalam", "sc=Malayalam"),
-    ("Mandaic", "sc=Mandaic"),
-    ("Manichaean", "sc=Manichaean"),
-    ("Marchen", "sc=Marchen"),
-    ("Mark", "gc=M"),
-    ("Masaramgondi", "sc=Masaram_Gondi"),
-    ("Mathsymbol", "gc=Sm"),
-    ("Mc", "gc=Mc"),
-    ("Me", "gc=Me"),
-    ("Medefaidrin", "sc=Medefaidrin"),
-    ("Meeteimayek", "sc=Meetei_Mayek"),
-    ("Mendekikakui", "sc=Mende_Kikakui"),
-    ("Meroiticcursive", "sc=Meroitic_Cursive"),
-    ("Meroitichieroglyphs", "sc=Meroitic_Hieroglyphs"),
-    ("Miao", "sc=Miao"),
-    ("Mn", "gc=Mn"),
-    ("Modi", "sc=Modi"),
-    ("Modifierletter", "gc=Lm"),
-    ("Modifiersymbol", "gc=Sk"),
-    ("Mongolian", "sc=Mongolian"),
-    ("Mro", "sc=Mro"),
-    ("Multani", "sc=Multani"),
-    ("Myanmar", "sc=Myanmar"),
-    ("N", "gc=N"),
-    ("Nabataean", "sc=Nabataean"),
-    ("Nagmundari", "sc=Nag_Mundari"),
-    ("Nandinagari", "sc=Nandinagari"),
-    ("Nd", "gc=Nd"),
-    ("Newa", "sc=Newa"),
-    ("Newtailue", "sc=New_Tai_Lue"),
-    ("Nko", "sc=Nko"),
-    ("Nl", "gc=Nl"),
-    ("No", "gc=No"),
-    ("Nonspacingmark", "gc=Mn"),
-    ("Number", "gc=N"),
-    ("Nushu", "sc=Nushu"),
-    ("Nyiakengpuachuehmong", "sc=Nyiakeng_Puachue_Hmong"),
-    ("Ogham", "sc=Ogham"),
-    ("Olchiki", "sc=Ol_Chiki"),
-    ("Oldhungarian", "sc=Old_Hungarian"),
-    ("Olditalic", "sc=Old_Italic"),
-    ("Oldnortharabian", "sc=Old_North_Arabian"),
-    ("Oldpermic", "sc=Old_Permic"),
-    ("Oldpersian", "sc=Old_Persian"),
-    ("Oldsogdian", "sc=Old_Sogdian"),
-    ("Oldsoutharabian", "sc=Old_South_Arabian"),
-    ("Oldturkic", "sc=Old_Turkic"),
-    ("Olduyghur", "sc=Old_Uyghur"),
-    ("Olonal", "sc=Ol_Onal"),
-    ("Openpunctuation", "gc=Ps"),
-    ("Oriya", "sc=Oriya"),
-    ("Osage", "sc=Osage"),
-    ("Osmanya", "sc=Osmanya"),
-    ("Other", "gc=C"),
-    ("Otherletter", "gc=Lo"),
-    ("Othernumber", "gc=No"),
-    ("Otherpunctuation", "gc=Po"),
-    ("Othersymbol", "gc=So"),
-    ("P", "gc=P"),
-    ("Pahawhhmong", "sc=Pahawh_Hmong"),
-    ("Palmyrene", "sc=Palmyrene"),
-    ("Paragraphseparator", "gc=Zp"),
-    ("Paucinhau", "sc=Pau_Cin_Hau"),
-    ("Pc", "gc=Pc"),
-    ("Pd", "gc=Pd"),
-    ("Pe", "gc=Pe"),
-    ("Pf", "gc=Pf"),
-    ("Phagspa", "sc=Phags_Pa"),
-    ("Phoenician", "sc=Phoenician"),
-    ("Pi", "gc=Pi"),
-    ("Po", "gc=Po"),
-    ("Privateuse", "gc=Co"),
-    ("Ps", "gc=Ps"),
-    ("Psalterpahlavi", "sc=Psalter_Pahlavi"),
-    ("Punct", "gc=P"),
-    ("Punctuation", "gc=P"),
-    ("Rejang", "sc=Rejang"),
-    ("Runic", "sc=Runic"),
-    ("S", "gc=S"),
-    ("Samaritan", "sc=Samaritan"),
-    ("Saurashtra", "sc=Saurashtra"),
-    ("Sc", "gc=Sc"),
-    ("Separator", "gc=Z"),
-    ("Sharada", "sc=Sharada"),
-    ("Shavian", "sc=Shavian"),
-    ("Siddham", "sc=Siddham"),
-    ("Sidetic", "sc=Sidetic"),
-    ("Signwriting", "sc=SignWriting"),
-    ("Sinhala", "sc=Sinhala"),
-    ("Sk", "gc=Sk"),
-    ("Sm", "gc=Sm"),
-    ("So", "gc=So"),
-    ("Sogdian", "sc=Sogdian"),
-    ("Sorasompeng", "sc=Sora_Sompeng"),
-    ("Soyombo", "sc=Soyombo"),
-    ("Spaceseparator", "gc=Zs"),
-    ("Spacingmark", "gc=Mc"),
-    ("Sundanese", "sc=Sundanese"),
-    ("Sunuwar", "sc=Sunuwar"),
-    ("Surrogate", "gc=Cs"),
-    ("Sylotinagri", "sc=Syloti_Nagri"),
-    ("Symbol", "gc=S"),
-    ("Syriac", "sc=Syriac"),
-    ("Tagalog", "sc=Tagalog"),
-    ("Tagbanwa", "sc=Tagbanwa"),
-    ("Taile", "sc=Tai_Le"),
-    ("Taitham", "sc=Tai_Tham"),
-    ("Taiviet", "sc=Tai_Viet"),
-    ("Taiyo", "sc=Tai_Yo"),
-    ("Takri", "sc=Takri"),
-    ("Tamil", "sc=Tamil"),
-    ("Tangsa", "sc=Tangsa"),
-    ("Tangut", "sc=Tangut"),
-    ("Telugu", "sc=Telugu"),
-    ("Thaana", "sc=Thaana"),
-    ("Thai", "sc=Thai"),
-    ("Tibetan", "sc=Tibetan"),
-    ("Tifinagh", "sc=Tifinagh"),
-    ("Tirhuta", "sc=Tirhuta"),
-    ("Titlecaseletter", "gc=Lt"),
-    ("Todhri", "sc=Todhri"),
-    ("Tolongsiki", "sc=Tolong_Siki"),
-    ("Toto", "sc=Toto"),
-    ("Tulutigalari", "sc=Tulu_Tigalari"),
-    ("Ugaritic", "sc=Ugaritic"),
-    ("Unassigned", "gc=Cn"),
-    ("Uppercaseletter", "gc=Lu"),
-    ("Vai", "sc=Vai"),
-    ("Vithkuqi", "sc=Vithkuqi"),
-    ("Wancho", "sc=Wancho"),
-    ("Warangciti", "sc=Warang_Citi"),
-    ("Yezidi", "sc=Yezidi"),
-    ("Yi", "sc=Yi"),
-    ("Z", "gc=Z"),
-    ("Zanabazarsquare", "sc=Zanabazar_Square"),
-    ("Zl", "gc=Zl"),
-    ("Zp", "gc=Zp"),
-    ("Zs", "gc=Zs"),
-];
 
 #[cfg(test)]
 mod tests {
@@ -1609,6 +1410,27 @@ mod tests {
             (r"\p{ascii}+", "aé", Some(vec!["a"])),
             (r"[\d\s]+", "1 2x", Some(vec!["1 2"])),
             (r"[^\D]+", "a12", Some(vec!["12"])),
+            // Go's Unicode 17 tables, not the regex crate's.
+            (r"\p{Lu}", "\u{A7CE}", Some(vec!["\u{A7CE}"])),
+            (r"\p{Latin}", "\u{A7CE}", Some(vec!["\u{A7CE}"])),
+            (r"\pL", "\u{A7DD}", None),
+            (r"\p{Cn}", "\u{A7DD}", Some(vec!["\u{A7DD}"])),
+            (r"\p{Assigned}", "\u{A7DD}", None),
+            (r"\p{Sidetic}", "\u{10940}", Some(vec!["\u{10940}"])),
+            (r"\p{Han}", "\u{31350}", Some(vec!["\u{31350}"])),
+            // Go's case folding.
+            ("(?i)ɤ", "\u{A7CB}", Some(vec!["\u{A7CB}"])),
+            ("(?i)[ɤ]", "\u{A7CB}", Some(vec!["\u{A7CB}"])),
+            ("(?i)[^ɤ]", "\u{A7CB}", None),
+            (r"(?i)\w", "\u{212A}", Some(vec!["\u{212A}"])),
+            (r"(?i)\W", "\u{212A}", None),
+            (r"(?i)[^\W]", "\u{17F}", Some(vec!["\u{17F}"])),
+            ("(?i)[[:upper:]]", "\u{17F}", Some(vec!["\u{17F}"])),
+            (r"(?i)\p{Lu}", "\u{A7CF}", Some(vec!["\u{A7CF}"])),
+            (r"(?i)\P{Lu}", "\u{A7CF}", None),
+            (r"(?i)\p{ascii}", "\u{212A}", Some(vec!["\u{212A}"])),
+            ("(?i)k(?-i)k", "\u{212A}K", None),
+            (r"(?i)\Qss\E", "\u{17F}S", Some(vec!["\u{17F}S"])),
         ] {
             let want = want.map(|v| v.into_iter().map(str::to_string).collect::<Vec<_>>());
             assert_eq!(submatch(expr, s), want, "{expr} on {s:?}");
@@ -1640,10 +1462,11 @@ mod tests {
 
     #[test]
     fn unicode_names() {
-        assert!(UNICODE_NAMES.windows(2).all(|w| w[0].0 < w[1].0));
-        for (name, prop) in UNICODE_NAMES {
-            let re = Regexp::compile(&format!(r"\p{{{name}}}"));
-            assert!(re.is_ok(), "{name} {prop}");
+        for (name, ..) in gounicode::tables::UNICODE_CLASSES {
+            for expr in [format!(r"\p{{{name}}}"), format!(r"(?i)[^\P{{{name}}}]")] {
+                let re = Regexp::compile(&expr);
+                assert!(re.is_ok(), "{expr}");
+            }
         }
     }
 }

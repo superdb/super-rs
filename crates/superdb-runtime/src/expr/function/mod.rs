@@ -26,6 +26,7 @@ pub mod cast;
 pub mod flatten;
 pub mod fuse;
 pub mod goregexp;
+pub mod gounicode;
 pub mod grok;
 pub mod math;
 pub mod regexp;
