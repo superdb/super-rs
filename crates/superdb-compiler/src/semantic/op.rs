@@ -3059,7 +3059,12 @@ fn has_chain_prefix(chain: &superdb_dag::Chain, prefix: &superdb_dag::Chain) -> 
     (0..prefix.len()).all(|k| chain[k].id == prefix[k].id)
 }
 
-/// A seq of the one op that shares body (see `sem::Op::Shared`).
+/// A seq of the one op that shares body (see `sem::Op::Shared`), or an
+/// empty seq for an empty body (a CTE whose body failed), as Go's is, so
+/// checks of a seq's length see what Go's see.
 fn shared_seq(body: &Rc<Seq>) -> Seq {
+    if body.is_empty() {
+        return Seq::new();
+    }
     vec![sem::Op::Shared(sem::SharedOp { seq: body.clone() })]
 }

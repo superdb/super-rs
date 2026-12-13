@@ -116,3 +116,6 @@ with t as (select 1 as a), u as (select * from t), v as (select * from u join t 
 with t as materialized (select 1 as a) select (select a from t) as x, exists (select * from t) as y
 with t as (values 1 | fork (values 2) (values 3)) select * from t
 with t as (select 1 as a) values (from t), (from t)
+with c as (select * from bad with ordinality) select * from c | select * from (values 1)
+with c as (select * from bad with ordinality) select * from c | select * from 'a.json'
+with c as (select * from bad with ordinality) select * from c | from :branches
