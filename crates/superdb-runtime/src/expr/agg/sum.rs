@@ -196,7 +196,14 @@ impl AggFunc for Sum {
         self.fast_result()
     }
 
+    /// Unlike Go's, a group whose values are all strings gives a string
+    /// (not null), so that combining it with a partial of numbers gives
+    /// the error for a mixture, as one aggregate over all the values
+    /// does.
     fn result_as_partial(&mut self, rctx: &Context) -> Any {
-        self.result(rctx)
+        if let Some(slow) = &self.slow {
+            return slow.result(rctx, true);
+        }
+        self.fast_result()
     }
 }

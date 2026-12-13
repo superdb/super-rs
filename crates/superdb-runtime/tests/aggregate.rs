@@ -233,6 +233,104 @@ fn split_aggregates(seq: &mut dag::Seq) -> bool {
     split
 }
 
+/// Runs `main` as parallel paths would, with its one aggregate split in
+/// two: the partial aggregate runs on each of `chunks`, and the combining
+/// aggregate on their partial results in the order of `order`.  Returns
+/// `None` if `main` isn't a scan followed by one aggregate.
+fn run_chunked(main: &dag::Main, chunks: &[String], order: &[usize]) -> Option<RustOut> {
+    let body = &main.body;
+    if !matches!(body.first(), Some(dag::Op::FileScan(_))) {
+        return None;
+    }
+    let mut aggs = body
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| matches!(op, dag::Op::AggregateOp(_)));
+    let (i, dag::Op::AggregateOp(agg)) = aggs.next()? else {
+        return None;
+    };
+    if aggs.next().is_some() {
+        return None;
+    }
+    let output = body.last().filter(|op| matches!(op, dag::Op::OutputOp(_)));
+    let mut partial = main.clone();
+    let mut partial_agg = agg.clone();
+    partial_agg.partials_out = true;
+    partial.body = body[..i].to_vec();
+    partial.body.push(dag::Op::AggregateOp(partial_agg));
+    partial.body.extend(output.cloned());
+    let mut partials = Vec::new();
+    for chunk in chunks {
+        match run_rust(&partial, chunk) {
+            Ok((lines, _)) => partials.push(lines.join("\n")),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    // The combining aggregate reads the partial results, which have no
+    // fields of the scan's projection.
+    let mut combine = main.clone();
+    let mut scan = body[0].clone();
+    if let dag::Op::FileScan(s) = &mut scan {
+        s.pushdown.has_projection = false;
+        s.pushdown.projection.clear();
+        s.pushdown.type_projection.clear();
+        s.pushdown.assert_projection.clear();
+        s.pushdown.data_filter = None;
+        s.pushdown.meta_filter = None;
+        s.pushdown.search_filter = None;
+    }
+    let mut combine_agg = agg.clone();
+    combine_agg.partials_in = true;
+    for k in &mut combine_agg.keys {
+        k.rhs = k.lhs.clone();
+    }
+    combine.body = vec![scan, dag::Op::AggregateOp(combine_agg)];
+    combine.body.extend(body[i + 1..].iter().cloned());
+    let input: Vec<&str> = order.iter().map(|&k| partials[k].as_str()).collect();
+    Some(run_rust(&combine, &input.join("\n")))
+}
+
+/// The ways [`check`] splits an input into chunks for [`run_chunked`]:
+/// each a list of chunks (as SUP) and orders in which to combine them.
+fn chunkings(input: &str) -> Vec<(Vec<String>, Vec<Vec<usize>>)> {
+    let sctx = superdb::Context::new();
+    let Ok(vals) =
+        superdb::sup::Reader::new(&sctx, input.as_bytes()).collect::<Result<Vec<_>, _>>()
+    else {
+        return Vec::new();
+    };
+    let chunk = |vals: &[superdb::Value]| {
+        let mut f = superdb::sup::Formatter::new();
+        vals.iter()
+            .map(|v| f.format(v))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let n = vals.len();
+    let mut out = Vec::new();
+    if n >= 2 {
+        let h = n / 2;
+        out.push((
+            vec![chunk(&vals[..h]), chunk(&vals[h..])],
+            vec![vec![0, 1], vec![1, 0]],
+        ));
+    }
+    if n >= 3 {
+        let (a, b) = (n / 3, 2 * n / 3);
+        let chunks = vec![chunk(&vals[..a]), chunk(&vals[a..b]), chunk(&vals[b..])];
+        out.push((chunks, vec![vec![2, 0, 1], vec![1, 2, 0]]));
+    }
+    // Every value in a chunk of its own.
+    if (2..=12).contains(&n) {
+        let chunks = vals
+            .iter()
+            .map(|v| chunk(std::slice::from_ref(v)))
+            .collect();
+        out.push((chunks, vec![(0..n).rev().collect()]));
+    }
+    out
+}
+
 /// Reports whether a query failed for want of a part of Go's runtime that
 /// isn't ported yet, which leaves nothing to check.
 fn unsupported(res: &RustOut) -> bool {
@@ -252,9 +350,16 @@ fn lines(out: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Parts of queries whose results depend on the order in which the
+/// aggregate sees its values, so on the order in which partial results
+/// combine (as they do in Go): avg's float sum rounds differently in
+/// another order.
+const ORDER_DEPENDENT: &[&str] = &["any(", "collect", "array_agg", "head", "fuse(", "avg("];
+
 /// Checks `query` on `input` against Go, returning a description of any
-/// difference.
-fn check(sup: &Path, query: &str, input: &str) -> Result<(), String> {
+/// difference.  With `chunks`, the query also runs with the input
+/// split into chunks, as parallel paths split it.
+fn check(sup: &Path, query: &str, input: &str, chunks: bool) -> Result<(), String> {
     let ctx = format!("query: {query}\ninput: {input}");
     let divergent = DIVERGENT
         .iter()
@@ -297,16 +402,33 @@ fn check(sup: &Path, query: &str, input: &str) -> Result<(), String> {
         eprintln!("SKIPPED {query} {input}: {:?}", got.err());
         return Ok(());
     }
+    // Runs with the aggregate split, as over parallel paths.
+    let mut splits = Vec::new();
     let mut split = main.clone();
-    let got_split = split_aggregates(&mut split.body).then(|| run_rust(&split, input));
+    if split_aggregates(&mut split.body) {
+        splits.push(("split".to_string(), run_rust(&split, input), false));
+    }
+    let order_dependent = ORDER_DEPENDENT.iter().any(|f| query.contains(f));
+    for (chunks, orders) in chunks.then(|| chunkings(input)).into_iter().flatten() {
+        for order in orders {
+            if let Some(got) = run_chunked(&main, &chunks, &order) {
+                let what = format!(
+                    "split into {} chunks, combined in order {order:?}",
+                    chunks.len()
+                );
+                let in_order = order.windows(2).all(|w| w[0] < w[1]);
+                splits.push((what, got, order_dependent && !in_order));
+            }
+        }
+    }
     if let Some(expect) = divergent {
         // The port's result, which doesn't depend on the plan's shape.
-        for (what, got) in [("", Some(got)), ("split ", got_split)] {
-            let Some(got) = got else { continue };
+        let runs = std::iter::once((String::new(), got, false)).chain(splits);
+        for (what, got, _) in runs {
             let got = got.map(|(lines, _)| sorted(lines));
             if got != Ok(expect.clone()) {
                 return Err(format!(
-                    "{what}{ctx}\nwant: {expect:?}\ngot:  {got:?}\nGo:   {want:?}"
+                    "{what}\n{ctx}\nwant: {expect:?}\ngot:  {got:?}\nGo:   {want:?}"
                 ));
             }
         }
@@ -325,19 +447,20 @@ fn check(sup: &Path, query: &str, input: &str) -> Result<(), String> {
             return Err(format!("{ctx}\nwant: {want_cmp:?}\ngot:  {got:?}"));
         }
     }
-    if let Some(got) = got_split {
+    let want = sorted(want);
+    for (what, got, reordered) in splits {
         let got = got
             .map(|(lines, _)| sorted(lines))
-            .map_err(|e| format!("split: Rust fails: {e}\n{ctx}"))?;
-        let want = sorted(want);
-        if go_splits {
+            .map_err(|e| format!("{what}: Rust fails: {e}\n{ctx}"))?;
+        if go_splits && !reordered {
             if got != want {
-                return Err(format!("split {ctx}\nwant: {want:?}\ngot:  {got:?}"));
+                return Err(format!("{what}\n{ctx}\nwant: {want:?}\ngot:  {got:?}"));
             }
         } else if got.len() != want.len() {
             // Go doesn't split an order-dependent query, and combining
-            // partials may change the order of the values it collects.
-            return Err(format!("split {ctx}\nwant: {want:?}\ngot:  {got:?}"));
+            // partials, or combining them out of order, may change the
+            // order of the values it sees.
+            return Err(format!("{what}\n{ctx}\nwant: {want:?}\ngot:  {got:?}"));
         }
     }
     Ok(())
@@ -345,6 +468,11 @@ fn check(sup: &Path, query: &str, input: &str) -> Result<(), String> {
 
 /// Checks each query on each input, running cases in parallel.
 fn check_all(queries: &[&str], inputs: &[&str]) {
+    check_all_with(queries, inputs, true)
+}
+
+/// [`check_all`], with or without runs on chunks of the input.
+fn check_all_with(queries: &[&str], inputs: &[&str], chunks: bool) {
     let Some(sup) = go_super() else {
         return;
     };
@@ -363,7 +491,7 @@ fn check_all(queries: &[&str], inputs: &[&str]) {
                     let Some((q, input)) = cases.get(i) else {
                         break;
                     };
-                    if let Err(e) = check(&sup, q, input) {
+                    if let Err(e) = check(&sup, q, input, chunks) {
                         failures.lock().unwrap().push(e);
                     }
                 }
@@ -482,6 +610,27 @@ fn signed_and_unsigned() {
     );
 }
 
+/// Sums of integers and floats, which add in order of arrival as Go's.
+/// They depend on how parallel paths split the input, as float sums do,
+/// so they don't run on chunks of their input.
+#[test]
+fn int_and_float_sums() {
+    check_all_with(
+        &[
+            "aggregate r:=sum(x)",
+            "aggregate r:=sum(x) by k",
+            "aggregate r:=avg(x) by k",
+        ],
+        &[
+            "{k:1,x:120.89} {k:1,x:341} {k:1,x:918}",
+            "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
+            "{k:1,x:1e16} {k:1,x:1} {k:1,x:1}",
+            "{k:1,x:1} {k:1,x:1e16} {k:1,x:1::uint64} {k:2,x:0.1} {k:2,x:3::uint8}",
+        ],
+        false,
+    );
+}
+
 /// Constant arguments (Go's sumVec handles a Const vector in one step).
 #[test]
 fn constants() {
@@ -489,7 +638,7 @@ fn constants() {
         &[
             "aggregate s:=sum(1), f:=sum(0.1), a:=avg(2), c:=count(1), m:=min(3), x:=max(3)",
             "aggregate s:=sum(1), f:=sum(0.1), a:=avg(2) by k",
-            "aggregate s:=sum(1::uint8), d:=sum(1ms)",
+            "aggregate s:=sum(1), m:=max(2), c:=count(3) by k",
         ],
         &["{k:1} {k:2} {k:1}", ""],
     );

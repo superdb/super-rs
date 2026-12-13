@@ -65,19 +65,19 @@ struct NumState {
     acc: Acc,
 }
 
-/// A sum's integers are kept apart from its floats, signed ones apart
-/// from unsigned ones, so that the result depends only on the values and
-/// not on the order in which they arrive (or how parallel paths split
-/// them): Go's slow path instead promotes the state as each value arrives
-/// and skips values that can't be promoted.  A min or max keeps the
-/// extreme value as it was given and compares values by their numeric
-/// values.
+/// A sum keeps the sums of its signed and unsigned integers apart, so
+/// that an integer sum depends only on the values and not on their
+/// order: Go's slow path instead promotes the state as each value arrives
+/// and skips values that can't be promoted.  Once a float arrives, the
+/// integer sums are converted to a float, which then adds each value in
+/// order of arrival, as Go's does.  A min or max keeps the extreme value
+/// as it was given and compares values by their numeric values.
 #[derive(Clone, Debug)]
 enum Acc {
     Sum {
         ints: Option<i64>,
         uints: Option<u64>,
-        floats: Option<f64>,
+        float: Option<f64>,
     },
     Best(Num),
 }
@@ -94,13 +94,18 @@ enum SlowVal {
 /// have its own type.  A group with both string and numeric values becomes
 /// an error.  Nulls, errors, and values of other types are ignored.
 ///
-/// Unlike Go's, the result doesn't depend on the order of the values
-/// (except for the rounding of float sums): a sum adds integers with the
-/// wrapping arithmetic of the binary + operator, signed and unsigned
-/// ones in two's complement when they promote to a signed type, and adds
-/// them to any floats last; a min or max returns the extreme value by
-/// numeric value, converted to the promoted type if it fits (an unsigned
-/// value too large for int64 stays a uint64).
+/// Unlike Go's, a min or max returns the extreme value by numeric value,
+/// converted to the promoted type if it fits (an unsigned value too large
+/// for int64 stays a uint64), whatever the order of the values.  A sum of
+/// integers adds them with the wrapping arithmetic of the binary +
+/// operator, signed and unsigned ones in two's complement when they
+/// promote to a signed type, which doesn't depend on their order either.
+/// A sum with floats depends on the order of its values, as Go's does:
+/// it adds them in order of arrival, and the integers that arrive before
+/// its first float are added (wrapping) before they're converted.  So a
+/// sum with floats can also depend on how parallel paths split the input
+/// (e.g., an integer-only partial sum that wraps), as float rounding
+/// already makes it.
 pub(crate) struct SlowMath {
     op: Op,
     vals: Vec<Option<SlowVal>>,
@@ -181,7 +186,7 @@ impl SlowMath {
                         let mut acc = Acc::Sum {
                             ints: None,
                             uints: None,
-                            floats: None,
+                            float: None,
                         };
                         add(&mut acc, num);
                         acc
@@ -245,18 +250,34 @@ impl SlowMath {
 
 /// Adds `num` to a sum.
 fn add(acc: &mut Acc, num: Num) {
-    let Acc::Sum {
-        ints,
-        uints,
-        floats,
-    } = acc
-    else {
+    let Acc::Sum { ints, uints, float } = acc else {
         return;
     };
+    if let Some(f) = float {
+        *f += num.f64();
+        return;
+    }
     match num {
         Num::I(v) => *ints = Some(ints.unwrap_or(0).wrapping_add(v)),
         Num::U(v) => *uints = Some(uints.unwrap_or(0).wrapping_add(v)),
-        Num::F(v) => *floats = Some(floats.map_or(v, |f| f + v)),
+        Num::F(v) => {
+            // The integers so far become a float (Go's toStateType).
+            let f = int_sum(*ints, *uints).map_or(v, |n| n.f64() + v);
+            *ints = None;
+            *uints = None;
+            *float = Some(f);
+        }
+    }
+}
+
+/// The sum of a sum's signed and unsigned integers: in two's complement
+/// if there are both.
+fn int_sum(ints: Option<i64>, uints: Option<u64>) -> Option<Num> {
+    match (ints, uints) {
+        (None, None) => None,
+        (Some(i), None) => Some(Num::I(i)),
+        (None, Some(u)) => Some(Num::U(u)),
+        (Some(i), Some(u)) => Some(Num::I(i.wrapping_add(u as i64))),
     }
 }
 
@@ -265,20 +286,11 @@ impl NumState {
     fn result(&self) -> (Type, Vec<u8>) {
         let id = self.typ.id();
         let num = match self.acc {
-            Acc::Sum {
-                ints,
-                uints,
-                floats,
-            } => {
-                if is_float(id) {
-                    let mut f = floats;
-                    for v in [ints.map(|v| v as f64), uints.map(|v| v as f64)]
-                        .into_iter()
-                        .flatten()
-                    {
-                        f = Some(f.map_or(v, |f| f + v));
-                    }
-                    Num::F(f.unwrap_or(0.0))
+            Acc::Sum { ints, uints, float } => {
+                if let Some(f) = float {
+                    Num::F(f)
+                } else if is_float(id) {
+                    Num::F(int_sum(ints, uints).map_or(0.0, Num::f64))
                 } else if is_signed(id) {
                     let u = uints.unwrap_or(0) as i64;
                     Num::I(ints.unwrap_or(0).wrapping_add(u))

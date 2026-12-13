@@ -1129,20 +1129,32 @@ differences.
   `echo '{x:-1} {x:18446744073709551615}' | super -s -c 'max(x)' -` gives
   -1, and `min(x)` with the input reversed gives
   18446744073709551615::uint64.
-  The port's results depend only on the values (apart from the rounding
-  of float sums):
+  In the port:
   - min and max compare values by their numeric values (exactly between
     integers) and return the extreme converted to the promoted type,
     except that a uint64 too large for int64 stays a uint64: those give
-    18446744073709551615::uint64 and -1.
-  - sum adds signed and unsigned integers apart with wrapping arithmetic
-    and, when they promote to a signed type, adds the two in two's
-    complement; floats are added to the integer sums last:
-    `{x:1} {x:18446744073709551615}` sums to 0.  Go's binary + would give
-    an error for an unsigned value too large for int64 (and panics; see
+    18446744073709551615::uint64 and -1, in any order and however the
+    input is split.
+  - a sum of integers adds signed and unsigned ones apart with wrapping
+    arithmetic and, when they promote to a signed type, adds the two in
+    two's complement: `{x:1} {x:18446744073709551615}` sums to 0 in any
+    order and however the input is split.  Go's binary + would give an
+    error for an unsigned value too large for int64 (and panics; see
     below), but an error for a group can't be independent of plan shape
     without carrying the unsigned sum in partial results, and wrapping is
     what + does on overflow of one type.
+  - a sum with floats adds its values in order of arrival, as Go's does
+    (e.g., `{x:120.89} {x:341} {x:918}` sums to 1379.8899999999999 in
+    both), converting the integer sum so far (as above) to a float when
+    the first float arrives.  It depends on the order of the values and
+    on how parallel paths split them, as float rounding already makes
+    any float sum do, and also because integers wrap before they're
+    converted: with one partial per chunk, `{x:-1} {x:18446744073709551615}`
+    then `{x:0.}` sums to 1.8446744073709552e+19 unsplit (the
+    integers convert one at a time) but -2. split (the first partial's
+    integers wrap to -2 first).  Making that independent of the split
+    would mean carrying unbounded integer sums in partial results, for
+    inputs whose float sums depend on the split anyway.
 - Overflow of a sum of one type wraps, in Go and in the port, as the
   binary + operator does: `9223372036854775807 + 1` is
   -9223372036854775808, and so is the sum of those two values.
@@ -1202,3 +1214,21 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/agg/any.rs`; Go's
   `runtime/expr/agg/any.go` (on the Dynamic the filter makes).  Not yet
   fixed in Go.
+
+## aggregate: sum's partial result loses strings (Go bug)
+
+- What: a sum over strings and numbers is the error "mixture of string
+  and numeric values", but Go's partial result for a group whose values
+  are all strings is null, so when parallel paths split a group's
+  strings from its numbers, the combined sum ignores the strings and
+  gives the sum of the numbers.  The result then depends on how the
+  input is split: `{k:1,x:1} {k:1,x:"a"}` sums to the error in one
+  aggregate but to 1 when "a" is in a partial of its own.  The port's
+  partial result for such a group is a string, so the combined sum is
+  the error however the input is split.
+- Where: `result_as_partial` in
+  `crates/superdb-runtime/src/expr/agg/sum.rs`; Go's
+  `runtime/expr/agg/sum.go` (`ResultAsPartial` calls `Result`, which
+  nulls string states).  Found by running partial aggregates on chunks
+  of the input; a small input on Go's command line goes to one path, so
+  it doesn't show there.  Not yet fixed in Go.

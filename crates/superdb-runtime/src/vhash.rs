@@ -12,7 +12,9 @@
 //!   the fields of records (`recordKey`) and under named types
 //!   (`namedKey`), but elsewhere (in arrays, unions, ...) keys values by
 //!   their serialized form (`scodeKey`), so that NaNs with different bits
-//!   make different groups there (a Go bug; see DIVERGENCES.md).
+//!   make different groups there (a Go bug; see DIVERGENCES.md).  A table
+//!   plans the normalizing of each key type once, so that it takes time
+//!   linear in a value's size.
 //! * Key IDs are assigned in order of first appearance.  (Go assigns them
 //!   in creation order, which is first appearance except when a probe hits
 //!   a salt collision, which depends on Go's random hash seed.)
@@ -31,6 +33,8 @@ const NAN_BITS: u64 = 0x7FF8000000000001;
 /// A table of distinct key tuples (Go's `vhash.Table`).
 pub struct Table {
     types: Vec<Type>,
+    /// How to normalize the values of each key type.
+    plans: Vec<Plan>,
     /// The normalized, serialized tuple of each key, by key ID.
     ids: HashMap<Vec<u8>, u32>,
     /// The normalized body of each stored key, by key position and key ID.
@@ -38,20 +42,20 @@ pub struct Table {
     /// Per-call scratch.
     b: Builder,
     tuple: Vec<u8>,
-    body: Vec<u8>,
 }
 
 impl Table {
     /// Returns an empty table for keys of `types` (Go's `NewTable`).
     pub fn new(types: Vec<Type>) -> Table {
         let keys = vec![Vec::new(); types.len()];
+        let plans = types.iter().map(Plan::new).collect();
         Table {
             types,
+            plans,
             ids: HashMap::new(),
             keys,
             b: Builder::new(),
             tuple: Vec::new(),
-            body: Vec::new(),
         }
     }
 
@@ -94,11 +98,9 @@ impl Table {
         let mut ids = Vec::with_capacity(n as usize);
         for row in 0..n {
             self.tuple.clear();
-            for vec in vecs {
-                let (typ, body) = value_at(&mut self.b, vec, row);
-                self.body.clear();
-                normalize(&typ, body, &mut self.body);
-                scode::append(&mut self.tuple, &self.body);
+            for (vec, plan) in vecs.iter().zip(&self.plans) {
+                let (_, body) = value_at(&mut self.b, vec, row);
+                append_normalized(plan, body, &mut self.tuple);
             }
             let id = match self.ids.get(&self.tuple) {
                 Some(&id) => id,
@@ -138,114 +140,166 @@ impl Table {
     }
 }
 
-/// Appends to `out` the body of a value of type `typ`, `body`, with each
-/// float at any depth normalized: a NaN becomes Go's NaN.  The bodies of
-/// sets and maps are then normalized again, as NaNs that were different
-/// may now sort or compare differently.  (Values under super types are
-/// keyed by their encodings.)
-fn normalize(typ: &Type, body: &[u8], out: &mut Vec<u8>) {
-    superdb_vector::stack::grow(|| {
-        if !has_float(typ) {
-            out.extend_from_slice(body);
-            return;
+/// How [`normalize`] treats the values of a type: its structure down to
+/// its floats, made once per key type so that normalizing a value takes
+/// time linear in its size.
+enum Plan {
+    /// No floats: the body as it is.
+    Copy,
+    Float(Primitive),
+    Record(Vec<Plan>),
+    Array(Box<Plan>),
+    Set(Box<Plan>),
+    Map(Box<Plan>, Box<Plan>),
+    Union(Vec<Plan>),
+    Option(Box<Plan>),
+}
+
+impl Plan {
+    fn new(typ: &Type) -> Plan {
+        superdb_vector::stack::grow(|| {
+            let plan = match view(typ) {
+                TypeView::Named(_, t) | TypeView::Error(t) => return Plan::new(t),
+                TypeView::Primitive(
+                    p @ (Primitive::Float16 | Primitive::Float32 | Primitive::Float64),
+                ) => Plan::Float(p),
+                TypeView::Record(fields) => {
+                    Plan::Record(fields.iter().map(|f| Plan::new(&f.ty)).collect())
+                }
+                TypeView::Array(t) => Plan::Array(Box::new(Plan::new(t))),
+                TypeView::Set(t) => Plan::Set(Box::new(Plan::new(t))),
+                TypeView::Map(k, v) => Plan::Map(Box::new(Plan::new(k)), Box::new(Plan::new(v))),
+                TypeView::Union(types) => Plan::Union(types.iter().map(Plan::new).collect()),
+                TypeView::Option(t) => Plan::Option(Box::new(Plan::new(t))),
+                _ => Plan::Copy,
+            };
+            if plan.is_copy() { Plan::Copy } else { plan }
+        })
+    }
+
+    /// Reports whether the plan has no floats, given that its parts are
+    /// [`Plan::Copy`] if they have none.
+    fn is_copy(&self) -> bool {
+        let copy = |p: &Plan| matches!(p, Plan::Copy);
+        match self {
+            Plan::Copy => true,
+            Plan::Float(_) => false,
+            Plan::Record(ps) | Plan::Union(ps) => ps.iter().all(copy),
+            Plan::Array(p) | Plan::Set(p) | Plan::Option(p) => copy(p),
+            Plan::Map(k, v) => copy(k) && copy(v),
         }
-        match view(typ) {
-            TypeView::Named(_, inner) | TypeView::Error(inner) => normalize(inner, body, out),
-            TypeView::Primitive(
-                p @ (Primitive::Float16 | Primitive::Float32 | Primitive::Float64),
-            ) if !body.is_empty() && scode::decode_float(body).is_nan() => {
-                let nan = f64::from_bits(NAN_BITS);
-                let enc = match p {
-                    Primitive::Float16 => scode::encode_float16(nan as f32),
-                    Primitive::Float32 => scode::encode_float32(nan as f32),
-                    _ => scode::encode_float64(nan),
-                };
-                out.extend_from_slice(&enc);
-            }
-            TypeView::Record(fields) => {
-                let mut it = scode::Iter::new(body);
-                for f in fields {
-                    if it.done() {
-                        break;
-                    }
-                    append_normalized(&f.ty, it.next_body(), out);
-                }
-            }
-            TypeView::Array(elem) => {
-                let mut it = scode::Iter::new(body);
-                while !it.done() {
-                    append_normalized(elem, it.next_body(), out);
-                }
-            }
-            TypeView::Set(elem) => {
-                let mut b = Vec::new();
-                let mut it = scode::Iter::new(body);
-                while !it.done() {
-                    append_normalized(elem, it.next_body(), &mut b);
-                }
-                out.extend_from_slice(&scode::normalize_set(&b));
-            }
-            TypeView::Map(key, val) => {
-                let mut b = Vec::new();
-                let mut it = scode::Iter::new(body);
-                while !it.done() {
-                    append_normalized(key, it.next_body(), &mut b);
-                    if it.done() {
-                        break;
-                    }
-                    append_normalized(val, it.next_body(), &mut b);
-                }
-                out.extend_from_slice(&scode::normalize_map(&b));
-            }
-            TypeView::Union(types) => {
-                let mut it = scode::Iter::new(body);
-                let tag_body = it.next_body();
-                let tag = scode::decode_uint(tag_body) as usize;
-                match types.get(tag) {
-                    Some(t) if !it.done() => {
-                        scode::append(out, tag_body);
-                        append_normalized(t, it.next_body(), out);
-                    }
-                    _ => out.extend_from_slice(body),
-                }
-            }
-            TypeView::Option(inner) => {
-                let mut it = scode::Iter::new(body);
-                let tag_body = it.next_body();
+    }
+}
+
+/// Appends to `out` the body `body` of a value whose type has `plan`,
+/// with each float at any depth normalized: a NaN becomes Go's NaN.  The
+/// bodies of sets and maps are then normalized again, as NaNs that were
+/// different may now sort or compare differently.  (Values under super
+/// types are keyed by their encodings.)
+fn normalize(plan: &Plan, body: &[u8], out: &mut Vec<u8>) {
+    superdb_vector::stack::grow(|| match plan {
+        Plan::Copy => out.extend_from_slice(body),
+        Plan::Float(p) if !body.is_empty() && scode::decode_float(body).is_nan() => {
+            let nan = f64::from_bits(NAN_BITS);
+            let enc = match p {
+                Primitive::Float16 => scode::encode_float16(nan as f32),
+                Primitive::Float32 => scode::encode_float32(nan as f32),
+                _ => scode::encode_float64(nan),
+            };
+            out.extend_from_slice(&enc);
+        }
+        Plan::Float(_) => out.extend_from_slice(body),
+        Plan::Record(fields) => {
+            let mut it = scode::Iter::new(body);
+            for f in fields {
                 if it.done() {
-                    out.extend_from_slice(body);
-                } else {
-                    scode::append(out, tag_body);
-                    append_normalized(inner, it.next_body(), out);
+                    break;
                 }
+                append_normalized(f, it.next_body(), out);
             }
-            _ => out.extend_from_slice(body),
+        }
+        Plan::Array(elem) => {
+            let mut it = scode::Iter::new(body);
+            while !it.done() {
+                append_normalized(elem, it.next_body(), out);
+            }
+        }
+        Plan::Set(elem) => {
+            let start = out.len();
+            let mut it = scode::Iter::new(body);
+            while !it.done() {
+                append_normalized(elem, it.next_body(), out);
+            }
+            let set = scode::normalize_set(&out[start..]);
+            out.truncate(start);
+            out.extend_from_slice(&set);
+        }
+        Plan::Map(key, val) => {
+            let start = out.len();
+            let mut it = scode::Iter::new(body);
+            while !it.done() {
+                append_normalized(key, it.next_body(), out);
+                if it.done() {
+                    break;
+                }
+                append_normalized(val, it.next_body(), out);
+            }
+            let map = scode::normalize_map(&out[start..]);
+            out.truncate(start);
+            out.extend_from_slice(&map);
+        }
+        Plan::Union(types) => {
+            let mut it = scode::Iter::new(body);
+            let tag_body = it.next_body();
+            let tag = scode::decode_uint(tag_body) as usize;
+            match types.get(tag) {
+                Some(t) if !it.done() => {
+                    scode::append(out, tag_body);
+                    append_normalized(t, it.next_body(), out);
+                }
+                _ => out.extend_from_slice(body),
+            }
+        }
+        Plan::Option(inner) => {
+            let mut it = scode::Iter::new(body);
+            let tag_body = it.next_body();
+            if it.done() {
+                out.extend_from_slice(body);
+            } else {
+                scode::append(out, tag_body);
+                append_normalized(inner, it.next_body(), out);
+            }
         }
     })
 }
 
-/// Appends the normalized `body` of type `typ` to `out` as an element.
-fn append_normalized(typ: &Type, body: &[u8], out: &mut Vec<u8>) {
-    let mut b = Vec::new();
-    normalize(typ, body, &mut b);
-    scode::append(out, &b);
+/// Appends the normalized `body` to `out` as an element (its length, then
+/// its bytes).  It's normalized in place: normalizing keeps a body's
+/// length unless a set or map loses duplicates, which moves it.
+fn append_normalized(plan: &Plan, body: &[u8], out: &mut Vec<u8>) {
+    if let Plan::Copy = plan {
+        scode::append(out, body);
+        return;
+    }
+    let start = out.len();
+    put_uvarint(out, body.len() as u64);
+    let content = out.len();
+    normalize(plan, body, out);
+    if out.len() - content != body.len() {
+        let normalized = out.split_off(content);
+        out.truncate(start);
+        scode::append(out, &normalized);
+    }
 }
 
-/// Reports whether values of `typ` can have floats that [`normalize`]
-/// looks at.
-fn has_float(typ: &Type) -> bool {
-    superdb_vector::stack::grow(|| match view(typ) {
-        TypeView::Named(_, t)
-        | TypeView::Error(t)
-        | TypeView::Array(t)
-        | TypeView::Set(t)
-        | TypeView::Option(t) => has_float(t),
-        TypeView::Primitive(Primitive::Float16 | Primitive::Float32 | Primitive::Float64) => true,
-        TypeView::Record(fields) => fields.iter().any(|f| has_float(&f.ty)),
-        TypeView::Map(k, v) => has_float(k) || has_float(v),
-        TypeView::Union(types) => types.iter().any(has_float),
-        _ => false,
-    })
+/// Appends the uvarint encoding of `v` to `buf`, as scode encodes
+/// lengths.
+fn put_uvarint(buf: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        buf.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
 }
 
 #[cfg(test)]
@@ -333,5 +387,22 @@ mod tests {
             y = container(&[&y]);
         }
         assert_eq!(ids(&sctx, &typ, &[x, y]), [0, 0]);
+    }
+
+    /// Normalizing takes time linear in a value's size, however deep: 200
+    /// rows of 1000 nested arrays of a float.
+    #[test]
+    fn deep_floats() {
+        let sctx = Context::new();
+        let mut typ = Type::FLOAT64;
+        let mut body = scode::encode_float64(1.0).to_vec();
+        for _ in 0..1000 {
+            typ = sctx.lookup_type_array(&typ);
+            body = container(&[&body]);
+        }
+        let bodies = vec![body; 200];
+        let start = std::time::Instant::now();
+        assert_eq!(ids(&sctx, &typ, &bodies), vec![0; 200]);
+        eprintln!("deep_floats: {:?}", start.elapsed());
     }
 }
