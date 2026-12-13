@@ -73,10 +73,13 @@ fn format_type(t: &Type) -> String {
 /// Go's `TypeUnder`, which is nil for a named type that's being declared
 /// (e.g., in a recursive type's definition).
 fn under(mut t: &Type) -> Option<&Type> {
-    while let Type::Named(n) = t {
-        t = n.try_inner()?;
+    loop {
+        match t {
+            Type::Named(n) => t = n.try_inner()?,
+            Type::Ref(r) => t = &r.1,
+            t => return Some(t),
+        }
     }
-    Some(t)
 }
 
 fn is_option(t: &Type) -> bool {
@@ -489,7 +492,7 @@ impl<'a> Analyzer<'a> {
             // An anonymous union inside another union is unflattened by
             // deunioning its value, which then goes in the flat parent.  A
             // named union (or a ref with a union key) isn't.
-            Typed::Union(t, v) if !t.is_named() => *v,
+            Typed::Union(t, v) if !matches!(t, Type::Named(_) | Type::Ref(_)) => *v,
             v => v,
         };
         let typ = val.typ().clone();
@@ -648,8 +651,7 @@ impl<'a> Analyzer<'a> {
                     return err(format!("invalid UUID format: {table}"));
                 };
                 let key = self.convert_type(key)?;
-                let _ = (table, key);
-                return Err(Error::unsupported("ref types"));
+                sctx.lookup_type_ref(&table, &key)
             }
             AstType::Option(t) => {
                 let t = self.convert_type(t)?;
@@ -667,11 +669,15 @@ fn build(val: &Typed) -> Result<Value> {
 }
 
 /// Builds `val` as a value of `typ`, which is `val`'s type or the type
-/// under one of the named types around it.
+/// under one of the named and ref types around it.
 fn build_as(val: &Typed, typ: &Type) -> Result<Value> {
     if let Type::Named(n) = typ {
         let inner = build_as(val, n.inner())?;
         return Ok(Value::Named(n.clone(), Box::new(inner)));
+    }
+    if let Type::Ref(r) = typ {
+        let inner = build_as(val, &r.1)?;
+        return Ok(Value::Ref(r.clone(), Box::new(inner)));
     }
     Ok(match val {
         Typed::Primitive(_, text) => build_primitive(typ, text)?,

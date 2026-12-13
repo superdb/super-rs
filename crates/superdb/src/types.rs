@@ -294,6 +294,15 @@ pub type TypeEnum = Interned<Vec<String>>;
 /// Go's `TypeDecimal`: the precision and scale of a decimal type.
 pub type TypeDecimal = Interned<(u32, u32)>;
 
+/// Go's `TypeRef`: the table ID (a UUID) and the key type of a ref type.
+pub type TypeRef = Interned<([u8; 16], Type)>;
+
+impl PartialEq for TypeRef {
+    fn eq(&self, other: &TypeRef) -> bool {
+        self.body == other.body
+    }
+}
+
 /// Go's `TypeNamed`: a named type, which binds a name to a type in a
 /// [`Context`](crate::Context).  The type may refer to the named type (i.e., it may be
 /// recursive), which is why it's bound after the named type is declared.
@@ -411,6 +420,11 @@ pub enum Type {
     Error(Arc<TypeWrapped>),
     /// A named type.
     Named(Arc<NamedType>),
+    /// A ref type: the type of a reference to a row of a table, which is
+    /// the value of the row's primary key.  Like a named type, it acts as
+    /// its key type (its kind and ID are those of its key type), but it
+    /// has a type ID of its own.
+    Ref(Arc<TypeRef>),
     /// A super type with its fused type.
     Super(Arc<TypeWrapped>),
     /// An option type with the type of its values when they're present.
@@ -480,6 +494,7 @@ impl Type {
             Type::Enum(_) => Kind::Enum,
             Type::Error(_) => Kind::Error,
             Type::Named(n) => n.inner().kind(),
+            Type::Ref(r) => r.1.kind(),
             Type::Super(_) => Kind::Super,
             Type::Option(_) => Kind::Option,
             Type::Decimal(..) => Kind::Decimal,
@@ -499,6 +514,7 @@ impl Type {
             Type::Union(t) => t.id,
             Type::Enum(t) => t.id,
             Type::Named(t) => t.id,
+            Type::Ref(t) => t.id,
             Type::Decimal(t) => t.id,
         }
     }
@@ -508,6 +524,7 @@ impl Type {
     pub fn id(&self) -> u32 {
         match self {
             Type::Named(n) => n.inner().id(),
+            Type::Ref(r) => r.1.id(),
             t => t.type_id(),
         }
     }
@@ -525,6 +542,7 @@ impl Type {
             Type::Union(t) => Some(t.ctx),
             Type::Enum(t) => Some(t.ctx),
             Type::Named(t) => Some(t.ctx),
+            Type::Ref(t) => Some(t.ctx),
             Type::Decimal(t) => Some(t.ctx),
         }
     }
@@ -546,18 +564,23 @@ impl Type {
             Type::Union(t) => t.hash,
             Type::Enum(t) => t.hash,
             Type::Named(n) => named_hash(&n.name),
+            Type::Ref(t) => t.hash,
             Type::Decimal(t) => t.hash,
         }
     }
 
-    /// Returns the underlying type of a named type (following named types
-    /// that name named types) or the type itself (Go's `TypeUnder`).
+    /// Returns the underlying type of a named or ref type (following
+    /// named and ref types around it) or the type itself (Go's
+    /// `TypeUnder`).
     pub fn under(&self) -> &Type {
         let mut t = self;
-        while let Type::Named(n) = t {
-            t = n.inner();
+        loop {
+            match t {
+                Type::Named(n) => t = n.inner(),
+                Type::Ref(r) => t = &r.1,
+                t => return t,
+            }
         }
-        t
     }
 
     /// Returns the primitive type if the type is primitive.
@@ -593,13 +616,16 @@ impl Type {
     /// A named type that isn't bound yet isn't.
     pub fn is_super_all(&self) -> bool {
         let mut t = self;
-        while let Type::Named(n) = t {
-            match n.try_inner() {
-                Some(inner) => t = inner,
-                None => return false,
+        loop {
+            match t {
+                Type::Named(n) => match n.try_inner() {
+                    Some(inner) => t = inner,
+                    None => return false,
+                },
+                Type::Ref(r) => t = &r.1,
+                t => return matches!(t, Type::Super(t) if **t == Type::ALL),
             }
         }
-        matches!(t, Type::Super(t) if **t == Type::ALL)
     }
 }
 
@@ -702,6 +728,12 @@ pub fn compare_types(a: &Type, b: &Type) -> Ordering {
         }
         (Type::Named(_), _) => return Ordering::Less,
         (_, Type::Named(_)) => return Ordering::Greater,
+        // Ref types come next, ordered by table and then key type.
+        (Type::Ref(x), Type::Ref(y)) => {
+            return x.0.cmp(&y.0).then_with(|| compare_types(&x.1, &y.1));
+        }
+        (Type::Ref(_), _) => return Ordering::Less,
+        (_, Type::Ref(_)) => return Ordering::Greater,
         _ => {}
     }
     let kind = a.kind().cmp(&b.kind());
@@ -796,6 +828,7 @@ pub(crate) fn declare(
             declare(&kv.1, seen, out);
         }
         Type::Union(types) => types.iter().for_each(|t| declare(t, seen, out)),
+        Type::Ref(r) => declare(&r.1, seen, out),
         Type::Named(n) => {
             if seen.insert(n.name.clone()) {
                 declare(n.inner(), seen, out);
@@ -894,6 +927,13 @@ pub(crate) fn format_type(s: &mut String, t: &Type, defs: &mut Option<HashMap<St
                 }
             }
         }
+        Type::Ref(r) => {
+            s.push_str("ref(");
+            s.push_str(&format_uuid(&r.0));
+            s.push(',');
+            format_type(s, &r.1, defs);
+            s.push(')');
+        }
         Type::Super(t) => {
             s.push_str("super(");
             format_type(s, t, defs);
@@ -906,6 +946,19 @@ pub(crate) fn format_type(s: &mut String, t: &Type, defs: &mut Option<HashMap<St
         }
         Type::Decimal(d) => s.push_str(&format!("decimal({},{})", d.0, d.1)),
     }
+}
+
+/// Formats a UUID in its canonical text form
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn format_uuid(u: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(36);
+    for (i, b) in u.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 fn named_name(t: &Type) -> &str {

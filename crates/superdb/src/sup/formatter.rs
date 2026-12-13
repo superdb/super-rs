@@ -12,16 +12,17 @@ use std::sync::Arc;
 use super::{format_duration, format_float, format_timestamp, lexer};
 use std::cmp::Ordering;
 
-use crate::types::{compare_types, Kind, NamedType, Primitive, Type};
+use crate::types::{compare_types, format_uuid, Kind, NamedType, Primitive, Type, TypeRef};
 use crate::value::{has_super, Value};
 
 /// The type of a value as the formatter sees it: either a type or the type
 /// of a value whose type is derived from the value.  `T` never holds a
-/// primitive or named type.
+/// primitive, named, or ref type.
 #[derive(Clone, Copy)]
 pub(super) enum Ty<'a> {
     Prim(Primitive),
     Named(&'a Arc<NamedType>),
+    Ref(&'a Arc<TypeRef>),
     T(&'a Type),
     /// The record type of a record value's fields.
     Rec(&'a [(String, Value)]),
@@ -39,6 +40,7 @@ impl<'a> Ty<'a> {
         match t {
             Type::Primitive(p) => Ty::Prim(*p),
             Type::Named(n) => Ty::Named(n),
+            Type::Ref(r) => Ty::Ref(r),
             t => Ty::T(t),
         }
     }
@@ -52,6 +54,7 @@ impl<'a> Ty<'a> {
             Value::Union(t, _) | Value::Enum(t, _) | Value::Reserved(t, _) => Ty::of_type(t),
             Value::Error(x) => Ty::Err(x),
             Value::Named(n, _) => Ty::Named(n),
+            Value::Ref(r, _) => Ty::Ref(r),
             Value::Option(t, _) => Ty::Opt(t),
             Value::Super(t, ..) => Ty::Sup(t),
             v => Ty::Prim(v.primitive().expect("primitive value")),
@@ -65,13 +68,23 @@ impl<'a> Ty<'a> {
         }
     }
 
+    /// Go's `formatter.isKnown`: true if a value of the type is decorated
+    /// with a type that determines the types of the values inside it,
+    /// i.e., a named or ref type.
+    fn is_known(self) -> bool {
+        matches!(self, Ty::Named(_) | Ty::Ref(_))
+    }
+
     /// Go's `TypeUnder`.
     fn under(self) -> Ty<'a> {
         let mut t = self;
-        while let Ty::Named(n) = t {
-            t = Ty::of_type(n.inner());
+        loop {
+            match t {
+                Ty::Named(n) => t = Ty::of_type(n.inner()),
+                Ty::Ref(r) => t = Ty::of_type(&r.1),
+                t => return t,
+            }
         }
-        t
     }
 
     /// Go's `IsOptionType`.
@@ -83,7 +96,7 @@ impl<'a> Ty<'a> {
     fn implied(self) -> bool {
         match self {
             Ty::Prim(p) => implied_primitive(p),
-            Ty::Named(_) | Ty::Opt(_) => false,
+            Ty::Named(_) | Ty::Ref(_) | Ty::Opt(_) => false,
             Ty::T(t) => implied_type(t),
             Ty::Rec(fields) => fields.iter().all(|(_, v)| Ty::of(v).implied()),
             Ty::Err(x) => Ty::of(x).implied(),
@@ -147,6 +160,11 @@ fn is_short(t: &Type) -> bool {
     crate::stack::grow(|| match t {
         Type::Named(n) => n.name().len() < 20,
         Type::Primitive(_) | Type::Decimal(_) => true,
+        // Go's IsPrimitiveType: the key type isn't a container type.
+        Type::Ref(r) => !matches!(
+            r.1.under(),
+            Type::Record(_) | Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Union(_)
+        ),
         Type::Record(fields) => {
             fields.len() <= 4 && fields.iter().all(|f| is_short(&f.ty) && f.name.len() <= 12)
         }
@@ -193,9 +211,9 @@ pub(crate) fn quoted_string(s: &str) -> String {
     out
 }
 
-/// Strips named types off a value (Go's `TypeUnder` on its type).
+/// Strips named and ref types off a value (Go's `TypeUnder` on its type).
 fn strip_named(mut v: &Value) -> &Value {
-    while let Value::Named(_, x) = v {
+    while let Value::Named(_, x) | Value::Ref(_, x) = v {
         v = x;
     }
     v
@@ -236,7 +254,7 @@ impl Fmt {
     /// Go's `formatValueAndDecorate`.
     pub(super) fn value_and_decorate(&mut self, v: &Value) {
         let ty = Ty::of(v);
-        let known = ty.name().is_some();
+        let known = ty.is_known();
         if known && is_option_none(strip_named(v)) {
             // A none of a named option type is decorated by the type name.
             self.build("none");
@@ -281,7 +299,7 @@ impl Fmt {
         is_opt_field: bool,
     ) {
         let ty = Ty::of(v);
-        let known = parent_known || ty.name().is_some();
+        let known = parent_known || ty.is_known();
         let mut empty = false;
         let mut is_none = false;
         match v {
@@ -294,6 +312,9 @@ impl Fmt {
                     self.value(indent, x, known, false, is_opt_field);
                 }
             }
+            // A ref is formatted as its key and decorated with its ref
+            // type.
+            Value::Ref(_, x) => self.value(indent, x, known, false, is_opt_field),
             Value::Record(fields) => self.record(indent, fields, known),
             Value::Array(t, vals) => {
                 empty = self.elems(indent, "[", "]", t, vals, known, ty);
@@ -608,6 +629,13 @@ impl Fmt {
         match ty {
             Ty::Prim(p) => self.build(p.name()),
             Ty::Named(n) => self.build(&quoted_name(n.name())),
+            Ty::Ref(r) => {
+                self.build("ref(");
+                self.build(&format_uuid(&r.0));
+                self.build(",");
+                self.ty(indent, Ty::of_type(&r.1), false);
+                self.build(")");
+            }
             Ty::Rec(fields) => {
                 let fields: Vec<(&str, Ty)> = fields
                     .iter()
@@ -626,7 +654,9 @@ impl Fmt {
             Ty::Opt(t) => self.wrapped("option(", indent, t, ")"),
             Ty::Sup(t) => self.wrapped("super(", indent, t, ")"),
             Ty::T(t) => match t {
-                Type::Primitive(_) | Type::Named(_) => self.ty(indent, Ty::of_type(t), parens),
+                Type::Primitive(_) | Type::Named(_) | Type::Ref(_) => {
+                    self.ty(indent, Ty::of_type(t), parens)
+                }
                 Type::Record(fields) => {
                     let fields: Vec<(&str, Ty)> = fields
                         .iter()
@@ -957,7 +987,7 @@ impl<'a> ElemHelper<'a> {
             _ => None,
         };
         ElemHelper {
-            named: t.is_named(),
+            named: matches!(t, Type::Named(_) | Type::Ref(_)),
             members,
             seen: HashSet::new(),
         }
@@ -995,8 +1025,8 @@ impl<'a> ElemHelper<'a> {
     }
 
     fn needs_decoration(&self) -> bool {
-        // The elements of a named type whose underlying type is a union are
-        // formatted as the union's members, so the container's decorator is
+        // The elements of a named or ref type whose underlying type is a
+        // union are formatted as the union's members, so the container's decorator is
         // needed to give their type.
         self.members
             .is_some_and(|m| self.named || self.seen.len() < m.len())
@@ -1072,6 +1102,7 @@ pub(super) fn type_decls(f: &mut Fmt, decls: &mut HashSet<String>, ty: Ty) -> bo
             }
             has
         }
+        Ty::Ref(r) => type_decls(f, decls, Ty::of_type(&r.1)),
         Ty::Rec(fields) => {
             let mut has = false;
             for (_, v) in fields {
@@ -1085,7 +1116,9 @@ pub(super) fn type_decls(f: &mut Fmt, decls: &mut HashSet<String>, ty: Ty) -> bo
             type_decls(f, decls, Ty::of_type(k)) || type_decls(f, decls, Ty::of_type(v))
         }
         Ty::T(t) => match t {
-            Type::Primitive(_) | Type::Named(_) => type_decls(f, decls, Ty::of_type(t)),
+            Type::Primitive(_) | Type::Named(_) | Type::Ref(_) => {
+                type_decls(f, decls, Ty::of_type(t))
+            }
             Type::Record(fields) => {
                 let mut has = false;
                 for field in fields.iter() {
@@ -1164,9 +1197,11 @@ pub(super) fn type_value_decls(f: &mut Fmt, decls: &mut HashSet<String>, v: &Val
         Value::Type(t) => {
             type_decls(f, decls, Ty::of_type(t));
         }
-        Value::Named(_, x) | Value::Union(_, x) | Value::Error(x) | Value::Super(_, x, _) => {
-            type_value_decls(f, decls, x)
-        }
+        Value::Named(_, x)
+        | Value::Ref(_, x)
+        | Value::Union(_, x)
+        | Value::Error(x)
+        | Value::Super(_, x, _) => type_value_decls(f, decls, x),
         Value::Record(fields) => {
             for (_, x) in fields {
                 type_value_decls(f, decls, x)

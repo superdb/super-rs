@@ -36,6 +36,10 @@ python3 -c 'for i in range(5000): print("{b:%s,n:%d}" % ("true" if i % 3 == 0 el
 run "$SUPER" -f bsup -o bools.cols.bsup bools.sup
 rm -f bools.sup
 
+run "$SUPER" -f bsup -o refs.cols.bsup refs.sup
+run "$SUPER" -f bsup -rows -o refs.rows.bsup refs.sup
+run "$SUPER" -s -o refs.expected.sup refs.sup
+
 rec='type list={next:list|null} values <list>, <list>, {next:null}::list, {next:{next:null}::list}::list'
 run "$SUPER" -f bsup -o rec.cols.bsup -c "$rec"
 run "$SUPER" -f bsup -rows -o rec.rows.bsup -c "$rec"

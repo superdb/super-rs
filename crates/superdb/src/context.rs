@@ -23,7 +23,7 @@ use crate::types::{
 };
 use crate::typevalue::{
     encode_type_value, TV_ARRAY, TV_DECIMAL, TV_ENUM, TV_ERROR, TV_MAP, TV_NAME_DEF, TV_NAME_REF,
-    TV_OPTION, TV_RECORD, TV_SET, TV_SUPER, TV_UNION,
+    TV_OPTION, TV_RECORD, TV_REF, TV_SET, TV_SUPER, TV_UNION,
 };
 use crate::varint::Cursor;
 
@@ -247,6 +247,7 @@ pub fn has_any(t: &Type) -> bool {
         }
         Type::Map(kv) => has_any(&kv.0) || has_any(&kv.1),
         Type::Union(types) => types.iter().any(has_any),
+        Type::Ref(r) => has_any(&r.1),
         Type::Enum(_) | Type::Named(_) | Type::Decimal(_) => false,
     }
 }
@@ -607,6 +608,30 @@ impl Context {
             Ok(Type::Map(Interned::new(id, ctx, hash, (key, val))))
         })
         .expect("map type")
+    }
+
+    /// Go's `LookupTypeRef`: the type of refs to the rows of the table with
+    /// ID `table`, whose primary key has type `key`.
+    pub fn lookup_type_ref(&self, table: &[u8; 16], key: &Type) -> Type {
+        let (key, mut st) = loop {
+            let key = self.must_local(key);
+            let st = self.write();
+            if self.is_local(&key) {
+                break (key, st);
+            }
+        };
+        let at = st.typedefs.begin(crate::typedefs::TYPEDEF_REF);
+        st.typedefs.append_bytes(table);
+        st.typedefs.append_uvarint(u64::from(key.type_id()));
+        self.intern(&mut st, at, |id, ctx| {
+            let hash = hash_parts(|h| {
+                h.write_u8(Kind::Decimal as u8 + 2);
+                h.write(table);
+                h.write_u64(key.hash_value());
+            });
+            Ok(Type::Ref(Interned::new(id, ctx, hash, (*table, key))))
+        })
+        .expect("ref type")
     }
 
     /// Go's `LookupTypeUnion`: the union of `types` in canonical order, or
@@ -1162,6 +1187,10 @@ impl Context {
                 self.lookup_type_decimal(precision as u32, scale as u32)
             }
             TV_ERROR => self.lookup_type_error(&self.decode(c, depth, scope)?),
+            TV_REF => {
+                let table: [u8; 16] = c.bytes(16)?.try_into().map_err(|_| bad())?;
+                self.lookup_type_ref(&table, &self.decode(c, depth, scope)?)
+            }
             TV_SUPER => self
                 .lookup_type_super(&self.decode(c, depth, scope)?)
                 .map_err(|_| bad())?,

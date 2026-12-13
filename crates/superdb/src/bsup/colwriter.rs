@@ -70,6 +70,7 @@ pub(crate) fn has_vector_encoding(ty: &Type) -> bool {
             Type::Map(kv) => check(&kv.0, seen) && check(&kv.1, seen),
             Type::Union(types) => types.iter().all(|t| check(t, seen)),
             Type::Enum(_) => true,
+            Type::Ref(r) => check(&r.1, seen),
             Type::Named(n) => {
                 if seen.contains(&n.name()) {
                     return true;
@@ -141,6 +142,11 @@ pub(crate) enum Column {
         named: Arc<NamedType>,
         inner: Option<Box<Column>>,
     },
+    /// The values of a ref type: its keys.
+    Ref {
+        len: usize,
+        inner: Box<Column>,
+    },
     Super {
         all: bool,
         inner: Box<Column>,
@@ -211,6 +217,10 @@ impl Column {
             Type::Named(n) => Column::Named {
                 named: n.clone(),
                 inner: None,
+            },
+            Type::Ref(r) => Column::Ref {
+                len: 0,
+                inner: Box::new(Column::new(&r.1)),
             },
             Type::Super(sup) => {
                 let all = **sup == Type::ALL;
@@ -350,6 +360,10 @@ impl Column {
             }
             (Column::Enum(vals), Value::Enum(_, k)) => vals.push(u64::from(*k)),
             (Column::Error(col), Value::Error(inner)) => col.append(inner, types)?,
+            (Column::Ref { len, inner: col }, Value::Ref(_, inner)) => {
+                col.append(inner, types)?;
+                *len += 1;
+            }
             (Column::Named { named, inner: col }, Value::Named(_, inner)) => col
                 .get_or_insert_with(|| Box::new(Column::new(named.inner())))
                 .append(inner, types)?,
@@ -422,7 +436,6 @@ pub(crate) fn encode_column_frame(roots: Vec<(Type, Column)>, tags: &[u32]) -> R
     let mut e = Encoder {
         loc: Vec::new(),
         data: Vec::new(),
-        empty: Vec::new(),
     };
     put_uvarint(&mut e.loc, roots.len() as u64);
     for (ty, _) in &roots {
@@ -444,8 +457,6 @@ pub(crate) fn encode_column_frame(roots: Vec<(Type, Column)>, tags: &[u32]) -> R
 struct Encoder {
     loc: Vec<u8>,
     data: Vec<u8>,
-    /// The named types whose empty vectors are being encoded.
-    empty: Vec<Arc<NamedType>>,
 }
 
 /// How the values of a vector of integers or strings are encoded.
@@ -551,6 +562,13 @@ impl Encoder {
     fn dict(&mut self, counts: &[u32], index: &[u8]) {
         self.uint32s(counts);
         self.segment(index, false);
+    }
+
+    /// Appends a const vector of no values with no body.
+    fn empty_const(&mut self) {
+        self.loc.push(KIND_CONST);
+        self.count(0);
+        put_uvarint(&mut self.loc, 0);
     }
 
     /// Appends the vector of `col`.
@@ -696,30 +714,23 @@ impl Encoder {
                 self.loc.push(KIND_PLAIN);
                 self.vector(*inner);
             }
-            Column::Named { named, inner } => {
+            // As SuperDB does, a ref vector with no values is written as a
+            // const vector of no values with no body.
+            Column::Ref { len: 0, .. } => self.empty_const(),
+            Column::Ref { inner, .. } => {
                 self.loc.push(KIND_PLAIN);
-                match inner {
-                    Some(inner) => self.vector(*inner),
-                    // A named type with no values that's inside its own
-                    // empty vector is a type that refers to itself, whose
-                    // empty vectors would never end, so it's cut off as
-                    // SuperDB writes a named vector with no values: a
-                    // const vector of no values with no body, in place of
-                    // the named vector.
-                    None if self.empty.iter().any(|n| n.name() == named.name()) => {
-                        self.loc.pop();
-                        self.loc.push(KIND_CONST);
-                        self.count(0);
-                        put_uvarint(&mut self.loc, 0);
-                    }
-                    None => {
-                        let inner = Column::new(named.inner());
-                        self.empty.push(named);
-                        self.vector(inner);
-                        self.empty.pop();
-                    }
-                }
+                self.vector(*inner);
             }
+            Column::Named { inner, .. } => match inner {
+                Some(inner) => {
+                    self.loc.push(KIND_PLAIN);
+                    self.vector(*inner);
+                }
+                // As SuperDB does, a named vector with no values is written
+                // as a const vector of no values with no body (which also
+                // ends the empty vectors of a type that refers to itself).
+                None => self.empty_const(),
+            },
             Column::Super {
                 inner, subtypes, ..
             } => {
@@ -905,6 +916,8 @@ pub(crate) fn stats(
             },
             _,
         ) => stats(col, named.inner(), path, collect),
+        // As for a named type, the bounds are those of the keys.
+        (Column::Ref { inner, .. }, Type::Ref(r)) => stats(inner, &r.1, path, collect),
         (
             Column::Super {
                 all: false, inner, ..

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::context::Context;
 use crate::error::{Error, Result};
-use crate::types::{Field, Kind, NamedType, Primitive, Type};
+use crate::types::{Field, Kind, NamedType, Primitive, Type, TypeRef};
 use crate::typevalue::{decode_type_value, encode_type_value};
 use crate::varint::{decode_int, decode_uint, put_body, put_int, put_uint, Cursor};
 
@@ -84,6 +84,8 @@ pub enum Value {
     /// A value of a named type, whose underlying type is the type of the
     /// value.
     Named(Arc<NamedType>, Box<Value>),
+    /// A value of a ref type: a key, whose type is the ref type's key type.
+    Ref(Arc<TypeRef>, Box<Value>),
     /// A value of an option type with the option's inner type.
     Option(Type, Option<Box<Value>>),
     /// A value of a super type: the fused type, the value as a value of the
@@ -159,6 +161,7 @@ impl Value {
             }
             Value::Error(v) => sctx.lookup_type_error(&v.try_typ(sctx)?),
             Value::Named(n, _) => sctx.translate_type(&Type::Named(n.clone()))?,
+            Value::Ref(r, _) => sctx.translate_type(&Type::Ref(r.clone()))?,
             Value::Option(t, _) => sctx.try_lookup_type_option(&sctx.translate_type(t)?)?,
             Value::Super(t, ..) => sctx.lookup_type_super(t)?,
         })
@@ -181,6 +184,7 @@ impl Value {
             (Value::Union(u, _), t) | (Value::Enum(u, _), t) | (Value::Reserved(u, _), t) => u == t,
             (Value::Error(v), Type::Error(te)) => v.has_type(te),
             (Value::Named(n, _), Type::Named(tn)) => **n == **tn,
+            (Value::Ref(r, _), t @ Type::Ref(_)) => Type::Ref(r.clone()) == *t,
             (Value::Option(i, _), Type::Option(ti)) | (Value::Super(i, ..), Type::Super(ti)) => {
                 *i == **ti
             }
@@ -190,6 +194,7 @@ impl Value {
                 | Value::Map(..)
                 | Value::Error(_)
                 | Value::Named(..)
+                | Value::Ref(..)
                 | Value::Option(..)
                 | Value::Super(..),
                 _,
@@ -247,7 +252,7 @@ impl Value {
             }
             Value::Union(t, v) => has_super(t) || v.contains_super(),
             Value::Option(t, v) => has_super(t) || v.as_ref().is_some_and(|v| v.contains_super()),
-            Value::Error(v) | Value::Named(_, v) => v.contains_super(),
+            Value::Error(v) | Value::Named(_, v) | Value::Ref(_, v) => v.contains_super(),
             _ => false,
         })
     }
@@ -261,11 +266,12 @@ impl Value {
         )
     }
 
-    /// Returns the value inside union, named, option, and super values.
+    /// Returns the value inside union, named, ref, option, and super values.
     pub fn under(&self) -> &Value {
         match self {
             Value::Union(_, v)
             | Value::Named(_, v)
+            | Value::Ref(_, v)
             | Value::Option(_, Some(v))
             | Value::Super(_, v, _) => v.under(),
             v => v,
@@ -309,6 +315,7 @@ impl Value {
             Value::Enum(..) => Kind::Enum,
             Value::Error(_) => Kind::Error,
             Value::Named(n, _) => n.inner().kind(),
+            Value::Ref(r, _) => r.1.kind(),
             Value::Option(..) => Kind::Option,
             Value::Super(..) => Kind::Super,
             Value::Reserved(t, _) => t.kind(),
@@ -415,7 +422,7 @@ impl Value {
                 }
                 put_uint(buf, u64::from(*k));
             }
-            Value::Error(v) | Value::Named(_, v) => v.encode_body(buf)?,
+            Value::Error(v) | Value::Named(_, v) | Value::Ref(_, v) => v.encode_body(buf)?,
             Value::Option(_, v) => match v {
                 Some(v) => {
                     put_body(buf, &[]);
@@ -601,7 +608,7 @@ fn sort_set(vals: Vec<Value>) -> Vec<Value> {
             // union's tag, then named types, primitive types by ID, and
             // other types by kind.
             let kind = match &v {
-                Value::Union(..) | Value::Named(..) => 0,
+                Value::Union(..) | Value::Named(..) | Value::Ref(..) => 0,
                 v => match v.primitive() {
                     Some(p) => 1 + p.id() as u8,
                     None => 0x80 + v.kind() as u8,
@@ -801,6 +808,7 @@ fn decode(sctx: &Context, ty: &Type, body: &[u8], depth: usize) -> Result<Value>
         }
         Type::Error(t) => Value::Error(Box::new(decode(sctx, t, body, depth)?)),
         Type::Named(n) => Value::Named(n.clone(), Box::new(decode(sctx, n.inner(), body, depth)?)),
+        Type::Ref(r) => Value::Ref(r.clone(), Box::new(decode(sctx, &r.1, body, depth)?)),
         Type::Option(t) => {
             let mut c = Cursor::new(body);
             let tag = decode_uint(c.body()?)?;

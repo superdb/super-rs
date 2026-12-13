@@ -385,6 +385,14 @@ impl Fuser {
                 }
                 return;
             }
+            // A ref type is likewise a barrier to fusion, so distinct ref
+            // types are members of the union.
+            Type::Ref(_) => {
+                if !types.contains(t) {
+                    types.push(t.clone());
+                }
+                return;
+            }
             Type::Union(members) => {
                 for m in members.iter() {
                     self.extend_union(types, m, combine);
@@ -400,7 +408,7 @@ impl Fuser {
             if types[i] == *t {
                 return;
             }
-            if kind != Kind::Primitive && kind == types[i].kind() && !types[i].is_named() {
+            if kind != Kind::Primitive && kind == types[i].kind() && !is_barrier(&types[i]) {
                 let m = types[i].clone();
                 let c = match combine {
                     Combine::Fuse => self.fuse2(&m, t),
@@ -572,18 +580,18 @@ impl FieldOrderer {
                     }
                     return;
                 }
-                if sub.is_named() || sub.kind() == Kind::Primitive {
+                if is_barrier(&sub) || sub.kind() == Kind::Primitive {
                     return;
                 }
                 for m in members.iter() {
-                    if m.kind() == sub.kind() && !m.is_named() {
+                    if m.kind() == sub.kind() && !is_barrier(m) {
                         self.vote(m, &sub);
                         return;
                     }
                 }
             }
-            // Named types are barriers to fusion so their bodies aren't
-            // reordered.
+            // Named and ref types are barriers to fusion so their bodies
+            // aren't reordered.
             _ => {}
         }
     }
@@ -720,6 +728,12 @@ fn rank(margins: &[Vec<i32>], fields: Vec<Field>) -> Vec<Field> {
     out
 }
 
+/// True if `t` is a barrier to fusion: a named or ref type, which is fused
+/// with another type into a union instead of with its body.
+fn is_barrier(t: &Type) -> bool {
+    matches!(t, Type::Named(_) | Type::Ref(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +786,43 @@ mod tests {
                 rec(sctx, &[("b", Type::INT64), ("a", Type::INT64)])
             ]),
             "super({a:int64,b:int64})"
+        );
+    }
+
+    #[test]
+    fn refs() {
+        // As in Go (`super -c fuse` at e57d93de1, which defuses the fused
+        // type), a ref type is a barrier to fusion, like a named type: it
+        // isn't fused with its key type or with another ref type.
+        let sctx = &Context::new();
+        let x = [1; 16];
+        let y = [2; 16];
+        let rx = sctx.lookup_type_ref(&x, &Type::STRING);
+        let ry = sctx.lookup_type_ref(&y, &Type::STRING);
+        assert_eq!(
+            fused(&[
+                rec(sctx, &[("a", rx.clone())]),
+                rec(sctx, &[("a", Type::STRING)]),
+                rec(sctx, &[("a", ry)]),
+            ]),
+            "{a:super(ref(01010101-0101-0101-0101-010101010101,string)|\
+             ref(02020202-0202-0202-0202-020202020202,string)|string)}"
+        );
+        // A record fused with a ref whose key is a record is fused with
+        // the next record, not with the ref.
+        let rb = sctx.lookup_type_ref(&x, &rec(sctx, &[("b", Type::INT64)]));
+        assert_eq!(
+            fused(&[
+                rec(sctx, &[("a", rb)]),
+                rec(sctx, &[("a", rec(sctx, &[("c", Type::STRING)]))]),
+                rec(sctx, &[("a", rec(sctx, &[("d", Type::INT64)]))]),
+            ]),
+            "{a:super(ref(01010101-0101-0101-0101-010101010101,{b:int64})|\
+             {c:super(string|missing),d:super(int64|missing)})}"
+        );
+        assert_eq!(
+            fused(&[rx.clone(), rx]),
+            "ref(01010101-0101-0101-0101-010101010101,string)"
         );
     }
 

@@ -25,6 +25,7 @@ pub(crate) const TYPEDEF_NAMED: u8 = 7;
 pub(crate) const TYPEDEF_SUPER: u8 = 8;
 pub(crate) const TYPEDEF_OPTION: u8 = 9;
 pub(crate) const TYPEDEF_DECIMAL: u8 = 10;
+pub(crate) const TYPEDEF_REF: u8 = 11;
 
 /// Go's `MaxEnumSymbols`.
 pub const MAX_ENUM_SYMBOLS: usize = 100_000;
@@ -229,6 +230,7 @@ impl TypeDefs {
             TYPEDEF_ARRAY | TYPEDEF_SET | TYPEDEF_ERROR | TYPEDEF_SUPER | TYPEDEF_OPTION => {
                 child(&mut c, scoreboard)
             }
+            TYPEDEF_REF => c.bytes(16).is_ok() && child(&mut c, scoreboard),
             TYPEDEF_MAP => child(&mut c, scoreboard) && child(&mut c, scoreboard),
             TYPEDEF_UNION => {
                 let Ok(n) = c.len() else {
@@ -348,6 +350,10 @@ impl TypeDefsBuilder {
         at
     }
 
+    pub(crate) fn append_bytes(&mut self, b: &[u8]) {
+        self.defs.bytes.extend_from_slice(b);
+    }
+
     pub(crate) fn append_uvarint(&mut self, v: u64) {
         put_uvarint(&mut self.defs.bytes, v);
     }
@@ -409,6 +415,15 @@ impl TypeDefsBuilder {
         let at = self.begin(TYPEDEF_DECIMAL);
         self.append_uvarint(u64::from(precision));
         self.append_uvarint(u64::from(scale));
+        self.lookup(at)
+    }
+
+    /// Go's `BindTypeRef`: the ID of the ref type for the table with ID
+    /// `table` whose key type has ID `key`.
+    pub fn bind_type_ref(&mut self, table: &[u8; 16], key: u32) -> u32 {
+        let at = self.begin(TYPEDEF_REF);
+        self.append_bytes(table);
+        self.append_uvarint(u64::from(key));
         self.lookup(at)
     }
 
@@ -536,6 +551,10 @@ impl TypeDefsEncoder {
             }
             Type::Enum(symbols) => self.builder.bind_type_enum(symbols),
             Type::Decimal(d) => self.builder.bind_type_decimal(d.0, d.1),
+            Type::Ref(r) => {
+                let k = self.lookup_type(&r.1)?;
+                self.builder.bind_type_ref(&r.0, k)
+            }
             Type::Named(named) => return self.lookup_type_named(key, named),
         };
         self.to_id.insert(key, id);
@@ -721,6 +740,11 @@ impl TypeDefsMapper {
             TYPEDEF_ERROR => {
                 let inner = self.child(id, c.uvarint_u32().ok()?)?;
                 Some(self.sctx.lookup_type_error(&inner))
+            }
+            TYPEDEF_REF => {
+                let table: [u8; 16] = c.bytes(16).ok()?.try_into().ok()?;
+                let key = self.child(id, c.uvarint_u32().ok()?)?;
+                Some(self.sctx.lookup_type_ref(&table, &key))
             }
             TYPEDEF_SUPER => {
                 let inner = self.child(id, c.uvarint_u32().ok()?)?;

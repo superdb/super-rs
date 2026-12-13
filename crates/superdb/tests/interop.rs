@@ -94,7 +94,7 @@ fn zone_maps(bytes: &[u8]) -> Vec<Vec<String>> {
 /// by tests/data/gen.sh.)
 #[test]
 fn same_zone_maps() {
-    for stem in ["types", "mixed", "zones"] {
+    for stem in ["types", "mixed", "zones", "refs"] {
         let name = format!("{stem}.cols.bsup");
         let go = fs::read(data(&name)).unwrap();
         let (vals, _) = read(&name);
@@ -139,6 +139,14 @@ fn mixed() {
     check("mixed");
 }
 
+/// Values of ref types (typedef code 11, type value code 60), including in
+/// a union, an option and a type value, and empty vectors of a ref type
+/// and of a named type, which SuperDB writes as empty consts.
+#[test]
+fn refs() {
+    check("refs");
+}
+
 #[test]
 fn recursive() {
     check("rec");
@@ -159,7 +167,7 @@ fn recursive() {
 #[test]
 fn same_bytes() {
     let mut identical = 0;
-    for stem in ["types", "mixed", "zones", "bools", "rec"] {
+    for stem in ["types", "mixed", "zones", "bools", "rec", "refs"] {
         for (kind, column_frames) in [("rows", false), ("cols", true)] {
             let name = format!("{stem}.{kind}.bsup");
             if name == "rec.cols.bsup" {
@@ -187,5 +195,5 @@ fn same_bytes() {
             identical += 1;
         }
     }
-    assert_eq!(identical, 7);
+    assert_eq!(identical, 9);
 }

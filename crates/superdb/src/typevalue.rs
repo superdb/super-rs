@@ -23,6 +23,7 @@ pub(crate) const TV_NAME_REF: u8 = 56;
 pub(crate) const TV_SUPER: u8 = 57;
 pub(crate) const TV_OPTION: u8 = 58;
 pub(crate) const TV_DECIMAL: u8 = 59;
+pub(crate) const TV_REF: u8 = 60;
 
 /// Returns the type value of `ty` (Go's `EncodeTypeValue`).  The first
 /// occurrence of a named type is its definition and later ones refer to
@@ -104,6 +105,11 @@ fn append(buf: &mut Vec<u8>, ty: &Type, defs: &mut HashMap<String, Type>) -> Res
         Type::Super(t) => {
             buf.push(TV_SUPER);
             append(buf, t, defs)?;
+        }
+        Type::Ref(r) => {
+            buf.push(TV_REF);
+            buf.extend_from_slice(&r.0);
+            append(buf, &r.1, defs)?;
         }
         Type::Option(t) => {
             buf.push(TV_OPTION);

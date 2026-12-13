@@ -495,6 +495,11 @@ impl<'a> Decoder<'a> {
                 .into_iter()
                 .map(|v| Value::Named(named.clone(), Box::new(v)))
                 .collect()),
+            Type::Ref(r) => Ok(self
+                .vector(&r.1, Place::Vector)?
+                .into_iter()
+                .map(|v| Value::Ref(r.clone(), Box::new(v)))
+                .collect()),
             Type::Super(sup) => {
                 let values = self.vector(sup, Place::Vector)?;
                 let subtypes = self.uint32s()?;

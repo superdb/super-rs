@@ -115,12 +115,10 @@ an entry says when that hasn't happened yet.
   code, and stale patches are never read again.
 - Where: `crates/superdb/src/typedefs.rs`.
 
-## TypeRef and TypeDefsMerger aren't ported
+## TypeDefsMerger isn't ported
 
-- What: `superdb` has no ref types (`TypeRef`, typedef code 11, type
-  value code 59) and no `TypeDefsMerger`.  A ref typedef or type value
-  is a decoding error.
-- Why: nothing ported uses them yet.
+- What: `superdb` has no `TypeDefsMerger`.
+- Why: nothing ported uses it yet.
 - Where: `crates/superdb/src/typedefs.rs`, `crates/superdb/src/context.rs`.
 
 ## DecodeTypeValue panics on option(none) (Go bug)
