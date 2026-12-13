@@ -6,19 +6,25 @@
 //! | [`call`]       | `Call` in `eval.go`                              |
 //! | [`function`]   | the `function` package                           |
 //! | [`compare`]    | `compare.go`, `gencomparefuncs.go` (generated), and the parts of `runtime/sam/expr/coerce` it uses |
+//! | [`defuse`]     | `defuse.go`                                      |
 //! | [`dot`]        | `dot.go`                                         |
+//! | [`downcast`]   | `downcast.go`                                    |
 //! | [`literal`]    | `literal.go`                                     |
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
+//! | [`merge`]      | `vector/vbuild/merge.go`                         |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
 
 pub mod call;
 pub mod coerce;
 pub mod compare;
+pub mod defuse;
 pub mod dot;
+pub mod downcast;
 pub mod function;
 pub mod literal;
 pub mod logic;
+pub mod merge;
 pub mod recordexpr;
 pub mod superdefuse;
 
