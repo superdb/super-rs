@@ -214,14 +214,9 @@ struct SupWriter {
 
 impl Pusher for SupWriter {
     fn push(&mut self, vec: &Any) -> superdb_runtime::Result<()> {
-        // As superdb_vector::to_values, but a value superdb can't decode
-        // (e.g., one nested more than superdb::MAX_DEPTH deep) is an
-        // error, not a panic.
-        let mut b = superdb_vector::scode::Builder::new();
-        for slot in 0..vec.len() {
-            let (typ, body) = superdb_vector::value_at(&mut b, vec, slot);
-            let v = superdb::Value::decode(&superdb::Context::new(), &typ, body)
-                .map_err(|e| superdb_runtime::Error::new(e.to_string()))?;
+        let vals = superdb_vector::to_values(vec)
+            .map_err(|e| superdb_runtime::Error::new(e.to_string()))?;
+        for v in vals {
             self.out.extend_from_slice(self.f.format(&v).as_bytes());
             self.out.push(b'\n');
         }

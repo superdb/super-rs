@@ -563,6 +563,7 @@ mod tests {
         assert_eq!(u.tags(), &[1, 0, 0, 1, 0]);
         assert_eq!(u.tags_rle(), vec![1, 2, 1, 1]);
         let got: Vec<String> = to_values(&Any::Union(Arc::new(u)))
+            .unwrap()
             .iter()
             .map(superdb::sup::format_value)
             .collect();

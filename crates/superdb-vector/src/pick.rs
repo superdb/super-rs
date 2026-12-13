@@ -176,13 +176,13 @@ mod tests {
         let vec = pick(&d, &[4, 2, 0]);
         assert_eq!(vec.as_dynamic().unwrap().values.len(), 3);
         let out: Vec<String> = (0..vec.len())
-            .map(|slot| superdb::sup::format_value(&to_value(&vec, slot)))
+            .map(|slot| superdb::sup::format_value(&to_value(&vec, slot).unwrap()))
             .collect();
         assert_eq!(out, ["\"b\"", "1.5", "1"]);
         let vec = pick(&d, &[3, 0]);
         assert_eq!(vec.as_dynamic().unwrap().values.len(), 1);
         assert_eq!(vec.as_dynamic().unwrap().tags, vec![0, 0]);
-        assert_eq!(superdb::sup::format_value(&to_value(&vec, 0)), "2");
-        assert_eq!(superdb::sup::format_value(&to_value(&vec, 1)), "1");
+        assert_eq!(superdb::sup::format_value(&to_value(&vec, 0).unwrap()), "2");
+        assert_eq!(superdb::sup::format_value(&to_value(&vec, 1).unwrap()), "1");
     }
 }

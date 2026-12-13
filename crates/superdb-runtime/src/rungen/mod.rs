@@ -207,7 +207,7 @@ impl Builder {
                 vec.len()
             )));
         }
-        Ok(to_value(&vec, 0))
+        Ok(to_value(&vec, 0)?)
     }
 
     /// Go's `compileVamBinary`.

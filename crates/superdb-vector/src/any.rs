@@ -353,15 +353,17 @@ pub fn value_at<'a>(b: &'a mut Builder, vec: &Any, slot: u32) -> (Type, &'a [u8]
     (typ, scode::body(b.bytes()))
 }
 
-/// Returns the value at `slot` in `vec` as a `superdb` value.
-pub fn to_value(vec: &Any, slot: u32) -> superdb::Value {
+/// Returns the value at `slot` in `vec` as a `superdb` value, or the error
+/// of [`decode_value`](crate::types::decode_value).
+pub fn to_value(vec: &Any, slot: u32) -> superdb::Result<superdb::Value> {
     let mut b = Builder::new();
     let (typ, body) = value_at(&mut b, vec, slot);
     crate::types::decode_value(&typ, body)
 }
 
-/// Returns the values of `vec` as `superdb` values.
-pub fn to_values(vec: &Any) -> Vec<superdb::Value> {
+/// Returns the values of `vec` as `superdb` values, or the error of
+/// [`decode_value`](crate::types::decode_value).
+pub fn to_values(vec: &Any) -> superdb::Result<Vec<superdb::Value>> {
     let mut b = Builder::new();
     (0..vec.len())
         .map(|slot| {

@@ -60,7 +60,7 @@ fn run(main: &dag::Main, input: &str) -> Result<String, String> {
     let mut out = String::new();
     while let Some(vec) = q.pull(false).map_err(|e| e.to_string())? {
         if let (Some(vec), _) = unlabel(&vec) {
-            for v in to_values(vec) {
+            for v in to_values(vec).map_err(|e| e.to_string())? {
                 out.push_str(&f.format(&v));
                 out.push('\n');
             }
@@ -88,6 +88,7 @@ fn deep_input() {
     let cases = [
         format!("{}1{}", "[".repeat(n), "]".repeat(n)),
         format!("{}1{}", "{a:".repeat(n), "}".repeat(n)),
+        format!("{}1{}", "{a?:".repeat(9_000), "}".repeat(9_000)),
         format!("{}1{}", "[".repeat(4_095), "]".repeat(4_095)),
         format!("{}1{}", "{\"a\":".repeat(4_095), "}".repeat(4_095)),
     ];
