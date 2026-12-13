@@ -92,9 +92,15 @@ an entry says when that hasn't happened yet.
 - What: values and types nest at most `superdb::MAX_DEPTH` (10,000)
   deep, the bound of Go's BSUP vector decoder (`MaxLocatorDepth`).
   Deeper SUP fails to parse ("values or types nested more than 10000
-  deep"), and deeper BSUP (type values, typedefs, row values, and
-  vectors) fails to decode.  Go has no bound but that one (its
-  goroutine stacks grow to 1 GB).
+  deep"), and deeper BSUP (row values and vectors) fails to decode.
+  The BSUP writer refuses values, type values, and the types of values
+  nested deeper, and writes a value as a row when its vectors would be
+  too deep.  The fused types in frame and super frame headers can be
+  deeper than the types fused (about twice as deep for arrays of
+  differing element types), so BSUP typedefs and type values may nest
+  `MAX_TYPE_DEPTH` (`4 * MAX_DEPTH + 4`) deep, enough for the fused
+  type of any types nested `MAX_DEPTH` deep.  Go has no bound but its
+  vector decoder's (its goroutine stacks grow to 1 GB).
 - Why: a hostile input shouldn't take unbounded stack.  Everything
   that recurses on a value or type grows the stack as it goes
   (`superdb::stack::grow`, on `stacker`), and values, types, and the

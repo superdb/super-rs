@@ -144,6 +144,16 @@ impl<W: Write> Writer<W> {
             self.columns.bytes += self.scratch.len();
         } else {
             let id = self.typedefs.lookup_type(&ty)?;
+            // The type of a value is nested no more than MAX_DEPTH deep,
+            // which bounds the depth of the fused types in frame headers
+            // (see MAX_TYPE_DEPTH).  (A value in a column frame has a type
+            // no deeper than its vectors.)
+            if self.typedefs.depth(id) > crate::MAX_DEPTH {
+                return Err(Error::msg(format!(
+                    "type nested more than {} deep",
+                    crate::MAX_DEPTH
+                )));
+            }
             put_uvarint(&mut self.values, u64::from(id));
             put_uvarint(&mut self.values, self.scratch.len() as u64);
             self.values.extend_from_slice(&self.scratch);
@@ -327,7 +337,9 @@ impl<W: Write> Writer<W> {
             return Ok(());
         }
         let fused = match self.super_fuser.fused_type() {
-            Some(t) => crate::typevalue::encode_type_value_checked(&t)?,
+            // The fused type is deeper than the types of values may be,
+            // but no deeper than a reader allows (see MAX_TYPE_DEPTH).
+            Some(t) => crate::typevalue::encode_type_value(&t)?,
             None => Vec::new(),
         };
         let zone_maps = self.encode_zone_maps()?;

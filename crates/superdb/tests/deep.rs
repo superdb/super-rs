@@ -176,6 +176,66 @@ fn writer_depth() {
     });
 }
 
+fn nested_arrays(sctx: &Context, leaf: Value, n: usize) -> Value {
+    let mut t = leaf.typ(sctx);
+    let mut v = leaf;
+    for _ in 0..n {
+        let at = sctx.lookup_type_array(&t);
+        v = Value::Array(t, vec![v]);
+        t = at;
+    }
+    v
+}
+
+/// A write that succeeds is written, though the fused types in the
+/// headers of its frame and super frame are deeper than its own type, and
+/// a write that fails leaves the writer as it was.
+#[test]
+fn deep_fused_types() {
+    on_small_stack(|| {
+        let sctx = Context::new();
+        let a = nested_arrays(&sctx, Value::Int64(1), 5000);
+        let b = nested_arrays(&sctx, Value::String("s".into()), 5000);
+        let deep = nested_arrays(&sctx, Value::Int64(1), MAX_DEPTH - 1);
+        let too_deep = nested_arrays(&sctx, Value::Int64(1), MAX_DEPTH + 1);
+        let (two, seven, eight) = (Value::Int64(2), Value::Int64(7), Value::Int64(8));
+        let cases: Vec<(&str, usize, Vec<&Value>)> = vec![
+            ("two arrays 5000 deep", 1000, vec![&a, &b]),
+            ("an array 9999 deep and 2", 1000, vec![&deep, &two]),
+            (
+                "7, an array 9999 deep, and 8 in frames of 2",
+                2,
+                vec![&seven, &deep, &eight],
+            ),
+        ];
+        for (name, frame_values, vals) in cases {
+            for column_frames in [false, true] {
+                let opts = WriterOptions {
+                    column_frames,
+                    frame_values,
+                    ..WriterOptions::default()
+                };
+                let mut w = Writer::with_options(Vec::new(), opts);
+                for (k, v) in vals.iter().enumerate() {
+                    // A failed write in between changes nothing.
+                    assert!(w.write_value(&too_deep).is_err());
+                    w.write_value(v)
+                        .unwrap_or_else(|e| panic!("{name}, value {k}: {e}"));
+                }
+                let bytes = w
+                    .finish()
+                    .unwrap_or_else(|e| panic!("{name} in column frames: {column_frames}: {e}"));
+                let got: Vec<String> = read_all(&bytes)
+                    .iter()
+                    .map(|v| Formatter::new().format(v))
+                    .collect();
+                let want: Vec<String> = vals.iter().map(|v| Formatter::new().format(v)).collect();
+                assert!(got == want, "{name} in column frames: {column_frames}");
+            }
+        }
+    });
+}
+
 /// `{a:super({a:super(...1...)})}`, `n` levels deep: each level a record
 /// whose field is a value of a super type, whose subtype is the defused
 /// type below it.  (As SUP text it'd be quadratic in `n`, since each

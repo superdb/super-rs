@@ -1198,3 +1198,62 @@ fn cut(s: &str, n: usize) -> String {
     }
     format!("{}...", &s[..end])
 }
+
+/// superdb reads the BSUP Go writes from values nested up to `MAX_DEPTH`
+/// deep, in rows and in column frames, though the fused types in its
+/// frame headers are nested about twice as deep, and superdb writes the
+/// same values.
+#[test]
+fn deep_fused_types() {
+    let Some(env) = env("deep_fused_types") else {
+        return;
+    };
+    let nest = |leaf: &str, n: usize| "[".repeat(n) + leaf + &"]".repeat(n);
+    let inputs = [
+        vec![nest("1", 5000), nest("\"s\"", 5000)],
+        vec![nest("1", superdb::MAX_DEPTH - 1), "2".to_string()],
+    ];
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            for lines in inputs {
+                let sctx = Context::new();
+                let vals: Vec<Value> = lines
+                    .iter()
+                    .map(|l| superdb::sup::parse_value(&sctx, l).unwrap())
+                    .collect();
+                let text = lines.join("\n") + "\n";
+                let what = format!("{} values {} deep", lines.len(), lines[0].len() / 2);
+                for rows in [true, false] {
+                    let mut args = vec!["-i", "sup", "-f", "bsup"];
+                    if rows {
+                        args.push("-rows");
+                    }
+                    args.push("-");
+                    let out = run(&env.sup, &args, text.as_bytes());
+                    assert!(out.ok, "Go failed: {}", out.stderr);
+                    let got = decode_bsup(&out.stdout)
+                        .unwrap_or_else(|e| panic!("{what}, rows {rows}: {e}"));
+                    let got: Vec<String> = got.iter().map(superdb::sup::format_value).collect();
+                    assert!(got == lines, "{what}, rows {rows}: Go's values differ");
+                    let opts = superdb::bsup::WriterOptions {
+                        column_frames: !rows,
+                        ..Default::default()
+                    };
+                    let mut w = superdb::bsup::Writer::with_options(Vec::new(), opts);
+                    for v in &vals {
+                        w.write_value(v).unwrap();
+                    }
+                    let b = w
+                        .finish()
+                        .unwrap_or_else(|e| panic!("{what}, rows {rows}: {e}"));
+                    let got = decode_bsup(&b).unwrap();
+                    let got: Vec<String> = got.iter().map(superdb::sup::format_value).collect();
+                    assert!(got == lines, "{what}, rows {rows}: Rust's values differ");
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
