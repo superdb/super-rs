@@ -402,7 +402,7 @@ impl Value {
 
     /// Appends the body of the value to `buf`.
     pub fn encode_body(&self, buf: &mut Vec<u8>) -> Result<()> {
-        self.encode(buf, false, 0, 0).map(|_| ())
+        self.encode(buf, false, 0, 1).map(|_| ())
     }
 
     /// Like [`Value::encode_body`], but checks as it encodes that each part
@@ -417,15 +417,15 @@ impl Value {
     /// than [`crate::MAX_DEPTH`] deep, as a reader would when decoding it,
     /// and returns the depth of the value's deepest part.
     pub(crate) fn encode_checked(&self, buf: &mut Vec<u8>) -> Result<usize> {
-        self.encode(buf, true, 0, 0)
+        self.encode(buf, true, 0, 1)
     }
 
     /// Encodes the body of the value, at `depth` in the value being
     /// encoded, and returns the depth of its deepest part.  `depth` counts
     /// every part, as a column frame nests their vectors.  `level` counts
     /// the parts a reader limits to [`crate::MAX_DEPTH`]: as the SUP parser
-    /// counts values, a union, option, named, ref or super value is at the
-    /// level of the value it wraps.
+    /// counts values, the value is at level 1, and a union, option, named,
+    /// ref or super value is at the level of the value it wraps.
     fn encode(&self, buf: &mut Vec<u8>, check: bool, depth: usize, level: usize) -> Result<usize> {
         if check && level > crate::MAX_DEPTH {
             return Err(Error::msg(format!(
@@ -435,7 +435,7 @@ impl Value {
         }
         let deepest = std::cell::Cell::new(depth);
         let type_value = |t: &Type| match check {
-            true => crate::typevalue::encode_type_value_checked(t),
+            true => crate::typevalue::encode_type_value_checked(t, crate::typedefs::MAX_TYPE_DEPTH),
             false => encode_type_value(t),
         };
         // A part that isn't a value of the type `t` its container gives it.
@@ -605,7 +605,7 @@ impl Value {
     /// Decodes the body of a value of type `ty`, decoding type values into
     /// `sctx`.
     pub fn decode(sctx: &Context, ty: &Type, body: &[u8]) -> Result<Value> {
-        decode(sctx, ty, body, 0)
+        decode(sctx, ty, body, 1)
     }
 }
 
@@ -1155,7 +1155,8 @@ fn net_bytes(ip: &IpAddr, prefix: u8) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Decodes a value of type `ty` at `level`, which counts levels as the
-/// SUP parser does, so that whatever it parses decodes: a part of a
+/// SUP parser does, so that what decodes is what it parses: the value is at
+/// level 1, a part of a
 /// container (or the value in an error) is a level deeper, and the value a
 /// union, option, named, ref or super value wraps is at the wrapper's level
 /// (see `Value::encode`).

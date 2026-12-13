@@ -34,15 +34,20 @@ pub const MAX_RECORD_FIELDS: usize = 100_000;
 /// Go's `MaxUnionTypes`.
 pub const MAX_UNION_TYPES: usize = 100_000;
 
-/// Bounds the nesting of types in typedef tables and type values so
-/// malformed input can't take unbounded stack.  (Go has no bound.)  The
-/// type of a value is nested at most `MAX_DEPTH` deep, as writers ensure,
-/// but the fused types in the headers of frames and super frames can be
-/// deeper: fusing adds at most a union for each level of the types fused,
-/// and merging adds at most a super type for each level of that, so the
-/// fused type of types nested `MAX_DEPTH` deep is nested at most
-/// `4 * MAX_DEPTH + 2` deep.  (Go writes such headers too.)
+/// Bounds the nesting of the type of a value (or of a type value), as
+/// writers ensure.  (Go has no bound.)  A value nested `MAX_DEPTH` deep, as
+/// readers count it, can have a named, record, option and union type at
+/// each level, as in `{a?:n1|string}` where `n1` is `{a?:n0|string}`.
 pub(crate) const MAX_TYPE_DEPTH: usize = 4 * crate::MAX_DEPTH + 4;
+
+/// Bounds the nesting of types in typedef tables and type values that
+/// readers accept, so malformed input can't take unbounded stack.  The
+/// fused types in the headers of frames and super frames can be deeper
+/// than the types of values: fusing adds at most a union for each level of
+/// the types fused, and merging adds at most a super type for each level of
+/// that, so the fused type of types nested `MAX_TYPE_DEPTH` deep is nested
+/// at most `4 * MAX_TYPE_DEPTH + 2` deep.  (Go writes such headers too.)
+pub(crate) const MAX_FUSED_TYPE_DEPTH: usize = 4 * MAX_TYPE_DEPTH + 4;
 
 /// Go's `unboundID`: the inner type ID of a named type declared but not yet
 /// bound.
@@ -189,7 +194,7 @@ impl TypeDefs {
             if id < FIRST_COMPLEX_ID {
                 return true;
             }
-            if depth > MAX_TYPE_DEPTH {
+            if depth > MAX_FUSED_TYPE_DEPTH {
                 return false;
             }
             let Some(b) = self.serialization(id) else {
@@ -540,8 +545,8 @@ impl TypeDefsEncoder {
 
     /// Go's `TypeDefsEncoder.LookupType`: the ID of `ty` in the table,
     /// entering it if needed.  It fails if a name is bound to two types
-    /// (Go panics), or if the type is nested more than [`crate::MAX_DEPTH`]
-    /// deep, which a reader would reject.  If it fails, the table and the
+    /// (Go panics), or if the type is nested more than
+    /// [`MAX_FUSED_TYPE_DEPTH`] deep, which a reader would reject.  If it fails, the table and the
     /// encoder are as they were.
     pub fn lookup_type(&mut self, ty: &Type) -> Result<u32> {
         let n = self.builder.n_types();
@@ -651,9 +656,9 @@ impl TypeDefsEncoder {
             .map(|id| self.depths.get(id).copied().unwrap_or(0))
             .max()
             .unwrap_or(0);
-        if depth > MAX_TYPE_DEPTH {
+        if depth > MAX_FUSED_TYPE_DEPTH {
             return Err(Error::msg(format!(
-                "type nested more than {MAX_TYPE_DEPTH} deep"
+                "type nested more than {MAX_FUSED_TYPE_DEPTH} deep"
             )));
         }
         Ok(depth)
@@ -721,7 +726,7 @@ impl TypeDefsMapper {
     }
 
     /// Returns true if a lookup failed for a type nested more than
-    /// [`crate::MAX_DEPTH`] deep.
+    /// [`MAX_FUSED_TYPE_DEPTH`] deep.
     pub fn too_deep(&self) -> bool {
         self.too_deep
     }
@@ -754,7 +759,7 @@ impl TypeDefsMapper {
             }
             // Rust bounds the depth, since a chain of named types can recurse
             // deeply.
-            if self.depth > MAX_TYPE_DEPTH {
+            if self.depth > MAX_FUSED_TYPE_DEPTH {
                 self.too_deep = true;
                 return None;
             }
@@ -1101,13 +1106,13 @@ mod tests {
     fn types_nested_too_deeply() {
         let sctx = Context::new();
         let mut t = Type::INT64;
-        for _ in 0..MAX_TYPE_DEPTH {
+        for _ in 0..MAX_FUSED_TYPE_DEPTH {
             t = sctx.lookup_type_array(&t);
         }
         let mut enc = TypeDefsEncoder::new();
         let id = enc.lookup_type(&t).unwrap();
         let err = enc.lookup_type(&sctx.lookup_type_array(&t)).unwrap_err();
-        assert_eq!(err.to_string(), "type nested more than 40004 deep");
+        assert_eq!(err.to_string(), "type nested more than 160020 deep");
         let defs = Arc::new(enc.builder().type_defs().clone());
         let mut m = TypeDefsMapper::new(&Context::new(), defs);
         assert!(m.lookup_type(id).is_some());
@@ -1115,7 +1120,7 @@ mod tests {
         // One level more, in a table built without the encoder.
         let mut b = TypeDefsBuilder::new();
         let mut id = Primitive::Int64.id();
-        for _ in 0..=MAX_TYPE_DEPTH {
+        for _ in 0..=MAX_FUSED_TYPE_DEPTH {
             id = b.bind_type_wrapped(TYPEDEF_ARRAY, id);
         }
         let mut m = TypeDefsMapper::new(&Context::new(), Arc::new(b.type_defs().clone()));
@@ -1130,7 +1135,7 @@ mod tests {
     fn failed_lookups_change_nothing() {
         let sctx = Context::new();
         let mut t = Type::INT64;
-        for _ in 0..=MAX_TYPE_DEPTH {
+        for _ in 0..=MAX_FUSED_TYPE_DEPTH {
             t = sctx.lookup_type_array(&t);
         }
         let named = sctx.lookup_type_named("T", &t).unwrap();

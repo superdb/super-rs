@@ -89,18 +89,26 @@ differences.
 
 ## Nesting is depth-bounded
 
-- What: values and types nest at most `superdb::MAX_DEPTH` (10,000)
-  deep, the bound of Go's BSUP vector decoder (`MaxLocatorDepth`).
-  Deeper SUP fails to parse ("values or types nested more than 10000
-  deep"), and deeper BSUP (row values and vectors) fails to decode.
-  The BSUP writer refuses values, type values, and the types of values
-  nested deeper, and writes a value as a row when its vectors would be
-  too deep.  The fused types in frame and super frame headers can be
-  deeper than the types fused (about twice as deep for arrays of
-  differing element types), so BSUP typedefs and type values may nest
-  `MAX_TYPE_DEPTH` (`4 * MAX_DEPTH + 4`) deep, enough for the fused
-  type of any types nested `MAX_DEPTH` deep.  Go has no bound but its
-  vector decoder's (its goroutine stacks grow to 1 GB).
+- What: values nest at most `superdb::MAX_DEPTH` (10,000) levels
+  deep, the bound of Go's BSUP vector decoder (`MaxLocatorDepth`),
+  counted as the SUP parser counts them: the value is at level 1, a
+  part of a container or the value in an error is a level deeper, and
+  the value an option, union, named, ref or super value wraps is at the
+  wrapper's level.  Deeper SUP fails to parse ("values or types nested
+  more than 10000 deep"), and deeper BSUP (row values and vectors)
+  fails to decode, so a query whose result is deeper fails where Go
+  outputs it.  Types are bounded by their parts, since a value at each
+  level can have several (e.g., a named, record, option and union type
+  in `{a?:n1|string}` where `n1` is `{a?:n0|string}`): the BSUP writer
+  refuses values nested more than `MAX_DEPTH` levels, and types of
+  values and type values nested more than `MAX_TYPE_DEPTH`
+  (`4 * MAX_DEPTH + 4`) deep, and writes a value as a row when its
+  vectors would be too deep.  The fused types in frame and super frame
+  headers can be deeper than the types fused (about twice as deep for
+  arrays of differing element types), so readers take BSUP typedefs and
+  type values nested `MAX_FUSED_TYPE_DEPTH` (`4 * MAX_TYPE_DEPTH + 4`)
+  deep, enough for the fused type of any types a writer writes.  Go has
+  no bound but its vector decoder's (its goroutine stacks grow to 1 GB).
 - Why: a hostile input shouldn't take unbounded stack.  Everything
   that recurses on a value or type grows the stack as it goes
   (`superdb::stack::grow`, on `stacker`), and values, types, and the
@@ -114,7 +122,9 @@ differences.
 - Where: `crates/superdb/src/lib.rs` (`MAX_DEPTH`),
   `crates/superdb/src/sup/parser.rs` (`Parser::nested`),
   `crates/superdb/src/sup/lexer.rs` (`peek_primitive`),
-  `crates/superdb/src/typedefs.rs` (`MAX_TYPE_DEPTH`),
+  `crates/superdb/src/value.rs` (`encode`, `decode`),
+  `crates/superdb/src/typedefs.rs` (`MAX_TYPE_DEPTH`,
+  `MAX_FUSED_TYPE_DEPTH`),
   `crates/superdb/src/bsup/column.rs` (`MAX_DEPTH`).
 
 ## Rebinding a typedef name returns an error

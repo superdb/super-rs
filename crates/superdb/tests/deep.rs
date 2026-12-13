@@ -103,9 +103,9 @@ fn deep_values() {
     }
 }
 
-/// A value the SUP parser accepts decodes from its body: the value an
-/// option or union value wraps is at the level of the wrapper, as the
-/// parser counts.
+/// A value the SUP parser accepts decodes from its body and goes through
+/// BSUP: the value an option or union value wraps is at the level of the
+/// wrapper, as the parser counts.  (See also wrappers_at_the_limit.)
 #[test]
 fn decode_counts_as_parser() {
     on_small_stack(|| {
@@ -121,18 +121,25 @@ fn decode_counts_as_parser() {
             v.encode_body(&mut body).unwrap();
             let got = Value::decode(&sctx, &t, &body).unwrap();
             let mut f = Formatter::new();
-            assert!(f.format(&got) == f.format(&v));
+            let want = f.format(&v);
+            assert!(f.format(&got) == want);
+            for column_frames in [false, true] {
+                let vals = read_all(&write_all(std::slice::from_ref(&v), column_frames));
+                assert!(f.format(&vals[0]) == want, "column frames: {column_frames}");
+            }
         }
     });
 }
 
-/// Deeper input is an error, not a stack overflow.
+/// The parser takes values `MAX_DEPTH` levels deep, counting the
+/// innermost value, as decoding does, and deeper input is an error, not a
+/// stack overflow.
 #[test]
 fn too_deep() {
     on_small_stack(|| {
         let sctx = Context::new();
-        let text = nest("[", "1", "]", MAX_DEPTH + 1);
-        assert!(parse_value(&sctx, &text).is_err());
+        assert!(parse_value(&sctx, &nest("[", "1", "]", MAX_DEPTH - 1)).is_ok());
+        assert!(parse_value(&sctx, &nest("[", "1", "]", MAX_DEPTH)).is_err());
     });
 }
 
@@ -163,37 +170,57 @@ fn deep_parts(sctx: &Context, n: usize) -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The most deeply a writer nests the type of a value (or a type value).
+const MAX_TYPE_DEPTH: usize = 4 * MAX_DEPTH + 4;
+
 /// A writer refuses what a reader would reject for its depth, and writes
-/// what a reader accepts, in column frames as well as rows.
+/// what a reader accepts, in column frames as well as rows: values
+/// `MAX_DEPTH` levels deep, counting the innermost value as the parser
+/// does, and types `MAX_TYPE_DEPTH` deep.
 #[test]
 fn writer_depth() {
     on_small_stack(|| {
         let sctx = Context::new();
-        for n in [MAX_DEPTH - 1, MAX_DEPTH] {
-            for (name, v) in deep_parts(&sctx, n) {
+        let values = |n| deep_parts(&sctx, n).into_iter().take(2);
+        let types = |n| deep_parts(&sctx, n).into_iter().skip(2);
+        type Parts = Vec<(&'static str, Value)>;
+        let cases: Vec<(Parts, Parts, usize)> = vec![
+            (
+                values(MAX_DEPTH - 1).collect(),
+                values(MAX_DEPTH).collect(),
+                MAX_DEPTH,
+            ),
+            (
+                types(MAX_TYPE_DEPTH).collect(),
+                types(MAX_TYPE_DEPTH + 1).collect(),
+                MAX_TYPE_DEPTH,
+            ),
+        ];
+        for (ok, too_deep, max) in cases {
+            for (name, v) in ok {
                 let want = Formatter::new().format(&v);
                 for column_frames in [false, true] {
                     let vals = read_all(&write_all(std::slice::from_ref(&v), column_frames));
                     let got = Formatter::new().format(&vals[0]);
-                    assert!(got == want, "{name} {n} in column frames: {column_frames}");
+                    assert!(got == want, "{name} in column frames: {column_frames}");
                 }
             }
-        }
-        for (name, v) in deep_parts(&sctx, MAX_DEPTH + 1) {
-            for column_frames in [false, true] {
-                let opts = WriterOptions {
-                    column_frames,
-                    ..WriterOptions::default()
-                };
-                let mut w = Writer::with_options(Vec::new(), opts);
-                let err = match w.write_value(&v).and_then(|_| w.finish()) {
-                    Ok(_) => panic!("{name} in column frames: {column_frames}: no error"),
-                    Err(err) => err.to_string(),
-                };
-                assert!(
-                    err.contains("nested more than 10000 deep"),
-                    "{name} in column frames: {column_frames}: {err}"
-                );
+            for (name, v) in too_deep {
+                for column_frames in [false, true] {
+                    let opts = WriterOptions {
+                        column_frames,
+                        ..WriterOptions::default()
+                    };
+                    let mut w = Writer::with_options(Vec::new(), opts);
+                    let err = match w.write_value(&v).and_then(|_| w.finish()) {
+                        Ok(_) => panic!("{name} in column frames: {column_frames}: no error"),
+                        Err(err) => err.to_string(),
+                    };
+                    assert!(
+                        err.contains(&format!("nested more than {max} deep")),
+                        "{name} in column frames: {column_frames}: {err}"
+                    );
+                }
             }
         }
     });
@@ -313,4 +340,112 @@ fn deep_super_values() {
         let got = timed("formatting nested supers", || Formatter::new().format(&v));
         assert!(got == want);
     });
+}
+
+type Wrap = fn(&Context, usize, Value, Type) -> (Value, Type);
+
+/// A record nested so that its innermost value is at `levels`, as the
+/// parser counts, with `wrap` around the value of each field (given the
+/// field's level, from the innermost).
+fn wrapped_records(sctx: &Context, levels: usize, wrap: Wrap) -> Value {
+    let (mut v, mut t) = (Value::Int64(1), Type::INT64);
+    for k in 0..levels - 1 {
+        (v, t) = wrap(sctx, k, v, t);
+        v = Value::Record(vec![("a".into(), v)]);
+        t = sctx.lookup_type_record(vec![Field::new("a", t)]).unwrap();
+    }
+    v
+}
+
+fn wrap_option(sctx: &Context, _: usize, v: Value, t: Type) -> (Value, Type) {
+    let o = sctx.lookup_type_option(&t);
+    (Value::Option(t, Some(Box::new(v))), o)
+}
+
+fn wrap_union(sctx: &Context, _: usize, v: Value, t: Type) -> (Value, Type) {
+    let u = sctx.lookup_type_union(&[t, Type::STRING]).unwrap();
+    (Value::Union(u.clone(), Box::new(v)), u)
+}
+
+fn wrap_named(sctx: &Context, k: usize, v: Value, t: Type) -> (Value, Type) {
+    let n = sctx.lookup_type_named(&format!("n{k}"), &t).unwrap();
+    let Type::Named(nt) = &n else { unreachable!() };
+    (Value::Named(nt.clone(), Box::new(v)), n)
+}
+
+/// `{a?:n1|string}` where `n1` is `{a?:n0|string}`, and so on.
+fn wrap_all(sctx: &Context, k: usize, v: Value, t: Type) -> (Value, Type) {
+    let (v, t) = wrap_named(sctx, k, v, t);
+    let (v, t) = wrap_union(sctx, k, v, t);
+    wrap_option(sctx, k, v, t)
+}
+
+fn wrap_ref(sctx: &Context, _: usize, v: Value, t: Type) -> (Value, Type) {
+    let r = sctx.lookup_type_ref(&[7; 16], &t);
+    let Type::Ref(rt) = &r else { unreachable!() };
+    (Value::Ref(rt.clone(), Box::new(v)), r)
+}
+
+/// A super value around the innermost value only, since the body of a
+/// super value holds the type value of its value.
+fn wrap_super(sctx: &Context, k: usize, v: Value, t: Type) -> (Value, Type) {
+    if k > 0 {
+        return (v, t);
+    }
+    let s = sctx.lookup_type_super(&t).unwrap();
+    (Value::Super(t.clone(), Box::new(v), t), s)
+}
+
+/// A value whose innermost part is at `MAX_DEPTH`, as the SUP parser
+/// counts, decodes and goes through BSUP rows and column frames, with an
+/// option, union, named or ref value around each record field, or a super
+/// value around the innermost value: each is at the level of the value it
+/// wraps.  One level more is an error.
+#[test]
+fn wrappers_at_the_limit() {
+    let cases: [(&str, Wrap); 6] = [
+        ("options", wrap_option),
+        ("unions", wrap_union),
+        ("named", wrap_named),
+        ("named options of unions", wrap_all),
+        ("refs", wrap_ref),
+        ("super", wrap_super),
+    ];
+    for (name, wrap) in cases {
+        on_small_stack(move || {
+            let sctx = Context::new();
+            let v = wrapped_records(&sctx, MAX_DEPTH, wrap);
+            // The values are compared by their bodies, since SUP decorates
+            // each union value with its type, which makes the text
+            // quadratic in the depth.
+            let body = |v: &Value| {
+                let mut b = Vec::new();
+                v.encode_body(&mut b).unwrap();
+                b
+            };
+            let want = body(&v);
+            let t = v.typ(&sctx);
+            let got = Value::decode(&sctx, &t, &want).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(body(&got) == want, "{name}");
+            for column_frames in [false, true] {
+                let bytes = write_all(std::slice::from_ref(&v), column_frames);
+                // Reading a chain of named types this long takes time
+                // quadratic in its length (TypeDefs::loops, as in Go).
+                if name.starts_with("named") {
+                    continue;
+                }
+                let vals = read_all(&bytes);
+                assert!(
+                    body(&vals[0]) == want,
+                    "{name} in column frames: {column_frames}"
+                );
+            }
+            let v = wrapped_records(&sctx, MAX_DEPTH + 1, wrap);
+            let t = v.typ(&sctx);
+            assert!(Value::decode(&sctx, &t, &body(&v)).is_err(), "{name}");
+            let mut w = Writer::new(Vec::new());
+            let err = w.write_value(&v).unwrap_err().to_string();
+            assert!(err.contains("nested more than 10000 deep"), "{name}: {err}");
+        });
+    }
 }

@@ -13,7 +13,7 @@ use std::thread::ThreadId;
 
 use crate::error::{Error, Result};
 use crate::typedefs::{
-    CompId, TypeDefs, TypeDefsBuilder, MAX_ENUM_SYMBOLS, MAX_RECORD_FIELDS, MAX_TYPE_DEPTH,
+    CompId, TypeDefs, TypeDefsBuilder, MAX_ENUM_SYMBOLS, MAX_FUSED_TYPE_DEPTH, MAX_RECORD_FIELDS,
     MAX_UNION_TYPES, TYPEDEF_ARRAY, TYPEDEF_ERROR, TYPEDEF_OPTION, TYPEDEF_RECORD, TYPEDEF_SET,
     TYPEDEF_SUPER,
 };
@@ -1029,7 +1029,7 @@ impl Context {
         if let Some(t) = self.read().translated.get(&key) {
             return Ok(t.clone());
         }
-        let tv = crate::typevalue::encode_type_value_checked(ext)?;
+        let tv = crate::typevalue::encode_type_value_checked(ext, MAX_FUSED_TYPE_DEPTH)?;
         let t = self.lookup_by_value(&tv)?;
         // A translation made while this thread holds the binder isn't
         // cached: it may refer to named types the thread declared, which
@@ -1092,7 +1092,7 @@ impl Context {
     ) -> Result<Type> {
         crate::stack::grow(|| {
             let bad = || Error::malformed("bad type value encoding");
-            if depth > MAX_TYPE_DEPTH {
+            if depth > MAX_FUSED_TYPE_DEPTH {
                 return Err(Error::malformed("type value nested too deeply"));
             }
             let depth = depth + 1;
