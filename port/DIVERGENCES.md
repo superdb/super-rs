@@ -1105,3 +1105,16 @@ differences.
   has no merge or fork yet; whoever ports them must give the merge's
   inputs (or the fork's branches) the buffering the joins have, and add
   this repro as a test.  Not yet fixed in Go.
+
+## aggregate: groups of different key types in first-seen order
+
+- What: Go's aggregate keeps a table per tuple of key types in a Go
+  map and returns the tables in map order, which varies from run to
+  run: `echo '{k:1} {k:"a"} {k:2.5}' | super -s -c 'count() by k' -`
+  prints its three groups in any order.  The Rust aggregate returns the
+  tables in the order their key types first appear (groups within a
+  table were already in first-seen order in Go).
+- Why: deterministic output.  Any order is one Go could give.
+- Where: `crates/superdb-runtime/src/op/aggregate.rs`; Go's
+  `runtime/op/aggregate/aggregate.go`.  Go's distinct modifier keeps its
+  per-type tables in a slice, so it was already deterministic.
