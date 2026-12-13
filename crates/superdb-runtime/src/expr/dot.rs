@@ -257,6 +257,15 @@ impl Evaluator for DotExpr {
     }
 }
 
+impl Drop for DotExpr {
+    /// Drops a chain of field accesses without overflowing the stack.  Go
+    /// compiles paths far longer than the parser here takes.
+    fn drop(&mut self) {
+        let entity = std::mem::replace(&mut self.entity, Box::new(This));
+        superdb_vector::stack::grow(|| drop(entity))
+    }
+}
+
 /// Go's `NewDottedExpr`: `this` followed by the field accesses of `chain`.
 pub fn new_dotted_expr(rctx: &Arc<Context>, chain: &Chain) -> BoxEval {
     let mut ret: Option<DotExpr> = None;

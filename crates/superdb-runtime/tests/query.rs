@@ -174,48 +174,52 @@ fn run_deep(main: impl FnOnce() -> dag::Main + Send + 'static, input: &'static s
         .unwrap()
 }
 
-/// `where a.a.(...).a == 1`, as long a path as the parser allows, on
-/// records as deeply nested.
+/// `where a.a.(...).a == 1` on records nested as deeply as the path is
+/// long: as long a path as the parser allows, and one far longer, as Go
+/// compiles.
 #[test]
 fn deep_path() {
+    let path = |n: usize| -> dag::Op {
+        let path = dag::ThisExpr {
+            chain: vec![
+                dag::ChainElem {
+                    id: "a".into(),
+                    noneish: false,
+                    nullish: false,
+                };
+                n
+            ],
+        };
+        let e = dag::BinaryExpr {
+            op: "==".into(),
+            lhs: Some(path.into()),
+            rhs: Some(dag::PrimitiveExpr { value: "1".into() }.into()),
+        };
+        dag::FilterOp {
+            expr: Some(e.into()),
+        }
+        .into()
+    };
     const N: usize = 9_999;
     let input: &'static str =
         Box::leak(format!("{}1{} 2", "{a:".repeat(N), "}".repeat(N)).into_boxed_str());
-    let out = run_deep(
-        || {
-            let path = dag::ThisExpr {
-                chain: vec![
-                    dag::ChainElem {
-                        id: "a".into(),
-                        noneish: false,
-                        nullish: false,
-                    };
-                    N
-                ],
-            };
-            let e = dag::BinaryExpr {
-                op: "==".into(),
-                lhs: Some(path.into()),
-                rhs: Some(dag::PrimitiveExpr { value: "1".into() }.into()),
-            };
-            let filter = dag::FilterOp {
-                expr: Some(e.into()),
-            };
-            main_of(vec![file_scan(), filter.into(), output()])
-        },
-        input,
-    );
+    let out = run_deep(move || main_of(vec![file_scan(), path(N), output()]), input);
     assert_eq!(out.lines().count(), 1);
+    let out = run_deep(
+        move || main_of(vec![file_scan(), path(50_000), output()]),
+        "{a:1}",
+    );
+    assert_eq!(out, "");
 }
 
-/// `values {a:{a:(...){a:this}}}`, a record expression nested as deeply
-/// as the parser allows.  (Compiling it checks whether each level is
+/// `values {a:{a:(...){a:this}}}` on 1, a record expression nested so
+/// that its result is as deep as a reader takes.  (Compiling it checks whether each level is
 /// constant, which walks the levels under it, so the leaf isn't constant:
 /// a constant one is also evaluated at each level, which takes time
 /// quadratic in the depth, as in Go.)
 #[test]
 fn deep_record_expression() {
-    const N: usize = 10_000;
+    const N: usize = 9_999;
     let out = run_deep(
         || {
             let mut e: dag::Expr = dag::ThisExpr { chain: vec![] }.into();
@@ -235,6 +239,41 @@ fn deep_record_expression() {
         "1",
     );
     assert_eq!(out.len(), N * 4 + 2);
+}
+
+/// `values {x:this}` on optional records, whose type has two parts at each
+/// level, so the record type made around them is nested more than
+/// `MAX_DEPTH` deep.  A result deeper than a reader takes is an error.
+#[test]
+fn deep_optional_records() {
+    let query = |input: String| {
+        let input: &'static str = Box::leak(input.into_boxed_str());
+        std::thread::Builder::new()
+            .stack_size(512 << 20)
+            .spawn(move || {
+                let field = dag::Field {
+                    name: "x".into(),
+                    value: Some(dag::ThisExpr { chain: vec![] }.into()),
+                };
+                let e = dag::RecordExpr {
+                    elems: vec![field.into()],
+                };
+                let values = dag::ValuesOp {
+                    exprs: vec![e.into()],
+                };
+                let main = Arc::new(main_of(vec![file_scan(), values.into(), output()]));
+                on_small_stack(move || run(&main, input))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let nest = |n: usize| format!("{}1{}", "{a?:".repeat(n), "}".repeat(n));
+    let input = nest(9_998);
+    let out = query(input.clone()).unwrap();
+    assert!(out == format!("{{x:{input}}}\n"));
+    let err = query(nest(9_999)).unwrap_err();
+    assert!(err.contains("nested too deeply"), "{err}");
 }
 
 /// `pull(true)` stops a query, as Go's `Query.Pull` does: it cancels

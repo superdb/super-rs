@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use superdb::Field;
 use superdb_vector::types::{Type, TypeView, view};
-use superdb_vector::{APPLY_NONE, Any, Record, pick, push_view_or_const, under};
+use superdb_vector::{APPLY_NONE, Any, Error as ErrorVec, Record, pick, push_view_or_const, under};
 
 use super::{
     BoxEval, CATCH_ERROR, CATCH_NULL, Evaluator, SuperDefuse, apply_all, catch, unsupported,
@@ -89,8 +89,14 @@ impl RecordExpr {
                 RecordElem::Spread(_) => fields.spread(&vec),
             }
         }
-        let typ = self.rctx.sctx.must_lookup_type_record(fields.fields);
-        Record::new(typ, fields.vecs, vecs[0].len()).into()
+        // The record type fails if a field's type can't be translated into
+        // the context (e.g., it's nested too deeply).
+        match self.rctx.sctx.lookup_type_record(fields.fields) {
+            Ok(typ) => Record::new(typ, fields.vecs, vecs[0].len()).into(),
+            Err(err) => {
+                ErrorVec::new_string(&self.rctx.sctx, &err.to_string(), vecs[0].len()).into()
+            }
+        }
     }
 }
 
