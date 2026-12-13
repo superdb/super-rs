@@ -57,3 +57,9 @@ values this["a"+"b"]
 select (select 1)
 select exists (select 1)
 values {(values 1)}
+type t = t values <t>
+type t = {a:t,b:u} values <t>
+values -0.0
+fn f(x,x): 1 values 1
+fn f(g,g): g(1) values f(&upper,&lower)
+values map([1], lambda x,x: x)

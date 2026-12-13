@@ -199,6 +199,11 @@ pub struct Translator {
     pub materialized_defs: Vec<MaterializedDef>,
     /// Go's `aggArgType`.
     pub agg_arg_type: Option<Type>,
+    /// The names of type declarations that failed.  Go binds them to
+    /// `missing`, so a later reference resolves; the Rust context forgets
+    /// them (see port/DIVERGENCES.md), so the translator remembers them to
+    /// resolve such a reference without another error.
+    pub failed_type_names: std::collections::HashSet<String>,
 }
 
 impl Translator {
@@ -216,6 +221,7 @@ impl Translator {
             defs: Context::new(),
             materialized_defs: Vec::new(),
             agg_arg_type: None,
+            failed_type_names: std::collections::HashSet::new(),
         }
     }
 

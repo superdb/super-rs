@@ -646,7 +646,9 @@ differences.
 - Where: `crates/superdb/src/sup/mod.rs` (`format_float`); Go's
   `sup/formatter.go`.  The SUP harness (`crates/xtask/tests/sup.rs`,
   `go_text`) computes Go's output from Rust's for these.  Not yet fixed
-  in Go.
+  in Go.  A DAG's literal shows it too: `values -0.0` compiles to the
+  primitive `-0.` (Go: `0.`), an expected difference in
+  `crates/superdb-compiler/tests/dag_corpus.rs`.
 
 ## parser: queries that panic Go's parser are parse errors (Go bug)
 
@@ -868,7 +870,10 @@ differences.
   "duplicate field" when one is called (`fn f(x,x): x values f(1,2)`,
   `values (lambda x,x: x)(1,2)`).  Rust reports "duplicate parameter",
   as Go does for `op f x, x:`, where the function or lambda is
-  declared.
+  declared, so it also rejects what Go accepts: a function with
+  duplicate parameters that's never called (`fn f(x,x): 1 values 1`)
+  or is called with only function arguments
+  (`fn f(g,g): g(1) values f(&upper,&lower)`).
 - Why: a panic on any input is a bug.
 - Where: `check_lambda_params` in
   `crates/superdb-compiler/src/semantic/op.rs`, `resolve_call` in

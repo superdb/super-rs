@@ -258,6 +258,9 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
     let rust_val = match rust {
         Ok(v) => v,
         Err(e) => {
+            if let Some(why) = expected(query) {
+                return Outcome::Expected(why);
+            }
             let e = e.to_string();
             return Outcome::Mismatch(
                 format!("Go accepts, Rust rejects: {}", error_category(&e)),
@@ -467,6 +470,19 @@ fn path_category(path: &str) -> String {
 /// port/DIVERGENCES.md lists (by its section titles).  The queries are in
 /// data/dag_edges.spq.
 const EXPECTED: &[(&str, &str)] = &[
+    ("values -0.0", "SUP formats -0.0 as `0.`"),
+    (
+        "fn f(x,x): 1 values 1",
+        "semantic: duplicate function parameters panic",
+    ),
+    (
+        "fn f(g,g): g(1) values f(&upper,&lower)",
+        "semantic: duplicate function parameters panic",
+    ),
+    (
+        "values map([1], lambda x,x: x)",
+        "semantic: duplicate function parameters panic",
+    ),
     ("drop this", "semantic: `drop this` panics"),
     (
         "select a from (values {a:1}) group by 99999999999999999999",

@@ -159,6 +159,8 @@ impl Translator {
             ast::Type::TypeError(t) => defs.lookup_type_error(&self.convert_ast_type(&t.typ)?),
             ast::Type::TypeRef(t) => match defs.lookup_by_name(&t.name) {
                 Some(t) => t,
+                // Go's context has it, bound to missing.
+                None if self.failed_type_names.contains(&t.name) => Type::MISSING,
                 None => return Err(format!("no such type name: {}", quote(&t.name))),
             },
             ast::Type::TypeSuper(t) => {

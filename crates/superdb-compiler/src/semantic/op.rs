@@ -2049,6 +2049,8 @@ impl Translator {
         let decl_refs: Vec<ast::TypeDecl> = decls.iter().map(|d| (**d).clone()).collect();
         let (ids, errs) = self.bind_type_scope(&decl_refs);
         if let Some(errs) = errs {
+            self.failed_type_names
+                .extend(decls.iter().map(|d| d.name.name.clone()));
             for (k, err) in errs.into_iter().enumerate() {
                 if let Some(err) = err {
                     self.error(decls[k].typ.loc(), err);
