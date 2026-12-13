@@ -52,6 +52,11 @@ const INT_RANGE: &str = "SUP integers out of the range of their types";
 const DECORATOR: &str = "SUP decorators without types";
 const SUBTYPE: &str = "SUP super values whose subtypes don't fit them";
 const WRAP: &str = "SUP durations and times wrap on overflow";
+const INT64_LIMIT: &str = "SUP float formatting at the int64 limits";
+
+/// The case Go gets wrong only on arm64, where its conversion of an
+/// out-of-range float to int64 saturates.
+const ARM64_EXPECTED: (&str, &str) = ("float 2^63", INT64_LIMIT);
 
 const EXPECTED: &[(&str, &str)] = &[
     ("truncated decorator [1]::[int64", DECORATOR),
@@ -178,6 +183,23 @@ fn env(test: &str) -> Option<Env> {
         sup: sup.into(),
         src,
     })
+}
+
+/// Whether the executable at `path` (ELF or 64-bit Mach-O) is for arm64.
+fn is_arm64(path: &Path) -> bool {
+    let mut head = [0u8; 20];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .unwrap_or_else(|e| panic!("SUPER: {}: {e}", path.display()));
+    match head[..4] {
+        // ELF: e_machine is EM_AARCH64.
+        [0x7f, b'E', b'L', b'F'] => u16::from_le_bytes([head[18], head[19]]) == 0xb7,
+        // Mach-O: cputype is CPU_TYPE_ARM64.
+        [0xcf, 0xfa, 0xed, 0xfe] => {
+            u32::from_le_bytes([head[4], head[5], head[6], head[7]]) == 0x0100_000c
+        }
+        _ => panic!("SUPER: {}: not an ELF or Mach-O executable", path.display()),
+    }
 }
 
 struct Output {
@@ -818,6 +840,11 @@ fn sup_against_go() {
     let nextra = extra.len();
     inputs.extend(extra);
 
+    let mut expected_cases = EXPECTED.to_vec();
+    if is_arm64(&env.sup) {
+        expected_cases.push(ARM64_EXPECTED);
+    }
+
     std::panic::set_hook(Box::new(|_| {}));
     // Go's anyio, not its SUP reader, decompresses gzip.
     let ngzip = inputs.len();
@@ -843,7 +870,7 @@ fn sup_against_go() {
     let mut expected: BTreeMap<&str, usize> = BTreeMap::new();
     let mut failures = Vec::new();
     for (input, outcome) in inputs.iter().zip(&outcomes) {
-        let known = EXPECTED.iter().find(|(name, _)| *name == input.name);
+        let known = expected_cases.iter().find(|(name, _)| *name == input.name);
         match (outcome, known) {
             (Outcome::Same { .. }, Some(_)) => {
                 failures.push(format!("{}: expected a mismatch (Go fixed?)", input.name))
@@ -857,7 +884,7 @@ fn sup_against_go() {
             (Outcome::Mismatch(m), None) => failures.push(format!("{}: {m}", input.name)),
         }
     }
-    for name in EXPECTED.iter().map(|(name, _)| name) {
+    for name in expected_cases.iter().map(|(name, _)| name) {
         if !inputs.iter().any(|i| i.name == *name) {
             failures.push(format!("{name}: no such case"));
         }

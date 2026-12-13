@@ -456,13 +456,24 @@ differences.
 
 ## SUP float formatting at the int64 limits
 
-- What: SUP formats a float with an integral value as an integer and a
-  period when Go's `f == float64(int64(f))`, where Go's conversion of
-  an out-of-range float is platform-dependent.  Rust saturates, as Go
-  does on arm64 (where the pinned Go was checked), so
-  `9223372036854775808.` formats as `9223372036854775807.`.  On amd64
-  Go formats it as `9.223372036854776e+18`.
-- Where: `crates/superdb/src/sup/mod.rs` (`format_float`).
+- What: Go's SUP formats a float as an integer and a period when
+  `f == float64(int64(f))`.  Go's conversion of an out-of-range float to
+  int64 depends on the platform.  On arm64 it saturates, so 2^63 converts
+  to the maximum int64 and back to 2^63, and Go formats 2^63 as an
+  integer that isn't its value:
+
+      echo '9223372036854775808. 9223372036854775808.::float32' |
+        super -i sup -s -
+
+  On arm64 that prints `9223372036854775807.` and
+  `9223372036854775807.::float32`.  On amd64 the conversion gives the
+  minimum int64, and Go prints `9.223372036854776e+18` and
+  `9.223372e+18::float32`.  Rust formats a float as an integer only
+  when it's integral and in [-2^63, 2^63), which matches amd64.
+- Where: `crates/superdb/src/sup/mod.rs` (`format_float`); Go's
+  `sup/formatter.go`.  The SUP harness lists the case "float 2^63" as a
+  known difference when `$SUPER` is an arm64 executable.  Not yet fixed
+  in Go.
 
 ## SUP output defuses batches of values (Go bug)
 

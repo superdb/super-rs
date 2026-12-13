@@ -180,6 +180,9 @@ pub fn format_value(v: &Value) -> String {
     f.out
 }
 
+/// 2^63, the least float above the range of int64.
+const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+
 /// Formats a float as SUP does: an integral value as an integer followed by
 /// a period and otherwise as Go's `strconv.FormatFloat(f, 'g', -1, bits)`.
 pub(crate) fn format_float(v: f64, single: bool) -> String {
@@ -197,15 +200,12 @@ pub(crate) fn format_float(v: f64, single: bool) -> String {
     if v == 0.0 && v.is_sign_negative() {
         return "-0.".into();
     }
-    // Go's f == float64(int64(f)), where the conversion saturates (as
-    // on arm64, where the pinned Go runs; amd64 differs at the extremes).
-    if single {
-        let (f, i) = (v as f32, v as f32 as i64);
-        if i as f32 == f {
-            return format!("{i}.");
-        }
-    } else if v as i64 as f64 == v {
-        return format!("{}.", v as i64);
+    // An integral value in the range of int64 formats as an integer.
+    // Go's f == float64(int64(f)) depends on how the platform converts
+    // an out-of-range float (port/DIVERGENCES.md).
+    let f = if single { v as f32 as f64 } else { v };
+    if (-TWO_63..TWO_63).contains(&f) && f.trunc() == f {
+        return format!("{}.", f as i64);
     }
     // The shortest digits that round-trip and the decimal exponent.
     let e = if single {
@@ -838,6 +838,19 @@ mod tests {
         assert_eq!(format_float(0.00001, false), "1e-05");
         assert_eq!(format_float(1e100, false), "1e+100");
         assert_eq!(format_float(f64::from(0.1f32), true), "0.1");
+    }
+
+    #[test]
+    fn floats_at_the_int64_limits() {
+        // 2^63 is out of the range of int64, so it isn't an integer
+        // (port/DIVERGENCES.md); -2^63 is in it.
+        let two63 = 9_223_372_036_854_775_808.0;
+        assert_eq!(format_float(two63, false), "9.223372036854776e+18");
+        assert_eq!(format_float(two63, true), "9.223372e+18");
+        assert_eq!(format_float(-two63, false), "-9223372036854775808.");
+        assert_eq!(format_float(-two63, true), "-9223372036854775808.");
+        assert_eq!(format_float(1e19, false), "1e+19");
+        assert_eq!(format_float(9007199254740993.0, false), "9007199254740992.");
     }
 
     #[test]
