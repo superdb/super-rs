@@ -157,7 +157,7 @@ fn fused() {
     for name in ["fused.rows.bsup", "fused.cols.bsup"] {
         let (vals, r) = read(name);
         let sctx = r.context();
-        let defused: Vec<Value> = vals.iter().map(|v| v.defuse(sctx)).collect();
+        let defused: Vec<Value> = vals.iter().map(|v| v.defuse(sctx).unwrap()).collect();
         assert_eq!(sup(&defused), expected, "{name}");
     }
 }

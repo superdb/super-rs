@@ -2,9 +2,11 @@
 //! of the crate (SUP, BSUP row and column frames, and the walks of values
 //! and types) on a thread with a small stack, without overflowing it.
 
+use std::time::{Duration, Instant};
+
 use superdb::bsup::{Reader, Writer, WriterOptions};
 use superdb::sup::{parse_value, Formatter};
-use superdb::{Context, Value, MAX_DEPTH};
+use superdb::{Context, Field, Type, Value, MAX_DEPTH};
 
 /// The depth of the deep values: as deep as Go's BSUP column frames
 /// allow (each level is a vector, and the leaf is one more).
@@ -67,7 +69,7 @@ fn deep(name: &str, text: &str) {
     let t = v.typ(&sctx);
     assert!(v.has_type(&t));
     assert!(!t.to_string().is_empty());
-    assert!(v.defuse(&sctx) == v, "{name}");
+    assert!(v.defuse(&sctx).unwrap() == v, "{name}");
     for column_frames in [false, true] {
         let bytes = write_all(std::slice::from_ref(&v), column_frames);
         let vals = read_all(&bytes);
@@ -108,5 +110,61 @@ fn too_deep() {
         let sctx = Context::new();
         let text = nest("[", "1", "]", MAX_DEPTH + 1);
         assert!(parse_value(&sctx, &text).is_err());
+    });
+}
+
+/// `{a:super({a:super(...1...)})}`, `n` levels deep: each level a record
+/// whose field is a value of a super type, whose subtype is the defused
+/// type below it.  (As SUP text it'd be quadratic in `n`, since each
+/// subtype has all those below it.)
+fn nested_supers(sctx: &Context, n: usize) -> Value {
+    let mut v = Value::Int64(1);
+    let mut t = Type::INT64;
+    let mut sub = Type::INT64;
+    for _ in 0..n {
+        let s = Value::Super(t.clone(), Box::new(v), sub.clone());
+        let st = sctx.lookup_type_super(&t).unwrap();
+        v = Value::Record(vec![("a".into(), s)]);
+        t = sctx.lookup_type_record(vec![Field::new("a", st)]).unwrap();
+        sub = sctx.lookup_type_record(vec![Field::new("a", sub)]).unwrap();
+    }
+    v
+}
+
+/// How long defusing or formatting a deep value may take.  Each takes
+/// tens of milliseconds in a debug build; when each level looked at all
+/// those below it, they took seconds.
+const LIMIT: Duration = Duration::from_secs(2);
+
+fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let t = f();
+    let took = start.elapsed();
+    assert!(took < LIMIT, "{what} took {took:?}");
+    t
+}
+
+/// Defusing and formatting values of super types deep in records, or
+/// nested in each other, take time linear in the depth.
+#[test]
+fn deep_super_values() {
+    on_small_stack(|| {
+        let sctx = Context::new();
+        let n = DEPTH - 10;
+        let text = "{a:".repeat(n) + "super(1::(int64|string),<int64>)" + &"}".repeat(n);
+        let want = "{a:".repeat(n) + "1" + &"}".repeat(n);
+        let v = parse_value(&sctx, &text).unwrap();
+        let d = timed("defusing records", || v.defuse(&sctx).unwrap());
+        assert!(Formatter::new().format(&d) == want);
+        let got = timed("formatting records", || Formatter::new().format(&v));
+        assert!(got == want);
+
+        let n = DEPTH / 2;
+        let want = "{a:".repeat(n) + "1" + &"}".repeat(n);
+        let v = nested_supers(&sctx, n);
+        let d = timed("defusing nested supers", || v.defuse(&sctx).unwrap());
+        assert!(Formatter::new().format(&d) == want);
+        let got = timed("formatting nested supers", || Formatter::new().format(&v));
+        assert!(got == want);
     });
 }

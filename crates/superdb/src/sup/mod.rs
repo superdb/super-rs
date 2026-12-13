@@ -523,7 +523,7 @@ mod tests {
         for v in cases {
             assert_eq!(
                 v.to_string(),
-                format_value(&v.defuse(&Context::new())),
+                format_value(&v.defuse(&Context::new()).unwrap()),
                 "{v:?}"
             );
         }
@@ -615,7 +615,7 @@ mod tests {
                     }
                     let inner = Value::Union(u.clone(), Box::new(build(vals)));
                     let v = sup(Value::record([("a", inner)]), &rec_of(&u));
-                    let want = format_value(&v.defuse(&Context::new()));
+                    let want = format_value(&v.defuse(&Context::new()).unwrap());
                     assert_eq!(v.to_string(), want, "{v:?}");
                     texts.push(want);
                 }
@@ -815,7 +815,7 @@ mod tests {
         for (text, want, want_type) in cases {
             let sctx = Context::new();
             let v = parse_value(&sctx, text).unwrap();
-            let d = v.defuse(&sctx);
+            let d = v.defuse(&sctx).unwrap();
             assert_eq!(format_value(&d), want, "{text}");
             assert_eq!(format_value(&v), want, "{text} for display");
             assert_eq!(format!("<{}>", d.typ(&sctx)), want_type, "{text}");

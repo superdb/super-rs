@@ -559,7 +559,9 @@ fn generated_cases() -> Vec<Input> {
 fn decode_bsup(b: &[u8]) -> Result<Vec<Value>, String> {
     let sctx = Context::new();
     let vals = decode_bsup_in(b, &sctx)?;
-    Ok(vals.iter().map(|v| v.defuse(&sctx)).collect())
+    vals.iter()
+        .map(|v| v.defuse(&sctx).map_err(|e| e.to_string()))
+        .collect()
 }
 
 /// Decodes BSUP `b` with its types in `sctx`.
