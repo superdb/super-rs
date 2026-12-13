@@ -322,3 +322,10 @@ fn find_missing(vecs: &[Any]) -> Option<usize> {
     }
     None
 }
+
+impl Drop for NoRip {
+    /// Drops a deeply nested vector without overflowing the stack.
+    fn drop(&mut self) {
+        crate::stack::drop_parts(|| std::mem::replace(&mut self.any, crate::stack::placeholder()));
+    }
+}

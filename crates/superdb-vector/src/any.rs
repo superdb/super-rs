@@ -255,6 +255,11 @@ impl Any {
 
     /// Appends the value at `slot` to `b` as a tagged value.
     pub fn serialize(&self, b: &mut Builder, slot: u32) {
+        // Nested vectors serialize through their parts' Any::serialize.
+        crate::stack::grow(|| self.serialize_slot(b, slot))
+    }
+
+    fn serialize_slot(&self, b: &mut Builder, slot: u32) {
         match self {
             Any::Int(v) => b.append(&scode::encode_int(v.values[slot as usize])),
             Any::Uint(v) => b.append(&scode::encode_uint(v.values[slot as usize])),
