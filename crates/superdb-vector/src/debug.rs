@@ -48,7 +48,11 @@ fn slice<T: fmt::Display>(s: &[T]) -> String {
     format!("[{}]", items.join(" "))
 }
 
-fn write(w: &mut String, vec: Option<&Any>, indent: &str, _prefix: &str) {
+fn write(w: &mut String, vec: Option<&Any>, indent: &str, prefix: &str) {
+    crate::stack::grow(|| write_here(w, vec, indent, prefix))
+}
+
+fn write_here(w: &mut String, vec: Option<&Any>, indent: &str, _prefix: &str) {
     let Some(vec) = vec else {
         w.push_str("<nil>");
         return;

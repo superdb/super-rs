@@ -14,6 +14,11 @@ use crate::{
 /// Go's `Pick`: a vector of the values of `val` at the slots in `index`.
 /// The result may be a [`View`] of `val`.
 pub fn pick(val: &Any, index: &[u32]) -> Any {
+    // Wrappers (errors, named, options, ...) pick their vectors recursively.
+    crate::stack::grow(|| pick_any(val, index))
+}
+
+fn pick_any(val: &Any, index: &[u32]) -> Any {
     let n = index.len() as u32;
     match val {
         Any::Bool(b) => Bool::new(b.bits.pick(index)).into(),
