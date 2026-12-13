@@ -936,15 +936,41 @@ differences.
   repros in `tests/data/dag_edges.spq`) and checks their other errors
   are Go's.
 
-## semantic: column names derived from subqueries aren't supported yet
+## semantic: column names derived from subqueries are on one line (Go bug)
 
 - What: Go names a column derived from a subquery by formatting the
-  subquery with its operator formatter (`select (select 1)` names the
-  column `(  select 1\n)`).  That formatter isn't ported, so Rust
-  reports "a column name derived from a subquery is not yet supported
-  (name it with AS)" where such a name is used (a select column, a
-  record field or an assignment without a name, including `exists`).
-- Why: temporary, until the AST operator formatter is ported.
-- Where: `derive_name` in
-  `crates/superdb-compiler/src/semantic/expr.rs`, `sfmt.rs`;
+  subquery with its multi-line operator formatter, so the name has
+  indentation and newlines: `select (select 1)` names the column
+  "(  select 1\n)", and `select exists (select 1)` names it
+  "exists(  select 1\n)".  Rust writes the name on one line with
+  single spaces, as it would be typed: `(select 1)`, `[values 1]`,
+  `exists (select 1)`, `1 in (select 1)`, `(values 1 | put x:=1)`.
+  Nested and piped bodies collapse the same way, and a multi-line SQL
+  subquery with joins and group by becomes one line.  Repro:
+  `super -f sup -c 'select (select 1)'`.
+- Why: a column name with leading spaces and an embedded newline is a
+  bug, and SQL users expect `select (select 1)` to work without AS.
+  Only the derived name changes: the formatter is a straight port of
+  Go's, and the one-line form replaces each newline or indent with a
+  space, or with nothing after an opening bracket or before a closing
+  one, and spells `exists(` as `exists (`.
+- Where: `ast_expr_one_line` in
+  `crates/superdb-compiler/src/semantic/sfmt.rs`, used by
+  `derive_name_from_expr` in `expr.rs`;
+  `tests/data/dag_edges.spq`, whose queries `tests/dag_corpus.rs`
+  checks against Go's DAGs with Go's names put on one line;
+  `tests/subquery_names.rs`.
+
+## semantic: formatting some operators in a subquery's column name panics (Go bug)
+
+- What: Go's operator formatter has no case for `skip`, `assert`,
+  `shapes` and `infer` and panics on them, and it panics formatting a
+  bare `count`, whose record is nil.  So naming a column after a
+  subquery that uses one panics: `values {(values 1 | skip 1)}`.  Rust
+  formats them (`(values 1 | skip 1)`, `(values 1 | count)`).  It also
+  formats a pipe join without a condition, and a `:name` metadata
+  source, where Go would panic.
+- Why: a panic on any input is a bug.
+- Where: `Canon::op_inner` and `Canon::fmt_from_item` in
+  `crates/superdb-compiler/src/semantic/sfmt.rs`;
   `tests/data/dag_edges.spq`.

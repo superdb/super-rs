@@ -63,3 +63,20 @@ values -0.0
 fn f(x,x): 1 values 1
 fn f(g,g): g(1) values f(&upper,&lower)
 values map([1], lambda x,x: x)
+select [values 1]
+select 1 in (select 1)
+values {(values 1 | put x:=1)}
+select (select t.a, count(*) as c from (values {a:1}) as t join (values {a:1}) as u on t.a=u.a where t.a>0 group by t.a having count(*)>0 order by t.a limit 1)
+select (select (select (select 1)))
+values {(values 1 | fork (pass) (pass) | sort this | aggregate count() by k:=this | head 1)}
+values {(unnest [1,2] | switch this case 1 (pass) default (pass) | where this>0 | count())}
+values {(fn f(x): (x+1) values f(1))}
+values {[unnest [1] into (values this)]}
+select (with c as (select 1) select * from c union all select 2)
+values {(values 1 | skip 1)}
+values {(values 1 | assert this==1)}
+values {(values 1 | shapes)}
+values {(values 1 | infer)}
+values {(values 1 | count)}
+values {(values 1 | cross join (values 2))}
+values {(from :branches)}

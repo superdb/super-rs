@@ -271,6 +271,9 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
     if rust_val == go_val {
         return Outcome::SameDag;
     }
+    if let Some(name) = subquery_name(query) {
+        return one_line_names(&go_val, &rust_val, name);
+    }
     let (path, g, r) = first_difference(&go_val, &rust_val, String::new());
     if let Some(why) = expected_dag_difference(query, &path, &g, &r) {
         return Outcome::Expected(why);
@@ -282,20 +285,15 @@ fn compare(sup: &std::ffi::OsStr, query: &str, source: &str, optimize: bool) -> 
 }
 
 /// The tails of the semantic pass's errors for what isn't ported yet: an
-/// expression its local interpreter can't evaluate at compile time, and a
-/// column name derived from a subquery.
-const UNPORTED: &[&str] = &[
-    "requires the runtime (not yet ported)",
-    "is not yet supported (name it with AS)",
-];
+/// expression its local interpreter can't evaluate at compile time.
+const UNPORTED: &[&str] = &["requires the runtime (not yet ported)"];
 
 fn is_unported(line: &str) -> bool {
     UNPORTED.iter().any(|u| line.contains(u))
 }
 
 /// The queries, by source, that Rust rejects because compile-time
-/// evaluation needs the runtime, or with another [`UNPORTED`] error (see
-/// port/DIVERGENCES.md).  Pinned so a change that sends another query here
+/// evaluation needs the runtime (see port/DIVERGENCES.md).  Pinned so a change that sends another query here
 /// fails the test.
 const NEEDS_RUNTIME_QUERIES: &[&str] = &[
     "compiler/semantic/ztests/const-join.yaml#0",
@@ -336,9 +334,6 @@ const NEEDS_RUNTIME_QUERIES: &[&str] = &[
     "superdb-compiler/tests/data/dag_edges.spq:53",
     "superdb-compiler/tests/data/dag_edges.spq:54",
     "superdb-compiler/tests/data/dag_edges.spq:55",
-    "superdb-compiler/tests/data/dag_edges.spq:57",
-    "superdb-compiler/tests/data/dag_edges.spq:58",
-    "superdb-compiler/tests/data/dag_edges.spq:59",
 ];
 
 /// The outcome for a query on which Rust reports `msg`, whose line `line`
@@ -470,6 +465,34 @@ fn path_category(path: &str) -> String {
 /// port/DIVERGENCES.md lists (by its section titles).  The queries are in
 /// data/dag_edges.spq.
 const EXPECTED: &[(&str, &str)] = &[
+    (
+        "values {(values 1 | skip 1)}",
+        "semantic: formatting some operators in a subquery's column name panics",
+    ),
+    (
+        "values {(values 1 | assert this==1)}",
+        "semantic: formatting some operators in a subquery's column name panics",
+    ),
+    (
+        "values {(values 1 | shapes)}",
+        "semantic: formatting some operators in a subquery's column name panics",
+    ),
+    (
+        "values {(values 1 | infer)}",
+        "semantic: formatting some operators in a subquery's column name panics",
+    ),
+    (
+        "values {(values 1 | count)}",
+        "semantic: formatting some operators in a subquery's column name panics",
+    ),
+    (
+        "values {(values 1 | cross join (values 2))}",
+        "semantic: formatting some operators in a subquery's column name panics",
+    ),
+    (
+        "values {(from :branches)}",
+        "semantic: formatting some operators in a subquery's column name panics",
+    ),
     ("values -0.0", "SUP formats -0.0 as `0.`"),
     (
         "fn f(x,x): 1 values 1",
@@ -573,6 +596,132 @@ const EXPECTED: &[(&str, &str)] = &[
         "semantic: comparing map expressions ignores their lengths",
     ),
 ];
+
+/// The queries with a column name derived from a subquery, which Rust
+/// writes on one line where Go writes it on several (port/DIVERGENCES.md,
+/// "column names derived from subqueries are on one line"), and that name.
+const SUBQUERY_NAMES: &[(&str, &str)] = &[
+    ("select (select 1)", "(select 1)"),
+    ("select exists (select 1)", "exists (select 1)"),
+    ("values {(values 1)}", "(values 1)"),
+    ("select [values 1]", "[values 1]"),
+    ("select 1 in (select 1)", "1 in (select 1)"),
+    ("values {(values 1 | put x:=1)}", "(values 1 | put x:=1)"),
+    (
+        "select (select t.a, count(*) as c from (values {a:1}) as t join (values {a:1}) as u on t.a=u.a where t.a>0 group by t.a having count(*)>0 order by t.a limit 1)",
+        "(select t.a, count() as c from (values {a:1}) as t inner join (values {a:1}) as u on t.a=u.a where t.a>0 group by t.a having count()>0 order by t.a limit 1)",
+    ),
+    (
+        "select (select (select (select 1)))",
+        "(select (select (select 1)))",
+    ),
+    (
+        "values {(values 1 | fork (pass) (pass) | sort this | aggregate count() by k:=this | head 1)}",
+        "(values 1 | fork (pass) (pass) | sort this | aggregate count() by k:=this | head 1)",
+    ),
+    (
+        "values {(unnest [1,2] | switch this case 1 (pass) default (pass) | where this>0 | count())}",
+        "(unnest [1,2] | switch this case 1 (pass) default (pass) | where this>0 | aggregate count())",
+    ),
+    (
+        "values {(fn f(x): (x+1) values f(1))}",
+        "((fn f(x): (x+1) values f(1)))",
+    ),
+    (
+        "values {[unnest [1] into (values this)]}",
+        "[unnest [1] into (values this)]",
+    ),
+    (
+        "select (with c as (select 1) select * from c union all select 2)",
+        "(with c as (select 1) select * from c union all select 2)",
+    ),
+];
+
+fn subquery_name(query: &str) -> Option<&'static str> {
+    SUBQUERY_NAMES
+        .iter()
+        .find(|(q, _)| *q == query)
+        .map(|(_, name)| *name)
+}
+
+/// The outcome for a query in [`SUBQUERY_NAMES`]: Rust's DAG must be Go's
+/// with its multi-line strings on one line, and hold `name`.
+fn one_line_names(go: &Value, rust: &Value, name: &str) -> Outcome {
+    let go = collapse_strings(go);
+    if &go != rust {
+        let (path, g, r) = first_difference(&go, rust, String::new());
+        return Outcome::Mismatch(
+            "different DAGs, after putting Go's subquery names on one line".into(),
+            format!("at {path}:\n  go:   {g}\n  rust: {r}"),
+        );
+    }
+    if !holds_string(rust, name) {
+        return Outcome::Mismatch(
+            "a pinned subquery name isn't in the DAG".into(),
+            format!("{name:?}"),
+        );
+    }
+    Outcome::Expected("column names derived from subqueries are on one line")
+}
+
+/// `v` with each string Go's formatter wrote on several lines on one.
+fn collapse_strings(v: &Value) -> Value {
+    match v {
+        Value::String(s) if s.contains('\n') => Value::String(one_line(s)),
+        Value::Record(fields) => Value::Record(
+            fields
+                .iter()
+                .map(|(n, x)| (n.clone(), collapse_strings(x)))
+                .collect(),
+        ),
+        Value::Array(t, xs) => Value::Array(t.clone(), xs.iter().map(collapse_strings).collect()),
+        Value::Union(t, x) => Value::Union(t.clone(), Box::new(collapse_strings(x))),
+        _ => v.clone(),
+    }
+}
+
+/// Go's multi-line formatting of `s` on one line: a run of spaces that
+/// holds a newline or is an indent (two or more) is a single space, or
+/// nothing after an opening bracket or before a closing one; and Go's
+/// `exists(` is spaced as it's typed.
+fn one_line(s: &str) -> String {
+    let s = s.replace("exists(", "exists (");
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ' ' || chars[i] == '\n' {
+            let start = i;
+            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\n') {
+                i += 1;
+            }
+            let run = &chars[start..i];
+            if run.len() == 1 && run[0] == ' ' {
+                out.push(' ');
+                continue;
+            }
+            let after_open = matches!(out.chars().last(), None | Some('(' | '['));
+            let before_close = matches!(chars.get(i), None | Some(')' | ']'));
+            if !after_open && !before_close {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn holds_string(v: &Value, s: &str) -> bool {
+    match v {
+        Value::String(x) => x == s,
+        Value::Record(fields) => fields.iter().any(|(_, x)| holds_string(x, s)),
+        Value::Array(_, xs) => xs.iter().any(|x| holds_string(x, s)),
+        Value::Union(_, x) => holds_string(x, s),
+        _ => false,
+    }
+}
 
 fn expected(query: &str) -> Option<&'static str> {
     EXPECTED
