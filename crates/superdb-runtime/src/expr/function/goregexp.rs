@@ -1,42 +1,49 @@
 //! Go's regular expressions (the `regexp` and `regexp/syntax` packages,
-//! RE2 syntax) on the `regex` crate.
+//! RE2 syntax) on the `regex-automata` crate.
 //!
 //! Go's syntax and the `regex` crate's differ in places, so a pattern is
 //! parsed here as Go's `regexp/syntax` parser parses it, reporting the
-//! errors Go reports (code and offending text), and translated into an
-//! equivalent pattern for the `regex` crate:
+//! errors Go reports (code and offending text), and translated directly
+//! into the `regex-syntax` crate's high-level IR ([`Hir`]), which
+//! `regex-automata`'s meta regex engine (the engine behind the `regex`
+//! crate) compiles:
 //!
 //! - `\d`, `\s`, `\w` and `\b` are ASCII in Go (and `\s` excludes `\v`),
-//!   so they become explicit ASCII classes and `(?-u:\b)`.
-//! - Every literal is written as a `\x{...}` escape (or a plain ASCII
-//!   letter or digit), so Go's escapes (octal, `\Q...\E`, any escaped
-//!   punctuation such as `\<`) and the `regex` crate's extra class syntax
-//!   (nested classes, `&&`, `--`, `~~`) don't collide.
+//!   so they become ASCII classes and ASCII word boundaries.
 //! - Every class (`[...]`, `\pN`, `\p{Name}`, `\d`, `[:alpha:]`) is
 //!   computed here as Go computes it, from Go's Unicode tables
-//!   ([`gounicode`](super::gounicode), Unicode 17.0 for Go 1.27), and
-//!   written as explicit ranges, so it doesn't depend on the `regex`
-//!   crate's Unicode version (or its `\p{Greek}`, which is the script
-//!   extension, not the script).
+//!   ([`gounicode`](super::gounicode), Unicode 17.0 for Go 1.27), so it
+//!   doesn't depend on the `regex` crate's Unicode version (or its
+//!   `\p{Greek}`, which is the script extension, not the script).  Each
+//!   `\p` class is computed once per pattern.
 //! - Case folding (`(?i)`) is done here too, with Go's `unicode.SimpleFold`
 //!   orbits: a literal becomes the class of its orbit, and classes are
 //!   folded as Go folds them (e.g., `(?i)\w` matches U+212A, the Kelvin
-//!   sign, and `(?i)\p{Lo}` isn't folded at all), so the `regex` crate's
-//!   own case folding is never used.
-//! - Capture groups are unnamed in the translation: Go allows names the
-//!   `regex` crate doesn't (e.g., a leading digit) and duplicates, so names
-//!   are kept here for [`Regexp::replace_all`]'s `$name`.
-//! - `(?U)` is tracked here, and each repetition is written greedy or
-//!   lazy explicitly; Go applies a repetition to a flag group's preceding
-//!   atom (`a(?i)*`) and repeats empty-width assertions (`^*`), so each
-//!   repeated atom is wrapped in `(?:...)`.
+//!   sign, and `(?i)\p{Lo}` isn't folded at all).
+//! - `(?m)`, `(?s)` and `(?U)` are applied here as Go's parser applies
+//!   them, to each `^`, `$`, `.` and repetition.
+//! - Capture groups are unnamed in the IR: Go allows names the `regex`
+//!   crate doesn't (e.g., a leading digit) and duplicates, so names are
+//!   kept here for [`Regexp::replace_all`]'s `$name`.
 //!
 //! Matching semantics (leftmost-first, submatches, empty matches in
-//! `ReplaceAll`) are the same.  Known gap: Go's limits on expression size
-//! and nesting (`expression too large`, `expression nests too deeply`) are
-//! approximated.
+//! `ReplaceAll`) are the same.  Go's limits on nesting (`expression nests
+//! too deeply`) and size (`expression too large`: the runes in its parse
+//! tree, and the estimated program size once its node count times its
+//! repeat counts gets big) are checked here as Go's parser checks them,
+//! following the nodes Go allocates, merges and reuses (but not Go's
+//! factoring of common prefixes out of alternations).  The meta engine's
+//! NFA is over bytes, so a Unicode class costs it hundreds of states and
+//! a `.` about ten where each costs Go one instruction; patterns that Go
+//! accepts can exceed [`NFA_SIZE_LIMIT`] (see port/DIVERGENCES.md).
 
+use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
+
+use regex_automata::meta;
+use regex_automata::util::captures::Captures;
+use regex_syntax::hir::{self, Hir, Look};
 
 use super::gounicode::{self, MAX_RUNE};
 
@@ -118,10 +125,17 @@ impl fmt::Display for SyntaxError {
 
 impl std::error::Error for SyntaxError {}
 
+/// The limit on the size of the meta engine's NFA, in bytes of heap (the
+/// `regex` crate's `size_limit`).  Peak memory while compiling is a few
+/// times this.  Go's own limits (see [`MAX_SIZE`] and [`MAX_RUNES`]) are
+/// checked first, so this only rejects patterns Go accepts: long literal
+/// strings and many classes or `.`s.
+pub const NFA_SIZE_LIMIT: usize = 256 << 20;
+
 /// A compiled Go regular expression (Go's `regexp.Regexp`).
 #[derive(Clone, Debug)]
 pub struct Regexp {
-    re: regex::Regex,
+    re: meta::Regex,
     expr: String,
     /// The name of each capture group, "" for an unnamed one, with the
     /// whole match (group 0) first (Go's `SubexpNames`).
@@ -132,20 +146,26 @@ impl Regexp {
     /// Go's `regexp.Compile`.
     pub fn compile(expr: &str) -> Result<Regexp, SyntaxError> {
         let t = translate(expr)?;
-        // The regex crate's parser and compiler recurse on the nesting of
-        // the expression, which Go limits to about 1000 levels.
-        let built = stacker::grow(64 << 20, || {
-            regex::RegexBuilder::new(&t.rust)
-                .nest_limit(8 * MAX_HEIGHT)
-                .size_limit(256 << 20)
-                .build()
-        });
-        let re = built.map_err(|err| match err {
-            regex::Error::CompiledTooBig(_) => SyntaxError::new(ErrorCode::Large, expr),
-            regex::Error::Syntax(msg) if msg.contains("nest limit") => {
-                SyntaxError::new(ErrorCode::NestingDepth, expr)
-            }
-            _ => SyntaxError::new(ErrorCode::InternalError, expr),
+        // As the regex crate configures the meta engine for a &str.
+        let config = meta::Config::new()
+            .match_kind(regex_automata::MatchKind::LeftmostFirst)
+            .utf8_empty(true)
+            .nfa_size_limit(Some(NFA_SIZE_LIMIT))
+            .hybrid_cache_capacity(2 << 20);
+        // The NFA compiler recurses on the nesting of the expression,
+        // which Go limits to about 1000 levels.
+        let re = stacker::grow(64 << 20, || {
+            meta::Builder::new()
+                .configure(config)
+                .build_from_hir(&t.hir)
+                .map_err(|err| {
+                    let code = if err.size_limit().is_some() {
+                        ErrorCode::Large
+                    } else {
+                        ErrorCode::InternalError
+                    };
+                    SyntaxError::new(code, expr)
+                })
         })?;
         Ok(Regexp {
             re,
@@ -175,14 +195,20 @@ impl Regexp {
         self.re.is_match(s)
     }
 
+    fn captures(&self, s: &str) -> Option<Captures> {
+        let mut caps = self.re.create_captures();
+        self.re.captures(s, &mut caps);
+        caps.is_match().then_some(caps)
+    }
+
     /// Go's `FindStringSubmatchIndex`: the start and end of the match and
     /// of each group, or `None` for a group that didn't participate, or
     /// `None` if there's no match.
     pub fn find_submatch_index(&self, s: &str) -> Option<Vec<Option<(usize, usize)>>> {
-        let caps = self.re.captures(s)?;
+        let caps = self.captures(s)?;
         Some(
             (0..self.names.len())
-                .map(|i| caps.get(i).map(|m| (m.start(), m.end())))
+                .map(|i| caps.get_group(i).map(|m| (m.start, m.end)))
                 .collect(),
         )
     }
@@ -190,10 +216,10 @@ impl Regexp {
     /// Go's `FindStringSubmatch`: the text of the match and of each group
     /// ("" for a group that didn't participate), or `None`.
     pub fn find_submatch<'s>(&self, s: &'s str) -> Option<Vec<&'s str>> {
-        let caps = self.re.captures(s)?;
+        let caps = self.captures(s)?;
         Some(
             (0..self.names.len())
-                .map(|i| caps.get(i).map_or("", |m| m.as_str()))
+                .map(|i| caps.get_group(i).map_or("", |m| &s[m]))
                 .collect(),
         )
     }
@@ -205,7 +231,7 @@ impl Regexp {
         let mut out = String::new();
         let mut last = 0;
         for caps in self.re.captures_iter(src) {
-            let m = caps.get(0).expect("group 0");
+            let m = caps.get_match().expect("match");
             out.push_str(&src[last..m.start()]);
             self.expand(&mut out, repl, src, &caps);
             last = m.end();
@@ -215,8 +241,8 @@ impl Regexp {
     }
 
     /// Go's `Regexp.expand`.
-    fn expand(&self, dst: &mut String, mut template: &str, src: &str, caps: &regex::Captures) {
-        let group = |i: usize| caps.get(i).map(|m| &src[m.start()..m.end()]);
+    fn expand(&self, dst: &mut String, mut template: &str, src: &str, caps: &Captures) {
+        let group = |i: usize| caps.get_group(i).map(|m| &src[m]);
         while let Some(k) = template.find('$') {
             dst.push_str(&template[..k]);
             template = &template[k + 1..];
@@ -298,22 +324,36 @@ const MAX_HEIGHT: u32 = 1000;
 /// Go's limit on repeat counts.
 const MAX_REPEAT: u32 = 1000;
 
-/// A Go pattern translated for the `regex` crate.
+/// Go's `maxSize`, the limit on the estimated size of the compiled
+/// program in instructions (Go's `calcSize`).
+const MAX_SIZE: i64 = (128 << 20) / 40;
+
+/// Go's `maxRunes`, the limit on the number of runes in the parse tree:
+/// two for each range of a class and one for each literal character.
+const MAX_RUNES: usize = (128 << 20) / 4;
+
+/// A Go pattern translated for the `regex-automata` crate.
 pub(crate) struct Translated {
-    /// The pattern for the `regex` crate.
-    pub rust: String,
+    /// The expression.
+    pub hir: Hir,
     /// The group names (see [`Regexp`]).
     pub names: Vec<String>,
 }
 
 /// Parses `expr` as Go's `syntax.Parse` does with Go's `regexp.Compile`
-/// flags (`Perl`), translating it for the `regex` crate.
+/// flags (`Perl`), translating it for the `regex-automata` crate.
 pub(crate) fn translate(expr: &str) -> Result<Translated, SyntaxError> {
     Parser {
         whole: expr,
         stack: Vec::new(),
         flags: Flags::default(),
         names: vec![String::new()],
+        runes: 0,
+        nodes: 0,
+        repeats: 1,
+        tracking: false,
+        unicode_classes: HashMap::new(),
+        bars: vec![false],
     }
     .parse()
 }
@@ -327,53 +367,73 @@ struct Flags {
     nongreedy: bool,
 }
 
-impl Flags {
-    /// The `regex` crate's flag group setting `m` and `s` as these flags
-    /// do (`U` is applied to each repetition instead, and `i` to each
-    /// literal and class).
-    fn rust(self) -> String {
-        let mut on = String::new();
-        let mut off = String::new();
-        for (set, c) in [(self.multiline, 'm'), (self.dotnl, 's')] {
-            if set {
-                on.push(c);
-            } else {
-                off.push(c);
-            }
-        }
-        if off.is_empty() {
-            format!("(?{on})")
-        } else {
-            format!("(?{on}-{off})")
-        }
-    }
-}
-
 /// An element of the parse stack (Go's stack of `Regexp`s, with Go's
-/// pseudo-ops `opLeftParen` and `opVerticalBar`, plus flag groups, which
-/// Go applies to the parser rather than the stack).
+/// pseudo-ops `opLeftParen` and `opVerticalBar`).
 enum Item {
     Atom {
-        text: String,
+        hir: Hir,
         height: u32,
         /// The largest product of repeat counts on a path through the
         /// atom (see Go's `repeatIsValid`).
         prod: u32,
+        /// Go's `calcSize`.
+        size: i64,
+        kind: Kind,
+        /// The runes of Go's node (a literal or class), which Go counts
+        /// again each time it pushes the node.
+        runes: usize,
     },
     Paren {
-        cap: bool,
+        /// The index of a capture group.
+        cap: Option<u32>,
         saved: Flags,
-        prefix: String,
     },
     Bar,
-    Flag(String),
 }
+
+/// What Go's node for an atom is, for Go's merging of nodes.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A literal character, which Go merges with a preceding one.
+    Literal,
+    /// A class (or `.`), which Go merges with an alternative that's a
+    /// literal character or a class.
+    Class,
+    Other,
+}
+
+impl Kind {
+    /// Go's `isCharClass`.
+    fn is_char_class(self) -> bool {
+        self != Kind::Other
+    }
+}
+
+/// The key of a computed `\p` class: its canonical name, whether it's
+/// folded and whether it's negated.
+type UnicodeClassKey = (String, bool, bool);
 
 struct Parser<'a> {
     whole: &'a str,
     stack: Vec<Item>,
     flags: Flags,
     names: Vec<String>,
+    /// Go's `numRunes`.
+    runes: usize,
+    /// About Go's `numRegexp`, the number of nodes allocated (Go reuses
+    /// nodes, e.g., merging literals).
+    nodes: i64,
+    /// Go's `repeats`, the product of the repeat counts seen before
+    /// size tracking started.
+    repeats: i64,
+    /// Whether Go would be tracking sizes (Go's `size` map is non-nil).
+    tracking: bool,
+    /// For each open group (and the whole expression), whether it has a
+    /// `|`, for which Go makes one node.
+    bars: Vec<bool>,
+    /// The `\p` classes computed so far, with their IR, since folding
+    /// one is expensive and a pattern may repeat it many times.
+    unicode_classes: HashMap<UnicodeClassKey, Rc<(Class, Hir)>>,
 }
 
 /// Go's `nextRune` (strings here are valid UTF-8): the first character of
@@ -393,9 +453,6 @@ fn unhex(c: u32) -> Option<u32> {
 fn is_alnum(c: u32) -> bool {
     char::from_u32(c).is_some_and(|c| c.is_ascii_alphanumeric())
 }
-
-/// A class that matches nothing.
-const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
 
 /// A set of code points as Go's parser keeps one: a list of ranges.
 type Class = Vec<(u32, u32)>;
@@ -454,38 +511,39 @@ fn fold_class(c: &[(u32, u32)]) -> Class {
     clean_class(out)
 }
 
-/// A clean class for the `regex` crate.  Surrogates, which Go's parser
-/// accepts but which can't occur in valid UTF-8, are dropped.
-fn render_class(c: &[(u32, u32)]) -> String {
-    let mut out = String::from("[");
-    for &(lo, hi) in c {
-        for (lo, hi) in [(lo, hi.min(0xD7FF)), (lo.max(0xE000), hi)] {
-            if lo > hi {
-                continue;
-            }
-            if lo == hi {
-                out.push_str(&format!("\\x{{{lo:X}}}"));
-            } else {
-                out.push_str(&format!("\\x{{{lo:X}}}-\\x{{{hi:X}}}"));
-            }
-        }
-    }
-    if out.len() == 1 {
-        return NOTHING.to_string();
-    }
-    out.push(']');
-    out
+/// The IR of a clean class.  Surrogates, which Go's parser accepts but
+/// which can't occur in valid UTF-8, are dropped.
+fn class_hir(c: &[(u32, u32)]) -> Hir {
+    let ranges = c
+        .iter()
+        .flat_map(|&(lo, hi)| [(lo, hi.min(0xD7FF)), (lo.max(0xE000), hi)])
+        .filter(|(lo, hi)| lo <= hi)
+        .map(|(lo, hi)| {
+            let c = |r| char::from_u32(r).expect("not a surrogate");
+            hir::ClassUnicodeRange::new(c(lo), c(hi))
+        });
+    Hir::class(hir::Class::Unicode(hir::ClassUnicode::new(ranges)))
 }
 
-/// A literal character for the `regex` crate.
-fn lit(c: u32) -> String {
+/// The IR of a literal character.
+fn lit_hir(c: u32) -> Hir {
     match char::from_u32(c) {
-        Some(ch) if ch.is_ascii_alphanumeric() => ch.to_string(),
-        Some(_) => format!("\\x{{{c:X}}}"),
+        Some(ch) => Hir::literal(ch.to_string().into_bytes()),
         // A surrogate, which Go's parser accepts but which matches nothing
         // in valid UTF-8.
-        None => NOTHING.to_string(),
+        None => Hir::fail(),
     }
+}
+
+/// Go's `calcSize` of a repetition of an expression of size `sub` (`max`
+/// is -1 for no maximum).
+fn repeat_size(min: i64, max: i64, sub: i64) -> i64 {
+    let size = if max == -1 {
+        if min == 0 { 2 + sub } else { 1 + min * sub }
+    } else {
+        max * sub + (max - min)
+    };
+    size.max(1)
 }
 
 impl Parser<'_> {
@@ -494,13 +552,13 @@ impl Parser<'_> {
     }
 
     /// Go's `literal`: `c`, or its case-fold orbit under `(?i)`.
-    fn literal(&mut self, c: u32) {
-        let text = if self.flags.fold && gounicode::simple_fold(c) != c {
-            render_class(&fold_class(&[(c, c)]))
+    fn literal(&mut self, c: u32) -> Result<(), SyntaxError> {
+        let hir = if self.flags.fold && gounicode::simple_fold(c) != c {
+            class_hir(&fold_class(&[(c, c)]))
         } else {
-            lit(c)
+            lit_hir(c)
         };
-        self.push_atom(text);
+        self.push_node(hir, 1, Kind::Literal)
     }
 
     /// Go's `appendGroup`: the code points of a Perl or POSIX class,
@@ -514,12 +572,112 @@ impl Parser<'_> {
         if negate { negate_class(&class) } else { class }
     }
 
-    fn push_atom(&mut self, text: String) {
+    /// Go's `push` of a node with `runes` runes and size 1.
+    fn push_atom(&mut self, hir: Hir, runes: usize) -> Result<(), SyntaxError> {
+        self.push_node(hir, runes, Kind::Other)
+    }
+
+    fn push_node(&mut self, hir: Hir, runes: usize, kind: Kind) -> Result<(), SyntaxError> {
+        self.add_runes(runes)?;
+        self.nodes += 1;
+        self.maybe_concat();
         self.stack.push(Item::Atom {
-            text,
+            hir,
             height: 1,
             prod: 0,
+            size: 1,
+            kind,
+            runes,
         });
+        self.check_size(1, None)
+    }
+
+    /// Go's `maybeConcat`, which merges the top two items if they're
+    /// literals, freeing a node for reuse.  The items are kept apart here
+    /// (each in Go's place), but a run of literals is a single node in
+    /// [`collapse`].
+    fn maybe_concat(&mut self) {
+        if two_literals(&self.stack) {
+            self.nodes -= 1;
+        }
+    }
+
+    /// Counts `runes` more runes, checking Go's `maxRunes`.
+    fn add_runes(&mut self, runes: usize) -> Result<(), SyntaxError> {
+        self.runes += runes;
+        if self.runes > MAX_RUNES {
+            return Err(self.err(ErrorCode::Large, self.whole));
+        }
+        Ok(())
+    }
+
+    /// Collapses `items` (Go's `concat` and `alternate`), counting the
+    /// nodes and runes Go would and checking its limits.
+    fn collapse(&mut self, items: Vec<Item>) -> Result<Collapsed, SyntaxError> {
+        // Go's maybeConcat before collapsing.
+        if two_literals(&items) {
+            self.nodes -= 1;
+        }
+        let c = collapse(items);
+        self.nodes += c.nodes;
+        self.add_runes(c.repushed)?;
+        self.check_size(c.size, None)?;
+        Ok(c)
+    }
+
+    /// Go's `push` of a pseudo-node, `(` or `|` (one for all the `|`s
+    /// of a group).
+    fn push_pseudo(&mut self, item: Item) -> Result<(), SyntaxError> {
+        let bars = self.bars.last_mut().expect("bars");
+        match item {
+            Item::Bar if *bars => {}
+            Item::Bar => {
+                *bars = true;
+                self.nodes += 1;
+            }
+            _ => {
+                self.bars.push(false);
+                self.nodes += 1;
+            }
+        }
+        self.maybe_concat();
+        self.stack.push(item);
+        self.check_size(1, None)
+    }
+
+    /// Pushes a clean class.
+    fn push_class(&mut self, class: &[(u32, u32)]) -> Result<(), SyntaxError> {
+        self.push_node(class_hir(class), 2 * class.len(), Kind::Class)
+    }
+
+    /// Go's `checkSize` of a node of size `size` just created (a `{...}`
+    /// repetition with count `repeat`).  Like Go, sizes aren't checked
+    /// until the number of nodes times the product of the repeat counts
+    /// reaches [`MAX_SIZE`], so a long literal string is limited only by
+    /// [`MAX_RUNES`].
+    fn check_size(&mut self, size: i64, repeat: Option<i64>) -> Result<(), SyntaxError> {
+        if !self.tracking {
+            if let Some(n) = repeat {
+                let n = n.max(1);
+                self.repeats = if n > MAX_SIZE / self.repeats {
+                    MAX_SIZE
+                } else {
+                    self.repeats * n
+                };
+            }
+            if self.nodes < MAX_SIZE / self.repeats {
+                return Ok(());
+            }
+            self.tracking = true;
+            let large = |item: &Item| matches!(item, Item::Atom { size, .. } if *size > MAX_SIZE);
+            if self.stack.iter().any(large) {
+                return Err(self.err(ErrorCode::Large, self.whole));
+            }
+        }
+        if size > MAX_SIZE {
+            return Err(self.err(ErrorCode::Large, self.whole));
+        }
+        Ok(())
     }
 
     fn parse(mut self) -> Result<Translated, SyntaxError> {
@@ -537,37 +695,63 @@ impl Parser<'_> {
                         pos += self.parse_perl_flags(t)?;
                     } else {
                         self.names.push(String::new());
-                        self.stack.push(Item::Paren {
-                            cap: true,
+                        self.push_pseudo(Item::Paren {
+                            cap: Some(self.names.len() as u32 - 1),
                             saved: self.flags,
-                            prefix: String::new(),
-                        });
+                        })?;
                         pos += 1;
                     }
                 }
                 b'|' => {
-                    self.stack.push(Item::Bar);
+                    self.push_pseudo(Item::Bar)?;
                     pos += 1;
                 }
                 b')' => {
                     self.parse_right_paren()?;
                     pos += 1;
                 }
-                b'^' | b'$' | b'.' => {
-                    self.push_atom((t.as_bytes()[0] as char).to_string());
+                b'^' => {
+                    let look = if self.flags.multiline {
+                        Look::StartLF
+                    } else {
+                        Look::Start
+                    };
+                    self.push_atom(Hir::look(look), 0)?;
+                    pos += 1;
+                }
+                b'$' => {
+                    let look = if self.flags.multiline {
+                        Look::EndLF
+                    } else {
+                        Look::End
+                    };
+                    self.push_atom(Hir::look(look), 0)?;
+                    pos += 1;
+                }
+                b'.' => {
+                    let dot = if self.flags.dotnl {
+                        hir::Dot::AnyChar
+                    } else {
+                        hir::Dot::AnyCharExceptLF
+                    };
+                    self.push_node(Hir::dot(dot), 0, Kind::Class)?;
                     pos += 1;
                 }
                 b'[' => pos += self.parse_class(t)?,
                 b'*' | b'+' | b'?' => {
-                    let op = (t.as_bytes()[0] as char).to_string();
-                    let after = self.repeat(&op, None, pos, pos + 1, last_repeat)?;
+                    let counts = match t.as_bytes()[0] {
+                        b'*' => (0, -1),
+                        b'+' => (1, -1),
+                        _ => (0, 1),
+                    };
+                    let after = self.repeat(counts, false, pos, pos + 1, last_repeat)?;
                     repeat = Some(pos);
                     pos = after;
                 }
                 b'{' => match parse_repeat(t) {
                     None => {
                         // If the repeat cannot be parsed, { is a literal.
-                        self.literal('{' as u32);
+                        self.literal('{' as u32)?;
                         pos += 1;
                     }
                     Some((min, max, n)) => {
@@ -579,14 +763,7 @@ impl Parser<'_> {
                         {
                             return Err(self.err(ErrorCode::InvalidRepeatSize, &whole[pos..after]));
                         }
-                        let op = if max == min {
-                            format!("{{{min}}}")
-                        } else if max < 0 {
-                            format!("{{{min},}}")
-                        } else {
-                            format!("{{{min},{max}}}")
-                        };
-                        let after = self.repeat(&op, Some((min, max)), pos, after, last_repeat)?;
+                        let after = self.repeat((min, max), true, pos, after, last_repeat)?;
                         repeat = Some(pos);
                         pos = after;
                     }
@@ -594,7 +771,7 @@ impl Parser<'_> {
                 b'\\' => pos += self.parse_backslash(t)?,
                 _ => {
                     let (c, n) = next_rune(t);
-                    self.literal(c);
+                    self.literal(c)?;
                     pos += n;
                 }
             }
@@ -607,12 +784,13 @@ impl Parser<'_> {
         {
             return Err(self.err(ErrorCode::MissingParen, whole));
         }
-        let (rust, height, _) = collapse(std::mem::take(&mut self.stack));
+        let items = std::mem::take(&mut self.stack);
+        let Collapsed { hir, height, .. } = self.collapse(items)?;
         if height > MAX_HEIGHT {
             return Err(self.err(ErrorCode::NestingDepth, whole));
         }
         Ok(Translated {
-            rust,
+            hir,
             names: self.names,
         })
     }
@@ -633,11 +811,10 @@ impl Parser<'_> {
                 return Err(self.err(ErrorCode::InvalidNamedCapture, capture));
             }
             self.names.push(name.to_string());
-            self.stack.push(Item::Paren {
-                cap: true,
+            self.push_pseudo(Item::Paren {
+                cap: Some(self.names.len() as u32 - 1),
                 saved: self.flags,
-                prefix: String::new(),
-            });
+            })?;
             return Ok(end + 1);
         }
         // Non-capturing group.  Might also twiddle Perl flags.
@@ -679,18 +856,10 @@ impl Parser<'_> {
                     }
                     if c == ':' {
                         // Open a new group.
-                        let prefix = if flags == self.flags {
-                            String::new()
-                        } else {
-                            flags.rust()
-                        };
-                        self.stack.push(Item::Paren {
-                            cap: false,
+                        self.push_pseudo(Item::Paren {
+                            cap: None,
                             saved: self.flags,
-                            prefix,
-                        });
-                    } else {
-                        self.stack.push(Item::Flag(flags.rust()));
+                        })?;
                     }
                     self.flags = flags;
                     return Ok(pos);
@@ -708,36 +877,58 @@ impl Parser<'_> {
             .iter()
             .rposition(|item| matches!(item, Item::Paren { .. }))
         else {
+            // Go collapses the expression, checking its limits, first.
+            let items = std::mem::take(&mut self.stack);
+            self.collapse(items)?;
             return Err(self.err(ErrorCode::UnexpectedParen, self.whole));
         };
         let items = self.stack.split_off(k + 1);
-        let Some(Item::Paren { cap, saved, prefix }) = self.stack.pop() else {
+        let Some(Item::Paren { cap, saved }) = self.stack.pop() else {
             unreachable!("paren");
         };
+        self.bars.pop();
         // Restore flags at time of paren.
         self.flags = saved;
-        let single = items.len() == 1 && matches!(items[0], Item::Atom { .. });
-        let (inner, mut height, prod) = collapse(items);
-        let text = if cap {
+        let Collapsed {
+            mut hir,
+            mut height,
+            prod,
+            mut size,
+            mut runes,
+            ..
+        } = self.collapse(items)?;
+        if let Some(index) = cap {
+            // A capture reuses the paren's node.
             height += 1;
-            format!("({inner})")
-        } else if prefix.is_empty() && single {
-            inner
-        } else {
-            format!("(?:{prefix}{inner})")
-        };
-        self.stack.push(Item::Atom { text, height, prod });
+            size += 2;
+            runes = 0;
+            hir = Hir::capture(hir::Capture {
+                index,
+                name: None,
+                sub: Box::new(hir),
+            });
+        }
+        self.add_runes(runes)?;
+        self.stack.push(Item::Atom {
+            hir,
+            height,
+            prod,
+            size,
+            kind: Kind::Other,
+            runes,
+        });
+        self.check_size(size, None)?;
         Ok(())
     }
 
-    /// Go's `repeat`: applies the repetition operator `op` (counts
-    /// `counts` for a `{...}` operator) at `before` and ending at `after`
-    /// to the atom on top of the stack, returning the end of the operator
-    /// including a `?` that makes it non-greedy.
+    /// Go's `repeat`: applies the repetition with counts `min` and `max`
+    /// (-1 for none), a `{...}` operator if `counted`, at `before` and
+    /// ending at `after` to the atom on top of the stack, returning the
+    /// end of the operator including a `?` that makes it non-greedy.
     fn repeat(
         &mut self,
-        op: &str,
-        counts: Option<(i64, i64)>,
+        (min, max): (i64, i64),
+        counted: bool,
         before: usize,
         mut after: usize,
         last_repeat: Option<usize>,
@@ -752,15 +943,26 @@ impl Parser<'_> {
             // In Perl it is not allowed to stack repetition operators.
             return Err(self.err(ErrorCode::InvalidRepeatOp, &whole[last..after]));
         }
-        let top = self
-            .stack
-            .iter_mut()
-            .rev()
-            .find(|item| !matches!(item, Item::Flag(_)));
-        let Some(Item::Atom { text, height, prod }) = top else {
+        let Some(Item::Atom {
+            size, kind, runes, ..
+        }) = self.stack.last_mut()
+        else {
             return Err(self.err(ErrorCode::MissingRepeatArgument, &whole[before..after]));
         };
-        if let Some((min, max)) = counts {
+        *size = repeat_size(min, max, *size);
+        *kind = Kind::Other;
+        *runes = 0;
+        let size = *size;
+        self.nodes += 1;
+        let n = if max == -1 { min } else { max };
+        self.check_size(size, counted.then_some(n))?;
+        let Some(Item::Atom {
+            hir, height, prod, ..
+        }) = self.stack.last_mut()
+        else {
+            unreachable!("atom");
+        };
+        if counted {
             let m = if max < 0 { min } else { max } as u32;
             *prod = if m == 0 {
                 0
@@ -774,8 +976,13 @@ impl Parser<'_> {
                 ));
             }
         }
-        let lazy = if nongreedy { "?" } else { "" };
-        *text = format!("(?:{text}){op}{lazy}");
+        let sub = std::mem::replace(hir, Hir::empty());
+        *hir = Hir::repetition(hir::Repetition {
+            min: min as u32,
+            max: u32::try_from(max).ok(),
+            greedy: !nongreedy,
+            sub: Box::new(sub),
+        });
         *height += 1;
         if *height > MAX_HEIGHT {
             return Err(SyntaxError::new(ErrorCode::NestingDepth, whole));
@@ -787,11 +994,11 @@ impl Parser<'_> {
     fn parse_backslash(&mut self, t: &str) -> Result<usize, SyntaxError> {
         let b = t.as_bytes();
         if b.len() >= 2 {
-            let atom = match b[1] {
-                b'A' => Some(r"\A"),
-                b'b' => Some(r"(?-u:\b)"),
-                b'B' => Some(r"(?-u:\B)"),
-                b'z' => Some(r"\z"),
+            let look = match b[1] {
+                b'A' => Some(Look::Start),
+                b'b' => Some(Look::WordAscii),
+                b'B' => Some(Look::WordAsciiNegate),
+                b'z' => Some(Look::End),
                 b'C' => return Err(self.err(ErrorCode::InvalidEscape, &t[..2])),
                 b'Q' => {
                     // \Q ... \E: the ... is always literals.
@@ -801,28 +1008,28 @@ impl Parser<'_> {
                         None => (rest, t.len()),
                     };
                     for c in lit_text.chars() {
-                        self.literal(c as u32);
+                        self.literal(c as u32)?;
                     }
                     return Ok(n);
                 }
                 _ => None,
             };
-            if let Some(atom) = atom {
-                self.push_atom(atom.to_string());
+            if let Some(look) = look {
+                self.push_atom(Hir::look(look), 0)?;
                 return Ok(2);
             }
         }
         if let Some((class, n)) = self.parse_unicode_class(t)? {
-            self.push_atom(render_class(&clean_class(class)));
+            self.push_node(class.1.clone(), 2 * class.0.len(), Kind::Class)?;
             return Ok(n);
         }
         if let Some(group) = perl_group(t) {
             let class = clean_class(self.group(group));
-            self.push_atom(render_class(&class));
+            self.push_class(&class)?;
             return Ok(2);
         }
         let (c, n) = self.parse_escape(t)?;
-        self.literal(c);
+        self.literal(c)?;
         Ok(n)
     }
 
@@ -910,10 +1117,14 @@ impl Parser<'_> {
         }
     }
 
-    /// Go's `parseUnicodeClass`: the code points of a `\p` or `\P` class
-    /// at the start of `s` and its length, or `None` if `s` doesn't start
-    /// with one.
-    fn parse_unicode_class(&self, s: &str) -> Result<Option<(Class, usize)>, SyntaxError> {
+    /// Go's `parseUnicodeClass`: the (clean) code points and IR of a `\p`
+    /// or `\P` class at the start of `s` and its length, or `None` if `s`
+    /// doesn't start with one.
+    #[allow(clippy::type_complexity)]
+    fn parse_unicode_class(
+        &mut self,
+        s: &str,
+    ) -> Result<Option<(Rc<(Class, Hir)>, usize)>, SyntaxError> {
         let b = s.as_bytes();
         if b.len() < 2 || b[0] != b'\\' || (b[1] != b'p' && b[1] != b'P') {
             return Ok(None);
@@ -935,16 +1146,24 @@ impl Parser<'_> {
             negate = !negate;
             name = rest;
         }
-        let Some((table, fold, tnegate)) = gounicode::unicode_class(&canonical_name(name)) else {
+        let name = canonical_name(name);
+        let Some((table, fold, tnegate)) = gounicode::unicode_class(&name) else {
             return Err(self.err(ErrorCode::InvalidCharRange, seq));
         };
+        let key = (name, self.flags.fold && fold, negate != tnegate);
+        if let Some(class) = self.unicode_classes.get(&key) {
+            return Ok(Some((class.clone(), seq.len())));
+        }
         let mut class = gounicode::table_ranges(table);
-        if self.flags.fold && fold {
+        if key.1 {
             class = fold_class(&class);
         }
-        if negate != tnegate {
+        if key.2 {
             class = negate_class(&class);
         }
+        let hir = class_hir(&class);
+        let class = Rc::new((class, hir));
+        self.unicode_classes.insert(key, class.clone());
         Ok(Some((class, seq.len())))
     }
 
@@ -980,7 +1199,7 @@ impl Parser<'_> {
             }
             // Look for Unicode character group like \p{Han}.
             if let Some((c, n)) = self.parse_unicode_class(t)? {
-                class.extend(c);
+                class.extend_from_slice(&c.0);
                 pos += n;
                 continue;
             }
@@ -1015,7 +1234,7 @@ impl Parser<'_> {
         if negate {
             class = negate_class(&class);
         }
-        self.push_atom(render_class(&class));
+        self.push_class(&class)?;
         Ok(pos + 1)
     }
 
@@ -1031,41 +1250,134 @@ impl Parser<'_> {
     }
 }
 
-/// Joins the items of a group (or the whole expression), returning its
-/// text, height and repeat product.
-fn collapse(items: Vec<Item>) -> (String, u32, u32) {
-    let mut text = String::new();
-    let mut height = 0;
-    let mut prod = 0;
-    let mut atoms = 0;
-    let mut bars = false;
-    for item in items {
-        match item {
+/// Whether `items` ends in two literals, which Go's `maybeConcat` merges.
+fn two_literals(items: &[Item]) -> bool {
+    let literal = |item: &Item| {
+        matches!(
+            item,
             Item::Atom {
-                text: t,
-                height: h,
-                prod: p,
-            } => {
-                text.push_str(&t);
-                height = height.max(h);
-                prod = prod.max(p);
-                atoms += 1;
+                kind: Kind::Literal,
+                ..
             }
-            Item::Bar => {
-                text.push('|');
-                bars = true;
+        )
+    };
+    matches!(items, [.., a, b] if literal(a) && literal(b))
+}
+
+/// A group (or the whole expression) collapsed.
+struct Collapsed {
+    hir: Hir,
+    height: u32,
+    /// See [`Item::Atom`].
+    prod: u32,
+    /// Go's `calcSize`, without the factoring of alternations Go does
+    /// first.
+    size: i64,
+    /// The number of nodes Go would create.
+    nodes: i64,
+    /// The runes Go counts again pushing its concatenations and
+    /// alternation when they're a single literal or class.
+    repushed: usize,
+    /// The runes of the result if it's a single literal or class.
+    runes: usize,
+}
+
+/// Joins the items of a group (or the whole expression).
+fn collapse(items: Vec<Item>) -> Collapsed {
+    let mut c = Collapsed {
+        hir: Hir::empty(),
+        height: 0,
+        prod: 0,
+        size: 0,
+        nodes: 0,
+        repushed: 0,
+        runes: 0,
+    };
+    let mut alts = Vec::new();
+    let mut atoms = 0;
+    // The number of alternatives Go keeps, after merging adjacent ones
+    // that are each a literal character or class into one class (Go's
+    // `swapVerticalBar`), and whether the last is such a class.
+    let mut kept = 0;
+    let mut last_class = false;
+    let mut items = items.into_iter();
+    loop {
+        // An alternative.
+        let mut concat = Vec::new();
+        let mut size = 0;
+        let mut runes = 0;
+        let mut kinds = Vec::new();
+        let mut bar = false;
+        for item in items.by_ref() {
+            match item {
+                Item::Atom {
+                    hir,
+                    height,
+                    prod,
+                    size: s,
+                    kind,
+                    runes: r,
+                } => {
+                    concat.push(hir);
+                    size += s;
+                    runes += r;
+                    kinds.push(kind);
+                    c.height = c.height.max(height);
+                    c.prod = c.prod.max(prod);
+                    atoms += 1;
+                }
+                Item::Bar => {
+                    bar = true;
+                    break;
+                }
+                Item::Paren { .. } => unreachable!("paren in group"),
             }
-            Item::Flag(t) => text.push_str(&t),
-            Item::Paren { .. } => unreachable!("paren in group"),
+        }
+        alts.push(Hir::concat(concat));
+        // Go makes a concatenation of two or more, or an empty match for
+        // none, and pushes it, but merges a run of literal characters
+        // into one node first.
+        c.nodes += i64::from(kinds.len() != 1);
+        let one_literal = kinds.len() > 1 && kinds.iter().all(|&k| k == Kind::Literal);
+        if kinds.len() == 1 || one_literal {
+            c.repushed += runes;
+        }
+        let class = kinds.len() == 1 && kinds[0].is_char_class();
+        if class && last_class {
+            // Merged into the preceding alternative, reusing its node.
+            c.nodes -= 1;
+        } else {
+            kept += 1;
+            c.size += size.max(1);
+            c.runes = if kinds.len() == 1 || one_literal {
+                runes
+            } else {
+                0
+            };
+        }
+        last_class = class;
+        if !bar {
+            break;
         }
     }
     if atoms > 1 {
-        height += 1;
+        c.height += 1;
     }
-    if bars {
-        height += 1;
+    if alts.len() > 1 {
+        c.height += 1;
+        c.hir = Hir::alternation(alts);
+    } else {
+        c.hir = alts.pop().expect("one");
     }
-    (text, height, prod)
+    if kept > 1 {
+        c.nodes += 1;
+        c.size += kept - 1;
+        c.runes = 0;
+    } else {
+        // Go pushes the single alternative again.
+        c.repushed += c.runes;
+    }
+    c
 }
 
 /// Go's `parseRepeat`: the counts of a `{min,max}` at the start of `s`
@@ -1351,6 +1663,35 @@ mod tests {
         assert_eq!(err(&deep), "<nil>");
         assert_eq!(err(&"a*".repeat(3000)), "<nil>");
         assert_eq!(err(r"\pL{1000}"), "<nil>");
+    }
+
+    /// Go's size limits, at the boundaries Go 1.27 has.
+    #[test]
+    fn large() {
+        let large = |expr: &str| {
+            let t = translate(expr);
+            matches!(
+                t,
+                Err(SyntaxError {
+                    code: ErrorCode::Large,
+                    ..
+                })
+            )
+        };
+        // Runes: 684 ranges in \pL, more folded.
+        assert!(!large(&r"\pL".repeat(24528)));
+        assert!(large(&r"\pL".repeat(24529)));
+        assert!(!large(&format!("(?i){}", r"\pL".repeat(24492))));
+        assert!(large(&format!("(?i){}", r"\pL".repeat(24493))));
+        // Size.
+        assert!(!large(&"a{1000}".repeat(3355)));
+        assert!(large(&"a{1000}".repeat(3356)));
+        assert!(large(&format!("{}a{{1000}})", "a{1000}".repeat(3355))));
+        // Size, once the node count reaches Go's limit.
+        assert!(!large(&"ab*".repeat(1118480)));
+        assert!(large(&"ab*".repeat(1118481)));
+        // The first error Go finds.
+        assert!(large(&format!("{})", r"\pL".repeat(24529))));
     }
 
     fn submatch(expr: &str, s: &str) -> Option<Vec<String>> {

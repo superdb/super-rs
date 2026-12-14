@@ -1307,6 +1307,36 @@ differences.
 - Why: one result on every platform.  Rust's libm differs from both.
 - Where: `crates/superdb-runtime/src/expr/function/math/gomath.rs`.
 
+## functions: regexp "expression too large" comes sooner
+
+- What: Rust checks Go's own limits as Go's parser does (runes in the
+  parse tree, and the estimated program size once nodes times repeat
+  counts gets big), and these agree with Go 1.27 exactly on the shapes
+  measured.  But Rust's regexp engine (regex-automata's meta regex)
+  compiles to an NFA over bytes with a 256 MB limit, so some patterns
+  Go accepts are too large in Rust.  The largest N that each accepts
+  for the pattern repeated N times:
+    pattern    Go 1.27    Rust
+    \pL        24528      6194
+    (?i)\pL    24492      6190
+    .          3355443    268435
+    \w         3355443    2796200
+    a|         16777216   7456531
+    a          11184810   8388601
+    é          11184810   4194300
+    𝄞          11184810   2097150
+    a{1000}    3355       3355
+    ab*        1118480    1118480
+    ()         1677720    1677720
+  Go also factors common prefixes out of alternations before measuring
+  them, which Rust doesn't, so a large alternation with common prefixes
+  can be too large in Rust only.
+- Why: a Unicode class is one instruction to Go and hundreds of NFA
+  states (about ten for `.`) to the byte-based NFA; raising the limit
+  to accept all Go does would cost many GB to compile.
+- Where: `crates/superdb-runtime/src/expr/function/goregexp.rs`
+  (`NFA_SIZE_LIMIT`, `Parser::check_size`, `collapse`).
+
 ## functions: not yet ported
 
 - What: parse_uri (Go wraps `net/url.Parse`), date strings in layouts
