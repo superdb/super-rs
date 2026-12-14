@@ -2110,3 +2110,20 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/index.rs` (`lookup_map`);
   Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
+
+## optimizer: a regexp match of a surrogate escape becomes a match of U+FFFD (Go bug, fixed in Rust)
+
+- What: Go's optimizer rewrites a regexp match whose pattern is a
+  literal as a string match (`StringMatchExpr`), and a literal with a
+  surrogate escape becomes U+FFFD (`string(re.Rune)`), so
+  `echo '"�"' | super -s -c 'values this ~ "\\x{D800}"' -` gives
+  `true` (the DAG has `contains(this, "�")`).  A surrogate matches
+  nothing in valid UTF-8, so the regexp itself never matches.  Rust's
+  optimizer leaves such a pattern a regexp match, which gives `false`.
+  This is the compiler's side of the grep bug in "functions: wrong
+  results (Go bug)".
+- Where: `crates/superdb-compiler/src/optimizer/stringmatch.rs`
+  (`string_match_of`); Go's `compiler/optimizer/stringmatch.go`.  The
+  runtime's differential test (`crates/superdb-runtime/tests/search.rs`)
+  runs Go's DAGs, so it lists this as an expected difference.  Not yet
+  fixed in Go.

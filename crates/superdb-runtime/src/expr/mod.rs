@@ -19,15 +19,16 @@
 //! | [`literal`]    | `literal.go`                                     |
 //! | [`literalcast`]| `cast.go`                                        |
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
+//! | [`matchexpr`]  | `match.go`                                       |
 //! | [`merge`]      | `vector/vbuild/merge.go`                         |
 //! | [`order`]      | `orderValues` and its helpers in `compare.go`    |
 //! | [`predicatewalk`] | `PredicateWalk` in `logic.go`                 |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`sortcmp`]    | `sortcmp.go`                                     |
-//! | [`search`]     | `search.go`, the regexp matcher in `matcher.go`  |
+//! | [`search`]     | `search.go`, `matcher.go`, and `StringContainsFold` in `runtime/sam/expr/filter.go` |
 //! | [`slice`]      | `slice.go`                                       |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
-//! | [`typeassert`] | `IsType` in `typeassert.go`                      |
+//! | [`typeassert`] | `typeassert.go`                                  |
 
 pub mod agg;
 pub mod aggregator;
@@ -46,6 +47,7 @@ pub mod listexpr;
 pub mod literal;
 pub mod literalcast;
 pub mod logic;
+pub mod matchexpr;
 pub mod merge;
 pub mod order;
 pub mod predicatewalk;
