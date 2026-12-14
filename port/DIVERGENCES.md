@@ -1339,6 +1339,14 @@ differences.
     Rust returns the error.
   - search skips a view's index on error and option vectors, which
     would give a result of the wrong length (found by reading).
+  - grep with a pattern that is a literal containing a surrogate
+    escape searches for U+FFFD: the regexp matcher's literal fast path
+    (`expr.ParseLiteral`) skips literals holding U+FFFD but not ones
+    holding a surrogate, which `string(re.Rune)` turns into U+FFFD,
+    and then does a plain substring search, so `values grep("\\x{D800}", "a\ufffdb")` gives `true`,
+    though `grep("\\x{D800}|z", "a\ufffdb")` gives `false`.  A
+    surrogate matches nothing in valid UTF-8, and Rust gives `false`
+    for both.
 - Where: `crates/superdb-runtime/src/expr/cast/`,
   `expr/function/math/strftime.rs`, `expr/function/math.rs`,
   `expr/function/string.rs`, `expr/defuse.rs`, `expr/downcast.rs`,

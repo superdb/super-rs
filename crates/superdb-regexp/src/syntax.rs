@@ -309,6 +309,34 @@ impl Re {
 
 type R<T> = Result<T, SyntaxError>;
 
+/// A map from node to value, as a vector indexed by node.
+struct IdMap<T>(Vec<Option<T>>);
+
+impl<T> Default for IdMap<T> {
+    fn default() -> Self {
+        IdMap(Vec::new())
+    }
+}
+
+impl<T: Copy> IdMap<T> {
+    fn get(&self, id: Id) -> Option<T> {
+        self.0.get(id).copied().flatten()
+    }
+
+    fn insert(&mut self, id: Id, v: T) {
+        if id >= self.0.len() {
+            self.0.resize_with(id + 1, || None);
+        }
+        self.0[id] = Some(v);
+    }
+
+    fn remove(&mut self, id: Id) {
+        if let Some(v) = self.0.get_mut(id) {
+            *v = None;
+        }
+    }
+}
+
 struct Parser {
     flags: Flags,
     stack: Vec<Id>,
@@ -318,8 +346,10 @@ struct Parser {
     num_regexp: i32,
     num_runes: usize,
     repeats: i64,
-    height: Option<HashMap<Id, i32>>,
-    size: Option<HashMap<Id, i64>>,
+    /// Go's `height` and `size` maps, keyed by node, by index here (the
+    /// ids are dense): `None` until Go would make the map.
+    height: Option<IdMap<i32>>,
+    size: Option<IdMap<i64>>,
     /// The name of each capture group, "" for an unnamed one, with the
     /// whole match (group 0) first.
     names: Vec<String>,
@@ -381,7 +411,7 @@ impl Parser {
 
     fn reuse(&mut self, id: Id) {
         if let Some(h) = &mut self.height {
-            h.remove(&id);
+            h.remove(id);
         }
         self.free.push(id);
     }
@@ -419,7 +449,7 @@ impl Parser {
             if (self.num_regexp as i64) < MAX_SIZE / self.repeats {
                 return Ok(());
             }
-            self.size = Some(HashMap::new());
+            self.size = Some(IdMap::default());
             for re in self.stack.clone() {
                 self.check_size(re)?;
             }
@@ -432,31 +462,35 @@ impl Parser {
 
     fn calc_size(&mut self, id: Id, force: bool) -> i64 {
         grow(|| {
-            if !force && let Some(size) = self.size.as_ref().and_then(|m| m.get(&id)) {
-                return *size;
+            if !force && let Some(size) = self.size.as_ref().and_then(|m| m.get(id)) {
+                return size;
             }
             let re = &self.res[id];
             let (op, min, max, nrune) = (re.op, re.min as i64, re.max as i64, re.rune.len());
-            let subs = re.sub.clone();
+            let nsub = re.sub.len();
+            // The subs are read by index, not copied: a concatenation's
+            // size is recalculated each time something is pushed onto it.
+            let sum_subs = |p: &mut Parser| {
+                (0..nsub).fold(0i64, |s, i| {
+                    let sub = p.res[id].sub[i];
+                    s.saturating_add(p.calc_size(sub, false))
+                })
+            };
             let size: i64 = match op {
                 Op::Literal => nrune as i64,
                 // Star can be 1+ or 2+; assume 2 pessimistically.
-                Op::Capture | Op::Star => 2i64.saturating_add(self.calc_size(subs[0], false)),
-                Op::Plus | Op::Quest => 1i64.saturating_add(self.calc_size(subs[0], false)),
-                Op::Concat => subs
-                    .iter()
-                    .fold(0i64, |s, &sub| s.saturating_add(self.calc_size(sub, false))),
+                Op::Capture | Op::Star => 2i64.saturating_add(sum_subs(self)),
+                Op::Plus | Op::Quest => 1i64.saturating_add(sum_subs(self)),
+                Op::Concat => sum_subs(self),
                 Op::Alternate => {
-                    let mut s = subs
-                        .iter()
-                        .fold(0i64, |s, &sub| s.saturating_add(self.calc_size(sub, false)));
-                    if subs.len() > 1 {
-                        s = s.saturating_add(subs.len() as i64 - 1);
+                    let mut s = sum_subs(self);
+                    if nsub > 1 {
+                        s = s.saturating_add(nsub as i64 - 1);
                     }
                     s
                 }
                 Op::Repeat => {
-                    let sub = self.calc_size(subs[0], false);
+                    let sub = sum_subs(self);
                     if max == -1 {
                         if min == 0 {
                             2i64.saturating_add(sub)
@@ -483,7 +517,7 @@ impl Parser {
             return Ok(());
         }
         if self.height.is_none() {
-            self.height = Some(HashMap::new());
+            self.height = Some(IdMap::default());
             for re in self.stack.clone() {
                 self.check_height(re)?;
             }
@@ -496,11 +530,12 @@ impl Parser {
 
     fn calc_height(&mut self, id: Id, force: bool) -> i32 {
         grow(|| {
-            if !force && let Some(h) = self.height.as_ref().and_then(|m| m.get(&id)) {
-                return *h;
+            if !force && let Some(h) = self.height.as_ref().and_then(|m| m.get(id)) {
+                return h;
             }
             let mut h = 1;
-            for sub in self.res[id].sub.clone() {
+            for i in 0..self.res[id].sub.len() {
+                let sub = self.res[id].sub[i];
                 h = h.max(1 + self.calc_height(sub, false));
             }
             if let Some(m) = &mut self.height {

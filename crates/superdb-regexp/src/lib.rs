@@ -148,11 +148,17 @@ impl Regexp {
         // crate's) misses a match when it first finds an empty match that
         // splits a character and so doesn't count: `ſ|(?-u:\B)` on "sſS",
         // where \B holds between ſ's two bytes, finds ſ but doesn't match.
-        // Its find gets it right.
-        if self.empty {
-            return self.re.find(s).is_some();
-        }
-        self.re.is_match(s)
+        // Its find gets it right, but find runs to the end of the match
+        // (all of a 10 MB string for `(?s).*`), so it's asked only when
+        // is_match says no to a pattern that can match empty.
+        self.re.is_match(s) || self.empty && self.find_fallback(s)
+    }
+
+    /// The fallback of [`Regexp::is_match`].
+    fn find_fallback(&self, s: &str) -> bool {
+        #[cfg(test)]
+        tests::FALLBACKS.with(|n| n.set(n.get() + 1));
+        self.re.find(s).is_some()
     }
 
     /// Finds the groups of the match of `s` at `start..end`, in
@@ -734,6 +740,35 @@ mod tests {
         let m = re.find_submatch(s);
         assert_eq!(re.is_match(s), m.is_some(), "is_match: {expr} on {s:?}");
         m.map(|m| m.into_iter().map(str::to_string).collect())
+    }
+
+    thread_local! {
+        /// The number of times [`Regexp::is_match`] fell back on find.
+        pub(super) static FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// is_match falls back on find (which reads to the end of a match,
+    /// all of `s` here) only when the meta engine says no.
+    #[test]
+    fn is_match_falls_back_only_on_no() {
+        let s = "x".repeat(1 << 20);
+        for (expr, want, fallbacks) in [
+            ("(?s).*", true, 0),
+            ("[a-z]*", true, 0),
+            (r"\pL*", true, 0),
+            ("(?:ab)*", true, 0),
+            ("x", true, 0),
+            // Can't match empty: no fallback.
+            ("y", false, 0),
+            // Can match empty, but no: the fallback confirms it.
+            ("^z*$", false, 1),
+        ] {
+            let re = Regexp::compile(expr).unwrap();
+            FALLBACKS.with(|n| n.set(0));
+            let got = re.is_match(&s);
+            assert_eq!(got, want, "{expr}");
+            assert_eq!(FALLBACKS.with(|n| n.get()), fallbacks, "{expr}");
+        }
     }
 
     /// Matches as Go's FindStringSubmatch finds them.
