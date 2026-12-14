@@ -1802,21 +1802,45 @@ differences.
   `NewComparator` in Go's `runtime/sam/op/sort/sort.go`;
   `tests/sort.rs` (`guessed_key`).
 
-## sort: values of super(all) order by value, as top's do (Go bug)
+## sort, top and merge: super values in sort keys order as their defused values (Go bug)
 
-- What: Go's `sort` compares values of `super(all)` (e.g., `::any`)
-  with the sam comparator, which compares their bodies byte by byte, so
-  they come out in an order that isn't the ADM order and that differs
-  from `top`'s, which compares the values under them:
-  `echo '1::any "a"::any 0::any {x:1}::any null::any 2' | super -s -c
-  'sort this' -` gives `2 0 null {x:1} 1 "a"`, and `... -c 'top 10
-  this' -` gives `0 1 2 "a" {x:1} null`.  Rust's `sort` gives top's
-  order.
-- Why: `sort` and `top` should agree, and byte order of super bodies
-  isn't an order of values.
-- Where: `SortCol::new` (which rips super values) in
+- What: Rust defuses each sort key as it evaluates it, as the `defuse`
+  function would, so a key compares by the values under its super
+  values at every level: `1::any` sorts as `1`, `[1::any]` as `[1]`,
+  and `[super(-5::(int64|string),<int64>)]` as `[-5]`.  This holds for
+  sort (in memory and spilled), top and merge, with keys given or
+  guessed.  Go orders super values two other ways:
+  - Go's `sort` compares values of `super(all)` (e.g., `::any`) with
+    the sam comparator, which compares their bodies byte by byte, so
+    they come out in an order that isn't the ADM order and that differs
+    from `top`'s, which compares the values under them:
+    `echo '1::any "a"::any 0::any {x:1}::any null::any 2' | super -s -c
+    'sort this' -` gives `2 0 null {x:1} 1 "a"`, and `... -c 'top 10
+    this' -` gives `0 1 2 "a" {x:1} null`.  Rust gives top's order for
+    both.
+  - Go's `sort` and `top` both compare a super value nested in an array,
+    set, map, record or union as is: by its container's type, which
+    differs from that of the same container of plain values, and then by
+    its body.  `echo '[2::any] [1::any] ["a"::any] [1.5] [0] [3::any,1::any]'
+    | super -s -c 'sort this' -` (or `top 10 this`) gives
+    `[0] [1.5] [1] [2] [3,1] ["a"]`; Rust gives `[0] [1] [2] [3,1] [1.5]
+    ["a"]`, the order of the defused values (`values defuse(this) | sort
+    this` in Go).  Likewise `{x:2::any} {x:1::any} {x:1.5} {x:0}` sorts as
+    `{x:0} {x:1.5} {x:1} {x:2}` in Go and `{x:0} {x:1} {x:2} {x:1.5}` in
+    Rust, and `[super(-5::(int64|string),<int64>)]
+    [super(3::(int64|string),<int64>)] [2] [-7]` as `[-7] [2] [-5] [3]`
+    in Go and `[-7] [-5] [2] [3]` in Rust.
+  As `defuse` does, Rust doesn't defuse a super value under a named
+  type, which is a barrier to defusing.
+- Why: `sort` and `top` should agree, byte order of super bodies isn't
+  an order of values, and a value shouldn't sort differently for being
+  wrapped in a super type, which is an artifact of how it was fused.
+- Where: `Comparator::eval` (which defuses each key with `SuperDefuse`)
+  and `SortCol::new` (which rips top-level super values) in
   `crates/superdb-runtime/src/expr/sortcmp.rs`; Go's
-  `runtime/sam/expr/sort.go`; `tests/sort.rs` (`super_all_values`).
+  `runtime/sam/expr/sort.go` and `runtime/expr/sortcmp.go`;
+  `tests/sort.rs` (`super_all_values`, `super_values_sort_and_top`,
+  `super_values_guessed_key`, `super_values_merge`).
 
 ## sort: JSON keys fused into super values order by encoding (Go bug)
 
