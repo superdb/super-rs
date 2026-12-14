@@ -284,19 +284,31 @@ impl SuperDefuse {
             }
         };
         let inner = merge_same_types(&sctx, &self.eval1(&values));
-        // The elements have a super type (or this wouldn't be called), so
-        // empty lists are split out as lists of none, whatever the other
-        // lists' elements defuse to, as in Go.
-        let (tags, inners, offsets) = split_list_by_types(&sctx, &offsets, &inner, true);
+        let (tags, inners, offs) = split_list_by_types(&sctx, &offsets, &inner, false);
         let mut vals: Vec<Any> = inners
             .into_iter()
-            .zip(offsets)
+            .zip(offs)
             .map(|(inner, offsets)| new(inner, offsets))
             .collect();
-        if vals.len() > 1 {
-            return Dynamic::new(tags, vals).into();
+        let out = if vals.len() > 1 {
+            Dynamic::new(tags, vals).into()
+        } else {
+            vals.pop().unwrap()
+        };
+        if !has_empty_beside_others(&offsets) {
+            return out;
         }
-        vals.pop().unwrap()
+        let alone = {
+            let empty = pick(&values, &[]);
+            let typ = input.typ();
+            let one: Any = if is_set {
+                Set::new(typ, vec![0, 0], empty).into()
+            } else {
+                Array::new(typ, vec![0, 0], empty).into()
+            };
+            self.defuse_list(&one)
+        };
+        apart_empties(&sctx, out, &offsets, &alone)
     }
 
     fn defuse_map(&mut self, input: &Any) -> Any {
@@ -305,7 +317,19 @@ impl SuperDefuse {
         };
         let keys = self.eval1(&vmap.keys);
         let vals = self.eval1(&vmap.values);
-        split_map(&self.rctx.sctx, &vmap.offsets, &keys, &vals, true)
+        let out = split_map(&self.rctx.sctx, &vmap.offsets, &keys, &vals, false);
+        if !has_empty_beside_others(&vmap.offsets) {
+            return out;
+        }
+        let one: Any = superdb_vector::Map::new(
+            input.typ(),
+            vec![0, 0],
+            pick(&vmap.keys, &[]),
+            pick(&vmap.values, &[]),
+        )
+        .into();
+        let alone = self.defuse_map(&one);
+        apart_empties(&self.rctx.sctx, out, &vmap.offsets, &alone)
     }
 
     fn defuse_error(&mut self, input: &Any) -> Any {
@@ -467,4 +491,81 @@ fn flatten(types: Vec<Type>) -> Vec<Type> {
         add(&mut out, t);
     }
     superdb::unique_types(out)
+}
+
+/// Whether the lists or maps with offsets `offsets` include an empty one
+/// and a non-empty one.
+fn has_empty_beside_others(offsets: &[u32]) -> bool {
+    let mut empty = false;
+    let mut full = false;
+    for w in offsets.windows(2) {
+        if w[0] == w[1] {
+            empty = true;
+        } else {
+            full = true;
+        }
+    }
+    empty && full
+}
+
+/// `out` (the defused lists or maps with offsets `offsets`) with each empty
+/// one given the type `alone` has, which is what superdefuse gives for the
+/// empty one by itself.  So an empty container's result doesn't depend on
+/// its neighbors: only its super types become none, while its other
+/// element, key and value types are kept.  (Go gives it the type the
+/// neighbors' elements defuse to; see DIVERGENCES.md.)
+fn apart_empties(
+    sctx: &superdb_vector::types::Context,
+    out: Any,
+    offsets: &[u32],
+    alone: &Any,
+) -> Any {
+    let n = offsets.len() - 1;
+    let (tags, pieces) = match &out {
+        Any::Dynamic(d) => (d.tags.clone(), d.values.clone()),
+        _ => (vec![0; n], vec![out.clone()]),
+    };
+    let atyp = alone.typ();
+    let moved: Vec<bool> = (0..n)
+        .map(|i| offsets[i] == offsets[i + 1] && pieces[tags[i] as usize].typ() != atyp)
+        .collect();
+    if !moved.contains(&true) {
+        return out;
+    }
+    // The rows of each piece that stay, by their index in the piece.
+    let mut stay: Vec<Vec<u32>> = vec![Vec::new(); pieces.len()];
+    let mut seen = vec![0u32; pieces.len()];
+    for i in 0..n {
+        let t = tags[i] as usize;
+        if !moved[i] {
+            stay[t].push(seen[t]);
+        }
+        seen[t] += 1;
+    }
+    let mut new_tag = vec![u32::MAX; pieces.len()];
+    let mut values = Vec::new();
+    for (t, piece) in pieces.iter().enumerate() {
+        if stay[t].is_empty() {
+            continue;
+        }
+        new_tag[t] = values.len() as u32;
+        if stay[t].len() as u32 == seen[t] {
+            values.push(piece.clone());
+        } else {
+            values.push(pick(piece, &stay[t]));
+        }
+    }
+    let empty_tag = values.len() as u32;
+    let nmoved = moved.iter().filter(|&&m| m).count();
+    values.push(pick(alone, &vec![0; nmoved]));
+    let tags = (0..n)
+        .map(|i| {
+            if moved[i] {
+                empty_tag
+            } else {
+                new_tag[tags[i] as usize]
+            }
+        })
+        .collect();
+    merge_same_types(sctx, &Dynamic::new(tags, values).into())
 }

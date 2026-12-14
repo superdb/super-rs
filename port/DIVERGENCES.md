@@ -1255,7 +1255,7 @@ differences.
   `defuse`, `type_of_range`); Go's
   `runtime/expr/defuse.go`.  Not yet fixed in Go.
 
-## defuse: unions in the types of empty containers (Go bug)
+## defuse and superdefuse: types of empty containers (Go bug)
 
 - What: Go gives an empty container whose type has a union (an empty
   array of `[{a:int64|string}]`) the element type of other rows' lists
@@ -1273,12 +1273,24 @@ differences.
   `<{x:[none]}>`.  An empty list among non-empty ones in one value
   becomes a list of none as in the literal `[[],[1]]`
   (`<[[int64]|[none]]>`), as Go also gives when it splits the lists.
+  Superdefuse is the same in Go: `values typeof(superdefuse(this))`
+  on `[]::[super(bool|float64|int64)]` alone gives `<[none]>`, but
+  after `[super(1::(bool|float64|int64),<int64>)]` gives `<[int64]>`,
+  and `map{}::map{string:super(bool|int64)}` gives `<map{string:none}>`
+  alone but `<map{string:int64}>` after
+  `map{"a":super(1::(bool|int64),<int64>)}`.  Rust gives every empty
+  container the type superdefuse gives it alone (`<[none]>`,
+  `<map{string:none}>`): its super types become none and its other
+  types are kept.  In one value, `[[super(1::(bool|int64),<int64>)],
+  []::[super(bool|int64)]]` gives `<[[int64]|[none]]>` (Go
+  `<[[int64]]>`).  Non-empty containers come out as in Go.
 - Why: a function's result for a value mustn't depend on its
   neighbors, and it mustn't panic.  A union with no values defuses to
   none, as an empty union does elsewhere in defuse.
 - Where: `crates/superdb-runtime/src/expr/defuse.rs` (`defuse1`,
   `split_list_by_types` and `split_map` with `split_empty`,
-  `has_union`); Go's `runtime/expr/defuse.go`.  Not yet fixed in
+  `has_union`) and `expr/superdefuse.rs` (`apart_empties`); Go's
+  `runtime/expr/defuse.go` and `superdefuse.go`.  Not yet fixed in
   Go.
 
 ## superdefuse: union subtypes among other values (Go bug)

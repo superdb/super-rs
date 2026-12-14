@@ -458,18 +458,116 @@ fn superdefuse_union_subtypes() {
             format!("map{{{mk}:\"k\",{mj}:\"j\"}}"),
             "map{map{2.:false}:\"k\",map{1.:true}:\"j\"}",
         ),
-        // An empty list doesn't take its neighbors' element type.
-        (
-            format!(
-                "[{}]\n[]::[super(bool|float64|int64)]",
-                "super(1::(bool|float64|int64),<int64>)"
-            ),
-            "[1]\n[]",
-        ),
     ];
     let main = values(call("superdefuse", vec![this()]));
     for (input, want) in cases {
         assert_eq!(run(&main, &input).unwrap(), format!("{want}\n"), "{input}");
+    }
+}
+
+/// Superdefuse gives an empty list, set or map the type it gives the
+/// empty one alone, whatever its neighbors are, in other rows or in one
+/// value: its super types become none, and its other element, key and
+/// value types are kept.  Non-empty ones come out as alone too.  (Go's
+/// result for an empty one depends on its neighbors; see DIVERGENCES.md.)
+#[test]
+fn superdefuse_empty_containers() {
+    let typeof_sd = || call("typeof", vec![call("superdefuse", vec![this()])]);
+    let one = "super(1::(bool|int64),<int64>)";
+    let tru = "super(true::(bool|string),<bool|string>)";
+    let cases = [
+        // Alone, as in Go.
+        (
+            "map{}::map{string:super(bool|int64)}".to_string(),
+            "<map{string:none}>",
+        ),
+        (
+            "map{}::map{super(bool|int64):int64}".to_string(),
+            "<map{none:int64}>",
+        ),
+        (
+            "{a:map{}::map{string:super(bool|int64)}}".to_string(),
+            "<{a:map{string:none}}>",
+        ),
+        ("[]::[super(bool|float64|int64)]".to_string(), "<[none]>"),
+        ("set[]::set[super(bool|int64)]".to_string(), "<set[none]>"),
+        // After other rows.
+        (
+            format!("[{one}]\n[]::[super(bool|int64)]"),
+            "<[int64]>\n<[none]>",
+        ),
+        (
+            format!("[{tru}]\n[]::[super(bool|string)]"),
+            "<[bool|string]>\n<[none]>",
+        ),
+        (
+            format!("set[{one}]\nset[]::set[super(bool|int64)]"),
+            "<set[int64]>\n<set[none]>",
+        ),
+        (
+            format!("map{{\"a\":{one}}}\nmap{{}}::map{{string:super(bool|int64)}}"),
+            "<map{string:int64}>\n<map{string:none}>",
+        ),
+        (
+            format!("map{{\"a\":{tru}}}\nmap{{}}::map{{string:super(bool|string)}}"),
+            "<map{string:bool|string}>\n<map{string:none}>",
+        ),
+        (
+            format!("map{{{one}:1}}\nmap{{}}::map{{super(bool|int64):int64}}"),
+            "<map{int64:int64}>\n<map{none:int64}>",
+        ),
+        (
+            format!("{{a:map{{\"a\":{one}}}}}\n{{a:map{{}}::map{{string:super(bool|int64)}}}}"),
+            "<{a:map{string:int64}}>\n<{a:map{string:none}}>",
+        ),
+        // In one value, as the literal [[],[1]] is typed.
+        (
+            format!("[[]::[super(bool|string)],[{tru}]]"),
+            "<[[none]|[bool|string]]>",
+        ),
+        (
+            format!("[[{one}],[]::[super(bool|int64)]]"),
+            "<[[int64]|[none]]>",
+        ),
+    ];
+    for (input, want) in &cases {
+        let main = values(typeof_sd());
+        assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
+    }
+    // Filtered, so the vectors are views.
+    let main = filtered_values("<", "2", typeof_sd());
+    let input = format!("[{one},{one}] [{one}] []::[super(bool|int64)] [{tru}] [{tru},{tru}]");
+    assert_eq!(
+        run(&main, &input).unwrap(),
+        "<[int64]>\n<[none]>\n<[bool|string]>\n"
+    );
+    let main = values(call("superdefuse", vec![this()]));
+    assert_eq!(
+        run(&main, &format!("[{tru}]\n[]::[super(bool|string)]")).unwrap(),
+        "[true]::[bool|string]\n[]\n"
+    );
+}
+
+/// Superdefuse of a union of a named record and a named union (which
+/// overflowed the stack on a view of an empty vector of a union type).
+#[test]
+fn superdefuse_named_union_members() {
+    let main = values(call("superdefuse", vec![this()]));
+    let hdr = "type nu=int64|string\ntype nr={x:int64|string}";
+    let nr = "{x:1::(int64|string)}::nr";
+    for (input, want) in [
+        (
+            format!("[super({nr}::(nr|nu),<nr|nu>),super({nr}::(nr|nu),<nr>)]"),
+            "[{x:1}::nr,{x:1}::nr]::[nr|nu]",
+        ),
+        (
+            format!("[super(true::(bool|nr|nu),<bool|nr|nu>),super({nr}::(bool|nr|nu),<nr>)]"),
+            "[true,{x:1}::nr]::[nr|nu|bool]",
+        ),
+    ] {
+        let out = run(&main, &format!("{hdr}\n{input}")).unwrap();
+        let out: Vec<&str> = out.lines().filter(|l| !l.starts_with("type ")).collect();
+        assert_eq!(out, [want], "{input}");
     }
 }
 
@@ -514,4 +612,11 @@ fn defuse_named_unions() {
     ] {
         assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
     }
+    // A named union in an empty list's type is removed as an unnamed one
+    // is, whatever the other rows hold.
+    let main = values(call("typeof", vec![call("defuse", vec![this()])]));
+    assert_eq!(
+        run(&main, "type nu=int64|string\n[1::nu]\n[]::[nu]").unwrap(),
+        "<[int64]>\n<[none]>\n"
+    );
 }

@@ -45,6 +45,9 @@ const PRETTY: [usize; 2] = [4, 1];
 /// How long a Go run may take before it's killed and retried.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a Go run on an input Go is known to hang on may take.
+const KNOWN_HANG_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long a Go run that exceeded [`TIMEOUT`] may take when it's run
 /// again before it's counted as hung.  Runs take well under a second, but
 /// `cargo test` runs other tests alongside this one's parallel runs, and a
@@ -659,8 +662,23 @@ enum Outcome {
     Mismatch(String),
 }
 
+/// Whether Go is known to hang on the input named `name`.
+fn known_hang(name: &str) -> bool {
+    EXPECTED
+        .iter()
+        .any(|(n, why)| *n == name && why.ends_with(" hangs"))
+}
+
 fn compare(env: &Env, input: &Input) -> Outcome {
-    let text = run(&env.sup, &["-i", "sup", "-s", "-"], &input.data);
+    let args = ["-i", "sup", "-s", "-"];
+    let text = if known_hang(&input.name) {
+        // Not retried, which would hold off every other run, and given
+        // less time: Go's runs take well under a second, so this still
+        // sees a fix.
+        run_for(&env.sup, &args, &input.data, KNOWN_HANG_TIMEOUT)
+    } else {
+        run(&env.sup, &args, &input.data)
+    };
     // Go's anyio, not its SUP reader, skips a byte order mark.
     let data = input
         .data

@@ -117,28 +117,51 @@ fn has_union(typ: &Type) -> bool {
 fn union_dynamic_named(vec: &Any) -> Option<Any> {
     match vec {
         Any::Named(n) => union_dynamic_named(&n.any),
-        Any::Const(c) if vec.kind() == Kind::Union => {
-            union_dynamic_named(&pick(&c.any, &vec![0; vec.len() as usize]))
+        // Picking from a named vector gives a named vector.
+        Any::Const(_) | Any::View(_) if matches!(under_pick(vec), Some(Any::Named(_))) => {
+            union_dynamic_named(&pick_through(vec))
         }
-        Any::View(v) if vec.kind() == Kind::Union => union_dynamic_named(&pick(&v.any, &v.index)),
         _ => union_dynamic(vec),
     }
 }
 
 /// The Dynamic of the union vector `vec` (which may be a constant or view
-/// of one), or `None` if `vec` isn't one (e.g., it's a named vector).
+/// of one), or `None` if `vec` isn't one (e.g., it's a named vector, or an
+/// empty vector of a union type).
 pub(crate) fn union_dynamic(vec: &Any) -> Option<Any> {
-    if vec.kind() != Kind::Union {
-        // Picking from a constant gives a constant, so the cases below
-        // would recurse forever on one that isn't a union.
-        return None;
-    }
     match vec {
         Any::Union(_) => Some(deunion(vec)),
-        // Picking from a union gives a union.
-        Any::Const(c) => union_dynamic(&pick(&c.any, &vec![0; vec.len() as usize])),
-        Any::View(v) => union_dynamic(&pick(&v.any, &v.index)),
+        // Picking from a union gives a union, and from a constant a
+        // constant, so these recurse only on what holds a union.
+        Any::Const(_) | Any::View(_) if holds_union(vec) => union_dynamic(&pick_through(vec)),
         _ => None,
+    }
+}
+
+/// The vector under the constant or view `vec`.
+fn under_pick(vec: &Any) -> Option<&Any> {
+    match vec {
+        Any::Const(c) => Some(&c.any),
+        Any::View(v) => Some(&v.any),
+        _ => None,
+    }
+}
+
+/// Whether `vec` is a union or a constant or view of one.
+fn holds_union(vec: &Any) -> bool {
+    match vec {
+        Any::Union(_) => true,
+        Any::Const(_) | Any::View(_) => under_pick(vec).is_some_and(holds_union),
+        _ => false,
+    }
+}
+
+/// The vector under the constant or view `vec`, picked as `vec` picks it.
+fn pick_through(vec: &Any) -> Any {
+    match vec {
+        Any::Const(c) => pick(&c.any, &vec![0; vec.len() as usize]),
+        Any::View(v) => pick(&v.any, &v.index),
+        _ => vec.clone(),
     }
 }
 
@@ -671,5 +694,31 @@ mod tests {
             panic!("no Dynamic");
         };
         assert_eq!(d.tags.len(), 2);
+        // Picking from a view of an empty vector gives a view, so this
+        // recursed forever too.
+        let utyp = sctx.must_lookup_type_union(&[Type::INT64, Type::STRING]);
+        let empty: Any = Empty::new(utyp.clone()).into();
+        let view: Any = superdb_vector::View::new(empty, Vec::new()).into();
+        assert_eq!(view.kind(), Kind::Union);
+        assert!(union_dynamic(&view).is_none());
+        assert!(union_dynamic_named(&view).is_none());
+        // Nor does it recurse forever under a name.
+        let ntyp = sctx.lookup_type_named("nu", &utyp).unwrap();
+        let named: Any = superdb_vector::Named::new(ntyp.clone(), Empty::new(utyp).into()).into();
+        let view: Any = superdb_vector::View::new(named, Vec::new()).into();
+        assert!(union_dynamic_named(&view).is_none());
+        // A constant or view can wrap a named union directly (pick keeps
+        // views under names, but Const::new and View::new take any vector).
+        let u = vec_of(&sctx, &["1::(int64|string)"]);
+        let named: Any = superdb_vector::Named::new(ntyp, u).into();
+        for v in [
+            superdb_vector::Const::new(named.clone(), 2).into(),
+            superdb_vector::View::new(named, vec![0, 0]).into(),
+        ] {
+            let Some(Any::Dynamic(d)) = union_dynamic_named(&v) else {
+                panic!("no Dynamic");
+            };
+            assert_eq!(d.tags.len(), 2);
+        }
     }
 }
