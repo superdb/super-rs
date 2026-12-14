@@ -9,7 +9,6 @@ use superdb_vector::{
     Any, Array, Bool, Combiner, Error as ErrorVec, Kind, StringVec, bool_value, combine, pick,
     string_value, under,
 };
-use unicode_normalization::UnicodeNormalization;
 
 use super::goregexp::{Regexp, SyntaxError};
 use super::string::wrapped_error;
@@ -186,7 +185,7 @@ impl Grep {
     /// Go's `compile`.
     fn compile(&mut self, pattern: &str) -> Result<&mut Search, SyntaxError> {
         if self.cached.as_ref().is_none_or(|(p, _)| p != pattern) {
-            let nfc: String = pattern.nfc().collect();
+            let nfc = superdb::nfc(pattern);
             let search = Regexp::compile(&nfc).map(|re| {
                 Search::new(&self.rctx.sctx, Box::new(RegexpMatcher(re)), Box::new(This))
             });

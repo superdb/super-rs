@@ -653,13 +653,16 @@ differences.
 - What: Go's reader normalizes string values to NFC with
   golang.org/x/text, and quotes field names in `duplicate field`
   errors with `strconv.Quote`, which escapes what `unicode.IsPrint`
-  rejects.  Rust uses the `unicode-normalization` crate, whose Unicode
-  version can differ from Go's, and approximates `IsPrint` (control,
-  non-ASCII space and listed format characters are escaped).  Output
-  differs only for code points new in one Unicode version or rare
-  format characters.
+  rejects.  Rust uses the `unicode-normalization` crate, stream-safe
+  as x/text is (UAX #15: a CGJ breaks each run of more than 30
+  non-starters), but its Unicode version can differ from Go's, and
+  approximates `IsPrint` (control, non-ASCII space and listed format
+  characters are escaped).  Output differs only for code points new in
+  one Unicode version or rare format characters.  The SUP reader and
+  grep's pattern use the same NFC.
 - Why: the standard library has neither NFC nor Unicode categories.
-- Where: `crates/superdb-sio/src/jsonio/builder.rs`,
+- Where: `crates/superdb/src/nfc.rs`,
+  `crates/superdb-sio/src/jsonio/builder.rs`,
   `crates/superdb-sio/src/jsonio/mod.rs` (`go_quote`).
 
 ## jsonio: named map keys panic in Go's JSON writer (Go bug, fixed in Rust)
@@ -1222,8 +1225,29 @@ differences.
   build a union from computed member types deduplicate them, so no union
   with duplicate members is built from parsed or computed types.
 - Where: `crates/superdb-runtime/src/expr/defuse.rs` (the union case of
-  `defuse`, `subset_of_list`, `type_of_range`); Go's
+  `defuse`, `type_of_range`); Go's
   `runtime/expr/defuse.go`.  Not yet fixed in Go.
+
+## defuse: unions in the types of empty containers (Go bug)
+
+- What: when defuse's input holds no values under a union, as in an
+  empty array of `[{a:int64|string}]`, Go's result type depends on
+  the other rows in the batch, or Go panics.  With
+  `[{a:1::(int64|string)}]` before `[]::[{a:int64|string}]`,
+  `where len(this) == 0 | values typeof(defuse(this))` gives
+  `<[{a:int64}]>`.  With `[{a:"x"::(int64|string)}]` first it gives
+  `<[{a:string}]>`, and with both rows it gives `<[none]>`.  Without
+  the `where`, `echo '[]::[{a:int64|string}]' | super -s -c 'values
+  typeof(defuse(this))' -` panics ("index out of range [-1]"), as do
+  sets, maps and records holding such containers.  Rust always gives
+  none for the element (or key and value) types a union was in:
+  `<[none]>`, `<set[none]>`, `<map{none:none}>` and `<{x:[none]}>`.
+- Why: a function's result for a value mustn't depend on its
+  neighbors, and it mustn't panic.  A union with no values defuses to
+  none, as an empty union does elsewhere in defuse.
+- Where: `crates/superdb-runtime/src/expr/defuse.rs` (`defuse1`,
+  `defuse_map`, `has_union`); Go's `runtime/expr/defuse.go`.  Not yet
+  fixed in Go.
 
 ## cast: a type name may not be empty (Go bug)
 

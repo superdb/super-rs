@@ -303,3 +303,78 @@ fn downcast_maps() {
         assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
     }
 }
+
+/// The DAG of `from stdin | where len(this) <op> <n> | values <e>`, so
+/// `e` sees a view of the input.
+fn filtered_values(op: &str, n: &str, e: dag::Expr) -> dag::Main {
+    let mut main = values(e);
+    let pred = dag::BinaryExpr {
+        op: op.into(),
+        lhs: Some(call("len", vec![this()])),
+        rhs: Some(prim(n)),
+    };
+    main.body.insert(
+        1,
+        dag::FilterOp {
+            expr: Some(pred.into()),
+        }
+        .into(),
+    );
+    main
+}
+
+/// Defuse removes the unions in the type of an empty container too,
+/// leaving none for the element types they were in, whether or not the
+/// vector is a view and whatever the other rows hold.  (Go's result
+/// under a view depends on the other rows, and Go panics without one;
+/// see DIVERGENCES.md.)
+#[test]
+fn defuse_empty_containers() {
+    let typeof_defuse = || call("typeof", vec![call("defuse", vec![this()])]);
+    let cases = [
+        (
+            "[{a:1::(int64|string)}] []::[{a:int64|string}]",
+            "==",
+            "0",
+            "<[none]>",
+        ),
+        (
+            "[{a:\"x\"::(int64|string)},{a:1::(int64|string)}] []::[{a:int64|string}]",
+            "==",
+            "0",
+            "<[none]>",
+        ),
+        (
+            "[map{{a:0::(int64|string)}:\"z\",{a:\"y\"::(int64|string)}:\"z\"}] \
+             [map{}::map{{a:int64|string}:string},map{}::map{{a:int64|string}:string}]",
+            ">",
+            "1",
+            "<[map{none:none}]>",
+        ),
+    ];
+    for (input, op, n, want) in cases {
+        let main = filtered_values(op, n, typeof_defuse());
+        assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
+    }
+    let cases = [
+        ("[]::[{a:int64|string}]", "<[none]>"),
+        ("set[]::set[{a:int64|string}]", "<set[none]>"),
+        ("{x:[]::[{a:int64|string}]}", "<{x:[none]}>"),
+        ("map{}::map{string:int64|string}", "<map{none:none}>"),
+        ("[]::[int64]", "<[int64]>"),
+        ("[[]::[int64|string],[1::(int64|string)]]", "<[[int64]]>"),
+        (
+            "[1::(int64|string)] []::[int64|string]",
+            "<[int64]>\n<[int64]>",
+        ),
+    ];
+    for (input, want) in cases {
+        let main = values(typeof_defuse());
+        assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
+    }
+    let main = values(call("defuse", vec![this()]));
+    assert_eq!(
+        run(&main, "{x:[]::[{a:int64|string}],y:[1::(int64|string)]}").unwrap(),
+        "{x:[],y:[1]}\n"
+    );
+}

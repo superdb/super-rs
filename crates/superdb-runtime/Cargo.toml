@@ -21,6 +21,5 @@ superdb-dag = { path = "../superdb-dag" }
 superdb-sio = { path = "../superdb-sio" }
 superdb-vector = { path = "../superdb-vector" }
 # Go's grep normalizes its pattern to NFC.
-unicode-normalization = "0.1"
 # The uuid function.
 uuid = { version = "1", features = ["v7"] }

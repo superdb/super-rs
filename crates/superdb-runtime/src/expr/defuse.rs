@@ -29,7 +29,13 @@ pub fn defuse(sctx: &Context, vec: &Any) -> Any {
 
 fn defuse1(sctx: &Context, vec: &Any) -> Any {
     if vec.is_empty() {
-        if vec.kind() == Kind::Union {
+        // With no values there's no member to defuse a union to, so a
+        // vector whose type has a union (e.g., the elements of empty
+        // lists) defuses to an empty vector of type none, as the elements
+        // of empty lists of several element types do in Go.  (Go instead
+        // takes the types of other rows' elements under a view, or
+        // panics; see DIVERGENCES.md.)
+        if has_union(&vec.typ()) {
             return Empty::new(Type::NONE).into();
         }
         return vec.clone();
@@ -83,6 +89,20 @@ fn defuse1(sctx: &Context, vec: &Any) -> Any {
         }
         _ => vec.clone(),
     }
+}
+
+/// Whether `typ` has a union that defuse removes: one it reaches through
+/// records, arrays, sets and maps (as `defuse1` does), not under a named
+/// type, which defuse treats as a barrier.
+fn has_union(typ: &Type) -> bool {
+    use superdb_vector::types::{TypeView, view};
+    superdb_vector::stack::grow(|| match view(typ) {
+        TypeView::Union(_) => true,
+        TypeView::Record(fields) => fields.iter().any(|f| has_union(&f.ty)),
+        TypeView::Array(t) | TypeView::Set(t) => has_union(t),
+        TypeView::Map(k, v) => has_union(k) || has_union(v),
+        _ => false,
+    })
 }
 
 /// The Dynamic of the union vector `vec` (which may be a constant or view
@@ -197,6 +217,12 @@ pub fn split_list_by_types(
 }
 
 fn defuse_map(sctx: &Context, vmap: &Map) -> Any {
+    if vmap.keys.is_empty() && (has_union(&vmap.keys.typ()) || has_union(&vmap.values.typ())) {
+        // Empty maps defuse to maps of none to none, as they do when
+        // grouped by key and value types (see defuse1).
+        let none: Any = Empty::new(Type::NONE).into();
+        return split_map(sctx, &vmap.offsets, &none, &none);
+    }
     let keys = defuse(sctx, &vmap.keys);
     let vals = defuse(sctx, &vmap.values);
     split_map(sctx, &vmap.offsets, &keys, &vals)
@@ -318,13 +344,11 @@ pub fn subset_of_list(
         .map(|(v, index)| pick(v, index))
         .collect();
     if sub_vals.len() > 1 {
+        // Each piece has the type of a distinct member of the union typ,
+        // and none is a union, so the union built here has no duplicate
+        // members.
         let d = flatten_unions(&std::sync::Arc::new(Dynamic::new(tags, sub_vals)));
-        // A union's members must be distinct, so pieces of the same type
-        // are merged first.
-        return match crate::expr::merge::merge_same_types(sctx, &Any::Dynamic(d)) {
-            Any::Dynamic(d) => (Union::from_dynamic(sctx, d).into(), suboffsets),
-            vec => (vec, suboffsets),
-        };
+        return (Union::from_dynamic(sctx, d).into(), suboffsets);
     }
     (sub_vals.into_iter().next().unwrap(), suboffsets)
 }
