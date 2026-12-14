@@ -1947,3 +1947,72 @@ differences.
   `op/hashjoin.rs` (`HashJoin::pull` and `pull_race`) and
   `op/nestedloopjoin.rs`; Go's `runtime/op/router.go`, `hashjoin.go`
   and `nestedloopjoin.go`.  Not yet fixed in Go or Rust.
+
+## rename: computed field names crash Go (Go bug, fixed in Rust)
+
+- What: a rename whose path has a computed field name (`this[expr]`)
+  crashes Go's vector runtime with "panic: bad uvarint: 0":
+  `echo '{t:"foo",src:"bar"}' | super -s -c 'rename this[t]:=src' -`.
+  Go's `Renamer` evaluates the paths on a value of the record's type
+  with no bytes (`super.NewValue(vec.Type(), nil)`), so a `this[t]`
+  reads nothing.  The Rust runtime computes each value's paths and
+  renames the values with the same paths together, which gives the
+  outputs of Go's own `runtime/sam/op/ztests/rename-dynamic-field.yaml`
+  (skipped in Go: "dynamic fields are unimplemented in vam").  A name
+  that's an error gives `rename: <message>`, one that isn't a string is
+  cast to one, and a missing field gives the vector runtime's
+  `no such field` error.
+- Where: `crates/superdb-runtime/src/expr/renamer.rs` and
+  `expr/lval.rs`; the cases in `crates/superdb-runtime/tests/recordops.rs`
+  (`DIVERGENT`).  Go's `runtime/expr/renamer.go`.  Not yet fixed in Go.
+
+## rename: renaming nothing drops a record's type name (Go bug, fixed in Rust)
+
+- What: a rename that renames nothing in a record of a named type
+  gives the record with its underlying type, so
+  `echo 'type foo={a:int64} {a:1}::foo' | super -s -c 'rename c:=x' -`
+  gives `{a:1}` rather than `{a:1}::foo`.  Go's `dstType` gives the
+  record type it was handed (`TypeRecordOf` of the value's type) when
+  the field is absent.  Rust gives the value as it is when the renamed
+  type equals the type it started from.  (A record a rename changes
+  loses its name in both, since its type changes.)
+- Where: `Renamer::rename_record` and `rename_path` in
+  `crates/superdb-runtime/src/expr/renamer.rs`.  Go's
+  `runtime/sam/expr/renamer.go`.  Not yet fixed in Go.
+
+## rename: fields of nested named records aren't renamed (Go bug, fixed in Rust)
+
+- What: rename leaves a field of a nested record of a named type as it
+  is: `echo 'type foo={a:int64,b:int64} {x:{a:1,b:2}::foo}' | super -s -c 'rename x.c:=x.a' -`
+  gives the input unchanged, though `drop x.a` and `put x.c:=1` change
+  that record (giving `{x:{b:2}}` and `{x:{a:1,b:2,c:1}}`).  Go's
+  `dstType` descends only into a field of type `*super.TypeRecord`.
+  Rust renames in the record under the name, so this gives
+  `{x:{c:1,b:2}}`.
+- Where: `needs_vector_rename` and `Renamer::rename_path` in
+  `crates/superdb-runtime/src/expr/renamer.rs`.  Go's
+  `runtime/sam/expr/renamer.go`.  Not yet fixed in Go.
+
+## put, drop and rename: records in unions (Go bug, fixed in Rust)
+
+- What: Go's put, drop and rename treat a record in a union as a value
+  that isn't a record, though field access and record spreads see
+  through unions.  With `r={a:1,b:2}::({a:int64,b:int64}|int64)`:
+  - `put c:=1` on `r` gives `error({message:"put: not a record",...})`,
+    while `put x.c:=1` on `{x:r}` puts `c` into the record.
+  - `drop a` on `r`, and `drop x.a` on `{x:r}`, leave it as it is.
+  - `rename c:=a` on `r`, and `rename x.c:=x.a` on `{x:r}`, leave it
+    as it is.
+  Rust puts into, drops from and renames in each record member of a
+  union.  drop and rename give a union of the changed members and the
+  others (`drop a` on `r` gives `{b:2}::(int64|{b:int64})`, and on
+  `1::({a:int64,b:int64}|int64)` gives `1::(int64|{b:int64})`); a
+  record member whose fields are all dropped becomes `{}`.  put wraps
+  an error around each value of a member that isn't a record, keeping
+  the value's union type, as Go does.
+- Where: `crates/superdb-runtime/src/expr/putter.rs`, `expr/dropper.rs`
+  (`drop_union`) and `expr/renamer.rs` (`rename_union`), with
+  `as_union` and `rebuild_union` in `expr/mapspread.rs`; the cases in
+  `crates/superdb-runtime/tests/recordops.rs` (`DIVERGENT`).  Go's
+  `runtime/expr/putter.go`, `dropper.go` and `renamer.go`.  Not yet
+  fixed in Go.

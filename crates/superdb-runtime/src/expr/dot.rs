@@ -1,7 +1,6 @@
 //! Field access (Go's `runtime/expr/dot.go`).
 //!
-//! Not ported yet, and reported as unsupported: access to a key of a map
-//! (Go's `lookupMap` and `indexMap` in `index.go`) and to a field of a
+//! Not ported yet, and reported as unsupported: access to a field of a
 //! type value (`derefTypeValue`).
 
 use std::sync::Arc;
@@ -10,9 +9,11 @@ use superdb_dag::Chain;
 use superdb_vector::types::{Type, TypeView, record_fields, view};
 use superdb_vector::{
     APPLY_DEFUSE_MISSINGS, APPLY_RIP_OPTIONS, APPLY_RIP_SUPERS, APPLY_RIP_UNIONS, Any, Const,
-    Dynamic, Error as ErrorVec, NoneVec, Null, OptionVec, add_no_rip, pick, under,
+    Dynamic, Error as ErrorVec, Map, NoneVec, Null, OptionVec, add_no_rip, combine, deunion, pick,
+    string_value, under,
 };
 
+use super::mapspread::{Entries, string_keyed_map};
 use super::{BoxEval, Evaluator, This, apply_all, unsupported};
 use crate::context::Context;
 
@@ -143,7 +144,7 @@ impl DotExpr {
                 )
             }
             Any::TypeValue(_) => unsupported(&self.rctx, "field access on type values", vec.len()),
-            Any::Map(_) => unsupported(&self.rctx, "field access on maps", vec.len()),
+            Any::Map(m) => self.lookup_map(m),
             Any::View(v) => pick(&self.eval1(&v.any), &v.index),
             Any::Error(_) => u.clone(),
             _ => ErrorVec::new_string(
@@ -157,6 +158,42 @@ impl DotExpr {
             )
             .into(),
         }
+    }
+
+    /// Go's `Map` case of `eval`, with `lookupMap` and `indexMap` from
+    /// `index.go`: the value of key `self.key` in each map of `m`.  A key
+    /// that isn't in a map with string keys is handled like a field that
+    /// isn't in a record; one that isn't in another map is a plain none.
+    ///
+    /// Go compares the key with each map key using its lenient `==`,
+    /// which is true only for a string key (under any named or union
+    /// type) equal to `self.key`, so that's the comparison here.
+    fn lookup_map(&self, m: &Map) -> Any {
+        let keys = Entries::new(&m.keys);
+        let mut val_indexes = Vec::new();
+        let mut absent = Vec::new();
+        for i in 0..m.len() as usize {
+            let found = (m.offsets[i]..m.offsets[i + 1]).find(|&off| {
+                let (tag, idx) = keys.at(off);
+                let key = &keys.vecs[tag as usize];
+                *key.typ().under() == Type::STRING && string_value(under(key), idx) == self.key
+            });
+            match found {
+                Some(off) => val_indexes.push(off),
+                None => absent.push(i as u32),
+            }
+        }
+        let vals = pick(&deunion(&m.values), &val_indexes);
+        if absent.is_empty() {
+            return vals;
+        }
+        let any: Any = Arc::new(m.clone()).into();
+        let missing = if string_keyed_map(&any).is_some() {
+            self.missing(&pick(&any, &absent))
+        } else {
+            NoneVec::new(absent.len() as u32).into()
+        };
+        combine(&vals, &absent, missing)
     }
 
     /// The result of accessing the field where it is missing from the
