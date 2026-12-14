@@ -206,17 +206,25 @@ fn optimizer_time_is_linear() {
             .map(|_| optimize_on_small_stack(nested(shape, n), 1))
             .min()
             .flatten()
-            .unwrap_or_else(|| panic!("{shape}: doesn't analyze"))
     };
     for shape in SHAPES.iter().filter(|s| !QUADRATIC.contains(s)) {
+        // As deep as the shape analyzes (a pipeline isn't limited by the
+        // parser's nesting limit), so that a quadratic term shows over the
+        // fixed costs.  A linear shape takes at most about 12x the time for
+        // 8x the depth (memory grows faster than the caches).
+        let large = [16000, 8000, 4000]
+            .into_iter()
+            .find(|&n| best(shape, n).is_some())
+            .unwrap_or_else(|| panic!("{shape}: doesn't analyze"));
+        let small = large / 8;
         // A loaded machine can slow either measurement, so a shape fails
         // only if three tries in a row look quadratic.
         let mut tries = Vec::new();
         let linear = (0..3).any(|_| {
-            let (small, large) = (best(shape, 500), best(shape, 4000));
-            tries.push((small, large));
-            large <= small * 24 + Duration::from_millis(50)
+            let (s, l) = (best(shape, small).unwrap(), best(shape, large).unwrap());
+            tries.push((s, l));
+            l <= s * 16 + Duration::from_millis(1)
         });
-        assert!(linear, "{shape}: 500 and 4000 levels take {tries:?}");
+        assert!(linear, "{shape}: {small} and {large} levels take {tries:?}");
     }
 }

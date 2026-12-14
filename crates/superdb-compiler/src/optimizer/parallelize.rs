@@ -102,13 +102,28 @@ impl Optimizer<'_> {
 
     pub(super) fn optimize_parallels(&self, seq: &mut Seq) {
         walk_par(seq, &mut |seq: &mut Seq| {
-            let mut i = 0;
-            while i + 1 < seq.len() {
+            // Go inserts each returned op into the seq as it goes, which is
+            // quadratic in a long seq.  The op is a head right after a
+            // merge, which can't start a lift and comes after every op a
+            // later lift looks at, so they're inserted in one pass at the
+            // end instead.
+            let mut inserts: Vec<(usize, Op)> = Vec::new();
+            for i in 0..seq.len().saturating_sub(1) {
                 if let Some(op) = self.lift_into_par_paths(&mut seq[i..]) {
-                    seq.insert(i + 2, op);
+                    inserts.push((i + 2, op));
                 }
-                i += 1;
             }
+            if inserts.is_empty() {
+                return;
+            }
+            let mut inserts = inserts.into_iter().peekable();
+            let mut out = Seq::with_capacity(seq.len() + inserts.len());
+            for (k, op) in std::mem::take(seq).into_iter().enumerate() {
+                out.extend(inserts.next_if(|(at, _)| *at == k).map(|(_, op)| op));
+                out.push(op);
+            }
+            out.extend(inserts.map(|(_, op)| op));
+            *seq = out;
         });
     }
 

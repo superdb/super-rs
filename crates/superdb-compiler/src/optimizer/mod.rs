@@ -26,7 +26,7 @@
 //! shares them.  Go's passes don't change a shared node in a way that
 //! makes this differ.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use superdb_dag as dag;
 use superdb_dag::{
@@ -341,11 +341,36 @@ impl<'a> Optimizer<'a> {
         seq: &[Op],
         parents: &[SortKeys],
     ) -> Result<Vec<SortKeys>, String> {
-        let mut parents = parents.to_vec();
-        for op in seq {
-            parents = self.propagate_sort_key_op(op, &parents)?;
+        let mut out = Vec::new();
+        self.propagate_sort_key_into(seq, parents, &mut out)?;
+        Ok(out)
+    }
+
+    /// Go's `propagateSortKey`, pushing the sort keys at the output of
+    /// `seq` to `sink`.  Go returns them as a slice, and each fork appends
+    /// the slices of its paths, which is quadratic in nested forks.  Here
+    /// the keys stream to the end of the outermost seq, and each op in a
+    /// seq but the last streams them to a [`Condense`], since an op only
+    /// looks at its parents condensed to one.
+    fn propagate_sort_key_into(
+        &self,
+        seq: &[Op],
+        parents: &[SortKeys],
+        sink: &mut dyn KeySink,
+    ) -> Result<(), String> {
+        let Some((last, init)) = seq.split_last() else {
+            for p in parents {
+                sink.push(p.clone());
+            }
+            return Ok(());
+        };
+        let mut parent = condense(parents);
+        for op in init {
+            let mut c = Condense::default();
+            self.propagate_sort_key_op_into(op, &parent, &mut c)?;
+            parent = c.finish();
         }
-        Ok(parents)
+        self.propagate_sort_key_op_into(last, &parent, sink)
     }
 
     fn propagate_sort_key_op(
@@ -353,43 +378,46 @@ impl<'a> Optimizer<'a> {
         op: &Op,
         parents: &[SortKeys],
     ) -> Result<Vec<SortKeys>, String> {
-        grow(|| {
-            if let Op::HashJoinOp(_) | Op::JoinOp(_) = op {
-                return Ok(vec![Vec::new()]);
-            }
-            // If the op is not a join then condense sort order into a
-            // single parent, since all the ops only care about the sort
-            // order of multiple parents if the SortKey of all parents is
-            // unified.
-            let mut parent: SortKeys = parents.first().cloned().unwrap_or_default();
-            if parents.iter().skip(1).any(|p| *p != parent) {
-                parent = Vec::new();
-            }
-            match op {
-                Op::AggregateOp(_) => Ok(vec![Vec::new()]),
-                Op::ForkOp(o) => self.propagate_paths(&o.paths, &parent),
-                Op::ScatterOp(o) => self.propagate_paths(&o.paths, &parent),
-                Op::MergeOp(o) => {
-                    let mut keys = op::sort_keys_of_sort_exprs(&o.exprs);
-                    if keys.len() != o.exprs.len() || keys != parent {
-                        keys = Vec::new();
-                    }
-                    Ok(vec![keys])
-                }
-                Op::TableScan(_) | Op::ListerScan(_) | Op::SeqScan(_) => {
-                    Ok(vec![self.sort_keys_of_source(op)?])
-                }
-                _ => Ok(vec![self.analyze_sort_keys(op, &parent)?]),
-            }
-        })
+        let mut out = Vec::new();
+        self.propagate_sort_key_op_into(op, &condense(parents), &mut out)?;
+        Ok(out)
     }
 
-    fn propagate_paths(&self, paths: &[Seq], parent: &SortKeys) -> Result<Vec<SortKeys>, String> {
-        let mut keys = Vec::new();
-        for seq in paths {
-            keys.extend(self.propagate_sort_key(seq, std::slice::from_ref(parent))?);
-        }
-        Ok(keys)
+    /// Go's `propagateSortKeyOp` given its parents condensed to `parent`
+    /// (see [`condense`]), pushing the keys to `sink`.
+    fn propagate_sort_key_op_into(
+        &self,
+        op: &Op,
+        parent: &SortKeys,
+        sink: &mut dyn KeySink,
+    ) -> Result<(), String> {
+        grow(|| {
+            match op {
+                Op::HashJoinOp(_) | Op::JoinOp(_) | Op::AggregateOp(_) => sink.push(Vec::new()),
+                Op::ForkOp(_) | Op::ScatterOp(_) => {
+                    let paths = match op {
+                        Op::ForkOp(o) => &o.paths,
+                        Op::ScatterOp(o) => &o.paths,
+                        _ => unreachable!(),
+                    };
+                    for seq in paths {
+                        self.propagate_sort_key_into(seq, std::slice::from_ref(parent), sink)?;
+                    }
+                }
+                Op::MergeOp(o) => {
+                    let mut keys = op::sort_keys_of_sort_exprs(&o.exprs);
+                    if keys.len() != o.exprs.len() || keys != *parent {
+                        keys = Vec::new();
+                    }
+                    sink.push(keys)
+                }
+                Op::TableScan(_) | Op::ListerScan(_) | Op::SeqScan(_) => {
+                    sink.push(self.sort_keys_of_source(op)?)
+                }
+                _ => sink.push(self.analyze_sort_keys(op, parent)?),
+            }
+            Ok(())
+        })
     }
 
     fn sort_keys_of_source(&self, op: &Op) -> Result<SortKeys, String> {
@@ -420,6 +448,52 @@ impl<'a> Optimizer<'a> {
     fn sort_key(&self, _id: &Uuid) -> Result<SortKeys, String> {
         debug_assert!(!self.env.is_attached());
         Err(NO_DATABASE.into())
+    }
+}
+
+/// Where [`Optimizer::propagate_sort_key_into`] pushes sort keys.
+trait KeySink {
+    fn push(&mut self, keys: SortKeys);
+}
+
+impl KeySink for Vec<SortKeys> {
+    fn push(&mut self, keys: SortKeys) {
+        Vec::push(self, keys)
+    }
+}
+
+/// Go's condensing of an op's parents' sort keys into one: the first
+/// parent's if all are the same, else none.
+fn condense(parents: &[SortKeys]) -> SortKeys {
+    let mut c = Condense::default();
+    for p in parents {
+        c.push(p.clone());
+    }
+    c.finish()
+}
+
+/// A [`KeySink`] that condenses the keys pushed to it (see [`condense`]).
+#[derive(Default)]
+struct Condense {
+    first: Option<SortKeys>,
+    mixed: bool,
+}
+
+impl KeySink for Condense {
+    fn push(&mut self, keys: SortKeys) {
+        match &self.first {
+            None => self.first = Some(keys),
+            Some(first) => self.mixed |= *first != keys,
+        }
+    }
+}
+
+impl Condense {
+    fn finish(self) -> SortKeys {
+        match self.first {
+            Some(first) if !self.mixed => first,
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -571,39 +645,35 @@ fn inline_record_expr_spread(e: &mut Expr) {
 /// field would then be appended rather than replacing the earlier field in
 /// place).
 fn dedupe_record_elems(elems: Vec<RecordElem>) -> Vec<RecordElem> {
-    let mut out: Vec<RecordElem> = Vec::new();
+    // Removed fields are None, so removing one doesn't shift the rest.
+    let mut out: Vec<Option<RecordElem>> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for elem in elems {
         let RecordElem::Field(f) = &elem else {
             // The spread may update any field so stop deduping across it.
             index.clear();
-            out.push(elem);
+            out.push(Some(elem));
             continue;
         };
         let Some(&k) = index.get(&f.name) else {
             index.insert(f.name.clone(), out.len());
-            out.push(elem);
+            out.push(Some(elem));
             continue;
         };
-        let RecordElem::Field(prev) = &out[k] else {
+        let Some(RecordElem::Field(prev)) = &out[k] else {
             unreachable!()
         };
         if is_none_literal(f.value.as_ref()) {
-            out.remove(k);
+            out[k] = None;
             index.remove(&f.name);
-            for j in index.values_mut() {
-                if *j > k {
-                    *j -= 1;
-                }
-            }
         } else if is_non_none_literal(prev.value.as_ref()) {
-            out[k] = elem;
+            out[k] = Some(elem);
         } else {
             index.insert(f.name.clone(), out.len());
-            out.push(elem);
+            out.push(Some(elem));
         }
     }
-    out
+    out.into_iter().flatten().collect()
 }
 
 fn is_none_literal(e: Option<&Expr>) -> bool {
@@ -629,35 +699,39 @@ fn is_non_none_literal(e: Option<&Expr>) -> bool {
 /// false for the recursive calls and they merge only there.
 fn join_filter_pullup(seq: Seq, full: bool) -> Seq {
     grow(|| {
-        let mut seq = if full {
+        let seq = if full {
             merge_filters(seq)
         } else {
             let mut seq = seq;
             merge_filters_shallow(&mut seq);
             seq
         };
-        let mut i = 0;
-        while i + 3 <= seq.len() {
-            let is_fork = matches!(&seq[i], Op::ForkOp(f) if f.paths.len() == 2);
-            let join = is_join(&seq[i + 1]);
-            let is_filter = matches!(seq[i + 2], Op::FilterOp(_));
+        // Rebuild the seq in one pass: `rest` is what's left to look at,
+        // from its front (Go removes each filter from the slice, which is
+        // quadratic in a long seq).
+        let mut rest: VecDeque<Op> = seq.into();
+        let mut seq = Seq::with_capacity(rest.len());
+        while rest.len() >= 3 {
+            let is_fork = matches!(&rest[0], Op::ForkOp(f) if f.paths.len() == 2);
+            let join = is_join(&rest[1]);
+            let is_filter = matches!(rest[2], Op::FilterOp(_));
             let (Some((style, left_alias, right_alias)), true, true) = (join, is_fork, is_filter)
             else {
                 // Go panics on a join after a fork of other than two paths.
-                i += 1;
+                seq.extend(rest.pop_front());
                 continue;
             };
             let (push_left, push_right) = pushable_sides(&style);
-            let Op::FilterOp(filter) = &seq[i + 2] else {
+            let Op::FilterOp(filter) = &rest[2] else {
                 unreachable!()
             };
             let pred = filter.expr.clone();
-            let Op::ForkOp(fork) = &mut seq[i] else {
+            let Op::ForkOp(fork) = &mut rest[0] else {
                 unreachable!()
             };
             let Some(pred) = pred else {
                 // Go splits the nil predicate into itself, which stays.
-                i += 1;
+                seq.extend(rest.pop_front());
                 continue;
             };
             let mut remaining = Vec::new();
@@ -678,12 +752,13 @@ fn join_filter_pullup(seq: Seq, full: bool) -> Seq {
             fork.paths[1] = join_filter_pullup(p1, false);
             if remaining.is_empty() {
                 // Filter has been fully pulled up and can be removed.
-                seq.remove(i + 2);
+                rest.remove(2);
             } else {
-                seq[i + 2] = new_filter(build_conjunction(remaining));
+                rest[2] = new_filter(build_conjunction(remaining));
             }
-            i += 1;
+            seq.extend(rest.pop_front());
         }
+        seq.extend(rest);
         seq
     })
 }
@@ -860,15 +935,16 @@ fn lift_filter_ops(mut seq: Seq) -> Seq {
 
 fn merge_values_ops(mut seq: Seq) -> Seq {
     walk_par(&mut seq, &mut |seq: &mut Seq| {
-        let mut i = 0;
-        while i + 1 < seq.len() {
-            if let Some(merged) = merge_values_pair(&seq[i], &seq[i + 1]) {
-                seq[i] = merged;
-                seq.remove(i + 1);
-                // Try merging the merged op with the next.
+        // Rebuild the seq in one pass, merging each op into the last one
+        // kept if they merge.
+        for op in std::mem::take(seq) {
+            if let Some(last) = seq.last_mut()
+                && let Some(merged) = merge_values_pair(last, &op)
+            {
+                *last = merged;
                 continue;
             }
-            i += 1;
+            seq.push(op);
         }
     });
     seq
@@ -1089,17 +1165,19 @@ fn replace_sort_and_head_or_tail_with_top(mut seq: Seq) -> Seq {
     walk_seq(
         &mut seq,
         &mut SeqFn(|seq: &mut Seq| {
-            let mut i = 0;
-            while i + 1 < seq.len() {
-                let Op::SortOp(sort) = &seq[i] else {
-                    i += 1;
+            // Rebuild the seq in one pass (Go removes each head or tail
+            // from the slice, which is quadratic in a long seq).
+            let mut ops = std::mem::take(seq).into_iter().peekable();
+            while let Some(op) = ops.next() {
+                let Op::SortOp(sort) = &op else {
+                    seq.push(op);
                     continue;
                 };
-                let (limit, tail) = match &seq[i + 1] {
-                    Op::HeadOp(op) => (op.count, false),
-                    Op::TailOp(op) => (op.count, true),
+                let (limit, tail) = match ops.peek() {
+                    Some(Op::HeadOp(op)) => (op.count, false),
+                    Some(Op::TailOp(op)) => (op.count, true),
                     _ => {
-                        i += 1;
+                        seq.push(op);
                         continue;
                     }
                 };
@@ -1107,7 +1185,7 @@ fn replace_sort_and_head_or_tail_with_top(mut seq: Seq) -> Seq {
                     // Limit memory consumption since top doesn't spill to
                     // disk.  (Go reverses the sort's order for a tail
                     // before it gets here.  See port/DIVERGENCES.md.)
-                    i += 1;
+                    seq.push(op);
                     continue;
                 }
                 let mut exprs = sort.exprs.clone();
@@ -1119,14 +1197,16 @@ fn replace_sort_and_head_or_tail_with_top(mut seq: Seq) -> Seq {
                     reverse = !reverse;
                 }
                 let reverse = reverse && exprs.is_empty();
-                seq[i] = TopOp {
-                    limit,
-                    exprs,
-                    reverse,
-                }
-                .into();
-                seq.remove(i + 1);
-                i += 1;
+                seq.push(
+                    TopOp {
+                        limit,
+                        exprs,
+                        reverse,
+                    }
+                    .into(),
+                );
+                // Drop the head or tail.
+                ops.next();
             }
         }),
     );
