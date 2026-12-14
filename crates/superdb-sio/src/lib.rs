@@ -19,6 +19,7 @@
 
 use std::fmt;
 
+pub mod anyio;
 pub mod csvio;
 mod flatten;
 pub mod jsonio;

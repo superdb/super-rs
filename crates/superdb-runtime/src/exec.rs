@@ -2,18 +2,16 @@
 //! its inputs from, and [`Query`], which builds a compiled DAG and pulls
 //! its outputs.
 //!
-//! Go's environment opens inputs through `anyio`, which detects the
-//! format of an input when it isn't given.  This one reads SUP and JSON,
-//! detecting them as Go does, and reports any other format as
-//! unsupported.  It reads an input whole when it opens it, where Go
-//! streams it.
+//! The environment opens inputs through `superdb_sio::anyio`, which
+//! detects the format of an input when it isn't given.  It reads an input
+//! whole when it opens it, where Go streams it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use superdb::Value;
 use superdb_dag::Main;
-use superdb_sio::jsonio;
+use superdb_sio::anyio::{self, Input, ReaderOpts};
 use superdb_vector::{Any, DynamicValueBuilder};
 
 use crate::context::{Context, unsupported_error};
@@ -22,11 +20,9 @@ use crate::op::{Mux, Outputs};
 use crate::rungen::Builder;
 use crate::vio::{BoxPuller, Puller};
 
-/// The number of values in a batch read from SUP (Go's
+/// The number of values in a batch read from an input (Go's
 /// `sbuf.PullerBatchValues`).
 const BATCH_VALUES: usize = 100;
-
-const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
 /// Where a query's inputs come from (Go's `exec.Environment`).  An input
 /// is either a source added with [`Environment::add_source`] (e.g.,
@@ -34,6 +30,9 @@ const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 #[derive(Default)]
 pub struct Environment {
     sources: HashMap<String, Arc<Vec<u8>>>,
+    /// The options of the readers of inputs (Go's `ReaderOpts`), whose
+    /// format and delimiter a file scan may override.
+    pub reader_opts: ReaderOpts,
 }
 
 impl Environment {
@@ -48,134 +47,79 @@ impl Environment {
         self.sources.insert(path.to_string(), Arc::new(bytes));
     }
 
-    /// Opens `path` as a reader of `format` (Go's `Environment.Open`).
-    /// Errors, whether from opening or later from reading, are prefixed
-    /// with the path.
-    pub fn open(&self, rctx: &Arc<Context>, path: &str, format: &str) -> Result<BoxPuller> {
+    /// Opens `path` as a reader of `format` (Go's `Environment.Open`),
+    /// with `delim`, if it isn't empty, as the CSV delimiter.  Errors,
+    /// whether from opening or later from reading, are prefixed with the
+    /// path.
+    pub fn open(
+        &self,
+        rctx: &Arc<Context>,
+        path: &str,
+        format: &str,
+        delim: &str,
+    ) -> Result<BoxPuller> {
         let path = if path == "-" { "stdio:stdin" } else { path };
-        self.open_reader(rctx, path, format)
+        self.open_reader(rctx, path, format, delim)
             .map(|r| Box::new(ErrorPrefix::new(r, path)) as BoxPuller)
             .map_err(|e| e.prefixed(path))
     }
 
-    fn open_reader(&self, rctx: &Arc<Context>, path: &str, format: &str) -> Result<BoxPuller> {
+    fn open_reader(
+        &self,
+        rctx: &Arc<Context>,
+        path: &str,
+        format: &str,
+        delim: &str,
+    ) -> Result<BoxPuller> {
         let bytes = match self.sources.get(path) {
             Some(b) => b.clone(),
             None => Arc::new(std::fs::read(path)?),
         };
-        new_reader(rctx, &bytes, format)
-    }
-}
-
-/// Go's `anyio.NewReader`, for SUP and JSON.
-fn new_reader(rctx: &Arc<Context>, bytes: &[u8], format: &str) -> Result<BoxPuller> {
-    if format.is_empty() {
-        return Err(Error::new("file format required"));
-    }
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return Err(unsupported_error("gzip input"));
-    }
-    let skip_bom = |b: &[u8]| -> usize {
-        if b.starts_with(UTF8_BOM) {
-            UTF8_BOM.len()
-        } else {
-            0
+        let mut opts = self.reader_opts.clone();
+        if !format.is_empty() {
+            opts.format = format.to_string();
         }
-    };
-    match format {
-        "sup" => Ok(read_sup(rctx, &bytes[skip_bom(bytes)..])),
-        "json" => Ok(read_json(rctx, &bytes[skip_bom(bytes)..])),
-        "auto" => detect(rctx, bytes),
-        "arrows" | "bsup" | "csv" | "line" | "parquet" | "tsv" | "zeek" => {
-            Err(unsupported_error(&format!("{format} input")))
+        // Go's setDelim takes the delimiter's first byte as a rune.
+        if let Some(&c) = delim.as_bytes().first() {
+            opts.csv.delim = char::from(c);
         }
-        _ => Err(Error::new(format!("no such format: \"{format}\""))),
+        let input = anyio::gunzip(Input::new(bytes)).map_err(sio_error)?;
+        let reader = anyio::new_reader(&rctx.sctx, input, &opts).map_err(sio_error)?;
+        Ok(read_values(rctx, reader))
     }
 }
 
-/// Go's format detection, which tries bsup, parquet, arrows, zeek, JSON,
-/// SUP, CSV and TSV in that order.  Inputs that could be any format other
-/// than JSON or SUP are reported as unsupported: binary inputs (the
-/// binary formats come first in Go's order), inputs starting with "#"
-/// (which might be zeek), and inputs that are neither JSON nor SUP (which
-/// might be CSV or TSV, or else get Go's "format detection error").  An
-/// empty input matches zeek in Go and reads as no values.
-fn detect(rctx: &Arc<Context>, bytes: &[u8]) -> Result<BoxPuller> {
-    if bytes.is_empty() {
-        return Ok(Box::new(ValuesReader::new(rctx, Vec::new(), None)));
+/// The runtime's error for an error of `superdb_sio`.
+pub fn sio_error(e: superdb_sio::Error) -> Error {
+    if e.is_unsupported() {
+        // The message of an unsupported error is what isn't supported.
+        let what = e.to_string();
+        let what = what
+            .strip_prefix("not yet supported by the Rust port: ")
+            .unwrap_or(&what);
+        return unsupported_error(what);
     }
-    if std::str::from_utf8(bytes).is_err() {
-        return Err(unsupported_error("input format detection of binary input"));
-    }
-    let bytes = &bytes[if bytes.starts_with(UTF8_BOM) {
-        UTF8_BOM.len()
-    } else {
-        0
-    }..];
-    if bytes.first() == Some(&b'#') {
-        return Err(unsupported_error("input format detection (zeek)"));
-    }
-    if is_json_stream(bytes, 10) {
-        return Ok(read_json(rctx, bytes));
-    }
-    // Go's match(supio.NewReader(...), "sup", 1).
-    let sctx = superdb::Context::new();
-    if superdb::sup::Reader::new(&sctx, bytes).read().is_ok() {
-        return Ok(read_sup(rctx, bytes));
-    }
-    Err(unsupported_error(
-        "input format detection (not JSON or SUP)",
-    ))
+    Error::new(e.to_string())
 }
 
-/// Go's `isJSONStream`: whether the first `want` values of `bytes` (or
-/// all of them, if fewer) are JSON.
-fn is_json_stream(bytes: &[u8], want: usize) -> bool {
-    let mut r = jsonio::ValReader::new(bytes);
-    for _ in 0..want {
-        match r.next() {
-            Ok(Some(_)) => {}
-            Ok(None) => return true,
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
-fn read_sup(rctx: &Arc<Context>, bytes: &[u8]) -> BoxPuller {
-    // Read in the query's context, as Go does, so the named types the
-    // input defines are bound there (e.g., for typename).
-    let sctx = rctx.sctx.clone();
-    let mut values = Vec::new();
-    let mut err = None;
-    for v in superdb::sup::Reader::new(&sctx, bytes) {
-        match v {
-            Ok(v) => values.push(v),
-            Err(e) => {
-                err = Some(Error::from(e));
-                break;
-            }
-        }
-    }
-    Box::new(ValuesReader::new(rctx, values, err).with_sctx(sctx))
-}
-
-fn read_json(rctx: &Arc<Context>, bytes: &[u8]) -> BoxPuller {
-    let mut r = jsonio::Reader::new(bytes, 0, jsonio::ReaderOpts::default());
+/// Reads all of `reader`'s values, as Go's reader would as the query
+/// pulls them, and returns a puller of them in batches followed by the
+/// error that ended the input, if any.  The values are built in the
+/// query's context.
+fn read_values(rctx: &Arc<Context>, mut reader: anyio::BoxReader) -> BoxPuller {
     let mut values = Vec::new();
     let mut err = None;
     loop {
-        match r.pull() {
-            Ok(Some(batch)) => values.extend(batch),
+        match reader.read() {
+            Ok(Some(v)) => values.push(v),
             Ok(None) => break,
             Err(e) => {
-                err = Some(Error::new(e.to_string()));
+                err = Some(sio_error(e));
                 break;
             }
         }
     }
-    let sctx = r.context().clone();
-    Box::new(ValuesReader::new(rctx, values, err).with_sctx(sctx))
+    Box::new(ValuesReader::new(rctx, values, err))
 }
 
 /// A puller of values read from an input, in batches, followed by the
@@ -198,11 +142,6 @@ impl ValuesReader {
             values: values.into(),
             err,
         }
-    }
-
-    fn with_sctx(mut self, sctx: superdb::Context) -> ValuesReader {
-        self.sctx = sctx;
-        self
     }
 }
 
