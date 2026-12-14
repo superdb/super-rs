@@ -17,5 +17,6 @@ superdb = { path = "../superdb" }
 superdb-regexp = { path = "../superdb-regexp" }
 
 [dev-dependencies]
+tempfile = "3"
 # For the interop test's ztest extraction (tests/interop.rs).
 xtask = { path = "../xtask" }

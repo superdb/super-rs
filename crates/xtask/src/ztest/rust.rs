@@ -35,9 +35,8 @@ use super::{SpqResult, SpqRunner, ZTest, shell};
 /// anyio writer, by default as SUP (`-f=sup -pretty=0`).
 ///
 /// A compile error is the query's error.  The test's flags are parsed
-/// as Go's `super` parses them (see [`super::flags`]): the input and
-/// output format flags are taken, and the rest (`-o`, `-split`,
-/// `-splitsize`) fail the test as unsupported.  A panic in the runtime
+/// as Go's `runInternal` parses them (see [`super::flags`]), except that
+/// `-splitsize` fails the test as unsupported.  A panic in the runtime
 /// fails the test.
 pub struct RustRuntime {
     /// The Go `super` binary that compiles queries.
