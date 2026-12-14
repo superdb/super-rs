@@ -189,7 +189,7 @@ pub(crate) fn unhex(b: u8) -> u8 {
 }
 
 pub(crate) struct Lexer<'r> {
-    reader: Box<dyn Read + 'r>,
+    reader: Box<dyn Read + Send + 'r>,
     buf: Vec<u8>,
     /// The cursor is `buf[pos..end]`.
     pos: usize,
@@ -198,7 +198,7 @@ pub(crate) struct Lexer<'r> {
 }
 
 impl<'r> Lexer<'r> {
-    pub(crate) fn new(reader: impl Read + 'r) -> Lexer<'r> {
+    pub(crate) fn new(reader: impl Read + Send + 'r) -> Lexer<'r> {
         Lexer {
             reader: Box::new(reader),
             buf: vec![0; READ_SIZE],

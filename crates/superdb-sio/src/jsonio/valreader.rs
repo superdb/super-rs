@@ -2,6 +2,7 @@
 
 use std::io::{self, Read};
 
+use crate::sonic::ERR_EOF;
 use crate::sonic::skip::skip;
 
 /// The largest value the reader takes, after which it grows no further.
@@ -56,6 +57,10 @@ impl<R: Read> ValReader<R> {
                 && end == self.cursor().len()
                 && !self.eof
                 && is_number_start(self.cursor()[start as usize]);
+            if start < 0 && invalid_however_continued(self.cursor(), start, end) {
+                // Go reads on, up to 512 MiB, before failing.
+                return Err(self.parse_error());
+            }
             if start < 0 || cut_number {
                 if !has_filled && !self.eof {
                     self.fill()?;
@@ -67,7 +72,10 @@ impl<R: Read> ValReader<R> {
                     // value may be too large for it.
                     if self.cursor().len() == self.buf.len() {
                         if self.buf.len() < MAX_SIZE {
-                            self.buf.resize(MAX_SIZE, 0);
+                            // Go grows the buffer to its largest size at
+                            // once; doubling it ends the same way.
+                            let size = (self.buf.len() * 2).min(MAX_SIZE);
+                            self.buf.resize(size, 0);
                             has_filled = false;
                             continue;
                         }
@@ -154,6 +162,26 @@ fn is_number_start(c: u8) -> bool {
 
 /// Go's `bytes.TrimSpace`, which trims Unicode white space (by
 /// `unicode.IsSpace`) from both ends of UTF-8 text.
+/// Whether `skip`'s failure (`ret`, at `pos`) on `b` holds however the
+/// input continues after `b`.  It doesn't if `skip` ran out of input, if
+/// `b` is only spaces (which Go accepts at the end of the input), or if
+/// the token it failed on is a number running to the end of `b` (which
+/// `skip` reports as invalid, with `pos` just after the number's first
+/// byte).
+fn invalid_however_continued(b: &[u8], ret: i64, pos: usize) -> bool {
+    if ret == -ERR_EOF || trim_space(b).is_empty() {
+        return false;
+    }
+    let Some(tok) = pos.checked_sub(1).and_then(|i| b.get(i..)) else {
+        return false;
+    };
+    let number_to_end = tok.first().is_some_and(|&c| is_number_start(c))
+        && tok
+            .iter()
+            .all(|&c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E'));
+    !number_to_end
+}
+
 fn trim_space(mut b: &[u8]) -> &[u8] {
     while let Some((c, n)) = first_rune(b) {
         if !is_unicode_space(c) {
@@ -233,6 +261,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A syntax error is reported without reading on, except where more
+    /// input could make the value valid or the rest only spaces.
+    #[test]
+    fn invalid_without_reading_on() {
+        for (b, definite) in [
+            (&b"a,b,c\nxyz"[..], true),
+            (b"[1,2,x]  ", true),
+            (b"trux", true),
+            (b"tru", false),
+            (b"1.5e", false),
+            (b"[1,2.", false),
+            (b"\x0c", false),
+            (b"\xc2\xa0", false),
+        ] {
+            let (ret, pos) = skip(b);
+            assert!(ret < 0, "{b:?}");
+            assert_eq!(invalid_however_continued(b, ret, pos), definite, "{b:?}");
+        }
+        // A reader of a long non-JSON input stops after its first buffer.
+        let input = "a,b,c\n".repeat(1 << 20);
+        let mut r = ValReader::new(input.as_bytes());
+        assert!(r.next().is_err());
+        assert_eq!(r.buf.len(), BUF_SIZE);
     }
 
     /// Only a number can be cut short at the end of the read buffer and

@@ -10,9 +10,9 @@ use crate::util::{decode_rune, is_space};
 pub struct Preprocess<R> {
     delimiter: u8,
     scanner: R,
-    /// What's left of the last field after a read that couldn't take all
-    /// of it.
+    /// The last field, of which `leftover[pos..]` is still to be read.
     leftover: Vec<u8>,
+    pos: usize,
     /// Set at the end of the input.
     eof: bool,
 }
@@ -30,6 +30,7 @@ impl<R: BufRead> Preprocess<R> {
             },
             scanner,
             leftover: Vec::new(),
+            pos: 0,
             eof: false,
         }
     }
@@ -57,10 +58,19 @@ impl<R: BufRead> Preprocess<R> {
                 // Go returns the field as it is at the end of the input,
                 // without quoting it, even if it had quotes, so that a
                 // delimiter inside them splits the field
-                // (port/DIVERGENCES.md).  Quote it as below.
+                // (port/DIVERGENCES.md).  Quote it as below, leaving a
+                // final "\r" outside the quotes, where the CSV reader
+                // drops it at the end of the input, as it does Go's.
                 if hasstr {
+                    let cr = scratch.last() == Some(&b'\r');
+                    if cr {
+                        scratch.pop();
+                    }
                     scratch.insert(0, b'"');
                     scratch.push(b'"');
+                    if cr {
+                        scratch.push(b'\r');
+                    }
                 }
                 return Ok((scratch, true));
             };
@@ -144,14 +154,40 @@ fn first_non_space(b: &[u8]) -> usize {
 
 impl<R: BufRead> Read for Preprocess<R> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        while self.leftover.is_empty() && !self.eof {
+        while self.pos == self.leftover.len() && !self.eof {
             let (field, eof) = self.parse_field()?;
             self.leftover = field;
+            self.pos = 0;
             self.eof = eof;
         }
-        let n = self.leftover.len().min(b.len());
-        b[..n].copy_from_slice(&self.leftover[..n]);
-        self.leftover.drain(..n);
+        let rest = &self.leftover[self.pos..];
+        let n = rest.len().min(b.len());
+        b[..n].copy_from_slice(&rest[..n]);
+        self.pos += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preprocess(input: &str) -> String {
+        let mut out = String::new();
+        Preprocess::new(input.as_bytes(), ',')
+            .read_to_string(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn quotes_partly_quoted_fields() {
+        assert_eq!(preprocess("a,\"b\" c\n"), "a,\"b c\"\n");
+        assert_eq!(preprocess("a,\"b\"\r\n"), "a,\"b\"\r\n");
+        // At the end of the input (port/DIVERGENCES.md).
+        assert_eq!(preprocess("1,\"x,y\" z"), "1,\"x,y z\"");
+        // A final "\r" stays outside the quotes.
+        assert_eq!(preprocess("l\n\"x\"y\r"), "l\n\"xy\"\r");
+        assert_eq!(preprocess("l\n\"\"\r"), "l\n\"\"\r");
     }
 }

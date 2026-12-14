@@ -120,10 +120,10 @@ fn convert_string(s: &str) -> Value {
     if s.is_empty() {
         return Value::Null;
     }
-    if let Ok(v) = strconv::parse_float64(s.as_bytes()) {
+    if let Some(v) = strconv::float64_value(s.as_bytes()) {
         return Value::Float64(v);
     }
-    if let Ok(v) = strconv::parse_bool(s.as_bytes()) {
+    if let Some(v) = strconv::bool_value(s.as_bytes()) {
         return Value::Bool(v);
     }
     Value::String(s.to_string())
@@ -194,12 +194,18 @@ impl<W: Write> crate::Writer for Writer<W> {
         let names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
         match &self.first {
             None => {
+                crate::flatten::check_unique(&fields)?;
                 if self.header {
                     self.encoder.write(&names)?;
                 }
                 self.first = Some(names);
             }
-            Some(first) if *first != names => return Err(Error::new(ERR_NOT_DATA_FRAME)),
+            // A record with the first's names has no duplicates, so only
+            // the others need checking (as Go's flattener does first).
+            Some(first) if *first != names => {
+                crate::flatten::check_unique(&fields)?;
+                return Err(Error::new(ERR_NOT_DATA_FRAME));
+            }
             Some(_) => {}
         }
         let mut strings = Vec::with_capacity(fields.len());
@@ -257,5 +263,37 @@ fn is_primitive(v: &Value) -> bool {
         | Value::Option(..)
         | Value::Super(..) => false,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use superdb::Context;
+
+    use super::*;
+    use crate::Writer as _;
+
+    /// Flattening that gives two columns the same name is an error, as
+    /// it is for zeek output.  (Go panics.)
+    #[test]
+    fn duplicate_flattened_column() {
+        let sctx = Context::new();
+        let v = superdb::sup::parse_value(&sctx, r#"{"a.b":1,a:{b:2}}"#).unwrap();
+        for delim in [',', '\t'] {
+            let opts = WriterOpts {
+                delim,
+                ..WriterOpts::default()
+            };
+            let mut w = Writer::new(Vec::new(), opts);
+            let err = w.write(&v).unwrap_err();
+            assert_eq!(err.to_string(), r#"duplicate field: "a.b""#);
+            assert!(w.into_inner().is_empty());
+            // After a record with other names.
+            let mut w = Writer::new(Vec::new(), opts);
+            w.write(&superdb::sup::parse_value(&sctx, "{x:1}").unwrap())
+                .unwrap();
+            let err = w.write(&v).unwrap_err();
+            assert_eq!(err.to_string(), r#"duplicate field: "a.b""#);
+        }
     }
 }

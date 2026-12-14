@@ -9,7 +9,8 @@ use super::time::parse_time;
 use crate::Error;
 use crate::util::{netip, normalize_set, strconv};
 
-/// The longest line the reader accepts (Go's `MaxLineSize`).
+/// Go's `MaxLineSize`: the size of its scanner buffer, which must hold a
+/// line and its "\n", so the longest line accepted is one byte shorter.
 pub const MAX_LINE_SIZE: usize = 50 * 1024 * 1024;
 
 /// Reads a Zeek TSV log as records whose fields are nullable (a union of
@@ -43,14 +44,17 @@ impl<R: BufRead> Reader<R> {
     fn next_line(&mut self) -> Result<bool, Error> {
         self.line.clear();
         let n = Read::by_ref(&mut self.reader)
-            .take(MAX_LINE_SIZE as u64 + 1)
+            .take(MAX_LINE_SIZE as u64)
             .read_until(b'\n', &mut self.line)?;
         if n == 0 {
             return Ok(false);
         }
         if self.line.last() == Some(&b'\n') {
             self.line.pop();
-        } else if self.line.len() > MAX_LINE_SIZE {
+        } else if self.line.len() == MAX_LINE_SIZE {
+            // Go's bufio.Scanner holds a line and its "\n" in a buffer of
+            // at most MAX_LINE_SIZE bytes, so a line that fills the buffer
+            // is too long even at the end of the input.
             return Err(Error::new("line too long"));
         }
         if self.line.last() == Some(&b'\r') {
@@ -543,4 +547,29 @@ fn unflatten_record(sctx: &Context, fields: &[Field]) -> Result<Vec<Field>, Erro
         i += nested.len();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Reader as _;
+
+    /// As Go, a line of MAX_LINE_SIZE bytes is too long (the scanner's
+    /// buffer must also hold its "\n"), and one byte less isn't.
+    #[test]
+    fn longest_line() {
+        let sctx = Context::new();
+        let header = b"#separator \\x09\n#fields\ta\n#types\tstring\n";
+        let read = |len: usize| {
+            let mut input = header.to_vec();
+            input.extend(std::iter::repeat_n(b'x', len));
+            input.push(b'\n');
+            Reader::new(&sctx, &input[..]).read().map(|v| v.is_some())
+        };
+        assert!(read(MAX_LINE_SIZE - 1).unwrap());
+        assert_eq!(
+            read(MAX_LINE_SIZE).unwrap_err().to_string(),
+            "line 4: line too long"
+        );
+    }
 }

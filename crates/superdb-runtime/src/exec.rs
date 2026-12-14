@@ -3,13 +3,12 @@
 //! its outputs.
 //!
 //! The environment opens inputs through `superdb_sio::anyio`, which
-//! detects the format of an input when it isn't given.  It reads an input
-//! whole when it opens it, where Go streams it.
+//! detects the format of an input when it isn't given.  An input is read
+//! a batch of values at a time, as the query pulls them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use superdb::Value;
 use superdb_dag::Main;
 use superdb_sio::anyio::{self, Input, ReaderOpts};
 use superdb_vector::{Any, DynamicValueBuilder};
@@ -29,7 +28,7 @@ const BATCH_VALUES: usize = 100;
 /// "stdio:stdin") or a local file.
 #[derive(Default)]
 pub struct Environment {
-    sources: HashMap<String, Arc<Vec<u8>>>,
+    sources: HashMap<String, Arc<[u8]>>,
     /// The options of the readers of inputs (Go's `ReaderOpts`), whose
     /// format and delimiter a file scan may override.
     pub reader_opts: ReaderOpts,
@@ -44,7 +43,7 @@ impl Environment {
     /// Makes `path` read `bytes` (as Go's in-memory `storage` sources do
     /// for "stdio:stdin" in the ztests).
     pub fn add_source(&mut self, path: &str, bytes: Vec<u8>) {
-        self.sources.insert(path.to_string(), Arc::new(bytes));
+        self.sources.insert(path.to_string(), bytes.into());
     }
 
     /// Opens `path` as a reader of `format` (Go's `Environment.Open`),
@@ -71,9 +70,9 @@ impl Environment {
         format: &str,
         delim: &str,
     ) -> Result<BoxPuller> {
-        let bytes = match self.sources.get(path) {
-            Some(b) => b.clone(),
-            None => Arc::new(std::fs::read(path)?),
+        let input = match self.sources.get(path) {
+            Some(b) => Input::from_bytes(b.clone()),
+            None => Input::from_seekable(std::fs::File::open(path)?),
         };
         let mut opts = self.reader_opts.clone();
         if !format.is_empty() {
@@ -83,9 +82,9 @@ impl Environment {
         if let Some(&c) = delim.as_bytes().first() {
             opts.csv.delim = char::from(c);
         }
-        let input = anyio::gunzip(Input::new(bytes)).map_err(sio_error)?;
+        let input = anyio::gunzip(input).map_err(sio_error)?;
         let reader = anyio::new_reader(&rctx.sctx, input, &opts).map_err(sio_error)?;
-        Ok(read_values(rctx, reader))
+        Ok(Box::new(ValuesReader::new(rctx, reader)))
     }
 }
 
@@ -102,45 +101,29 @@ pub fn sio_error(e: superdb_sio::Error) -> Error {
     Error::new(e.to_string())
 }
 
-/// Reads all of `reader`'s values, as Go's reader would as the query
-/// pulls them, and returns a puller of them in batches followed by the
-/// error that ended the input, if any.  The values are built in the
+/// A puller of the values of a reader in batches, which reads them as
+/// they're pulled (Go's `sbuf.Dematerializer` over a reader).  Unlike
+/// Go's, it returns the values before an error, then the error, rather
+/// than dropping the batch they're in.  The values are built in the
 /// query's context.
-fn read_values(rctx: &Arc<Context>, mut reader: anyio::BoxReader) -> BoxPuller {
-    let mut values = Vec::new();
-    let mut err = None;
-    loop {
-        match reader.read() {
-            Ok(Some(v)) => values.push(v),
-            Ok(None) => break,
-            Err(e) => {
-                err = Some(sio_error(e));
-                break;
-            }
-        }
-    }
-    Box::new(ValuesReader::new(rctx, values, err))
-}
-
-/// A puller of values read from an input, in batches, followed by the
-/// error that ended the input, if any (Go's `sbuf.Dematerializer` over a
-/// reader).  Unlike Go's, it returns the values before an error rather
-/// than dropping the batch they're in.
 struct ValuesReader {
     rctx: Arc<Context>,
     /// The context of the values' types.
     sctx: superdb::Context,
-    values: VecDeque<Value>,
+    /// The reader, until it's read to its end or failed.
+    reader: Option<anyio::BoxReader>,
+    /// The error that ended the input, to return after the values before
+    /// it.
     err: Option<Error>,
 }
 
 impl ValuesReader {
-    fn new(rctx: &Arc<Context>, values: Vec<Value>, err: Option<Error>) -> ValuesReader {
+    fn new(rctx: &Arc<Context>, reader: anyio::BoxReader) -> ValuesReader {
         ValuesReader {
             rctx: rctx.clone(),
             sctx: rctx.sctx.clone(),
-            values: values.into(),
-            err,
+            reader: Some(reader),
+            err: None,
         }
     }
 }
@@ -148,22 +131,42 @@ impl ValuesReader {
 impl Puller for ValuesReader {
     fn pull(&mut self, done: bool) -> Result<Option<Any>> {
         if done {
-            self.values.clear();
+            self.reader = None;
             self.err = None;
             return Ok(None);
         }
-        if self.values.is_empty() {
+        if let Some(err) = self.err.take() {
+            return Err(err);
+        }
+        let Some(reader) = &mut self.reader else {
+            return Ok(None);
+        };
+        let mut b = DynamicValueBuilder::new();
+        let mut n = 0;
+        while n < BATCH_VALUES {
+            match reader.read() {
+                Ok(Some(v)) => {
+                    // write_value translates types from self.sctx.
+                    b.write_value(&self.sctx, &v);
+                    n += 1;
+                }
+                Ok(None) => {
+                    self.reader = None;
+                    break;
+                }
+                Err(e) => {
+                    self.reader = None;
+                    self.err = Some(sio_error(e));
+                    break;
+                }
+            }
+        }
+        if n == 0 {
             return match self.err.take() {
                 Some(err) => Err(err),
                 None => Ok(None),
             };
         }
-        let n = self.values.len().min(BATCH_VALUES);
-        let mut b = DynamicValueBuilder::new();
-        for v in self.values.drain(..n) {
-            b.write_value(&self.sctx, &v);
-        }
-        // write_value translates types from self.sctx; build in the query's.
         Ok(Some(b.build(&self.rctx.sctx)))
     }
 }

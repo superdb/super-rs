@@ -28,7 +28,6 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 use superdb::{Context, Value};
 use superdb_sio::anyio::{self, Input};
@@ -377,13 +376,19 @@ fn rust_super(args: &[String], stdin: &[u8], files: &Files) -> Out {
         };
         let mut opts = f.reader.clone();
         if opts.format.is_empty() {
-            opts.format = match anyio::read_format_from_path(name) {
-                "" => "auto".into(),
-                f => f.into(),
-            };
+            // A file whose extension names no format has none, and the
+            // reader fails with "file format required" (`super -s
+            // x.zeek`).
+            opts.format = anyio::read_format_from_path(name).into();
         }
         let read = || -> Result<Vec<Value>, superdb_sio::Error> {
-            let input = anyio::gunzip(Input::new(Arc::new(bytes)))?;
+            // Go reads standard input as a stream and a file as seekable.
+            let input = if name == "stdio:stdin" {
+                Input::from_reader(std::io::Cursor::new(bytes))
+            } else {
+                Input::from_bytes(bytes)
+            };
+            let input = anyio::gunzip(input)?;
             let mut r = anyio::new_reader(&sctx, input, &opts)?;
             let mut vals = Vec::new();
             while let Some(v) = r.read()? {
@@ -834,4 +839,18 @@ fn parses_lines() {
     );
     assert!(parse_line("super -o $f -").is_err());
     assert!(parse_line("gzip a > b").is_err());
+}
+
+/// A file whose extension names no format isn't detected: Go's `super
+/// -s x.zeek` fails.
+#[test]
+fn file_format_required() {
+    let mut files = Files::new();
+    files.insert("x.zeek".into(), b"{a:1}\n".to_vec());
+    files.insert("x.sup".into(), b"{a:1}\n".to_vec());
+    let run = |path: &str| rust_super(&["-s".into(), path.into()], b"", &files);
+    let out = run("x.zeek");
+    assert!(!out.ok);
+    assert_eq!(out.stderr, b"x.zeek: file format required\n");
+    assert_eq!(run("x.sup").stdout, b"{a:1}\n");
 }

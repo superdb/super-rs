@@ -14,7 +14,7 @@ pub struct Reader<'r> {
 }
 
 impl<'r> Reader<'r> {
-    pub fn new(sctx: &Context, r: impl Read + 'r) -> Reader<'r> {
+    pub fn new(sctx: &Context, r: impl Read + Send + 'r) -> Reader<'r> {
         Reader {
             reader: superdb::sup::Reader::new(sctx, r),
         }

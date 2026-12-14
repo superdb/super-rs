@@ -46,7 +46,7 @@ pub struct Reader<'r> {
 impl<'r> Reader<'r> {
     /// Returns a reader of the SUP values in `r`, whose types are created
     /// in `sctx`.
-    pub fn new(sctx: &Context, r: impl Read + 'r) -> Reader<'r> {
+    pub fn new(sctx: &Context, r: impl Read + Send + 'r) -> Reader<'r> {
         Reader {
             parser: parser::Parser::new(r),
             sctx: sctx.clone(),

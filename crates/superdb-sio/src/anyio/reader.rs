@@ -1,61 +1,13 @@
 //! Readers by format name and format detection (Go's
-//! `sio/anyio/{reader,lookup,bom,gzip}.go`).
+//! `sio/anyio/{reader,lookup}.go`).
 
-use std::io::{Cursor, Read};
-use std::sync::Arc;
+use std::io::{BufReader, Read};
 
 use superdb::{Context, Value};
 
+use super::input::{Input, Track, read_full, read_line, read_up_to};
 use crate::util::go_quote;
 use crate::{Error, Reader, csvio, jsonio, lineio, supio, zeekio};
-
-const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
-
-/// An input held in memory, from an offset on.  It's cheap to clone.
-#[derive(Clone)]
-pub struct Input {
-    data: Arc<Vec<u8>>,
-    start: usize,
-}
-
-impl Input {
-    pub fn new(data: Arc<Vec<u8>>) -> Input {
-        Input { data, start: 0 }
-    }
-
-    /// The input's bytes.
-    pub fn bytes(&self) -> &[u8] {
-        &self.data[self.start..]
-    }
-
-    /// The input without its first `n` bytes.
-    fn skip(&self, n: usize) -> Input {
-        Input {
-            data: self.data.clone(),
-            start: self.start + n,
-        }
-    }
-
-    /// The input without a leading UTF-8 byte order mark (Go's `SkipBOM`).
-    fn skip_bom(&self) -> Input {
-        if self.bytes().starts_with(UTF8_BOM) {
-            self.skip(UTF8_BOM.len())
-        } else {
-            self.clone()
-        }
-    }
-
-    /// A reader of the input's bytes.
-    fn reader(&self) -> Cursor<Input> {
-        Cursor::new(self.clone())
-    }
-}
-
-impl AsRef<[u8]> for Input {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes()
-    }
-}
 
 /// The options of a reader (Go's `anyio.ReaderOpts`, without the
 /// projection pushdown, progress, and parallelism, which the runtime
@@ -83,57 +35,8 @@ impl Default for ReaderOpts {
     }
 }
 
-/// A reader of an input in memory, which owns it.
-pub type BoxReader = Box<dyn Reader>;
-
-/// Go's `GzipReader`: the decompressed input if `input` is gzipped (if it
-/// starts with a valid gzip header), else `input`.  Go decompresses as it
-/// reads, so a decompression error ends the input after the values
-/// before it; here it's reported at once, with the message of Rust's
-/// `flate2` rather than Go's.
-pub fn gunzip(input: Input) -> Result<Input, Error> {
-    let b = input.bytes();
-    if !b.starts_with(&[0x1f, 0x8b]) || !valid_gzip_header(b) {
-        return Ok(input);
-    }
-    let mut out = Vec::new();
-    flate2::read::MultiGzDecoder::new(b)
-        .read_to_end(&mut out)
-        .map_err(|e| Error::new(format!("gzip: {e}")))?;
-    Ok(Input::new(Arc::new(out)))
-}
-
-/// Whether `b` starts with a gzip header Go's `gzip.NewReader` accepts:
-/// the magic, the deflate method, and no reserved flags, with the
-/// optional fields complete.
-fn valid_gzip_header(b: &[u8]) -> bool {
-    if b.len() < 10 || b[0] != 0x1f || b[1] != 0x8b || b[2] != 8 || b[3] & 0xe0 != 0 {
-        return false;
-    }
-    let flags = b[3];
-    let mut i = 10;
-    if flags & 0x04 != 0 {
-        // FEXTRA
-        if b.len() < i + 2 {
-            return false;
-        }
-        i += 2 + usize::from(u16::from_le_bytes([b[i], b[i + 1]]));
-    }
-    for flag in [0x08, 0x10] {
-        // FNAME and FCOMMENT, each ending with a zero byte.
-        if flags & flag != 0 {
-            match b.get(i..).and_then(|r| r.iter().position(|&c| c == 0)) {
-                Some(n) => i += n + 1,
-                None => return false,
-            }
-        }
-    }
-    if flags & 0x02 != 0 {
-        // FHCRC
-        i += 2;
-    }
-    b.len() >= i
-}
+/// A reader of an input, which owns it and reads it as values are read.
+pub type BoxReader = Box<dyn Reader + Send>;
 
 /// Go's `anyio.NewReader`: a reader of `input` in `opts.format`, or, if
 /// that's "auto", in the format detected.  Types are created in `sctx`
@@ -148,21 +51,21 @@ pub fn new_reader(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<Box
     detect(sctx, input, opts)
 }
 
-/// Go's `lookupReader`.
+/// Go's `lookupReader`.  The text formats skip a leading UTF-8 byte order
+/// mark.
 fn lookup_reader(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxReader, Error> {
+    let format = opts.format.as_str();
+    if format == "bsup" {
+        return Ok(Box::new(bsup_reader(sctx, input)));
+    }
     let text = || input.skip_bom();
-    Ok(match opts.format.as_str() {
-        "bsup" => Box::new(BsupReader::new(sctx, input)),
-        "csv" => Box::new(csvio::Reader::new(sctx, text().reader(), opts.csv)),
-        "json" => Box::new(json_reader(text(), opts)),
-        "line" => Box::new(lineio::Reader::new(text().reader())),
-        "sup" => Box::new(SupReader::new(sctx, text())),
-        "tsv" => Box::new(csvio::Reader::new(
-            sctx,
-            text().reader(),
-            csvio::ReaderOpts { delim: '\t' },
-        )),
-        "zeek" => Box::new(zeekio::Reader::new(sctx, text().reader())),
+    Ok(match format {
+        "csv" => Box::new(csv_reader(sctx, text()?, opts.csv.delim)),
+        "json" => Box::new(json_reader(text()?, opts)),
+        "line" => Box::new(lineio::Reader::new(text()?.into_buf_read())),
+        "sup" => Box::new(supio::Reader::new(sctx, text()?.into_read())),
+        "tsv" => Box::new(csv_reader(sctx, text()?, '\t')),
+        "zeek" => Box::new(zeekio::Reader::new(sctx, text()?.into_buf_read())),
         "arrows" | "parquet" => {
             return Err(Error::unsupported(format!("{} input", opts.format)));
         }
@@ -170,28 +73,42 @@ fn lookup_reader(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxR
     })
 }
 
-fn json_reader(input: Input, opts: &ReaderOpts) -> jsonio::Reader<Cursor<Input>> {
-    jsonio::Reader::new(input.reader(), opts.input_cap, opts.json.clone())
+fn bsup_reader(sctx: &Context, input: Input) -> BsupReader {
+    BsupReader {
+        reader: superdb::bsup::Reader::with_context(input.into_read(), sctx.clone()),
+    }
 }
+
+fn csv_reader(sctx: &Context, input: Input, delim: char) -> impl Reader + Send + use<> {
+    csvio::Reader::new(sctx, input.into_buf_read(), csvio::ReaderOpts { delim })
+}
+
+fn json_reader(input: Input, opts: &ReaderOpts) -> impl Reader + Send + use<> {
+    jsonio::Reader::new(input.into_read(), opts.input_cap, opts.json.clone())
+}
+
+/// The most bytes a BSUP header has.
+const MAX_BSUP_HEADER: usize = 42;
 
 /// Go's format detection, which tries bsup, parquet, arrows, zeek, JSON,
 /// SUP, CSV and TSV, in that order, and fails with each format's error
-/// if none matches.  Parquet and Arrow aren't ported: an input Go might
-/// read as one of them is an error.
+/// if none matches.  Each try reads the input from its start (see
+/// [`Track`]).  Parquet and Arrow aren't ported: an input Go might read
+/// as one of them is an error.
 fn detect(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxReader, Error> {
-    let b = input.bytes();
-    let bsup_err = match probe_bsup(b) {
-        Ok(()) => return Ok(Box::new(BsupReader::new(sctx, input))),
+    let mut track = Track::new(input);
+    let bsup_err = match probe_bsup(&read_up_to(&mut track.attempt()?, MAX_BSUP_HEADER)?) {
+        Ok(()) => return Ok(Box::new(bsup_reader(sctx, track.into_input()?))),
         Err(e) => format!("bsup: {e}"),
     };
-    let parquet_err = match read_full(b, 4) {
+    let parquet_err = match read_full(&mut track.attempt()?, 4) {
         Err(e) => format!("parquet: {e}"),
         Ok(magic) if magic == b"PAR1" || magic == b"PARE" => {
             return Err(Error::unsupported("parquet input"));
         }
         Ok(_) => "parquet: invalid header".to_string(),
     };
-    let arrows_err = match arrows_schema_length(b) {
+    let arrows_err = match arrows_schema_length(&mut track.attempt()?) {
         Err(e) => format!("arrows: {e}"),
         Ok(n) if n > 1_048_576 => "arrows: schema message length exceeds 1 MiB".into(),
         // Go tries to read an Arrow stream here; an input whose first
@@ -202,40 +119,35 @@ fn detect(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxReader, 
     };
     // The remaining formats are text, which may begin with a byte order
     // mark.
-    let input = input.skip_bom();
-    let zeek_err = match matches(zeekio::Reader::new(&Context::new(), input.reader())) {
-        Ok(()) => return Ok(Box::new(zeekio::Reader::new(sctx, input.reader()))),
+    let mut track = Track::new(track.into_input()?.skip_bom()?);
+    let zeek = |r| zeekio::Reader::new(&Context::new(), BufReader::new(r));
+    let zeek_err = match matches(zeek(track.attempt()?)) {
+        Ok(()) => {
+            let input = track.into_input()?;
+            return Ok(Box::new(zeekio::Reader::new(sctx, input.into_buf_read())));
+        }
         Err(e) => format!("zeek: {e}"),
     };
     // JSON comes before SUP because the JSON reader is faster than the SUP
     // reader.  The number of values wanted is greater than one for the
     // sake of tests.
-    let json_err = match is_json_stream(input.bytes(), 10) {
-        Ok(()) => return Ok(Box::new(json_reader(input, opts))),
+    let json_err = match is_json_stream(track.attempt()?, 10) {
+        Ok(()) => return Ok(Box::new(json_reader(track.into_input()?, opts))),
         Err(e) => format!("json: {e}"),
     };
-    let sup_err = match matches(SupReader::new(&Context::new(), input.clone())) {
-        Ok(()) => return Ok(Box::new(SupReader::new(sctx, input))),
+    let sup_err = match matches(supio::Reader::new(&Context::new(), track.attempt()?)) {
+        Ok(()) => {
+            let input = track.into_input()?;
+            return Ok(Box::new(supio::Reader::new(sctx, input.into_read())));
+        }
         Err(e) => format!("sup: {e}"),
     };
-    let csv_err = match is_csv_stream(input.clone(), ',', "csv") {
-        Ok(()) => {
-            return Ok(Box::new(csvio::Reader::new(
-                sctx,
-                input.reader(),
-                csvio::ReaderOpts { delim: ',' },
-            )));
-        }
+    let csv_err = match is_csv_stream(&mut track, ',', "csv") {
+        Ok(()) => return Ok(Box::new(csv_reader(sctx, track.into_input()?, ','))),
         Err(e) => e,
     };
-    let tsv_err = match is_csv_stream(input.clone(), '\t', "tsv") {
-        Ok(()) => {
-            return Ok(Box::new(csvio::Reader::new(
-                sctx,
-                input.reader(),
-                csvio::ReaderOpts { delim: '\t' },
-            )));
-        }
+    let tsv_err = match is_csv_stream(&mut track, '\t', "tsv") {
+        Ok(()) => return Ok(Box::new(csv_reader(sctx, track.into_input()?, '\t'))),
         Err(e) => e,
     };
     let line_err = "line: auto-detection not supported".to_string();
@@ -255,17 +167,6 @@ fn detect(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxReader, 
         msg.push_str(&e);
     }
     Err(Error::new(msg))
-}
-
-/// Go's `io.ReadFull` of `n` bytes, with its errors.
-fn read_full(b: &[u8], n: usize) -> Result<&[u8], &'static str> {
-    if b.is_empty() {
-        Err("EOF")
-    } else if b.len() < n {
-        Err("unexpected EOF")
-    } else {
-        Ok(&b[..n])
-    }
 }
 
 /// Go's `bsup.Probe`: an input is BSUP if it's empty or begins with the
@@ -309,7 +210,7 @@ fn probe_bsup(b: &[u8]) -> Result<(), String> {
         magic => {
             return Err(format!(
                 "unknown header magic: {}",
-                superdb::sup::quoted_string(&String::from_utf8_lossy(magic))
+                crate::util::sup_quote_bytes(magic)
             ));
         }
     };
@@ -352,10 +253,10 @@ const MAX_SUPER_FRAME_SIZE: u64 = 256 * MAX_FRAME_SIZE;
 /// The schema message length at the start of an Arrow IPC stream, after
 /// the continuation indicator (0xffffffff) that streams from Arrow 0.15.0
 /// on begin with (Go's `isArrowStream`).
-fn arrows_schema_length(b: &[u8]) -> Result<u32, &'static str> {
-    let mut buf = read_full(b, 4)?;
+fn arrows_schema_length(r: &mut impl Read) -> Result<u32, String> {
+    let mut buf = read_full(r, 4)?;
     if buf == b"\xff\xff\xff\xff" {
-        buf = read_full(&b[4..], 4)?;
+        buf = read_full(r, 4)?;
     }
     Ok(u32::from_le_bytes(buf.try_into().unwrap()))
 }
@@ -366,10 +267,10 @@ fn matches(mut r: impl Reader) -> Result<(), Error> {
     r.read().map(|_| ())
 }
 
-/// Go's `isJSONStream`: whether the first `want` values of `b` (or all of
+/// Go's `isJSONStream`: whether the first `want` values of `r` (or all of
 /// them, if fewer) are JSON.
-fn is_json_stream(b: &[u8], want: usize) -> Result<(), Error> {
-    let mut r = jsonio::ValReader::new(b);
+fn is_json_stream(r: impl Read, want: usize) -> Result<(), Error> {
+    let mut r = jsonio::ValReader::new(r);
     for _ in 0..want {
         match r.next() {
             Ok(Some(_)) => {}
@@ -383,21 +284,23 @@ fn is_json_stream(b: &[u8], want: usize) -> Result<(), Error> {
 /// Go's `isCSVStream`: whether the first line has the delimiter and the
 /// first record reads.  Go reads the first line with `ReadSlice('\n')`,
 /// so an input of one line without a newline isn't detected.
-fn is_csv_stream(input: Input, delim: char, name: &str) -> Result<(), String> {
-    let b = input.bytes();
-    let Some(nl) = b.iter().position(|&c| c == b'\n') else {
+fn is_csv_stream(track: &mut Track, delim: char, name: &str) -> Result<(), String> {
+    let line = read_line(track.attempt().map_err(|e| e.to_string())?)
+        .map_err(|e| format!("{name}: line 1: {e}"))?;
+    if line.last() != Some(&b'\n') {
         return Err(format!("{name}: line 1: EOF"));
-    };
+    }
     let mut d = [0u8; 4];
-    if !contains(&b[..=nl], delim.encode_utf8(&mut d).as_bytes()) {
+    if !contains(&line, delim.encode_utf8(&mut d).as_bytes()) {
         return Err(format!(
             "{name}: line 1: delimiter {} not found",
             go_quote_rune(delim)
         ));
     }
+    let r = track.attempt().map_err(|e| e.to_string())?;
     matches(csvio::Reader::new(
         &Context::new(),
-        input.reader(),
+        BufReader::new(r),
         csvio::ReaderOpts { delim },
     ))
     .map_err(|e| format!("{name}: {e}"))
@@ -421,36 +324,9 @@ fn go_quote_rune(c: char) -> String {
     format!("'{inner}'")
 }
 
-/// A reader of SUP that owns its input.
-struct SupReader {
-    reader: supio::Reader<'static>,
-}
-
-impl SupReader {
-    fn new(sctx: &Context, input: Input) -> SupReader {
-        SupReader {
-            reader: supio::Reader::new(sctx, input.reader()),
-        }
-    }
-}
-
-impl Reader for SupReader {
-    fn read(&mut self) -> Result<Option<Value>, Error> {
-        self.reader.read()
-    }
-}
-
 /// A reader of BSUP (Go's `bsupio.NewReader`, without its parallelism).
 struct BsupReader {
-    reader: superdb::bsup::Reader<Cursor<Input>>,
-}
-
-impl BsupReader {
-    fn new(sctx: &Context, input: Input) -> BsupReader {
-        BsupReader {
-            reader: superdb::bsup::Reader::with_context(input.reader(), sctx.clone()),
-        }
-    }
+    reader: superdb::bsup::Reader<Box<dyn Read + Send>>,
 }
 
 impl Reader for BsupReader {
@@ -486,6 +362,10 @@ mod tests {
         let v = 32;
         assert_eq!(probe_bsup(b""), Ok(()));
         assert_eq!(probe_bsup(b"SUP"), Err("short file".into()));
+        assert_eq!(
+            probe_bsup(b"\xff{\r\n"),
+            Err(r#"unknown header magic: "\ufffd{\r\n""#.into())
+        );
         assert_eq!(probe_bsup(&row_header(v, 26, 0)), Ok(()));
         assert_eq!(
             probe_bsup(&row_header(v, 26, 0)[..25]),

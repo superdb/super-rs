@@ -2022,7 +2022,9 @@ differences.
   `printf 'a\n"x"\r,y\n' | super -i csv -` reads two records,
   `{a:"x"}` and `{a:"y"}`.  Rust moves the `\r` only at the end of a
   line and fails as encoding/csv does for the field count: `record on
-  line 2: wrong number of fields`.
+  line 2: wrong number of fields`.  Go does the same with a `\r` just
+  inside the closing quote: `"x""\r",42` ends the line after `"x"`,
+  where Rust reads the field `x"\r`.
 - Where: `crates/superdb-sio/src/csvio/preprocess.rs`; Go's
   `sio/csvio/preprocess.go`.  Not yet fixed in Go.
 
@@ -2057,3 +2059,49 @@ differences.
 - Where: `crates/superdb-sio/src/csvio/mod.rs`,
   `crates/superdb-sio/src/zeekio/writer.rs`.  The format harness
   computes Go's output from Rust's for these.
+
+## anyio: gzip input (Go bugs, fixed in Rust)
+
+- What: after a gzip member, Go's reader expects another member or the
+  end of the input, so bytes after one fail: `(gzip -c a.sup; echo)
+  | super -s -` fails with `unexpected EOF`, and ten or more other bytes
+  with `gzip: invalid header`, except in JSON, whose reader drops the
+  error.  Rust, as gzip(1) does, ends the input at bytes after a
+  member that don't begin another.  Go also reads a stream of only a gzip header,
+  or one cut off before a member's trailer, as if it were complete;
+  Rust fails with `unexpected EOF`.  Rust's error for corrupt deflate
+  data is `flate: corrupt input`, without the offset Go's has.
+- Where: `crates/superdb-sio/src/anyio/gzip.rs`; Go's
+  `sio/anyio/gzip.go` and `compress/gzip`.  Not yet fixed in Go.
+
+## csvio, tsv and zeekio: a duplicate flattened column panics (Go bug, fixed in Rust)
+
+- What: flattening `{"a.b":1,a:{b:2}}` gives two columns named `a.b`,
+  and `super -i sup -f csv -` (or tsv, or zeek) panics in Go with
+  `duplicate field: "a.b"`.  Rust fails with that error.
+- Where: `crates/superdb-sio/src/flatten.rs` (`check_unique`),
+  `crates/superdb-sio/src/csvio/mod.rs`; Go's
+  `runtime/sam/expr/flattener.go`.  Not yet fixed in Go.
+
+## csvio: invalid UTF-8 in a header becomes U+FFFD
+
+- What: Go keeps the bytes of a CSV header as the field name, so
+  `printf 'a\xffb\n1\n' | super -i csv -f csv -` writes the 0xff
+  back.  Rust replaces each invalid byte with U+FFFD, as for strings
+  ("lineio: invalid UTF-8 becomes U+FFFD when read").
+- Why: a field name must be valid UTF-8.
+- Where: `crates/superdb-sio/src/csvio/mod.rs`.
+
+## jsonio: JSON detection reads on after a syntax error (Go bug, fixed in Rust)
+
+- What: on input that isn't JSON, Go's value reader fills and then
+  grows its buffer, to 512 MiB, before it reports the syntax error, so
+  detecting the format of a large CSV file reads much of it into
+  memory, and on standard input it fills the 8 MiB detection buffer.
+  Rust reports a syntax error the scanner can't blame on the end of
+  the buffer at once.  The error can differ: for input over 512 MiB Go
+  says `value exceeded max buffer size`, and in detection over standard
+  input `buffer exceeded max size trying to infer input format`, where
+  Rust says `invalid JSON value`.
+- Where: `crates/superdb-sio/src/jsonio/valreader.rs`; Go's
+  `sio/jsonio/valreader.go`.  Not yet fixed in Go.

@@ -24,41 +24,62 @@ fn range_error(func: &str, s: &[u8]) -> Error {
 
 /// Go's `strconv.ParseBool`.
 pub fn parse_bool(b: &[u8]) -> Result<bool, Error> {
+    bool_value(b).ok_or_else(|| syntax_error("ParseBool", b))
+}
+
+/// Go's `strconv.ParseBool` without its error, which quotes the whole
+/// input and so is costly for a long one.
+pub fn bool_value(b: &[u8]) -> Option<bool> {
     match b {
-        b"1" | b"t" | b"T" | b"TRUE" | b"true" | b"True" => Ok(true),
-        b"0" | b"f" | b"F" | b"FALSE" | b"false" | b"False" => Ok(false),
-        _ => Err(syntax_error("ParseBool", b)),
+        b"1" | b"t" | b"T" | b"TRUE" | b"true" | b"True" => Some(true),
+        b"0" | b"f" | b"F" | b"FALSE" | b"false" | b"False" => Some(false),
+        _ => None,
     }
 }
 
-/// Go's `strconv.ParseUint(s, 10, bits)`.
-pub fn parse_uint(s: &[u8], bits: u32) -> Result<u64, Error> {
-    const FUNC: &str = "ParseUint";
+/// Why Go's ParseUint failed.
+enum UintError {
+    Syntax,
+    Range,
+}
+
+/// Go's `strconv.ParseUint(s, 10, bits)` without its error message.  Go
+/// scans left to right and fails with a range error as soon as the value
+/// exceeds `bits` bits, before it looks at the characters after that
+/// (so "70000x" as 16 bits is out of range, not a syntax error).
+fn parse_uint_raw(s: &[u8], bits: u32) -> Result<u64, UintError> {
     if s.is_empty() {
-        return Err(syntax_error(FUNC, s));
+        return Err(UintError::Syntax);
     }
+    let max: u64 = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1 << bits) - 1
+    };
     let mut v: u64 = 0;
-    let mut overflow = false;
     for &c in s {
         if !c.is_ascii_digit() {
-            return Err(syntax_error(FUNC, s));
+            return Err(UintError::Syntax);
         }
-        match v
+        v = v
             .checked_mul(10)
             .and_then(|v| v.checked_add(u64::from(c - b'0')))
-        {
-            Some(n) if !overflow => v = n,
-            // Go keeps checking the syntax after an overflow.
-            _ => overflow = true,
-        }
-    }
-    if overflow || bits < 64 && v >> bits != 0 {
-        return Err(range_error(FUNC, s));
+            .filter(|&v| v <= max)
+            .ok_or(UintError::Range)?;
     }
     Ok(v)
 }
 
-/// Go's `strconv.ParseInt(s, 10, bits)`.
+/// Go's `strconv.ParseUint(s, 10, bits)`.
+pub fn parse_uint(s: &[u8], bits: u32) -> Result<u64, Error> {
+    parse_uint_raw(s, bits).map_err(|e| match e {
+        UintError::Syntax => syntax_error("ParseUint", s),
+        UintError::Range => range_error("ParseUint", s),
+    })
+}
+
+/// Go's `strconv.ParseInt(s, 10, bits)`, which parses the digits after
+/// the sign with ParseUint at the same bit size.
 pub fn parse_int(s: &[u8], bits: u32) -> Result<i64, Error> {
     const FUNC: &str = "ParseInt";
     if s.is_empty() {
@@ -69,12 +90,10 @@ pub fn parse_int(s: &[u8], bits: u32) -> Result<i64, Error> {
         b'-' => (true, &s[1..]),
         _ => (false, s),
     };
-    let un = match parse_uint(digits, 64) {
+    let un = match parse_uint_raw(digits, bits) {
         Ok(un) => un,
-        Err(e) if e.to_string().ends_with("value out of range") => {
-            return Err(range_error(FUNC, s));
-        }
-        Err(_) => return Err(syntax_error(FUNC, s)),
+        Err(UintError::Range) => return Err(range_error(FUNC, s)),
+        Err(UintError::Syntax) => return Err(syntax_error(FUNC, s)),
     };
     let cutoff = 1u64 << (bits - 1);
     if !neg && un >= cutoff || neg && un > cutoff {
@@ -95,6 +114,17 @@ pub fn parse_float64(b: &[u8]) -> Result<f64, Error> {
         }
         Some(v) => Ok(v),
         None => Err(syntax_error("ParseFloat", b)),
+    }
+}
+
+/// Go's `strconv.ParseFloat(s, 64)` without its error, which quotes the
+/// whole input and so is costly for a long one: `None` where Go fails.
+pub fn float64_value(b: &[u8]) -> Option<f64> {
+    match parse_float(b) {
+        Some(v) if v.is_infinite() && special(std::str::from_utf8(b).unwrap_or("")).is_none() => {
+            None
+        }
+        v => v,
     }
 }
 
@@ -316,4 +346,48 @@ fn parse_hex_float(b: &[u8]) -> Option<f64> {
         v as u64
     };
     Some(f64::from_bits(bits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uint(s: &str, bits: u32) -> String {
+        match parse_uint(s.as_bytes(), bits) {
+            Ok(v) => v.to_string(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn int(s: &str, bits: u32) -> String {
+        match parse_int(s.as_bytes(), bits) {
+            Ok(v) => v.to_string(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    // The messages are Go's (Go 1.25, strconv).
+    #[test]
+    fn overflow_before_bad_syntax() {
+        let range = |f: &str, s: &str| format!("strconv.{f}: parsing {s:?}: value out of range");
+        let syntax = |f: &str, s: &str| format!("strconv.{f}: parsing {s:?}: invalid syntax");
+        assert_eq!(uint("70000x", 16), range("ParseUint", "70000x"));
+        let big = "1844674407370955161510x";
+        assert_eq!(uint(big, 64), range("ParseUint", big));
+        assert_eq!(
+            uint("18446744073709551616", 64),
+            range("ParseUint", "18446744073709551616")
+        );
+        assert_eq!(uint("12x", 16), syntax("ParseUint", "12x"));
+        assert_eq!(uint("65535", 16), "65535");
+        assert_eq!(uint("65536", 16), range("ParseUint", "65536"));
+        assert_eq!(uint("", 8), syntax("ParseUint", ""));
+        assert_eq!(int("-70000x", 16), range("ParseInt", "-70000x"));
+        assert_eq!(int("40000", 16), range("ParseInt", "40000"));
+        assert_eq!(int("-32768", 16), "-32768");
+        assert_eq!(int("-32769", 16), range("ParseInt", "-32769"));
+        let big = "99999999999999999999x";
+        assert_eq!(int(big, 64), range("ParseInt", big));
+        assert_eq!(int("+x", 8), syntax("ParseInt", "+x"));
+    }
 }

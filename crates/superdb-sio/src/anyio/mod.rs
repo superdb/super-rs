@@ -4,17 +4,24 @@
 //! | Rust module | Go source |
 //! |-------------|-----------|
 //! | `path`      | `sio/sio.go` (`FormatFromPath`), `sio/anyio/file.go` |
-//! | `reader`    | `sio/anyio/{reader,lookup,bom,gzip}.go` |
+//! | `gzip`      | `sio/anyio/gzip.go`, `compress/gzip` |
+//! | `input`     | `sio/anyio/{track,recorder,bom}.go` |
+//! | `reader`    | `sio/anyio/{reader,lookup}.go` |
 //! | `writer`    | `sio/anyio/writer.go` |
 //!
-//! Go streams its inputs and detects a format by reading the start of an
-//! input again for each format it tries (`Track`).  Here an input is in
-//! memory ([`Input`]), so each try reads it from the start.
+//! Inputs are streamed: a reader reads its input as its values are read.
+//! Detection reads the start of an input again for each format it tries,
+//! by seeking back or, for an input that can't seek, from a record of
+//! what it has read (see [`Input`]).
 
+mod gzip;
+mod input;
 mod path;
 mod reader;
 mod writer;
 
+pub use gzip::gunzip;
+pub use input::Input;
 pub use path::{format_from_extension, read_format_from_path};
-pub use reader::{BoxReader, Input, ReaderOpts, gunzip, new_reader};
+pub use reader::{BoxReader, ReaderOpts, new_reader};
 pub use writer::{BoxWriter, WriterOpts, new_writer};

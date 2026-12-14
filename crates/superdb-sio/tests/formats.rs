@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use superdb::{Context, Value};
 use superdb_sio::anyio::{self, Input, ReaderOpts, WriterOpts};
@@ -397,6 +397,17 @@ fn writer_cases() -> Vec<(String, String)> {
         }
         out.push((format!("gen#{i}"), text));
     }
+    // Flattening that gives two columns the same name.
+    for (i, text) in [
+        "{\"a.b\":1,a:{b:2}}\n",
+        "{a:{b:2},\"a.b\":1}\n",
+        "{x:1}\n{\"a.b\":1,a:{b:2}}\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        out.push((format!("dup#{i}"), text.to_string()));
+    }
     out
 }
 
@@ -440,18 +451,6 @@ fn writer_opts(format: &str) -> WriterOpts {
     opts.sup.pretty = 0;
     opts.json.pretty = 0;
     opts
-}
-
-/// A string with a character from U+0080 on that Go's `unicode.IsPrint`
-/// rejects, which Go's Zeek writer escapes as the hex digits of the code
-/// point rather than of its UTF-8 bytes (port/DIVERGENCES.md).
-fn has_wide_unprintable(s: &str) -> bool {
-    s.contains(['\u{85}', '\u{a0}', '\u{ad}', '\u{200b}', '\u{2028}'])
-        || s.contains("\\u0085")
-        || s.contains("\\u00a0")
-        || s.contains("\\u00ad")
-        || s.contains("\\u200b")
-        || s.contains("\\u2028")
 }
 
 /// Returns `s` with each float -0 written as Go writes it: `-0.` as `0.`
@@ -508,15 +507,17 @@ fn drop_empty_decorators(s: &str) -> String {
     out
 }
 
-/// Classifies a writer mismatch that's a known divergence.
+/// Classifies a writer mismatch that's a known divergence, checking
+/// that the outputs differ as the divergence says they do.
 fn known_write_mismatch(
     format: &str,
     text: &str,
     go: &GoOutput,
     rust: &[u8],
+    rust_err: Option<&str>,
 ) -> Option<&'static str> {
     let goerr = go.err.as_deref().unwrap_or("");
-    if go.err.is_none() {
+    if go.err.is_none() && rust_err.is_none() {
         let rust = String::from_utf8_lossy(rust);
         let go = String::from_utf8_lossy(&go.stdout);
         let csv = matches!(format, "csv" | "tsv");
@@ -529,17 +530,82 @@ fn known_write_mismatch(
         if csv && text.contains("-0") && go == drop_empty_decorators(&drop_negative_zero(&rust)) {
             return Some("Go formats -0.0 as 0 and drops empty containers' types");
         }
+        if format == "zeek" && go == go_zeek_escapes(&rust) {
+            return Some("Go escapes code points, not UTF-8 bytes (zeek writer)");
+        }
+        return None;
     }
-    if goerr.contains("panic:") {
-        return Some("Go panics (zeek writer, non-record)");
+    let rust_err = rust_err.unwrap_or("");
+    if format == "zeek"
+        && goerr.starts_with("panic: runtime error: invalid memory address")
+        && rust_err.starts_with("Zeek output encountered non-record value: ")
+    {
+        return Some("Go panics on a non-record (zeek writer)");
     }
-    if format == "zeek" && goerr.contains("type &{") {
+    if matches!(format, "csv" | "tsv" | "zeek")
+        && rust_err.starts_with("duplicate field: ")
+        && goerr.starts_with(&format!("panic: {rust_err}\n"))
+    {
+        return Some("Go panics on a duplicate flattened field");
+    }
+    let cannot = ": type cannot be represented in zeek format";
+    if format == "zeek"
+        && goerr.starts_with("type &{")
+        && goerr.ends_with(cannot)
+        && rust_err.starts_with("type ")
+        && rust_err.ends_with(cannot)
+    {
         return Some("Go formats a type as its Go struct (zeek writer)");
     }
-    if format == "zeek" && has_wide_unprintable(text) {
-        return Some("Go escapes code points, not UTF-8 bytes (zeek writer)");
-    }
     None
+}
+
+/// Rewrites the Zeek output `s` with each character Rust escapes as the
+/// `\xhh` of its UTF-8 bytes escaped as Go's zeek writer escapes it, as
+/// the hex digits of its code point in pairs.
+fn go_zeek_escapes(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |i: usize| -> Option<u8> {
+        let h = b.get(i..i + 4)?;
+        if &h[..2] != b"\\x" {
+            return None;
+        }
+        u8::from_str_radix(std::str::from_utf8(&h[2..]).ok()?, 16).ok()
+    };
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'\\') {
+            out.push_str("\\\\");
+            i += 2;
+            continue;
+        }
+        if let Some(lead) = hex(i)
+            && lead >= 0xc0
+        {
+            let n = lead.leading_ones() as usize;
+            let bytes: Option<Vec<u8>> = (0..n).map(|k| hex(i + 4 * k)).collect();
+            if let Some(c) = bytes
+                .and_then(|v| String::from_utf8(v).ok())
+                .and_then(|s| s.chars().next())
+            {
+                let mut code = format!("{:x}", c as u32);
+                if code.len() % 2 == 1 {
+                    code.insert(0, '0');
+                }
+                for k in (0..code.len()).step_by(2) {
+                    out.push_str("\\x");
+                    out.push_str(&code[k..k + 2]);
+                }
+                i += 4 * n;
+                continue;
+            }
+        }
+        let c = s[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 #[derive(Default)]
@@ -626,7 +692,7 @@ fn writers_match_go() {
         if same {
             return Ok(());
         }
-        let known = known_write_mismatch(format, text, &go, &out);
+        let known = known_write_mismatch(format, text, &go, &out, err.as_deref());
         Err((
             known,
             format!(
@@ -878,7 +944,9 @@ fn rust_read(format: &str, data: &[u8]) -> (Vec<Value>, Option<String>) {
         format: format.into(),
         ..ReaderOpts::default()
     };
-    let input = match anyio::gunzip(Input::new(Arc::new(data.to_vec()))) {
+    // Go reads its standard input, which can't seek.
+    let input = Input::from_reader(std::io::Cursor::new(data.to_vec()));
+    let input = match anyio::gunzip(input) {
         Ok(i) => i,
         Err(e) => return (Vec::new(), Some(e.to_string())),
     };
@@ -896,31 +964,95 @@ fn rust_read(format: &str, data: &[u8]) -> (Vec<Value>, Option<String>) {
     }
 }
 
-/// Classifies a reader mismatch that's a known divergence.
+/// What a reader read from an input: its values (each formatted with
+/// `{:?}`) and the error that ended it, if any.
+#[derive(Debug, PartialEq)]
+struct ReadResult {
+    vals: Vec<String>,
+    err: Option<String>,
+}
+
+/// What Go reads from `data` as `case` says to read it, or an error if
+/// Go's output can't be decoded.
+fn go_read(env: &Env, case: &ReadCase, data: &[u8]) -> Result<ReadResult, String> {
+    let mut args = vec!["-i", case.format.as_str(), "-f", "bsup", "-rows"];
+    args.extend(case.flags.iter().map(String::as_str));
+    args.push("-");
+    let go = run_go(&env.sup, &args, data);
+    if go.err.is_some() {
+        // Go writes nothing but an error when an input fails.
+        return Ok(ReadResult {
+            vals: Vec::new(),
+            err: go.err,
+        });
+    }
+    let vals = decode_bsup(&go.stdout)?;
+    Ok(ReadResult {
+        vals: vals.iter().map(|v| format!("{v:?}")).collect(),
+        err: None,
+    })
+}
+
+/// What Rust reads from `data` as `case` says to read it, as Go reports
+/// it: an error drops the values before it, and top-level none values,
+/// which Go's runtime (not its readers) drops, are dropped.
+fn rust_read_case(case: &ReadCase, data: &[u8]) -> ReadResult {
+    let (vals, err) = rust_read(&case.format, data);
+    match err {
+        Some(e) => ReadResult {
+            vals: Vec::new(),
+            err: Some(format!("stdio:stdin: {e}")),
+        },
+        None => ReadResult {
+            vals: vals
+                .iter()
+                .filter(|v| !is_none(v))
+                .map(|v| format!("{v:?}"))
+                .collect(),
+            err: None,
+        },
+    }
+}
+
+/// Classifies a reader mismatch that's a known divergence.  Each known
+/// Go bug that changes what's read is checked by rewriting the input so
+/// that one reader, on the rewritten input, reads exactly what the other
+/// read from the original.
 fn known_read_mismatch(
+    env: &Env,
     case: &ReadCase,
-    go_err: Option<&str>,
-    rust_err: Option<&str>,
+    go: &Result<ReadResult, String>,
+    rust: &ReadResult,
 ) -> Option<&'static str> {
     let d = &case.data;
-    let text = String::from_utf8_lossy(d);
-    if rust_err.is_some_and(|e| e.contains("not yet supported by the Rust port")) {
+    if rust
+        .err
+        .as_deref()
+        .is_some_and(|e| e.contains("not yet supported by the Rust port"))
+    {
         return Some("format not ported (parquet, arrows)");
     }
-    if let (Some(g), Some(r), true) = (
-        go_err,
-        rust_err,
-        matches!(case.format.as_str(), "sup" | "auto"),
-    ) {
-        // port/DIVERGENCES.md, "SUP decorators without types".  With -i
-        // auto, the SUP error is one line of the detection error.
-        let sup_line = |e: &str| -> Option<String> {
+    // Go read `rewrite(d)` as Rust read `d`.
+    let go_reads_as_rust = |rewrite: Vec<u8>| -> bool {
+        rewrite != *d && go_read(env, case, &rewrite).as_ref() == Ok(rust)
+    };
+    // Rust reads `rewrite(d)` as Go read `d`.
+    let rust_reads_as_go = |rewrite: Vec<u8>| -> bool {
+        rewrite != *d && Ok(&rust_read_case(case, &rewrite)) == go.as_ref()
+    };
+    if let Ok(go) = go
+        && matches!(case.format.as_str(), "sup" | "auto")
+        && let (Some(g), Some(r)) = (&go.err, &rust.err)
+    {
+        // port/DIVERGENCES.md, "SUP decorators without types".  With
+        // -i auto, the SUP error is one line of the detection error.
+        let sup_line = |e: &str| -> String {
             match e.find("\tsup: ") {
-                Some(i) => Some(e[i..].lines().next().unwrap().to_string()),
-                None => Some(e.to_string()),
+                Some(i) => e[i..].lines().next().unwrap().to_string(),
+                None => e.to_string(),
             }
         };
-        let (gs, rs) = (sup_line(g).unwrap(), sup_line(r).unwrap());
+        let (gs, rs) = (sup_line(g), sup_line(r));
         let rest_same = g.replace(&gs, "") == r.replace(&rs, "");
         if rest_same && rs.ends_with("incomplete type decorator at EOF") {
             return Some("SUP decorator cut off at EOF (existing entry)");
@@ -932,32 +1064,91 @@ fn known_read_mismatch(
             return Some("SUP decorator without a type (existing entry)");
         }
     }
-    if case.format == "zeek" || case.format == "auto" {
-        // Go escapes a U+FFFD in an otherwise invalid string as the hex of
-        // its bytes, since utf8.DecodeRune returns RuneError for it.
-        if text.contains('\u{fffd}') && go_err.is_none() && rust_err.is_none() {
-            return Some("Go escapes U+FFFD in an invalid string (zeek reader)");
-        }
-        // Go's \x escape with one bad hex digit.
-        let b = d.as_slice();
-        if b.windows(4).any(|w| {
-            w[0] == b'\\' && w[1] == b'x' && (w[2].is_ascii_hexdigit() != w[3].is_ascii_hexdigit())
-        }) {
+    if matches!(case.format.as_str(), "zeek" | "auto") {
+        // Go's \x escape with one bad hex digit, which Go decodes with
+        // 0xff for the bad digit.
+        if rust_reads_as_go(rewrite_bad_hex_escapes(d)) {
             return Some("Go decodes a \\x escape with one bad hex digit (zeek reader)");
+        }
+        // Go escapes a U+FFFD in an otherwise invalid string as the hex
+        // of its bytes, since utf8.DecodeRune returns RuneError for it.
+        if let Ok(go) = go
+            && d.windows(3).any(|w| w == "\u{fffd}".as_bytes())
+        {
+            let escaped: Vec<String> = rust
+                .vals
+                .iter()
+                .map(|v| v.replace('\u{fffd}', r"\\xef\\xbf\\xbd"))
+                .collect();
+            if go.err == rust.err && go.vals == escaped {
+                return Some("Go escapes U+FFFD in an invalid string (zeek reader)");
+            }
         }
     }
     if matches!(case.format.as_str(), "csv" | "tsv" | "auto") {
-        if text.contains("\"\r") {
-            return Some("Go moves a \\r before a delimiter after a quoted field (csv)");
-        }
-        if !d.ends_with(b"\n") && text.lines().last().is_some_and(|l| l.contains('"')) {
+        // Go reads a quoted field at the end of an input without a final
+        // newline as if it weren't quoted.
+        if !d.ends_with(b"\n") && go_reads_as_rust([d.as_slice(), b"\n"].concat()) {
             return Some("Go doesn't quote a quoted field at the end of the input (csv)");
         }
+        // Go ends the line at a \r at the end of a quoted field before a
+        // delimiter.
+        for &delim in b",\t" {
+            if rust_reads_as_go(rewrite_cr_before_delim(d, delim)) {
+                return Some("Go moves a \\r before a delimiter after a quoted field (csv)");
+            }
+        }
     }
-    if go_err.is_none() && rust_err.is_none() && !std::str::from_utf8(d).is_ok() {
+    // Go keeps the bytes of invalid UTF-8, which Rust replaces with
+    // U+FFFD.
+    if std::str::from_utf8(d).is_err()
+        && go_reads_as_rust(String::from_utf8_lossy(d).into_owned().into_bytes())
+    {
         return Some("invalid UTF-8 in a string (Go keeps the bytes)");
     }
     None
+}
+
+/// Rewrites each Zeek `\x` escape with exactly one bad hex digit as the
+/// escape of the byte Go decodes it as (Go's `Unhex` gives 0xff for a bad
+/// digit, and its `parseZeekEscape` computes `v1<<4 | v2` in a byte).
+fn rewrite_bad_hex_escapes(d: &[u8]) -> Vec<u8> {
+    let unhex = |c: u8| (c as char).to_digit(16).map_or(0xff, |v| v as u8);
+    let mut out = Vec::with_capacity(d.len());
+    let mut i = 0;
+    while i < d.len() {
+        if d[i] == b'\\' && d.get(i + 1) == Some(&b'x') && i + 3 < d.len() {
+            let (a, b) = (d[i + 2], d[i + 3]);
+            if a.is_ascii_hexdigit() != b.is_ascii_hexdigit() {
+                let v = (unhex(a) << 4) | unhex(b);
+                out.extend(format!("\\x{v:02x}").bytes());
+                i += 4;
+                continue;
+            }
+        }
+        out.push(d[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Rewrites a `\r` at the end of a quoted field, inside or after its
+/// closing quote, that comes before `delim`, as the line ending Go's
+/// preprocessor makes it.
+fn rewrite_cr_before_delim(d: &[u8], delim: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(d.len());
+    let mut i = 0;
+    while i < d.len() {
+        let rest = &d[i..];
+        if rest.len() >= 3 && rest[2] == delim && (&rest[..2] == b"\"\r" || &rest[..2] == b"\r\"") {
+            out.extend(b"\"\r\n");
+            i += 3;
+            continue;
+        }
+        out.push(d[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Whether `v` is a none, possibly in a union.  (Go keeps a none of a
@@ -971,54 +1162,20 @@ fn is_none(v: &Value) -> bool {
 }
 
 fn compare_read(env: &Env, case: &ReadCase) -> Result<(), (Option<&'static str>, String)> {
-    let mut args = vec!["-i", case.format.as_str(), "-f", "bsup", "-rows"];
-    args.extend(case.flags.iter().map(String::as_str));
-    args.push("-");
-    let go = run_go(&env.sup, &args, &case.data);
-    let (mut rvals, rerr) = rust_read(&case.format, &case.data);
-    // Go's runtime, not its readers, drops top-level none values.
-    rvals.retain(|v| !is_none(v));
-    let rerr = rerr.map(|e| format!("stdio:stdin: {e}"));
-    let show = || {
-        format!(
-            "{} -i {}\ninput: {:?}\ngo err: {:?}\nrust err: {:?}\nrust values: {:?}",
-            case.name,
-            case.format,
-            String::from_utf8_lossy(&case.data),
-            go.err,
-            rerr,
-            rvals
-        )
-    };
-    let same = match (&go.err, &rerr) {
-        (None, None) => match decode_bsup(&go.stdout) {
-            Ok(gvals) => {
-                let g: Vec<String> = gvals.iter().map(|v| format!("{v:?}")).collect();
-                let r: Vec<String> = rvals.iter().map(|v| format!("{v:?}")).collect();
-                if g != r {
-                    let known = known_read_mismatch(case, None, None);
-                    return Err((known, format!("{}\ngo values: {g:?}", show())));
-                }
-                true
-            }
-            Err(e) => {
-                let known = known_read_mismatch(case, None, None);
-                return Err((known, format!("{e}\n{}", show())));
-            }
-        },
-        (Some(g), Some(r)) => g == r,
-        _ => false,
-    };
-    if same {
+    let go = go_read(env, case, &case.data);
+    let rust = rust_read_case(case, &case.data);
+    if go.as_ref() == Ok(&rust) {
         return Ok(());
     }
-    if go.err.as_deref().is_some_and(|e| e.contains("panic:")) {
-        return Err((Some("Go panics"), show()));
-    }
-    Err((
-        known_read_mismatch(case, go.err.as_deref(), rerr.as_deref()),
-        show(),
-    ))
+    let show = format!(
+        "{} -i {}\ninput: {:?}\ngo: {:?}\nrust: {:?}",
+        case.name,
+        case.format,
+        String::from_utf8_lossy(&case.data),
+        go,
+        rust
+    );
+    Err((known_read_mismatch(env, case, &go, &rust), show))
 }
 
 #[test]
@@ -1143,4 +1300,19 @@ fn detects_wide_csv() {
     let (vals, err) = rust_read("auto", data.as_bytes());
     assert_eq!(err, None);
     assert_eq!(vals.len(), 1);
+}
+
+/// The rewrites the known-divergence checks use.
+#[test]
+fn divergence_rewrites() {
+    assert_eq!(go_zeek_escapes(r"x\xe2\x80\x8by"), r"x\x20\x0by");
+    assert_eq!(go_zeek_escapes(r"\\xe2\x41\xff"), r"\\xe2\x41\xff");
+    assert_eq!(
+        rewrite_bad_hex_escapes(br"a\xg4b\x4gc\x41"),
+        br"a\xf4b\xffc\x41"
+    );
+    assert_eq!(
+        rewrite_cr_before_delim(b"a\n\"x\"\r,y\n\"z\r\",w", b','),
+        b"a\n\"x\"\r\ny\n\"z\"\r\nw"
+    );
 }

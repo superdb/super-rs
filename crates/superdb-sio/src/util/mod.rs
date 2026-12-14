@@ -55,6 +55,22 @@ pub fn go_quote(b: &[u8]) -> String {
 
 /// Whether `v` has a value of a super type in it (and so needs
 /// defusing).
+/// Go's `sup.QuotedString` of bytes that may not be UTF-8: each byte of
+/// an invalid sequence is written as the escape `\ufffd`, unlike a valid
+/// U+FFFD, which is written as is.
+pub fn sup_quote_bytes(b: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for chunk in b.utf8_chunks() {
+        let q = superdb::sup::quoted_string(chunk.valid());
+        out.push_str(&q[1..q.len() - 1]);
+        for _ in chunk.invalid() {
+            out.push_str("\\ufffd");
+        }
+    }
+    out.push('"');
+    out
+}
+
 pub fn contains_super(v: &Value) -> bool {
     stacker::maybe_grow(64 * 1024, 2 << 20, || match v {
         Value::Super(..) => true,
@@ -128,6 +144,20 @@ fn tagged_body(v: &Value) -> Result<Vec<u8>, crate::Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sup_quote_bytes() {
+        // Go's output for these bytes.
+        assert_eq!(super::sup_quote_bytes(b"\xff{\r\n"), r#""\ufffd{\r\n""#);
+        assert_eq!(
+            super::sup_quote_bytes(b"\xe2\x80{\r"),
+            r#""\ufffd\ufffd{\r""#
+        );
+        assert_eq!(
+            super::sup_quote_bytes("\u{fffd}a".as_bytes()),
+            "\"\u{fffd}a\""
+        );
+    }
+
     use super::go_quote;
 
     #[test]

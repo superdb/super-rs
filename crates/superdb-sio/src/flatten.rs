@@ -1,7 +1,27 @@
 //! Flattening nested records (Go's `runtime/sam/expr/flattener.go`), for
 //! the formats that write flat rows (CSV, TSV and Zeek).
 
+use std::collections::HashSet;
+
 use superdb::Value;
+
+use crate::Error;
+use crate::util::go_quote;
+
+/// Fails, as Go's record type lookup does, if two flattened fields have
+/// the same name (e.g., `{"a.b":1,a:{b:2}}`).  Go panics.
+pub fn check_unique(fields: &[(String, Value)]) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for (name, _) in fields {
+        if !seen.insert(name.as_str()) {
+            return Err(Error::new(format!(
+                "duplicate field: {}",
+                go_quote(name.as_bytes())
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Go's `Flattener.Flatten`: the fields of record `rec` with each field
 /// whose value is a record (looking through named types, as Go's
