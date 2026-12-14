@@ -11,9 +11,11 @@ publish = false
 # The hash function.
 blake3 = "1"
 crossbeam-channel = "0.5"
-# Go's regexp (RE2) for regexp, regexp_replace, grep and grok; see
-# expr/function/goregexp.rs for the translation from Go's syntax.
-regex = "1.10"
+# Go's regexp (RE2) for regexp, regexp_replace, grep and grok: the
+# regex crate's engine, compiled from the IR that
+# expr/function/goregexp.rs translates Go's syntax into.
+regex-automata = "0.4"
+regex-syntax = "0.8"
 # Recursive walks of types grow the stack as superdb's do.
 stacker = "0.1.25"
 superdb = { path = "../superdb" }
