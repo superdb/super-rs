@@ -163,6 +163,69 @@ mod tests {
         });
     }
 
+    /// Done on a branch between streams is a no-op, even while the router
+    /// waits to send the next stream to another branch (as when an
+    /// aggregate passes done on after its parent's EOS).  Go hangs here.
+    #[test]
+    fn done_after_eos() {
+        within(10, || {
+            let rctx = rctx();
+            let (src, log) = Streams::new(vec![vec![ints(&[1])], vec![ints(&[2])]]);
+            let fork = Fork::new(&rctx, Box::new(src));
+            let mut a = fork.add_branch();
+            let mut b = fork.add_branch();
+            for r in [&mut a, &mut b] {
+                assert_eq!(int_values(&r.pull(false).unwrap().unwrap()), [1]);
+            }
+            for r in [&mut a, &mut b] {
+                assert!(r.pull(false).unwrap().is_none());
+            }
+            // The router is now waiting to send 2 to a.
+            assert!(b.pull(true).unwrap().is_none());
+            for r in [&mut a, &mut b] {
+                assert_eq!(int_values(&r.pull(false).unwrap().unwrap()), [2]);
+            }
+            for r in [&mut a, &mut b] {
+                assert!(r.pull(false).unwrap().is_none());
+            }
+            assert_eq!(log.dones.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    /// A branch with `head 0` doesn't hold up the others.  Go hangs here.
+    #[test]
+    fn head_zero_branch() {
+        within(10, || {
+            let rctx = rctx();
+            let src = Streams::boxed(vec![vec![ints(&[1]), ints(&[2])], vec![ints(&[3])]]);
+            let fork = Fork::new(&rctx, src);
+            let a = Box::new(fork.add_branch());
+            let b = Box::new(Head::new(Box::new(fork.add_branch()), 0));
+            let mut c = Combine::new(&rctx, vec![a, b]);
+            assert_eq!(drain(&mut c).unwrap(), [1, 2]);
+            assert_eq!(drain(&mut c).unwrap(), [3]);
+        });
+    }
+
+    /// When the router's thread fails to start, every branch gets that
+    /// error, not just the first one pulled.
+    #[test]
+    fn spawn_fails() {
+        within(10, || {
+            let rctx = rctx();
+            let fork = Fork::new(&rctx, Streams::boxed(vec![vec![ints(&[1])]]));
+            fork.router.fail_spawn();
+            let mut routes = [fork.add_branch(), fork.add_branch()];
+            for i in [0, 1, 0] {
+                let err = routes[i].pull(false).unwrap_err();
+                assert!(
+                    err.message().starts_with("starting a router thread"),
+                    "{err:?}"
+                );
+            }
+        });
+    }
+
     /// Canceling the query ends a branch's wait.
     #[test]
     fn cancel() {

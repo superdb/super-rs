@@ -223,6 +223,55 @@ fn compare_with_go() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Queries Go hangs on, with the output they should give (sorted unless
+/// the query merges).  See port/DIVERGENCES.md, "runtime: done after EOS
+/// or head 0 in a branch hangs a fork or switch".
+const GO_HANGS: &[(&str, &[&str])] = &[
+    ("fork (pass) (count() | head 1) | count()", &["4"]),
+    (
+        "fork (pass) (summarize c:=count() by y | head 1) | count()",
+        &["4"],
+    ),
+    (
+        "fork (pass) (count() | head 1) | merge this",
+        &["3", "{x:1}", "{x:2}", "{x:3}"],
+    ),
+    (
+        "switch case x>1 (pass) default (count() | head 1) | count()",
+        &["3"],
+    ),
+    (
+        "fork (pass) (head 0) | merge x",
+        &["{x:1}", "{x:2}", "{x:3}"],
+    ),
+    ("fork (pass) (head 0) | count()", &["3"]),
+    ("fork (pass) (head 0)", &["{x:1}", "{x:2}", "{x:3}"]),
+];
+
+#[test]
+fn go_hangs() {
+    let Some(sup) = go_super() else {
+        eprintln!("SUPER not set; skipping");
+        return;
+    };
+    let mut failures = Vec::new();
+    for &(query, want) in GO_HANGS {
+        let main = Arc::new(compile(&sup, query));
+        for _ in 0..20 {
+            let m = main.clone();
+            let mut got = within(10, move || run(&m, "{x:1} {x:2} {x:3}")).unwrap();
+            if !query.contains("merge") {
+                got.sort();
+            }
+            if got != want {
+                failures.push(format!("{query}\n  want: {want:?}\n  got:  {got:?}"));
+                break;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Go's merge hangs on this diamond (port/DIVERGENCES.md, "runtime: merge
 /// deadlocks on a diamond DAG"); this one finishes, with or without the
 /// branches swapped.
@@ -282,7 +331,7 @@ fn output() -> dag::Op {
 }
 
 /// `fork (fork (...(fork (pass) (pass))...) (pass)) (pass)`, `depth`
-/// forks deep, each with a combine after it.
+/// forks deep.  The exits flatten into one combine after them all.
 fn nested_forks(depth: usize) -> dag::Op {
     let mut op: dag::Op = dag::PassOp {}.into();
     for _ in 0..depth {

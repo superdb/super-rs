@@ -9,7 +9,11 @@
 //! `done` works per route: a route pulled with `done` stops receiving
 //! (it's blocked) until the end of the current stream, and once every
 //! route is blocked the router passes `done` to its parent.  End of stream
-//! goes to every route, blocked or not, and unblocks them all.
+//! goes to every route that isn't blocked, and unblocks them all.  Unlike
+//! Go's, a route that has just returned end of stream ignores `done`, so
+//! a consumer that passes it on between streams doesn't hang (see
+//! port/DIVERGENCES.md, "runtime: done after EOS or head 0 in a branch
+//! hangs a fork or switch").
 //!
 //! The router doesn't buffer, so a consumer that waits for one route
 //! before it reads another can hang (Go's fork into merge).  The
@@ -19,7 +23,7 @@
 //! Unlike Go's, a route that's dropped (its consumer is gone) is skipped
 //! from then on, and the router's thread ends when every route is gone or
 //! the query is canceled.  A panic in the router's thread becomes an error
-//! on each route.
+//! on each route, as does a failure to start the thread.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -158,23 +162,61 @@ struct Core<F> {
     parent: DeepDrop<BoxPuller>,
     forwarder: F,
     routes: Routes,
+    /// For tests: spawning the thread fails.
+    #[cfg(test)]
+    fail_spawn: bool,
+}
+
+/// A router's state: not started (with what its thread will run),
+/// started, or failed to start.
+enum State<F> {
+    Ready(Core<F>),
+    Started,
+    Failed(Error),
 }
 
 /// Starts a router's thread once (Go's `once`).
 trait Start: Send + Sync {
+    /// Starts the thread if it hasn't started, and returns the error from
+    /// starting it, on this call and every later one.
     fn start(&self) -> Result<()>;
 }
 
-impl<F: Forwarder> Start for Mutex<Option<Core<F>>> {
+impl<F: Forwarder> Start for Mutex<State<F>> {
     fn start(&self) -> Result<()> {
-        let Some(core) = self.lock().unwrap().take() else {
-            return Ok(());
-        };
-        std::thread::Builder::new()
-            .name("superdb-router".into())
-            .spawn(move || run(core))
-            .map(|_| ())
-            .map_err(|e| Error::new(format!("starting a router thread: {e}")))
+        // Hold the lock while spawning, so no route sees the router
+        // started before it has.
+        let mut state = self.lock().unwrap();
+        match std::mem::replace(&mut *state, State::Started) {
+            State::Ready(core) => {
+                #[cfg(test)]
+                let spawned = if core.fail_spawn {
+                    drop(core);
+                    Err(std::io::Error::other("failed for a test"))
+                } else {
+                    std::thread::Builder::new()
+                        .name("superdb-router".into())
+                        .spawn(move || run(core))
+                };
+                #[cfg(not(test))]
+                let spawned = std::thread::Builder::new()
+                    .name("superdb-router".into())
+                    .spawn(move || run(core));
+                if let Err(e) = spawned {
+                    // The core, and the routes' senders, are gone, so
+                    // keep the error for the other routes.
+                    let err = Error::new(format!("starting a router thread: {e}"));
+                    *state = State::Failed(err.clone());
+                    return Err(err);
+                }
+                Ok(())
+            }
+            State::Started => Ok(()),
+            State::Failed(err) => {
+                *state = State::Failed(err.clone());
+                Err(err)
+            }
+        }
     }
 }
 
@@ -182,7 +224,7 @@ impl<F: Forwarder> Start for Mutex<Option<Core<F>>> {
 /// The thread starts at the first pull of any route.
 pub(crate) struct Router<F> {
     rctx: Arc<Context>,
-    core: Arc<Mutex<Option<Core<F>>>>,
+    core: Arc<Mutex<State<F>>>,
 }
 
 impl<F: Forwarder> Router<F> {
@@ -196,18 +238,30 @@ impl<F: Forwarder> Router<F> {
         };
         Router {
             rctx: rctx.clone(),
-            core: Arc::new(Mutex::new(Some(Core {
+            core: Arc::new(Mutex::new(State::Ready(Core {
                 parent: DeepDrop::new(parent),
                 forwarder,
                 routes,
+                #[cfg(test)]
+                fail_spawn: false,
             }))),
         }
     }
 
     /// Calls `f` on the forwarder, which must not have started.
     pub(crate) fn with_forwarder<R>(&self, f: impl FnOnce(&mut F) -> R) -> R {
-        let mut core = self.core.lock().unwrap();
-        f(&mut core.as_mut().expect("router not started").forwarder)
+        match &mut *self.core.lock().unwrap() {
+            State::Ready(core) => f(&mut core.forwarder),
+            _ => panic!("router started"),
+        }
+    }
+
+    /// Makes the router's thread fail to start.
+    #[cfg(test)]
+    pub(crate) fn fail_spawn(&self) {
+        if let State::Ready(core) = &mut *self.core.lock().unwrap() {
+            core.fail_spawn = true;
+        }
     }
 
     /// Adds a route (Go's `addRoute`).  Routes are numbered from zero in
@@ -215,8 +269,10 @@ impl<F: Forwarder> Router<F> {
     pub(crate) fn add_route(&self) -> Route {
         let (tx, rx) = crossbeam_channel::bounded(0);
         let (done_tx, done_rx) = crossbeam_channel::bounded(0);
-        let mut core = self.core.lock().unwrap();
-        let core = core.as_mut().expect("router not started");
+        let mut state = self.core.lock().unwrap();
+        let State::Ready(core) = &mut *state else {
+            panic!("router started");
+        };
         core.routes.ends.push(RouteEnd {
             tx,
             done_rx,
@@ -228,6 +284,7 @@ impl<F: Forwarder> Router<F> {
             start: self.core.clone(),
             rx,
             done_tx,
+            at_eos: false,
         }
     }
 }
@@ -239,6 +296,7 @@ fn run<F: Forwarder>(core: Core<F>) {
         mut parent,
         mut forwarder,
         mut routes,
+        ..
     } = core;
     let res = catch_unwind(AssertUnwindSafe(|| {
         run_loop(&mut parent, &mut forwarder, &mut routes)
@@ -293,12 +351,20 @@ pub struct Route {
     start: Arc<dyn Start>,
     rx: Receiver<Msg>,
     done_tx: Sender<()>,
+    /// The last message this route returned was EOS.
+    at_eos: bool,
 }
 
 impl Puller for Route {
     fn pull(&mut self, done: bool) -> Result<Option<Any>> {
         self.start.start()?;
         if done {
+            if self.at_eos {
+                // Between streams there's nothing to stop.  (Go sends done
+                // anyway, and hangs if the router is sending the next
+                // stream to a route that isn't being pulled.)
+                return Ok(None);
+            }
             return select! {
                 // A send fails only if the router has ended, when there's
                 // nothing to stop.
@@ -308,10 +374,14 @@ impl Puller for Route {
         }
         select! {
             recv(self.rx) -> res => match res {
-                Ok(msg) => msg,
+                Ok(msg) => {
+                    self.at_eos = matches!(msg, Ok(None));
+                    msg
+                }
                 // The router ended after an error it already sent.  (Go's
                 // route waits until the query is canceled.)
                 Err(_) => {
+                    self.start.start()?;
                     self.rctx.err()?;
                     Err(Error::new("internal error: router has ended"))
                 }

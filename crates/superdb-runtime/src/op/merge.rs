@@ -4,9 +4,12 @@
 //! merge waits for one branch while the fork waits to send to another
 //! (port/DIVERGENCES.md, "runtime: merge deadlocks on a diamond DAG").
 //! This one, while it waits for a parent, also takes what the other
-//! parents send and queues it, so no branch is held up by the merge.  It
-//! buffers only what it must: when it isn't waiting, its parents wait for
-//! it, as in Go.
+//! parents send and queues it, so no branch is held up by the merge.
+//! When it isn't waiting, its parents wait for it, as in Go, so a slow
+//! consumer doesn't make it buffer.  But it queues whatever the others
+//! send while it waits, even for parents that don't share a fork: with a
+//! slow parent and a fast one, it can queue all of the fast one's input
+//! (port/DIVERGENCES.md, "Cost").
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;

@@ -29,7 +29,7 @@ fn file_scan() -> dag::Op {
 }
 
 /// See port/DIVERGENCES.md, "runtime: fork and switch nesting is bounded
-/// by threads".  Each level of these forks takes three threads, so 5,000
+/// by threads".  Each level of these forks takes two threads, so 5,000
 /// levels take more than macOS allows a process (4,096); where the
 /// system allows that many, the query succeeds.
 #[test]

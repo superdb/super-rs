@@ -201,7 +201,8 @@ structure:
   buffers until one ends (`pullRace`), so a fork into a join doesn't
   hang, but a fork into a merge can (port/DIVERGENCES.md).  Port the
   joins' buffering.  The Rust merge queues what its other parents send
-  while it waits for one, so it buffers only when it must.
+  while it waits for one, which avoids the hang but can queue a fast
+  parent's whole input while it waits for a slow one.
 
 This keeps each operator a straight translation of Go's, which is what
 lets many sessions port operators in parallel.  P1 proves the trait,
