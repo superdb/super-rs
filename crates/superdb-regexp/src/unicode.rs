@@ -148,6 +148,28 @@ pub fn is_digit(c: char) -> bool {
     in_categories(c, mask_of(&["Nd"]))
 }
 
+/// Go's `unicode.IsPrint`: letters, marks, numbers, punctuation,
+/// symbols, and the ASCII space (U+0020) but no other space.
+pub fn is_print(c: char) -> bool {
+    c == ' '
+        || in_categories(
+            c,
+            mask_of(&[
+                "Lu", "Ll", "Lt", "Lm", "Lo", "Mc", "Me", "Mn", "Nd", "Nl", "No", "Pc", "Pd", "Pe",
+                "Pf", "Pi", "Po", "Ps", "Sc", "Sk", "Sm", "So",
+            ]),
+        )
+}
+
+/// Go's `unicode.IsSpace`.
+pub fn is_space(c: char) -> bool {
+    match c as u32 {
+        0x09..=0x0d | 0x20 | 0x85 | 0xa0 => true,
+        u if u < 0x100 => false,
+        _ => in_categories(c, mask_of(&["Zs", "Zl", "Zp"])),
+    }
+}
+
 /// The code points of `table` as sorted, disjoint, non-adjacent ranges.
 pub fn table_ranges(table: Table) -> Vec<(u32, u32)> {
     let (runs, matches): (&[u32], Box<dyn Fn(u8) -> bool>) = match table {
