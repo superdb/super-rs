@@ -288,7 +288,7 @@ impl SuperDefuse {
         if !is_dynamic(&inner) {
             return new(inner, offsets);
         }
-        let (tags, inners, offsets) = split_list_by_types(&sctx, &offsets, &inner);
+        let (tags, inners, offsets) = split_list_by_types(&sctx, &offsets, &inner, false);
         let mut vals: Vec<Any> = inners
             .into_iter()
             .zip(offsets)
@@ -306,7 +306,7 @@ impl SuperDefuse {
         };
         let keys = self.eval1(&vmap.keys);
         let vals = self.eval1(&vmap.values);
-        split_map(&self.rctx.sctx, &vmap.offsets, &keys, &vals)
+        split_map(&self.rctx.sctx, &vmap.offsets, &keys, &vals, false)
     }
 
     fn defuse_error(&mut self, input: &Any) -> Any {

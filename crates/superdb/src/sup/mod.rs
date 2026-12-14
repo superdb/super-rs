@@ -384,6 +384,16 @@ mod tests {
     use crate::context::Context;
     use crate::types::Field;
 
+    /// String values are put in stream-safe NFC, as Go's reader does with
+    /// golang.org/x/text: a CGJ follows each 30 non-starters.
+    #[test]
+    fn strings_stream_safe_nfc() {
+        let c = Context::new();
+        let text = format!("\"a{}\"", "\u{301}".repeat(31));
+        let want = format!("\u{e1}{}\u{34f}\u{301}", "\u{301}".repeat(29));
+        assert_eq!(parse_value(&c, &text).unwrap(), Value::String(want));
+    }
+
     #[test]
     fn container_decorations_match_go() {
         // Expected output from `super -s` at e57d93de1.

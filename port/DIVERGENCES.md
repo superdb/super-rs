@@ -654,16 +654,41 @@ differences.
   golang.org/x/text, and quotes field names in `duplicate field`
   errors with `strconv.Quote`, which escapes what `unicode.IsPrint`
   rejects.  Rust uses the `unicode-normalization` crate, stream-safe
-  as x/text is (UAX #15: a CGJ breaks each run of more than 30
-  non-starters), but its Unicode version can differ from Go's, and
-  approximates `IsPrint` (control, non-ASCII space and listed format
-  characters are escaped).  Output differs only for code points new in
-  one Unicode version or rare format characters.  The SUP reader and
+  (UAX #15: a CGJ breaks each run of more than 30 non-starters), whose
+  Unicode version can differ from Go's, and approximates `IsPrint`
+  (control, non-ASCII space and listed format characters are escaped).
+  Output differs for code points new in one Unicode version, rare
+  format characters, and the two Go bugs below.  The SUP reader and
   grep's pattern use the same NFC.
 - Why: the standard library has neither NFC nor Unicode categories.
 - Where: `crates/superdb/src/nfc.rs`,
   `crates/superdb-sio/src/jsonio/builder.rs`,
   `crates/superdb-sio/src/jsonio/mod.rs` (`go_quote`).
+
+## NFC: Go counts Hangul vowel and trailing jamo as non-starters (Go bug)
+
+- What: x/text's stream-safe check counts the conjoining jamo U+1161
+  to U+1175 and U+11A8 to U+11C2 as non-starters, but they're starters
+  (combining class 0) in Unicode and UAX #15.  So Go inserts a CGJ
+  (U+034F) into "a" followed by 31 U+1161 (33 code points; Python's
+  `unicodedata` and Rust leave its 32), into U+AC00 followed by 30
+  U+11A8, and into U+1100, 30 U+0300 and U+1161.  `echo '{"s":"a` then
+  31 U+1161 `"}' | super -s -c 'values grep("\u034f", s)' -` gives
+  `true`.
+- Why: Rust follows the standard (the crate's `stream_safe`).
+- Where: `crates/superdb/src/nfc.rs`; golang.org/x/text/unicode/norm.
+  Not yet fixed in Go.
+
+## NFC: Go composes across the starter U+FF9E (Go bug)
+
+- What: x/text composes "e" U+FF9E U+0316 U+0301 to U+00E9 U+FF9E
+  U+0316, composing the U+0301 with the "e" across U+FF9E (HALFWIDTH
+  KATAKANA VOICED SOUND MARK, a starter), which blocks it in Unicode.
+  Python's `unicodedata` and Rust leave the string unchanged; likewise
+  for "a" and "α" in place of "e".
+- Why: Rust follows the standard.
+- Where: `crates/superdb/src/nfc.rs`; golang.org/x/text/unicode/norm.
+  Not yet fixed in Go.
 
 ## jsonio: named map keys panic in Go's JSON writer (Go bug, fixed in Rust)
 
@@ -1230,23 +1255,45 @@ differences.
 
 ## defuse: unions in the types of empty containers (Go bug)
 
-- What: when defuse's input holds no values under a union, as in an
-  empty array of `[{a:int64|string}]`, Go's result type depends on
-  the other rows in the batch, or Go panics.  With
-  `[{a:1::(int64|string)}]` before `[]::[{a:int64|string}]`,
-  `where len(this) == 0 | values typeof(defuse(this))` gives
-  `<[{a:int64}]>`.  With `[{a:"x"::(int64|string)}]` first it gives
-  `<[{a:string}]>`, and with both rows it gives `<[none]>`.  Without
-  the `where`, `echo '[]::[{a:int64|string}]' | super -s -c 'values
-  typeof(defuse(this))' -` panics ("index out of range [-1]"), as do
-  sets, maps and records holding such containers.  Rust always gives
-  none for the element (or key and value) types a union was in:
-  `<[none]>`, `<set[none]>`, `<map{none:none}>` and `<{x:[none]}>`.
+- What: Go gives an empty container whose type has a union (an empty
+  array of `[{a:int64|string}]`) the element type of other rows' lists
+  in the same vector, or panics.  `values typeof(defuse(this))` on
+  `[{a:1::(int64|string)}]` then `[]::[{a:int64|string}]` gives
+  `<[{a:int64}]>` for the empty row; with `[{a:"x"::(int64|string)}]`
+  first, `<[{a:string}]>`; with both, `<[none]>`; and the result
+  changes again under a `where` that drops rows.  On
+  `[]::[{a:int64|string}]` alone, `echo '[]::[{a:int64|string}]' |
+  super -s -c 'values typeof(defuse(this))' -` panics ("index out of
+  range [-1]"), as do sets, maps and records holding such containers.
+  Rust gives none for the element (or key and value) types of every
+  empty container whose type had a union, whatever the other rows,
+  filters or batches: `<[none]>`, `<set[none]>`, `<map{none:none}>`,
+  `<{x:[none]}>`.  An empty list among non-empty ones in one value
+  becomes a list of none as in the literal `[[],[1]]`
+  (`<[[int64]|[none]]>`), as Go also gives when it splits the lists.
 - Why: a function's result for a value mustn't depend on its
   neighbors, and it mustn't panic.  A union with no values defuses to
   none, as an empty union does elsewhere in defuse.
 - Where: `crates/superdb-runtime/src/expr/defuse.rs` (`defuse1`,
-  `defuse_map`, `has_union`); Go's `runtime/expr/defuse.go`.  Not yet
+  `split_list_by_types` and `split_map` with `split_empty`,
+  `has_union`); Go's `runtime/expr/defuse.go`.  Not yet fixed in Go.
+
+## superdefuse: union subtypes among other values (Go bug)
+
+- What: when superdefuse downcasts super values to union subtypes in
+  lists, maps or records alongside other values, Go panics:
+  `[super(1::(int64|string|bool),<int64|string>)]` then
+  `[super(2::(int64|string|bool),<int64>)]` with `values
+  superdefuse(this)` panics ("index out of range [-1]"), and with both
+  in one array it panics too.  Rust gives `[1]::[int64|string]` and
+  `[2]`, and `[1,2]::[int64|string]` for the one array (the element
+  type is the union of the subtypes' members).
+- Why: Go takes a piece whose type is a union for none of its members'
+  types when it splits the elements of lists by type, and builds a
+  union type with a union member.
+- Where: `crates/superdb-runtime/src/expr/defuse.rs`
+  (`flatten_pieces`, `type_of_range`), shared by superdefuse; Go's
+  `runtime/expr/defuse.go` (`SubsetOfList`, `typeOfRange`).  Not yet
   fixed in Go.
 
 ## cast: a type name may not be empty (Go bug)

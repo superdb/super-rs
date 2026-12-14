@@ -205,7 +205,7 @@ fn defuse_union_members_of_one_type() {
             "{x:[{a:1},{a:5},\"s\"]}",
         ),
         (
-            "[[{a:1}::({a:int64}|string)],[{a:5::(int64|string)}],[]::[{a:int64}|string]]",
+            "[[{a:1}::({a:int64}|string)],[{a:5::(int64|string)}],[]::[{a:int64}]]",
             "[[{a:1}],[{a:5}],[]::[{a:int64}]]",
         ),
     ];
@@ -324,10 +324,10 @@ fn filtered_values(op: &str, n: &str, e: dag::Expr) -> dag::Main {
 }
 
 /// Defuse removes the unions in the type of an empty container too,
-/// leaving none for the element types they were in, whether or not the
-/// vector is a view and whatever the other rows hold.  (Go's result
-/// under a view depends on the other rows, and Go panics without one;
-/// see DIVERGENCES.md.)
+/// leaving none for the element types they were in, whatever the other
+/// rows hold and whether or not the vector is a view.  (Go's result
+/// depends on the other rows, and Go panics on a vector of only such
+/// containers; see DIVERGENCES.md.)
 #[test]
 fn defuse_empty_containers() {
     let typeof_defuse = || call("typeof", vec![call("defuse", vec![this()])]);
@@ -362,11 +362,38 @@ fn defuse_empty_containers() {
         ("{x:[]::[{a:int64|string}]}", "<{x:[none]}>"),
         ("map{}::map{string:int64|string}", "<map{none:none}>"),
         ("[]::[int64]", "<[int64]>"),
-        ("[[]::[int64|string],[1::(int64|string)]]", "<[[int64]]>"),
+        // As in Go, and as the type of the literal [[],[1]] is.
+        (
+            "[[]::[int64|string],[1::(int64|string)]]",
+            "<[[int64]|[none]]>",
+        ),
+        // The other rows' element types don't change an empty list's.
         (
             "[1::(int64|string)] []::[int64|string]",
-            "<[int64]>\n<[int64]>",
+            "<[int64]>\n<[none]>",
         ),
+        (
+            "[{a:1::(int64|string)}] []::[{a:int64|string}]",
+            "<[{a:int64}]>\n<[none]>",
+        ),
+        (
+            "[{a:\"x\"::(int64|string)}] []::[{a:int64|string}]",
+            "<[{a:string}]>\n<[none]>",
+        ),
+        (
+            "set[1::(int64|string)] set[]::set[int64|string]",
+            "<set[int64]>\n<set[none]>",
+        ),
+        (
+            "map{{a:0::(int64|string)}:\"z\"} map{}::map{{a:int64|string}:string}",
+            "<map{{a:int64}:string}>\n<map{none:none}>",
+        ),
+        (
+            "[map{{a:0::(int64|string)}:\"z\"}] [map{}::map{{a:int64|string}:string}]",
+            "<[map{{a:int64}:string}]>\n<[map{none:none}]>",
+        ),
+        // Without a union, an empty list keeps its element type.
+        ("[1] []::[int64]", "<[int64]>\n<[int64]>"),
     ];
     for (input, want) in cases {
         let main = values(typeof_defuse());
@@ -377,4 +404,61 @@ fn defuse_empty_containers() {
         run(&main, "{x:[]::[{a:int64|string}],y:[1::(int64|string)]}").unwrap(),
         "{x:[],y:[1]}\n"
     );
+}
+
+/// Superdefuse of super values with union subtypes among other values
+/// in lists, maps and records: each value keeps its own, and an element
+/// type is the union of the subtypes' members.  (Go panics on all of
+/// these; see DIVERGENCES.md.)
+#[test]
+fn superdefuse_union_subtypes() {
+    let one = "super(1::(int64|string|bool),<int64|string>)";
+    let two = "super(2::(int64|string|bool),<int64>)";
+    let tru = "super(true::(int64|string|bool),<bool>)";
+    let cases = [
+        (format!("[{one}]\n[{two}]"), "[1]::[int64|string]\n[2]"),
+        (format!("[{one}]\n[{tru}]"), "[1]::[int64|string]\n[true]"),
+        (format!("[{one},{two}]"), "[1,2]::[int64|string]"),
+        (format!("[{one},{tru}]"), "[1,true]::[int64|bool|string]"),
+        (
+            format!("map{{\"k\":{one}}}\nmap{{\"k\":{two}}}"),
+            "map{\"k\":1}::map{string:int64|string}\nmap{\"k\":2}",
+        ),
+        (
+            format!("map{{{one}:1}}\nmap{{{two}:1}}"),
+            "map{1:1}::map{int64|string:int64}\nmap{2:1}",
+        ),
+        (
+            format!("map{{\"k\":{one},\"j\":{two}}}"),
+            "map{\"j\":2,\"k\":1}::map{string:int64|string}",
+        ),
+        (
+            format!("[{{a:{one}}}]\n[{{a:{two}}}]"),
+            "[{a:1::(int64|string)}]\n[{a:2}]",
+        ),
+        (
+            format!("[{{a:{one}}},{{a:{two}}}]"),
+            "[{a:1::(int64|string)},{a:2}]",
+        ),
+    ];
+    let main = values(call("superdefuse", vec![this()]));
+    for (input, want) in cases {
+        assert_eq!(run(&main, &input).unwrap(), format!("{want}\n"), "{input}");
+    }
+}
+
+/// grep puts its pattern in stream-safe NFC, as the readers put strings,
+/// so a pattern made of two halves without a CGJ matches the text the
+/// reader gave one.
+#[test]
+fn grep_pattern_stream_safe_nfc() {
+    let input = format!(
+        "{{p:\"a{}\",q:\"{}\",s:\"x a{} y\"}}",
+        "\u{300}".repeat(20),
+        "\u{300}".repeat(20),
+        "\u{300}".repeat(40)
+    );
+    let pattern = call("concat", vec![field("p"), field("q")]);
+    let main = values(call("grep", vec![pattern, field("s")]));
+    assert_eq!(run(&main, &input).unwrap(), "true\n");
 }
