@@ -1,7 +1,4 @@
 //! Field access (Go's `runtime/expr/dot.go`).
-//!
-//! Not ported yet, and reported as unsupported: access to a field of a
-//! type value (`derefTypeValue`).
 
 use std::sync::Arc;
 
@@ -9,12 +6,12 @@ use superdb_dag::Chain;
 use superdb_vector::types::{Type, TypeView, record_fields, view};
 use superdb_vector::{
     APPLY_DEFUSE_MISSINGS, APPLY_RIP_OPTIONS, APPLY_RIP_SUPERS, APPLY_RIP_UNIONS, Any, Const,
-    Dynamic, Error as ErrorVec, Map, NoneVec, Null, OptionVec, add_no_rip, combine, deunion, pick,
-    string_value, under,
+    Dynamic, Error as ErrorVec, NoneVec, Null, OptionVec, TypeValue, add_no_rip, combine,
+    new_combined_error, pick, under,
 };
 
-use super::mapspread::{Entries, string_keyed_map};
-use super::{BoxEval, Evaluator, This, apply_all, unsupported};
+use super::index::{index_map, lookup_map};
+use super::{BoxEval, Compare, Evaluator, This, apply_all};
 use crate::context::Context;
 
 /// Access to field `key` of the values of `entity` (Go's `DotExpr`).
@@ -24,6 +21,8 @@ pub struct DotExpr {
     key: String,
     noneish: bool,
     nullish: bool,
+    /// Compares the key with the keys of a map.
+    map_key_eq: Compare,
     /// True when the result is consumed only by another `DotExpr`, which
     /// rips super values and unions from its input before accessing a
     /// field, so a field's union with missing needn't keep its wrapper.
@@ -61,6 +60,7 @@ impl DotExpr {
             key: field.to_string(),
             noneish,
             nullish,
+            map_key_eq: Compare::new_lenient(rctx, "=="),
             deref: false,
         }
     }
@@ -69,7 +69,7 @@ impl DotExpr {
         &self.rctx.sctx
     }
 
-    fn eval1(&self, vec: &Any) -> Any {
+    fn eval1(&mut self, vec: &Any) -> Any {
         let u = under(vec);
         match u {
             Any::Null(_) => u.clone(),
@@ -143,8 +143,23 @@ impl DotExpr {
                     vec![unripped, out.clone()],
                 )
             }
-            Any::TypeValue(_) => unsupported(&self.rctx, "field access on type values", vec.len()),
-            Any::Map(m) => self.lookup_map(m),
+            Any::TypeValue(tv) => self.deref_type_value(u, tv),
+            Any::Map(m) => {
+                let key_vec: Any = Const::new_string(&self.key, u.len()).into();
+                let string_keys =
+                    matches!(view(&m.typ), TypeView::Map(k, _) if *k.under() == Type::STRING);
+                if !string_keys {
+                    return index_map(&mut self.map_key_eq, u, &key_vec);
+                }
+                // A key that isn't in a map with string keys is handled
+                // like a field that isn't in a record.
+                let (vals, absent) = lookup_map(&mut self.map_key_eq, u, &key_vec);
+                if !absent.is_empty() {
+                    let missing = self.missing(&pick(u, &absent));
+                    return combine(&vals, &absent, missing);
+                }
+                vals
+            }
             Any::View(v) => pick(&self.eval1(&v.any), &v.index),
             Any::Error(_) => u.clone(),
             _ => ErrorVec::new_string(
@@ -160,40 +175,26 @@ impl DotExpr {
         }
     }
 
-    /// Go's `Map` case of `eval`, with `lookupMap` and `indexMap` from
-    /// `index.go`: the value of key `self.key` in each map of `m`.  A key
-    /// that isn't in a map with string keys is handled like a field that
-    /// isn't in a record; one that isn't in another map is a plain none.
-    ///
-    /// Go compares the key with each map key using its lenient `==`,
-    /// which is true only for a string key (under any named or union
-    /// type) equal to `self.key`, so that's the comparison here.
-    fn lookup_map(&self, m: &Map) -> Any {
-        let keys = Entries::new(&m.keys);
-        let mut val_indexes = Vec::new();
-        let mut absent = Vec::new();
-        for i in 0..m.len() as usize {
-            let found = (m.offsets[i]..m.offsets[i + 1]).find(|&off| {
-                let (tag, idx) = keys.at(off);
-                let key = &keys.vecs[tag as usize];
-                *key.typ().under() == Type::STRING && string_value(under(key), idx) == self.key
-            });
-            match found {
-                Some(off) => val_indexes.push(off),
-                None => absent.push(i as u32),
+    /// Go's `derefTypeValue`: the type of field `key` for each type value
+    /// in `vec` (see [`deref_type`]).
+    fn deref_type_value(&self, on: &Any, vec: &TypeValue) -> Any {
+        let sctx = self.sctx();
+        let mut errs = Vec::new();
+        let mut typvals = TypeValue::new_empty(sctx);
+        for i in 0..vec.len() {
+            match deref_type(sctx, &vec.value(i), &self.key) {
+                Some(typ) => typvals.append(&typ),
+                None => errs.push(i),
             }
         }
-        let vals = pick(&deunion(&m.values), &val_indexes);
-        if absent.is_empty() {
-            return vals;
+        if errs.is_empty() {
+            return typvals.into();
         }
-        let any: Any = Arc::new(m.clone()).into();
-        let missing = if string_keyed_map(&any).is_some() {
-            self.missing(&pick(&any, &absent))
-        } else {
-            NoneVec::new(absent.len() as u32).into()
-        };
-        combine(&vals, &absent, missing)
+        let msg = format!("no such field '{}'", superdb::sup::quoted_name(&self.key));
+        if errs.len() == vec.len() as usize {
+            return ErrorVec::new_wrapped(sctx, &msg, on).into();
+        }
+        new_combined_error(sctx, &msg, &typvals.into(), on, &errs)
     }
 
     /// The result of accessing the field where it is missing from the
@@ -322,6 +323,54 @@ pub fn new_dotted_expr(rctx: &Arc<Context>, chain: &Chain) -> BoxEval {
     match ret {
         Some(dot) => Box::new(dot),
         None => Box::new(This),
+    }
+}
+
+/// Go's `derefType`: the type of field `key` in `typ`, or `None` if there
+/// is no such field.  The dot navigates through named, option, super and
+/// error types and into the element types of arrays and sets, so, e.g.,
+/// `<[{a:{b:string}}]>.a.b` is `<string>`.  A map type has no fields since
+/// its keys aren't known.  For a union, the result is the union of the
+/// field's types in the union's types that have the field.
+pub(crate) fn deref_type(sctx: &superdb::Context, typ: &Type, key: &str) -> Option<Type> {
+    superdb_vector::stack::grow(|| match view(typ) {
+        TypeView::Named(_, t)
+        | TypeView::Ref(_, t)
+        | TypeView::Array(t)
+        | TypeView::Set(t)
+        | TypeView::Super(t)
+        | TypeView::Option(t)
+        | TypeView::Error(t) => deref_type(sctx, t, key),
+        TypeView::Record(fields) => fields.iter().find(|f| f.name == key).map(|f| f.ty.clone()),
+        TypeView::Union(_) => union_of_types(sctx, typ, |t| deref_type(sctx, t, key)),
+        _ => None,
+    })
+}
+
+/// Go's `unionOfTypes`: the union of the types that `f` returns for the
+/// types of `union`, ignoring `None` results, or `None` if all of them are
+/// `None`.
+pub(crate) fn union_of_types(
+    sctx: &superdb::Context,
+    union: &Type,
+    f: impl Fn(&Type) -> Option<Type>,
+) -> Option<Type> {
+    let TypeView::Union(members) = view(union) else {
+        return f(union);
+    };
+    let mut types = Vec::new();
+    for t in members {
+        let Some(out) = f(t) else { continue };
+        match view(&out) {
+            TypeView::Union(inner) => types.extend(inner.iter().cloned()),
+            _ => types.push(out),
+        }
+    }
+    let mut types = superdb::unique_types(types);
+    match types.len() {
+        0 => None,
+        1 => types.pop(),
+        _ => Some(sctx.must_lookup_type_union(&types)),
     }
 }
 

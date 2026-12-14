@@ -16,7 +16,7 @@ use superdb_vector::{
     push_view_or_const, string_value, under,
 };
 
-use super::merge::merge_same_types;
+use super::listexpr::merge_into_one;
 
 /// Go's `stringKeyedMap`: `vec` as a map vector if it's a map with string
 /// keys (under any named types, views and constants).
@@ -126,11 +126,7 @@ impl ValuesBuilder {
             _ => {}
         }
         let tags = self.tags.iter().map(|&t| remap[t as usize]).collect();
-        let out = merge_same_types(sctx, &Dynamic::new(tags, vecs).into());
-        match out {
-            Any::Dynamic(d) => Union::from_dynamic(sctx, d).into(),
-            out => out,
-        }
+        merge_into_one(sctx, tags, vecs)
     }
 }
 
@@ -348,16 +344,5 @@ pub fn as_union(vec: &Any) -> Option<std::sync::Arc<Union>> {
             }
         }
         _ => None,
-    }
-}
-
-/// The vector whose slot `i` is the next value of `vecs[tags[i]]`, as a
-/// union if the vectors have more than one type (after merging those of
-/// the same type).  It rebuilds a union whose members a record-shaping
-/// operator changed, e.g., dropping a field from its record member.
-pub fn rebuild_union(sctx: &Context, tags: Vec<u32>, vecs: Vec<Any>) -> Any {
-    match merge_same_types(sctx, &Dynamic::new(tags, vecs).into()) {
-        Any::Dynamic(d) => Union::from_dynamic(sctx, d).into(),
-        out => out,
     }
 }

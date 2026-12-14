@@ -7,7 +7,8 @@ use superdb::Field;
 use superdb_vector::types::record_fields;
 use superdb_vector::{APPLY_NONE, Any, Const, Dict, Map, Record, Union, pick, under};
 
-use super::mapspread::{Entries, as_union, map_keys, rebuild_map, rebuild_union, string_keyed_map};
+use super::listexpr::merge_into_one;
+use super::mapspread::{Entries, as_union, map_keys, rebuild_map, string_keyed_map};
 use super::{Evaluator, SuperDefuse, apply_all};
 use crate::context::Context;
 
@@ -192,7 +193,7 @@ impl Dropper {
         if !changed {
             return Dropped::Unchanged;
         }
-        Dropped::Changed(rebuild_union(&self.rctx.sctx, d.tags.clone(), members))
+        Dropped::Changed(merge_into_one(&self.rctx.sctx, d.tags.clone(), members))
     }
 
     fn drop_record(&self, rec: &Record, fm: &FieldsMap) -> Dropped {

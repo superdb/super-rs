@@ -21,10 +21,9 @@ use superdb_vector::{
     combine, pick, push_view_or_const, under,
 };
 
+use super::listexpr::merge_into_one;
 use super::lval::{Lval, LvalPath, check_rename_field};
-use super::mapspread::{
-    Entries, as_union, map_keys, new_map_like, rebuild_map, rebuild_union, string_keyed_map,
-};
+use super::mapspread::{Entries, as_union, map_keys, new_map_like, rebuild_map, string_keyed_map};
 use super::merge::merge_same_types;
 use super::{Evaluator, SuperDefuse, apply_all};
 use crate::context::Context;
@@ -202,7 +201,7 @@ impl Renamer {
                 false => Empty::new(typ.clone()).into(),
             })
             .collect();
-        rebuild_union(&self.rctx.sctx, vec![m as u32; n], vecs)
+        merge_into_one(&self.rctx.sctx, vec![m as u32; n], vecs)
     }
 
     /// Renames by the paths of `renames` in `vec`, whose values have one
@@ -357,7 +356,7 @@ impl Renamer {
         if !changed {
             return Ok(None);
         }
-        Ok(Some(rebuild_union(
+        Ok(Some(merge_into_one(
             &self.rctx.sctx,
             d.tags.clone(),
             members,
