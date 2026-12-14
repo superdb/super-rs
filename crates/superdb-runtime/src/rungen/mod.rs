@@ -26,8 +26,8 @@ use crate::expr::recordexpr::{RecordElem, RecordExpr};
 use crate::expr::sortcmp::{Comparator, SortExpr};
 use crate::expr::{BoxEval, Grow};
 use crate::op::{
-    Combine, Count, ExprSwitch, FileScan, Filter, Fork, Head, Merge, Output, Outputs, Sort, Switch,
-    Tail, Top, Values,
+    Combine, Count, ExprSwitch, FileScan, Filter, Fork, Head, Merge, Output, Outputs, Switch, Tail,
+    Values,
 };
 use crate::vio::{BoxPuller, VecPuller};
 
@@ -255,7 +255,12 @@ impl Builder {
             Op::PassOp(_) => return Ok(parent),
             Op::SortOp(o) => {
                 let exprs = self.compile_sort_exprs(&o.exprs)?;
-                Box::new(Sort::new(&self.rctx, need(parent)?, exprs, o.reverse))
+                Box::new(crate::op::Sort::new(
+                    &self.rctx,
+                    need(parent)?,
+                    exprs,
+                    o.reverse,
+                ))
             }
             Op::TailOp(o) => Box::new(Tail::new(need(parent)?, o.count)),
             Op::TopOp(o) => {
@@ -265,7 +270,13 @@ impl Builder {
                     .filter(|&n| n > 0)
                     .ok_or_else(|| Error::new("top: limit must be greater than 0"))?;
                 let exprs = self.compile_sort_exprs(&o.exprs)?;
-                Box::new(Top::new(&self.rctx, need(parent)?, limit, exprs, o.reverse))
+                Box::new(crate::op::Top::new(
+                    &self.rctx,
+                    need(parent)?,
+                    limit,
+                    exprs,
+                    o.reverse,
+                ))
             }
             Op::ValuesOp(o) => {
                 let exprs = o
