@@ -1299,9 +1299,11 @@ differences.
   lists, maps or records alongside other values, Go panics:
   `[super(1::(int64|string|bool),<int64|string>)]` then
   `[super(2::(int64|string|bool),<int64>)]` with `values
-  superdefuse(this)` panics ("index out of range [-1]"), and with both
-  in one array it panics too.  Rust gives `[1]::[int64|string]` and
-  `[2]`, and `[1,2]::[int64|string]` for the one array (the element
+  superdefuse(this)` (read from a file) panics with "index out of
+  range [-1]" in `SubsetOfList`, and with both in one array it panics
+  in `MustLookupTypeUnion` (`panic: [0x... 0x...]`).  Rust gives
+  `[1]::[int64|string]` and `[2]`, and `[1,2]::[int64|string]` for
+  the one array (the element
   type is the union of the subtypes' members).  Map values downcast
   from different unions to one type, as in `map{"k":super(map{2.::
   (bool|float64):false}::(map{bool|float64:bool}|map{float64:bool}),
@@ -1309,11 +1311,21 @@ differences.
   bool}>)}`, are kept apart (Rust gives `"k":map{2.:false}`); Go drops
   the entries (see "defuse and superdefuse drop every map entry" in
   "functions: wrong results").
-- Why: Go takes a piece whose type is a union for none of its members'
-  types when it splits the elements of lists by type, and builds a
-  union type with a union member.  Rust flattens union pieces into
-  their members and merges pieces of one type before it splits lists
-  and maps, so each type is one piece.
+- Why: superdefuse legitimately produces elements whose type is a
+  union subtype (`int64|string`) next to elements of other types, so
+  one piece of the elements' Dynamic has a union type.  Go's
+  `SplitListByTypes` doesn't flatten such pieces.  For the one array,
+  `typeOfRange` (via `SlotTypesInList`) asks for a union of the
+  element types, one of which is the union, `LookupTypeUnion` refuses
+  a union member (`badUnion` in `context.go`), and
+  `MustLookupTypeUnion` panics.  For the two rows, the first row's
+  slot type is the union itself, and `SubsetOfList` looks for a piece
+  of each of its member types, finds none of type `string` (the piece
+  has type `int64|string`) and indexes with -1.  No nested union is
+  ever built, in Go or Rust (Rust's `Context::lookup_type_union` has
+  the same check).  Rust flattens union pieces into their members and
+  merges pieces of one type before it splits lists and maps, so each
+  type is one piece.
 - Where: `crates/superdb-runtime/src/expr/defuse.rs`
   (`flatten_pieces`, `type_of_range`), shared by superdefuse; Go's
   `runtime/expr/defuse.go` (`SubsetOfList`, `typeOfRange`).  Not yet
