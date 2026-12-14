@@ -1966,10 +1966,17 @@ differences.
   as for `rename x[x.k]:=x.a` on `{x:1}` or `{y:1}`, the value is
   unchanged, as it is when a static path is absent.  In a union,
   each member is renamed on its own, so members that aren't records
-  are unchanged.  On a map with string keys, Rust renames the key, as
-  it does for a static path: `rename this[n]:=a` on
+  are unchanged; a renamed value gets the union's type with its own
+  member's type renamed, so values of one member with different
+  renames get different union types, and a value's type never depends
+  on its neighbors'.  On a map with string keys, Rust renames the key,
+  as it does for a static path: `rename this[n]:=a` on
   `map{"n":"c","a":"v"}` gives `map{"c":"v","n":"c"}`, where Go (which
-  doesn't crash here) leaves the map unchanged.
+  doesn't crash here) leaves the map unchanged.  Likewise a computed
+  name that's missing is an error on a map as on a record:
+  `rename this[k]:=a` on `map{"a":"v"}` gives
+  `error("rename: no such field k")` (wrapped around the map), where Go
+  leaves the map unchanged.
 - Where: `crates/superdb-runtime/src/expr/renamer.rs` and
   `expr/lval.rs`; the cases in `crates/superdb-runtime/tests/recordops.rs`
   (`DIVERGENT`).  Go's `runtime/expr/renamer.go`.  Not yet fixed in Go.

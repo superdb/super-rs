@@ -153,7 +153,24 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
         "{k:\"c\",a:1}::({k:string,a:int64}|int64) 1::({k:string,a:int64}|int64)",
         &[
             "{k:\"c\",c:1}::(int64|{k:string,c:int64})",
-            "1::(int64|{k:string,c:int64})",
+            "1::(int64|{k:string,a:int64})",
+        ],
+    ),
+    // ... where a member without the field gives an error, as a record
+    // outside a union does.
+    (
+        "rename this[k] := a",
+        "{a:1}::({a:int64}|{a:int64,k:string})",
+        &["error({message:\"rename: no such field k\",on:{a:1}})"],
+    ),
+    // ... and where rows of a member get different renames, each gets the
+    // union with its own member renamed.
+    (
+        "rename this[k] := a",
+        "{a:1,k:\"b\"}::(int64|{a:int64,k:string}) {a:2,k:\"c\"}::(int64|{a:int64,k:string})",
+        &[
+            "{b:1,k:\"b\"}::(int64|{b:int64,k:string})",
+            "{c:2,k:\"c\"}::(int64|{c:int64,k:string})",
         ],
     ),
     // ... and where the record holding the field is a union member that
@@ -168,6 +185,27 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
             "{x:1}",
             "{y:1}",
             "error({message:\"rename: no such field k\",on:{x:{a:1}}})",
+        ],
+    ),
+    // ... where a nested union's members with no values get their types
+    // renamed too, so a value's type doesn't depend on its neighbors ...
+    (
+        "rename x[x.b] := x.a",
+        "{x:map{\"a\":\"v\",\"b\":\"k\"}::({a:int64,k:string}|{a:int64}|map{string:string})} {x:{a:1,k:\"z\"}::({a:int64,k:string}|{a:int64}|map{string:string})}",
+        &[
+            "{x:map{\"b\":\"k\",\"k\":\"v\"}::({k:int64}|{a:int64,k:string}|map{string:string})}",
+            "error({message:\"rename: no such field b\",on:{x:{a:1,k:\"z\"}::({a:int64}|{a:int64,k:string}|map{string:string})}})",
+        ],
+    ),
+    // ... and where some rows get errors (here a duplicate key) and others
+    // different renames.
+    (
+        "rename y[x.k] := y.a",
+        "{x:{a:2,k:\"b\"}::({a:int64,k:string}|{a:int64}|map{string:string}),y:{a:2}::({a:int64,k:string}|{a:int64}|map{string:string})} {x:{a:0,k:\"b\"}::({a:int64,k:string}|{a:int64}|map{string:string}),y:map{\"a\":\"v\",\"b\":\"k\"}::({a:int64,k:string}|{a:int64}|map{string:string})} {x:{a:1}::({a:int64,k:string}|{a:int64}|map{string:string}),y:{a:3}::({a:int64,k:string}|{a:int64}|map{string:string})}",
+        &[
+            "{x:{a:2,k:\"b\"}::({a:int64}|{a:int64,k:string}|map{string:string}),y:{b:2}::({b:int64}|{b:int64,k:string}|map{string:string})}",
+            "error({message:\"rename: duplicate field: \\\"b\\\"\",on:{x:{a:0,k:\"b\"}::({a:int64}|{a:int64,k:string}|map{string:string}),y:map{\"a\":\"v\",\"b\":\"k\"}::({a:int64}|{a:int64,k:string}|map{string:string})}})",
+            "error({message:\"rename: no such field k\",on:{x:{a:1}::({a:int64}|{a:int64,k:string}|map{string:string}),y:{a:3}::({a:int64}|{a:int64,k:string}|map{string:string})}})",
         ],
     ),
     // ... and on maps, where the key is renamed as for a static path.
@@ -583,6 +621,83 @@ fn random_all_shapes() {
         let got = run_rust(&compile(&sup, query).unwrap(), &input).unwrap();
         assert!(got == want, "{query} changes values");
     }
+}
+
+/// Computed renames on unions whose members have no values, or aren't
+/// records, which Go leaves unchanged as the port does.
+#[test]
+fn computed_renames_on_unions() {
+    let Some(sup) = go_super() else {
+        return;
+    };
+    let failures: Vec<String> = [
+        "1::(int64|{a:int64})",
+        "1::(map{string:string}|int64)",
+        "1::(int64|{a:int64}) 2::(int64|{a:int64})",
+    ]
+    .iter()
+    .filter_map(|input| check(&sup, "rename this[k] := a", input))
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Computed renames on random values of a union, at the top level and
+/// nested, whose rows get different renames (including to names already
+/// there, which are errors), none, or errors, so a union's member becomes
+/// several vectors: each value must come out as it does on its own, so
+/// its result doesn't depend on its neighbors.  (Go crashes on computed
+/// renames, so this doesn't run Go.)
+#[test]
+fn random_computed_renames() {
+    let Some(sup) = go_super() else {
+        return;
+    };
+    let queries = [
+        "rename this[b] := a",
+        "rename this[k] := a",
+        "rename x[x.b] := x.a",
+        "rename x[x.k] := x.a",
+        "rename y[x.k] := y.a",
+    ];
+    for seed in [21, 22, 99] {
+        let mut r = Rng(seed);
+        let rows: Vec<String> = (0..300)
+            .map(|_| match r.below(3) {
+                0 => union_value(&mut r),
+                _ => format!("{{x:{},y:{}}}", union_value(&mut r), union_value(&mut r)),
+            })
+            .collect();
+        let input = rows.join("\n");
+        for query in queries {
+            let main = compile(&sup, query).unwrap();
+            let alone: Vec<String> = rows
+                .iter()
+                .flat_map(|row| run_rust(&main, row).unwrap())
+                .collect();
+            let batch = run_rust(&main, &input).unwrap();
+            assert_eq!(batch.len(), alone.len(), "{query} (seed {seed})");
+            for (k, (b, a)) in batch.iter().zip(&alone).enumerate() {
+                assert_eq!(b, a, "{query} (seed {seed}) on {}", rows[k]);
+            }
+        }
+    }
+}
+
+/// A random value of a union of records, an integer and a map, whose
+/// string fields name fields that may or may not be there.
+fn union_value(r: &mut Rng) -> String {
+    const UNION: &str =
+        "({a:int64,b:string}|{a:int64,k:string}|{a:int64}|int64|map{string:string})";
+    const NAMES: &[&str] = &["a", "b", "k", "c", "d"];
+    let n = r.below(3);
+    let value = match r.below(5) {
+        0 => format!("{{a:{n},b:\"{}\"}}", r.pick(NAMES)),
+        1 => format!("{{a:{n},k:\"{}\"}}", r.pick(NAMES)),
+        2 => format!("{{a:{n}}}"),
+        3 => n.to_string(),
+        _ => format!("map{{\"a\":\"v\",\"b\":\"{}\"}}", r.pick(NAMES)),
+    };
+    format!("{value}::{UNION}")
 }
 
 /// Edge cases checked against Go: values that aren't records, nulls,

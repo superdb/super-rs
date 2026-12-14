@@ -17,7 +17,7 @@ use std::sync::Arc;
 use superdb::Field;
 use superdb_vector::types::{Type, TypeView, record_fields, view};
 use superdb_vector::{
-    APPLY_NONE, Any, Dict, Dynamic, Error as ErrorVec, Kind, Map, Record, StringVec, Union,
+    APPLY_NONE, Any, Dict, Dynamic, Empty, Error as ErrorVec, Kind, Map, Record, StringVec, Union,
     combine, pick, push_view_or_const, under,
 };
 
@@ -25,6 +25,7 @@ use super::lval::{Lval, LvalPath, check_rename_field};
 use super::mapspread::{
     Entries, as_union, map_keys, new_map_like, rebuild_map, rebuild_union, string_keyed_map,
 };
+use super::merge::merge_same_types;
 use super::{Evaluator, SuperDefuse, apply_all};
 use crate::context::Context;
 
@@ -79,12 +80,11 @@ impl Renamer {
             let paths = paths.clone();
             return self.rename_static(vec, &paths);
         }
-        // A union's members are renamed one by one, so that those that
-        // aren't records or maps are unchanged, as they are outside unions.
+        if vec.is_empty() {
+            return vec.clone();
+        }
         if let Some(u) = as_union(vec) {
-            let d = u.dynamic();
-            let members = d.values.iter().map(|m| self.eval_one(m)).collect();
-            return rebuild_union(&self.rctx.sctx, d.tags.clone(), members);
+            return self.rename_union_rows(&u);
         }
         if !matches!(under(vec).kind(), Kind::Record | Kind::Map) {
             return vec.clone();
@@ -114,20 +114,95 @@ impl Renamer {
             groups[k].1.push(slot as u32);
             tags.push(k as u32);
         }
-        let mut outs: Vec<Any> = groups
-            .into_iter()
-            .map(|(renames, slots)| {
-                let part = pick(vec, &slots);
-                match renames {
-                    Err(msg) => ErrorVec::new_wrapped(&self.rctx.sctx, &msg, &part).into(),
-                    Ok(paths) => self.rename_static(&part, &paths),
+        if groups.len() == 1 {
+            let (renames, _) = groups.pop().expect("one group");
+            return match renames {
+                Err(msg) => ErrorVec::new_wrapped(&self.rctx.sctx, &msg, vec).into(),
+                Ok(paths) => self.rename_static(vec, &paths),
+            };
+        }
+        // A group's renames may give some of its rows errors (duplicate
+        // fields), so its output may be a Dynamic, whose vectors become
+        // the result's, since a Dynamic can't hold another.
+        let mut outs: Vec<Any> = Vec::new();
+        for (renames, slots) in groups {
+            let part = pick(vec, &slots);
+            let out = match renames {
+                Err(msg) => ErrorVec::new_wrapped(&self.rctx.sctx, &msg, &part).into(),
+                Ok(paths) => self.rename_static(&part, &paths),
+            };
+            let base = outs.len() as u32;
+            match out {
+                Any::Dynamic(d) => {
+                    for (j, &slot) in slots.iter().enumerate() {
+                        tags[slot as usize] = base + d.tags[j];
+                    }
+                    outs.extend(d.values.iter().cloned());
                 }
-            })
-            .collect();
-        if outs.len() == 1 {
-            return outs.pop().expect("one group");
+                out => {
+                    for &slot in &slots {
+                        tags[slot as usize] = base;
+                    }
+                    outs.push(out);
+                }
+            }
         }
         Dynamic::new(tags, outs).into()
+    }
+
+    /// Renames by computed paths in the members of union `u` one by one,
+    /// so that the members that aren't records or maps are unchanged, as
+    /// they are outside unions.  The rows of a member may get different
+    /// renames (or errors), so a member may become several vectors.  Each
+    /// that isn't an error goes back into a union: `u`'s type with that
+    /// member's type replaced by the vector's.  So a row's type depends
+    /// only on its own value and renames, not on those of its neighbors,
+    /// and a row that isn't renamed keeps `u`'s type.
+    fn rename_union_rows(&mut self, u: &Union) -> Any {
+        let d = u.dynamic();
+        let rev = d.reverse_tag_map();
+        let types: Vec<Type> = d.values.iter().map(Any::typ).collect();
+        let mut outs: Vec<Any> = Vec::new();
+        let mut tags = vec![0u32; d.tags.len()];
+        for (m, member) in d.values.iter().enumerate() {
+            if member.is_empty() {
+                continue;
+            }
+            let (member_tags, parts) = match self.eval_one(member) {
+                Any::Dynamic(out) => (out.tags.clone(), out.values.clone()),
+                out => (vec![0; member.len() as usize], vec![out]),
+            };
+            let base = outs.len() as u32;
+            for (j, &slot) in rev[m].iter().enumerate() {
+                tags[slot as usize] = base + member_tags[j];
+            }
+            for part in parts {
+                outs.push(match part.kind() {
+                    Kind::Error => part,
+                    _ => self.in_union(&types, m, part),
+                });
+            }
+        }
+        if outs.len() == 1 {
+            return outs.pop().expect("one vector");
+        }
+        merge_same_types(&self.rctx.sctx, &Dynamic::new(tags, outs).into())
+    }
+
+    /// `part` as values of the union of `types` with `types[m]` replaced by
+    /// the type of `part`.
+    fn in_union(&self, types: &[Type], m: usize, part: Any) -> Any {
+        let n = part.len() as usize;
+        let mut part = Some(part);
+        let vecs = types
+            .iter()
+            .enumerate()
+            .map(|(t, typ)| match t == m {
+                true => part.take().expect("one member"),
+                false => Empty::new(typ.clone()).into(),
+            })
+            .collect();
+        rebuild_union(&self.rctx.sctx, vec![m as u32; n], vecs)
     }
 
     /// Renames by the paths of `renames` in `vec`, whose values have one
@@ -206,6 +281,17 @@ impl Renamer {
     /// values in `vec` for which it would.
     fn rename_path(&self, vec: &Any, path: &[String], dst: &str) -> Renamed {
         superdb_vector::stack::grow(|| {
+            // An empty vector (e.g., the member of a picked union with no
+            // values there) is renamed as an empty record or union, so its
+            // type is renamed as it is when it has values.
+            let expanded;
+            let vec = match expand_empty(&self.rctx.sctx, vec) {
+                Some(e) => {
+                    expanded = e;
+                    &expanded
+                }
+                None => vec,
+            };
             if let Some(m) = string_keyed_map(vec) {
                 return self.rename_map(&m, path, dst);
             }
@@ -503,6 +589,31 @@ fn change_vec_type(vec: &Any, typ: &Type) -> Any {
         Any::Record(rec) => change_type(&rec, typ).into(),
         // Values of a plain record type are in one of the above.
         other => panic!("rename: values of a record type in a {:?}", other.kind()),
+    }
+}
+
+/// An empty vector of a record or union type that isn't a record or union
+/// vector (e.g., an [`Empty`]), as an empty record or union vector, whose
+/// fields or members are themselves empty.  Other vectors give `None`.
+fn expand_empty(sctx: &superdb::Context, vec: &Any) -> Option<Any> {
+    if !vec.is_empty() || matches!(under(vec), Any::Record(_) | Any::Union(_)) {
+        return None;
+    }
+    let typ = vec.typ();
+    match view(typ.under()) {
+        TypeView::Record(fields) => {
+            let vecs = fields
+                .iter()
+                .map(|f| Empty::new(f.ty.clone()).into())
+                .collect();
+            Some(Record::new(typ.under().clone(), vecs, 0).into())
+        }
+        TypeView::Union(types) => {
+            let vecs = types.iter().map(|t| Empty::new(t.clone()).into()).collect();
+            let d = Arc::new(Dynamic::new(Vec::new(), vecs));
+            Some(Union::from_dynamic(sctx, d).into())
+        }
+        _ => None,
     }
 }
 
