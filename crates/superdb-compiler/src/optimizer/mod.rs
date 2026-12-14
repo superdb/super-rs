@@ -40,7 +40,6 @@ use crate::semantic::grow;
 mod deadfields;
 pub mod demand;
 mod demand_analysis;
-mod goregexp;
 mod join;
 mod op;
 mod outerjoin;

@@ -1,5 +1,6 @@
 //! Go's `regexp/syntax.Parse(pattern, syntax.Perl)` and `Regexp.Simplify`,
-//! for the optimizer's look at a pattern's shape.
+//! for the optimizer's look at a pattern's shape and for the semantic
+//! pass's check of a pattern, which gives Go's error codes.
 //!
 //! Go's `stringMatchOf` and `regexpPrefix` parse and simplify a pattern and
 //! look for a literal, possibly between anchors and `.*`s.  Go's parser
@@ -30,7 +31,7 @@ use crate::semantic::grow;
 /// A node of Go's simplified `syntax.Regexp`, as far as the optimizer
 /// looks: a concatenation at the top, and the operand of a star in it.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Node {
+pub enum Node {
     /// `OpBeginText`.
     BeginText,
     /// `OpEndText`.
@@ -50,9 +51,36 @@ pub(super) enum Node {
     Other,
 }
 
+/// Checks `pattern` as Go's `syntax.Parse(pattern, syntax.Perl)` does,
+/// returning the code of Go's error if Go rejects it.
+pub fn check(pattern: &str) -> Result<(), Code> {
+    grow(|| {
+        let mut p = Parser::new(PERL);
+        p.parse(pattern).map(|_| ()).map_err(|Error(code)| code)
+    })
+}
+
+/// Returns Go's simplified tree for `pattern`, or the code of Go's error,
+/// in the form of `tests/goregexp/main.go`, for comparing with Go.
+#[doc(hidden)]
+pub fn dump(pattern: &str) -> String {
+    grow(|| {
+        let mut p = Parser::new(PERL);
+        match p.parse(pattern) {
+            Ok(re) => {
+                let re = p.simplify(re);
+                let mut out = String::new();
+                p.dump(re, &mut out);
+                out
+            }
+            Err(Error(code)) => format!("err {}", code.as_str()),
+        }
+    })
+}
+
 /// Returns `pattern` as Go's `syntax.Parse(pattern, syntax.Perl)` and
 /// `Simplify` give it, or `None` if Go's parser rejects it.
-pub(super) fn parse(pattern: &str) -> Option<Node> {
+pub fn parse(pattern: &str) -> Option<Node> {
     grow(|| {
         let mut p = Parser::new(PERL);
         let re = p.parse(pattern).ok()?;
@@ -138,7 +166,48 @@ impl Re {
 }
 
 /// Go's parse errors and its `ErrLarge` and `ErrNestingDepth` panics.
-struct Error;
+struct Error(Code);
+
+/// Go's `syntax.ErrorCode`s that `Parse` returns for a valid UTF-8
+/// pattern.  (Go's `ErrInternalError` and `ErrInvalidCharClass` are never
+/// returned, and a Rust string is never invalid UTF-8.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    InvalidCharRange,
+    InvalidEscape,
+    InvalidNamedCapture,
+    InvalidPerlOp,
+    InvalidRepeatOp,
+    InvalidRepeatSize,
+    MissingBracket,
+    MissingParen,
+    MissingRepeatArgument,
+    TrailingBackslash,
+    UnexpectedParen,
+    NestingDepth,
+    Large,
+}
+
+impl Code {
+    /// Go's text for the code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::InvalidCharRange => "invalid character class range",
+            Code::InvalidEscape => "invalid escape sequence",
+            Code::InvalidNamedCapture => "invalid named capture",
+            Code::InvalidPerlOp => "invalid or unsupported Perl syntax",
+            Code::InvalidRepeatOp => "invalid nested repetition operator",
+            Code::InvalidRepeatSize => "invalid repeat count",
+            Code::MissingBracket => "missing closing ]",
+            Code::MissingParen => "missing closing )",
+            Code::MissingRepeatArgument => "missing argument to repetition operator",
+            Code::TrailingBackslash => "trailing backslash at end of expression",
+            Code::UnexpectedParen => "unexpected )",
+            Code::NestingDepth => "expression nests too deeply",
+            Code::Large => "expression too large",
+        }
+    }
+}
 
 type R<T> = Result<T, Error>;
 
@@ -195,7 +264,7 @@ impl Parser {
 
     fn check_limits(&mut self, id: Id) -> R<()> {
         if self.num_runes > MAX_RUNES {
-            return Err(Error);
+            return Err(Error(Code::Large));
         }
         self.check_size(id)?;
         self.check_height(id)
@@ -232,7 +301,7 @@ impl Parser {
             }
         }
         if self.calc_size(id, true) > MAX_SIZE {
-            return Err(Error);
+            return Err(Error(Code::Large));
         }
         Ok(())
     }
@@ -296,7 +365,7 @@ impl Parser {
             }
         }
         if self.calc_height(id, true) > MAX_HEIGHT {
-            return Err(Error);
+            return Err(Error(Code::NestingDepth));
         }
         Ok(())
     }
@@ -438,14 +507,14 @@ impl Parser {
             }
             if last_repeat {
                 // In Perl it is not allowed to stack repetition operators.
-                return Err(Error);
+                return Err(Error(Code::InvalidRepeatOp));
             }
         }
         let Some(&sub) = self.stack.last() else {
-            return Err(Error);
+            return Err(Error(Code::MissingRepeatArgument));
         };
         if self.op_of(sub) >= Op::LeftParen {
-            return Err(Error);
+            return Err(Error(Code::MissingRepeatArgument));
         }
         let id = self.new_regexp(op);
         let re = &mut self.res[id];
@@ -456,7 +525,7 @@ impl Parser {
         *self.stack.last_mut().unwrap() = id;
         self.check_limits(id)?;
         if op == Op::Repeat && (min >= 2 || max >= 2) && !self.repeat_is_valid(id, 1000) {
-            return Err(Error);
+            return Err(Error(Code::InvalidRepeatSize));
         }
         Ok(after)
     }
@@ -892,7 +961,7 @@ impl Parser {
                             if !(0..=1000).contains(&min) || max > 1000 || max >= 0 && min > max {
                                 // Numbers were too big, or max is present
                                 // and min > max.
-                                return Err(Error);
+                                return Err(Error(Code::InvalidRepeatSize));
                             }
                             t = self.repeat(Op::Repeat, min, max, after, last_repeat)?;
                             repeat = true;
@@ -917,7 +986,7 @@ impl Parser {
                                     break 'big;
                                 }
                                 // Any byte; not supported.
-                                b'C' => return Err(Error),
+                                b'C' => return Err(Error(Code::InvalidEscape)),
                                 b'Q' => {
                                     // \Q ... \E: the ... is always literals.
                                     let rest = &t[2..];
@@ -980,7 +1049,7 @@ impl Parser {
         }
         self.alternate()?;
         if self.stack.len() != 1 {
-            return Err(Error);
+            return Err(Error(Code::MissingParen));
         }
         Ok(self.stack[0])
     }
@@ -996,11 +1065,11 @@ impl Parser {
         if starts_with_p || starts_with_name {
             let expr_start = if starts_with_name { 3 } else { 4 };
             let Some(end) = s.find('>') else {
-                return Err(Error);
+                return Err(Error(Code::InvalidNamedCapture));
             };
             let name = &s[expr_start..end];
             if !is_valid_capture_name(name) {
-                return Err(Error);
+                return Err(Error(Code::InvalidNamedCapture));
             }
             // Like an ordinary capture, but named.
             self.num_cap += 1;
@@ -1063,7 +1132,7 @@ impl Parser {
                 _ => break,
             }
         }
-        Err(Error)
+        Err(Error(Code::InvalidPerlOp))
     }
 
     fn is_char_class(&self, id: Id) -> bool {
@@ -1185,13 +1254,13 @@ impl Parser {
         self.alternate()?;
         let n = self.stack.len();
         if n < 2 {
-            return Err(Error);
+            return Err(Error(Code::UnexpectedParen));
         }
         let re1 = self.stack[n - 1];
         let re2 = self.stack[n - 2];
         self.stack.truncate(n - 2);
         if self.op_of(re2) != Op::LeftParen {
-            return Err(Error);
+            return Err(Error(Code::UnexpectedParen));
         }
         // Restore the flags at the time of the paren.
         self.flags = self.res[re2].flags;
@@ -1228,7 +1297,7 @@ impl Parser {
         let i = i + 2;
         let (name, rest) = (&s[..i + 2], &s[i + 2..]);
         let Some((sign, class)) = posix_group(name) else {
-            return Err(Error);
+            return Err(Error(Code::InvalidCharRange));
         };
         Ok(Some((self.append_group(r, sign, class), rest)))
     }
@@ -1274,7 +1343,7 @@ impl Parser {
             (&s[2..s.len() - t.len()], t)
         } else {
             let Some(end) = s.find('}') else {
-                return Err(Error);
+                return Err(Error(Code::InvalidCharRange));
             };
             (&s[3..end], &s[end + 1..])
         };
@@ -1283,7 +1352,7 @@ impl Parser {
             name = n;
         }
         let Some((tab, tsign)) = unicode_table(name) else {
-            return Err(Error);
+            return Err(Error(Code::InvalidCharRange));
         };
         if tsign < 0 {
             sign = -sign;
@@ -1331,7 +1400,7 @@ impl Parser {
                 && !first
                 && (t.len() == 1 || t.as_bytes()[1] != b']')
             {
-                return Err(Error);
+                return Err(Error(Code::InvalidCharRange));
             }
             first = false;
             // Look for POSIX [:alnum:] etc.
@@ -1365,7 +1434,7 @@ impl Parser {
                 hi = h;
                 t = nt;
                 if hi < lo {
-                    return Err(Error);
+                    return Err(Error(Code::InvalidCharRange));
                 }
             }
             if self.flags & FOLD_CASE == 0 {
@@ -1512,6 +1581,37 @@ impl Parser {
     }
 
     /// Go's `Regexp.Equal` for possibly nil regexps.
+    fn dump(&self, id: Id, out: &mut String) {
+        use std::fmt::Write;
+        grow(|| {
+            let re = &self.res[id];
+            let _ = write!(out, "{}/{:x}", re.op as u8, re.flags);
+            match re.op {
+                Op::Literal | Op::CharClass => {
+                    let runes: Vec<String> = re.rune.iter().map(|r| r.to_string()).collect();
+                    let _ = write!(out, "[{}]", runes.join(" "));
+                }
+                Op::Repeat => {
+                    let _ = write!(out, "{{{},{}}}", re.min, re.max);
+                }
+                Op::Capture => {
+                    let _ = write!(out, "<{},{}>", re.cap, re.name);
+                }
+                _ => {}
+            }
+            if !re.sub.is_empty() {
+                out.push('(');
+                for (i, &sub) in re.sub.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    self.dump(sub, out);
+                }
+                out.push(')');
+            }
+        })
+    }
+
     fn equal(&self, x: Option<Id>, y: Option<Id>) -> bool {
         match (x, y) {
             (None, None) => true,
@@ -1529,7 +1629,10 @@ impl Parser {
             match a.op {
                 // The parse flags remember whether this is \z or \Z.
                 Op::EndText => a.flags & WAS_DOLLAR == b.flags & WAS_DOLLAR,
-                Op::Literal | Op::CharClass => a.rune == b.rune,
+                // Go 1.27's Equal compares FoldCase too.
+                Op::Literal | Op::CharClass => {
+                    a.flags & FOLD_CASE == b.flags & FOLD_CASE && a.rune == b.rune
+                }
                 Op::Alternate | Op::Concat => {
                     a.sub.len() == b.sub.len()
                         && a.sub.iter().zip(&b.sub).all(|(&x, &y)| self.equal_re(x, y))
@@ -1633,11 +1736,11 @@ fn parse_int(s: &str) -> Option<(i32, &str)> {
 fn parse_escape(s: &str) -> R<(i32, &str)> {
     let t = &s[1..];
     if t.is_empty() {
-        return Err(Error);
+        return Err(Error(Code::TrailingBackslash));
     }
     let (c, mut t) = next_rune(t);
     let Some(ch) = char::from_u32(c as u32) else {
-        return Err(Error);
+        return Err(Error(Code::InvalidEscape));
     };
     match ch {
         // Octal escapes.
@@ -1649,7 +1752,7 @@ fn parse_escape(s: &str) -> R<(i32, &str)> {
                     .first()
                     .is_some_and(|d| (b'0'..=b'7').contains(d))
             {
-                return Err(Error);
+                return Err(Error(Code::InvalidEscape));
             }
             // Consume up to three octal digits; already have one.
             let mut r = c - '0' as i32;
@@ -1667,7 +1770,7 @@ fn parse_escape(s: &str) -> R<(i32, &str)> {
         // Hexadecimal escapes.
         'x' => {
             if t.is_empty() {
-                return Err(Error);
+                return Err(Error(Code::InvalidEscape));
             }
             let (c, rest) = next_rune(t);
             t = rest;
@@ -1677,7 +1780,7 @@ fn parse_escape(s: &str) -> R<(i32, &str)> {
                 let mut r = 0;
                 loop {
                     if t.is_empty() {
-                        return Err(Error);
+                        return Err(Error(Code::InvalidEscape));
                     }
                     let (c, rest) = next_rune(t);
                     t = rest;
@@ -1686,16 +1789,16 @@ fn parse_escape(s: &str) -> R<(i32, &str)> {
                     }
                     let v = unhex(c);
                     if v < 0 {
-                        return Err(Error);
+                        return Err(Error(Code::InvalidEscape));
                     }
                     r = r * 16 + v;
                     if r > MAX_RUNE {
-                        return Err(Error);
+                        return Err(Error(Code::InvalidEscape));
                     }
                     nhex += 1;
                 }
                 if nhex == 0 {
-                    return Err(Error);
+                    return Err(Error(Code::InvalidEscape));
                 }
                 return Ok((r, t));
             }
@@ -1705,7 +1808,7 @@ fn parse_escape(s: &str) -> R<(i32, &str)> {
             t = rest;
             let y = unhex(c);
             if x < 0 || y < 0 {
-                return Err(Error);
+                return Err(Error(Code::InvalidEscape));
             }
             Ok((x * 16 + y, t))
         }
@@ -1718,14 +1821,14 @@ fn parse_escape(s: &str) -> R<(i32, &str)> {
         'v' => Ok((11, t)),
         // Escaped non-word characters are always themselves.
         _ if c < 0x80 && !is_alnum(c) => Ok((c, t)),
-        _ => Err(Error),
+        _ => Err(Error(Code::InvalidEscape)),
     }
 }
 
 /// Parses a character class character at the start of `s`.
 fn parse_class_char(s: &str) -> R<(i32, &str)> {
     if s.is_empty() {
-        return Err(Error);
+        return Err(Error(Code::MissingBracket));
     }
     // Allow regular escape sequences even though many need not be escaped
     // in this context.
@@ -1822,46 +1925,294 @@ fn canonical_name(name: &str) -> String {
     out
 }
 
-/// Go's `unicodeTable`: the ranges of the Unicode class `name` and whether
-/// they're negated (-1), from `regex_syntax`'s tables.
+/// Go's `unicode.Categories` keys (Unicode 17.0.0, Go 1.27).
+const CATEGORIES: &[&str] = &[
+    "C", "Cc", "Cf", "Cn", "Co", "Cs", "L", "LC", "Ll", "Lm", "Lo", "Lt", "Lu", "M", "Mc", "Me",
+    "Mn", "N", "Nd", "Nl", "No", "P", "Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps", "S", "Sc", "Sk",
+    "Sm", "So", "Z", "Zl", "Zp", "Zs",
+];
+
+/// Go's `unicode.Scripts` keys.
+const SCRIPTS: &[&str] = &[
+    "Adlam",
+    "Ahom",
+    "Anatolian_Hieroglyphs",
+    "Arabic",
+    "Armenian",
+    "Avestan",
+    "Balinese",
+    "Bamum",
+    "Bassa_Vah",
+    "Batak",
+    "Bengali",
+    "Beria_Erfe",
+    "Bhaiksuki",
+    "Bopomofo",
+    "Brahmi",
+    "Braille",
+    "Buginese",
+    "Buhid",
+    "Canadian_Aboriginal",
+    "Carian",
+    "Caucasian_Albanian",
+    "Chakma",
+    "Cham",
+    "Cherokee",
+    "Chorasmian",
+    "Common",
+    "Coptic",
+    "Cuneiform",
+    "Cypriot",
+    "Cypro_Minoan",
+    "Cyrillic",
+    "Deseret",
+    "Devanagari",
+    "Dives_Akuru",
+    "Dogra",
+    "Duployan",
+    "Egyptian_Hieroglyphs",
+    "Elbasan",
+    "Elymaic",
+    "Ethiopic",
+    "Garay",
+    "Georgian",
+    "Glagolitic",
+    "Gothic",
+    "Grantha",
+    "Greek",
+    "Gujarati",
+    "Gunjala_Gondi",
+    "Gurmukhi",
+    "Gurung_Khema",
+    "Han",
+    "Hangul",
+    "Hanifi_Rohingya",
+    "Hanunoo",
+    "Hatran",
+    "Hebrew",
+    "Hiragana",
+    "Imperial_Aramaic",
+    "Inherited",
+    "Inscriptional_Pahlavi",
+    "Inscriptional_Parthian",
+    "Javanese",
+    "Kaithi",
+    "Kannada",
+    "Katakana",
+    "Kawi",
+    "Kayah_Li",
+    "Kharoshthi",
+    "Khitan_Small_Script",
+    "Khmer",
+    "Khojki",
+    "Khudawadi",
+    "Kirat_Rai",
+    "Lao",
+    "Latin",
+    "Lepcha",
+    "Limbu",
+    "Linear_A",
+    "Linear_B",
+    "Lisu",
+    "Lycian",
+    "Lydian",
+    "Mahajani",
+    "Makasar",
+    "Malayalam",
+    "Mandaic",
+    "Manichaean",
+    "Marchen",
+    "Masaram_Gondi",
+    "Medefaidrin",
+    "Meetei_Mayek",
+    "Mende_Kikakui",
+    "Meroitic_Cursive",
+    "Meroitic_Hieroglyphs",
+    "Miao",
+    "Modi",
+    "Mongolian",
+    "Mro",
+    "Multani",
+    "Myanmar",
+    "Nabataean",
+    "Nag_Mundari",
+    "Nandinagari",
+    "New_Tai_Lue",
+    "Newa",
+    "Nko",
+    "Nushu",
+    "Nyiakeng_Puachue_Hmong",
+    "Ogham",
+    "Ol_Chiki",
+    "Ol_Onal",
+    "Old_Hungarian",
+    "Old_Italic",
+    "Old_North_Arabian",
+    "Old_Permic",
+    "Old_Persian",
+    "Old_Sogdian",
+    "Old_South_Arabian",
+    "Old_Turkic",
+    "Old_Uyghur",
+    "Oriya",
+    "Osage",
+    "Osmanya",
+    "Pahawh_Hmong",
+    "Palmyrene",
+    "Pau_Cin_Hau",
+    "Phags_Pa",
+    "Phoenician",
+    "Psalter_Pahlavi",
+    "Rejang",
+    "Runic",
+    "Samaritan",
+    "Saurashtra",
+    "Sharada",
+    "Shavian",
+    "Siddham",
+    "Sidetic",
+    "SignWriting",
+    "Sinhala",
+    "Sogdian",
+    "Sora_Sompeng",
+    "Soyombo",
+    "Sundanese",
+    "Sunuwar",
+    "Syloti_Nagri",
+    "Syriac",
+    "Tagalog",
+    "Tagbanwa",
+    "Tai_Le",
+    "Tai_Tham",
+    "Tai_Viet",
+    "Tai_Yo",
+    "Takri",
+    "Tamil",
+    "Tangsa",
+    "Tangut",
+    "Telugu",
+    "Thaana",
+    "Thai",
+    "Tibetan",
+    "Tifinagh",
+    "Tirhuta",
+    "Todhri",
+    "Tolong_Siki",
+    "Toto",
+    "Tulu_Tigalari",
+    "Ugaritic",
+    "Vai",
+    "Vithkuqi",
+    "Wancho",
+    "Warang_Citi",
+    "Yezidi",
+    "Yi",
+    "Zanabazar_Square",
+];
+
+/// Go's `unicode.CategoryAliases`.
+const CATEGORY_ALIASES: &[(&str, &str)] = &[
+    ("Cased_Letter", "LC"),
+    ("Close_Punctuation", "Pe"),
+    ("Combining_Mark", "M"),
+    ("Connector_Punctuation", "Pc"),
+    ("Control", "Cc"),
+    ("Currency_Symbol", "Sc"),
+    ("Dash_Punctuation", "Pd"),
+    ("Decimal_Number", "Nd"),
+    ("Enclosing_Mark", "Me"),
+    ("Final_Punctuation", "Pf"),
+    ("Format", "Cf"),
+    ("Initial_Punctuation", "Pi"),
+    ("Letter", "L"),
+    ("Letter_Number", "Nl"),
+    ("Line_Separator", "Zl"),
+    ("Lowercase_Letter", "Ll"),
+    ("Mark", "M"),
+    ("Math_Symbol", "Sm"),
+    ("Modifier_Letter", "Lm"),
+    ("Modifier_Symbol", "Sk"),
+    ("Nonspacing_Mark", "Mn"),
+    ("Number", "N"),
+    ("Open_Punctuation", "Ps"),
+    ("Other", "C"),
+    ("Other_Letter", "Lo"),
+    ("Other_Number", "No"),
+    ("Other_Punctuation", "Po"),
+    ("Other_Symbol", "So"),
+    ("Paragraph_Separator", "Zp"),
+    ("Private_Use", "Co"),
+    ("Punctuation", "P"),
+    ("Separator", "Z"),
+    ("Space_Separator", "Zs"),
+    ("Spacing_Mark", "Mc"),
+    ("Surrogate", "Cs"),
+    ("Symbol", "S"),
+    ("Titlecase_Letter", "Lt"),
+    ("Unassigned", "Cn"),
+    ("Uppercase_Letter", "Lu"),
+    ("cntrl", "Cc"),
+    ("digit", "Nd"),
+    ("punct", "P"),
+];
+
+/// Go's `unicodeTable`: the ranges of the Unicode class `name` (a
+/// category, a script or an alias of either, matched as Go matches them)
+/// and its sign, or `None` if Go doesn't know the name.  The ranges come
+/// from regex_syntax, whose Unicode version may differ from Go's.
 fn unicode_table(name: &str) -> Option<(Vec<i32>, i32)> {
-    if !name.is_ascii() {
-        return None;
-    }
     let name = canonical_name(name);
     let (query, sign) = match name.as_str() {
         "Any" => return Some((vec![0, MAX_RUNE], 1)),
         "Ascii" => return Some((vec![0, 0x7f], 1)),
         // Invert Cn (unassigned).
-        "Assigned" => ("Cn", -1),
-        "Lc" => ("LC", 1),
-        name => (name, 1),
+        "Assigned" => ("gc=Cn".to_string(), -1),
+        "Lc" => ("gc=LC".to_string(), 1),
+        name => {
+            let canon = |n: &str| canonical_name(n) == name;
+            if CATEGORIES.contains(&name) {
+                (format!("gc={name}"), 1)
+            } else if SCRIPTS.contains(&name) {
+                (format!("sc={name}"), 1)
+            } else if let Some((_, actual)) = CATEGORY_ALIASES.iter().find(|(a, _)| canon(a)) {
+                (format!("gc={actual}"), 1)
+            } else {
+                let actual = SCRIPTS.iter().find(|s| canon(s))?;
+                (format!("sc={actual}"), 1)
+            }
+        }
     };
-    if query.is_empty() || !query.bytes().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let hir = regex_syntax::ParserBuilder::new()
+    // Go's C is Cc, Cf, Co and Cs, without Cn.
+    let query = if query == "gc=C" {
+        "gc=Cc}\\p{gc=Cf}\\p{gc=Co}\\p{gc=Cs".to_string()
+    } else {
+        query
+    };
+    Some((unicode_ranges(&query), sign))
+}
+
+/// The ranges of `\p{query}` (and, for a query with `}\p{` in it, the
+/// union of the classes), or none if regex_syntax doesn't know a script
+/// from a newer Unicode version than its own.
+fn unicode_ranges(query: &str) -> Vec<i32> {
+    let Ok(hir) = regex_syntax::ParserBuilder::new()
         .build()
-        .parse(&format!("\\p{{{query}}}"))
-        .ok()?;
-    let ranges = match hir.kind() {
+        .parse(&format!("[\\p{{{query}}}]"))
+    else {
+        return Vec::new();
+    };
+    match hir.kind() {
         HirKind::Class(Class::Unicode(c)) => c
             .iter()
             .flat_map(|r| [r.start() as i32, r.end() as i32])
             .collect(),
         // A class of one character.
-        HirKind::Literal(lit) => {
-            let s = std::str::from_utf8(&lit.0).ok()?;
-            let mut chars = s.chars();
-            let c = chars.next()? as i32;
-            if chars.next().is_some() {
-                return None;
-            }
-            vec![c, c]
-        }
-        _ => return None,
-    };
-    Some((ranges, sign))
+        HirKind::Literal(lit) => match std::str::from_utf8(&lit.0) {
+            Ok(s) => s.chars().flat_map(|c| [c as i32, c as i32]).collect(),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// The orbit of `r` under simple case folding, in increasing order.
@@ -2055,6 +2406,27 @@ mod tests {
             runes: s.chars().map(|c| c as i32).collect(),
             fold: false,
         }
+    }
+
+    /// Go's Regexp.Equal, which the parser uses only where it can't tell
+    /// these apart (factoring compares character classes), so the corpus
+    /// can't check it.  (A parser parses once, so the nodes compared are
+    /// the parts of a concatenation.)
+    #[test]
+    fn equal() {
+        let parts = |pattern: &str| {
+            let mut p = Parser::new(PERL);
+            let re = p.parse(pattern).ok().unwrap();
+            let re = p.simplify(re);
+            let sub = p.res[re].sub.clone();
+            (p, sub)
+        };
+        let (p, s) = parts("$$\\z");
+        assert!(p.equal_re(s[0], s[1]));
+        assert!(!p.equal_re(s[0], s[2]));
+        let (p, s) = parts("a.a(?i:a)");
+        assert!(p.equal_re(s[0], s[2]));
+        assert!(!p.equal_re(s[0], s[3]));
     }
 
     #[test]

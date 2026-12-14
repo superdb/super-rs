@@ -1141,19 +1141,24 @@ differences.
   `projection_tree.rs`; `sort_projections` in
   `crates/superdb-compiler/tests/dag_corpus.rs`.
 
-## optimizer: regexps are parsed by a port of Go's `regexp/syntax`
+## compiler: regexps are parsed by a port of Go's `regexp/syntax`
 
-- What: to see which patterns are literals or have literal prefixes,
-  the optimizer parses them as Go's `syntax.Parse(pattern, syntax.Perl)`
-  and `Simplify` do (which factor alternations and merge literals), with
-  a port of Go's parser.  The Unicode tables for `\p{...}` and the
-  simple case folding come from `regex_syntax`, whose Unicode version
-  may differ from Go's, and `\p{...}` accepts the names `regex_syntax`
-  does.  The tables matter only where a class of one character becomes
-  a literal or the factoring compares classes.
-- Why: the rewrites must match Go's, and Rust's regex crates shape a
-  pattern differently.
-- Where: `crates/superdb-compiler/src/optimizer/goregexp.rs`.
+- What: the optimizer parses patterns as Go 1.27's
+  `syntax.Parse(pattern, syntax.Perl)` and `Simplify` do (which factor
+  alternations and merge literals), to see which are literals or have
+  literal prefixes, and the semantic pass checks patterns with the same
+  parser, so it accepts and rejects what Go's `regexp.Compile` does,
+  with Go's error codes.  `\p{...}` takes the names Go 1.27 does
+  (categories, scripts and their aliases, matched loosely), but the
+  characters of those classes and the simple case folding come from
+  `regex_syntax`, whose Unicode version is older than Go's 17.0.  The
+  characters matter only where a class of one character becomes a
+  literal or the factoring compares classes.
+- Why: the rewrites and the errors must match Go's, and Rust's regex
+  crates shape and validate a pattern differently (e.g., they accept
+  `a**` and reject `\Qa.b\E`).
+- Where: `crates/superdb-compiler/src/goregexp.rs`; `tests/goregexp.rs`
+  compares its trees and errors with Go's.
 
 ## runtime: a SUP read error discards its batch's earlier values (Go bug, fixed in Rust)
 

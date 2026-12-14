@@ -3,8 +3,12 @@
 //! time must grow no faster than the query (see semantic_limits.rs for
 //! the semantic pass alone).
 
+mod cputime;
+
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use cputime::thread_cpu_time;
 
 use superdb_compiler::{compiler, parser};
 
@@ -111,7 +115,8 @@ const QUADRATIC: &[&str] = &["sql subqueries", "joins", "file joins", "values pi
 
 /// Compiles and optimizes `text` on a thread with a 2 MB stack, with
 /// `parallel` paths if it's more than 1, and drops the DAG there.
-/// Returns how long it took, or None if `text` doesn't parse or analyze.
+/// Returns the CPU time optimizing took, or None if `text` doesn't parse or
+/// analyze.
 fn optimize_on_small_stack(text: String, parallel: usize) -> Option<Duration> {
     optimize_on_stack(text, parallel, 2 << 20)
 }
@@ -134,10 +139,10 @@ fn optimize_on_stack(text: String, parallel: usize, size: usize) -> Option<Durat
                 tx.send(None).unwrap();
                 return;
             };
-            let start = Instant::now();
+            let start = thread_cpu_time();
             // An error is fine: no panic and no overflow is the test.
             let _ = compiler::optimize(&mut main, &env, parallel);
-            let elapsed = start.elapsed();
+            let elapsed = thread_cpu_time() - start;
             drop(main);
             tx.send(Some(elapsed)).unwrap();
         })
@@ -150,20 +155,16 @@ fn optimize_on_stack(text: String, parallel: usize, size: usize) -> Option<Durat
 fn deepest_queries_optimize_on_a_small_stack() {
     for shape in SHAPES.iter().filter(|s| !QUADRATIC.contains(s)) {
         // The deepest nesting the semantic pass accepts for the shape,
-        // within a factor of two.  (The semantic pass overflows the stack
-        // dropping the scopes of thousands of nested lambdas, so they're
-        // tested less deep.)
-        let max = if *shape == "lambdas" {
-            1000
-        } else {
-            parser::MAX_DEPTH
-        };
-        let mut n = max;
+        // within a factor of two.
+        let mut n = parser::MAX_DEPTH;
         while optimize_on_small_stack(nested(shape, n), 1).is_none() {
             n /= 2;
             assert!(n > 0, "{shape}: no depth analyzes");
         }
-        assert!(n >= max / 16, "{shape}: only {n} levels analyze");
+        assert!(
+            n >= parser::MAX_DEPTH / 16,
+            "{shape}: only {n} levels analyze"
+        );
     }
 }
 
@@ -196,23 +197,26 @@ fn deep_queries_parallelize_on_a_small_stack() {
     }
 }
 
-/// Optimizing a query four times as deep takes about four times as long,
-/// not sixteen, except for the shapes that are quadratic in Go too.
+/// Optimizing a query eight times as deep takes about eight times as long,
+/// not 64, except for the shapes that are quadratic in Go too.
 #[test]
 fn optimizer_time_is_linear() {
+    let best = |shape: &str, n| {
+        (0..3)
+            .map(|_| optimize_on_small_stack(nested(shape, n), 1))
+            .min()
+            .flatten()
+            .unwrap_or_else(|| panic!("{shape}: doesn't analyze"))
+    };
     for shape in SHAPES.iter().filter(|s| !QUADRATIC.contains(s)) {
-        let time = |n| optimize_on_small_stack(nested(shape, n), 1);
-        // See deepest_queries_optimize_on_a_small_stack for lambdas.
-        let n = if *shape == "lambdas" { 250 } else { 1000 };
-        let (Some(small), Some(large)) = (time(n), time(4 * n)) else {
-            panic!("{shape}: doesn't analyze");
-        };
-        // Allow noise on fast runs.
-        let limit = small * 10 + Duration::from_millis(200);
-        assert!(
-            large <= limit,
-            "{shape}: {n} levels take {small:?}, {} take {large:?}",
-            4 * n
-        );
+        // A loaded machine can slow either measurement, so a shape fails
+        // only if three tries in a row look quadratic.
+        let mut tries = Vec::new();
+        let linear = (0..3).any(|_| {
+            let (small, large) = (best(shape, 500), best(shape, 4000));
+            tries.push((small, large));
+            large <= small * 24 + Duration::from_millis(50)
+        });
+        assert!(linear, "{shape}: 500 and 4000 levels take {tries:?}");
     }
 }

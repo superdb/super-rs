@@ -4,8 +4,8 @@
 
 use superdb_dag::{Expr, Main, StringMatchExpr};
 
-use super::goregexp::{self, Node};
 use super::walk::{ExprFn, walk_main};
+use crate::goregexp::{self, Node};
 
 /// Replaces each `RegexpMatchExpr` in `main` whose pattern is a literal
 /// that the string must equal, start with, end with, or contain with a

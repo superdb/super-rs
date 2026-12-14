@@ -328,10 +328,12 @@ fn compare(
     if let Some(name) = subquery_name(query) {
         return one_line_names(&go_val, &rust_val, name);
     }
-    let (path, g, r) = first_difference(&go_val, &rust_val, String::new());
     if let Some(pin) = expected(query, optimize, parallel) {
-        return pin.check_dag(&path, &g, &r);
+        let mut diffs = Vec::new();
+        differences(&go_val, &rust_val, String::new(), &mut diffs);
+        return pin.check_dag(&diffs);
     }
+    let (path, g, r) = first_difference(&go_val, &rust_val, String::new());
     Outcome::Mismatch(
         format!("different DAGs at {}", path_category(&path)),
         format!("at {path}:\n  go:   {g}\n  rust: {r}"),
@@ -830,7 +832,11 @@ const EXPECTED: &[Pin] = &[
 const EXPECTED_PARALLELIZED: &[Pin] = &[Pin {
     query: "from 'x.json' | sort a | tail 2000000",
     why: "optimizer: `sort | tail` past the limit of `top` reverses the sort (Go bug)",
-    rust: Rust::Dag(".body[1].paths[0][0].exprs[0].order", "\"desc\"", "\"asc\""),
+    rust: Rust::Dags(&[
+        (".body[1].paths[0][0].exprs[0].order", "\"desc\"", "\"asc\""),
+        (".body[1].paths[1][0].exprs[0].order", "\"desc\"", "\"asc\""),
+        (".body[2].exprs[0].order", "\"desc\"", "\"asc\""),
+    ]),
 }];
 
 /// Pins for the optimized DAG that differ from those in [`EXPECTED`]: the
@@ -858,7 +864,11 @@ const EXPECTED_OPTIMIZED: &[Pin] = &[
     Pin {
         query: "values {a:1} | values this[is_error(this) ? 'a' : 'b']",
         why: "semantic: an expression on each value that refers to `this` is folded (Go bug)",
-        rust: Rust::Dag(".body[1].exprs[0].kind", "PrimitiveExpr", "RecordExpr"),
+        rust: Rust::Dags(&[
+            (".body[1].exprs[0].kind", "PrimitiveExpr", "RecordExpr"),
+            (".body[2].kind", "OutputOp", "ValuesOp"),
+            (".body.len", "3", "4"),
+        ]),
     },
     Pin {
         query: "from 'x.json' | sort a | tail 2000000",
@@ -873,7 +883,10 @@ const EXPECTED_OPTIMIZED: &[Pin] = &[
     Pin {
         query: "values 1 | fork (values 2) (values 3) | sort this | head 1 | values 5",
         why: "optimizer: `sort | head` after a fork overwrites the next operator (Go bug)",
-        rust: Rust::Dag(".body[5].kind", "OutputOp", "ValuesOp"),
+        rust: Rust::Dags(&[
+            (".body[5].kind", "OutputOp", "ValuesOp"),
+            (".body.len", "6", "7"),
+        ]),
     },
     Pin {
         query: "values 1 | fork (values 2) (values 3) | sort this | head 1",
@@ -1082,9 +1095,12 @@ enum Rust {
     /// It rejects it with these errors: the first line of each, joined by
     /// newlines.
     Errors(&'static str),
-    /// It makes a DAG that differs from Go's first at a path, where Go has
+    /// It makes a DAG that differs from Go's only at a path, where Go has
     /// one value and Rust another.
     Dag(&'static str, &'static str, &'static str),
+    /// It makes a DAG that differs from Go's only at these paths (see
+    /// [`differences`]).
+    Dags(&'static [(&'static str, &'static str, &'static str)]),
     /// Go panics or rejects it, and Rust makes a DAG whose SUP text
     /// holds this string.
     Sup(&'static str),
@@ -1106,11 +1122,27 @@ impl Pin {
         }
     }
 
-    fn check_dag(&self, path: &str, go: &str, rust: &str) -> Outcome {
-        match self.rust {
-            Rust::Dag(p, g, r) if p == path && g == go && r == rust => Outcome::Expected(self.why),
-            _ => self.mismatch(format!("Rust::Dag({path:?}, {go:?}, {rust:?})")),
+    /// Checks that `diffs`, all of the differences between Go's DAG and
+    /// Rust's, are the pinned ones.
+    fn check_dag(&self, diffs: &[(String, String, String)]) -> Outcome {
+        let pinned: &[(&str, &str, &str)] = match &self.rust {
+            Rust::Dag(p, g, r) => &[(*p, *g, *r)],
+            Rust::Dags(d) => d,
+            _ => &[],
+        };
+        let same = pinned.len() == diffs.len()
+            && pinned
+                .iter()
+                .zip(diffs)
+                .all(|(p, d)| p.0 == d.0 && p.1 == d.1 && p.2 == d.2);
+        if same {
+            return Outcome::Expected(self.why);
         }
+        let got = match diffs {
+            [(p, g, r)] => format!("Rust::Dag({p:?}, {g:?}, {r:?})"),
+            _ => format!("Rust::Dags(&{diffs:?})"),
+        };
+        self.mismatch(got)
     }
 
     fn check_holds(&self, dag: &Value) -> Outcome {
@@ -1153,6 +1185,44 @@ fn same_values(a: &Value, b: &Value) -> bool {
 
 /// Returns the path to the first place where `a` and `b` differ and the
 /// values there.
+/// Appends every difference between `a` and `b` to `out`, as
+/// [`first_difference`] finds the first: the paths where they differ, with
+/// a value from each.  Where arrays differ in length, it lists their
+/// elements' differences up to the shorter length, then the lengths.
+fn differences(a: &Value, b: &Value, path: String, out: &mut Vec<(String, String, String)>) {
+    match (a, b) {
+        (Value::Record(fa), Value::Record(fb))
+            if fa.len() == fb.len() && fa.iter().zip(fb).all(|(x, y)| x.0 == y.0) =>
+        {
+            for ((name, x), (_, y)) in fa.iter().zip(fb) {
+                if !same_values(x, y) {
+                    differences(x, y, format!("{path}.{name}"), out);
+                }
+            }
+            return;
+        }
+        (Value::Array(_, xa), Value::Array(_, xb)) => {
+            for (i, (x, y)) in xa.iter().zip(xb).enumerate() {
+                if !same_values(x, y) {
+                    differences(x, y, format!("{path}[{i}]"), out);
+                }
+            }
+            if xa.len() != xb.len() {
+                out.push((
+                    format!("{path}.len"),
+                    xa.len().to_string(),
+                    xb.len().to_string(),
+                ));
+            }
+            return;
+        }
+        (Value::Union(_, x), Value::Union(_, y)) => return differences(x, y, path, out),
+        _ => {}
+    }
+    let (p, x, y) = first_difference(a, b, path);
+    out.push((p, x, y));
+}
+
 fn first_difference(a: &Value, b: &Value, path: String) -> (String, String, String) {
     match (a, b) {
         (Value::Record(fa), Value::Record(fb))
