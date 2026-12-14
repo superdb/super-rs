@@ -2,7 +2,6 @@
 //! `runtime/expr/sortcmp.go`).
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use superdb_dag::{Nulls, Which};
 use superdb_vector::scode::Builder;
@@ -12,7 +11,6 @@ use superdb_vector::{
     value_at,
 };
 
-use crate::context::Context;
 use crate::expr::coerce::{compare_floats, is_float, is_signed, is_unsigned};
 use crate::expr::function::math::compare::compare_values;
 use crate::expr::{BoxEval, apply_all};
@@ -45,7 +43,6 @@ impl SortExpr {
 /// evaluates the sort keys a vector at a time and compares the common
 /// types natively, so it reads only the sort keys of each row.
 pub struct Comparator {
-    rctx: Arc<Context>,
     exprs: Vec<SortExpr>,
 }
 
@@ -56,11 +53,8 @@ pub struct SortKeys {
 
 impl Comparator {
     /// Go's `NewComparator`.
-    pub fn new(rctx: &Arc<Context>, exprs: Vec<SortExpr>) -> Comparator {
-        Comparator {
-            rctx: rctx.clone(),
-            exprs,
-        }
+    pub fn new(exprs: Vec<SortExpr>) -> Comparator {
+        Comparator { exprs }
     }
 
     /// Evaluates the sort keys of the rows of `vec` (Go's `Eval`).
@@ -128,14 +122,7 @@ impl Comparator {
         let (mut ba, mut bb) = (Builder::new(), Builder::new());
         let (ta, va) = value_at(&mut ba, &a.vec, i);
         let (tb, vb) = value_at(&mut bb, &b.vec, j);
-        match compare_values((&ta, va), (&tb, vb), nulls_max) {
-            Some(c) => c.cmp(&0),
-            None => {
-                self.rctx
-                    .unsupported("sorting values with super values in them");
-                Ordering::Equal
-            }
-        }
+        compare_values((&ta, va), (&tb, vb), nulls_max).cmp(&0)
     }
 }
 
