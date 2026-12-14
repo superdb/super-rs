@@ -531,3 +531,44 @@ fn go_bugs_fixed() {
         assert_eq!(got, want, "{query}");
     }
 }
+
+/// Code paths that the random values rarely reach, each with an input of
+/// its own, checked against Go and against the result Go gives.
+#[test]
+fn rare_paths() {
+    let Some(sup) = go_super() else {
+        eprintln!("SUPER not set; skipping");
+        return;
+    };
+    let cmp = "values {eq:a==b,ne:a!=b,lt:a<b,le:a<=b,gt:a>b,ge:a>=b}";
+    let cases = [
+        // A uint64 above the maximum int64 inside a container can't be
+        // cast to the comparison type ([int64]), so compare_complex
+        // compares it as it was (order_mixed).
+        (
+            cmp,
+            "{a:[9223372036854775808],b:[9223372036854775807]}",
+            "{eq:false,ne:true,lt:false,le:false,gt:true,ge:true}",
+        ),
+        (
+            cmp,
+            "{a:{x:9223372036854775808},b:{x:-1}}",
+            "{eq:false,ne:true,lt:false,le:false,gt:true,ge:true}",
+        ),
+        // A map key of a super type leaves the comparison type unknown,
+        // so the lookup defuses the keys and compares again
+        // (Coerced::Defused).
+        (
+            "values upcast(map{{a:\"a\"}:1},<map{{a:any}:int64}>)[{a:\"a\"}]",
+            "null",
+            "1",
+        ),
+    ];
+    for (query, input, want) in cases {
+        let go = run_go(&sup, &["-s", "-c", query, "-"], input).unwrap();
+        assert_eq!(go.trim_end(), want, "Go: {query} on {input}");
+        let main = compile(&sup, query).unwrap();
+        let got = run(&main, input).unwrap();
+        assert_eq!(got, vec![want], "{query} on {input}");
+    }
+}
