@@ -239,13 +239,32 @@ one owner per row:
   tracking failures inside `&`/`!` predicates, which rust-peg doesn't
   (see After parity).
 * **Compiler, semantic and optimizer:** done when `--diff-dag` and the
-  optimized `--diff-dag` are clean.  The semantic pass is in review on
-  branch claude/compiler-semantic-055a1b: the unoptimized `--diff-dag`
-  has no unexplained differences (each is pinned in `dag_corpus.rs`
-  and logged in DIVERGENCES.md, and queries whose constants need the
-  runtime are refused).  The optimizer is next.
+  optimized `--diff-dag` are clean.  Done: the semantic pass (#22) and
+  the optimizer (#24).  Each remaining difference is pinned in
+  `dag_corpus.rs` and logged in DIVERGENCES.md, and queries whose
+  constants need the runtime are refused until the compiler feeds the
+  Rust runtime.
 * **I/O formats:** csv, parquet, arrow, zeek, line, BSUP/SUP I/O
   wrappers, `anyio` detection.  Done when each `sio/*/ztests` passes.
+
+Ported to `superdb-runtime` so far (rungen rejects anything else with a
+"not yet supported" error):
+
+* Operators: aggregate (#23), combine, fork, merge, switch (both forms)
+  (#29), count, file scan, filter, head, null scan, output, pass, tail,
+  values (#21), sort, top (#30), hash and nested loop joins (#31),
+  unnest, including `unnest ... into (...)`.
+* Expressions: `this` and dotted paths, primitive, record and type
+  literals, `and`, `or`, `!`, the comparisons `==` `!=` `<` `<=` `>`
+  `>=` (#21), function calls: casts, type, value, string, math, regexp
+  and grok functions, flatten and fuse (#26, #27), the aggregate
+  functions (#23), and subqueries (correlated and materialized), which
+  give the `unnest` expression and `(query)` values.
+* Not yet: arithmetic, `in`, `??`, unary minus, array, set and map
+  expressions, conditionals, indexing, put/drop/rename/cut, distinct,
+  uniq, fuse/infer, user-defined functions and materialized queries,
+  among others; `cargo xtask ztest` lists each failing test's first
+  unsupported part.
 
 Detailed rows for whichever streams are starting go here when they
 start.

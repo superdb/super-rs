@@ -27,6 +27,7 @@ use crate::expr::recordexpr::{RecordElem, RecordExpr};
 use crate::expr::sortcmp::{Comparator, SortExpr};
 use crate::expr::{BoxEval, Grow};
 use crate::op::hashjoin::Style;
+use crate::op::{CachedSubquery, Subquery, Unnest};
 use crate::op::{
     Combine, Count, ExprSwitch, FileScan, Filter, Fork, HashJoin, Head, Merge, NestedLoopJoin,
     Output, Outputs, Switch, Tail, Values,
@@ -336,6 +337,10 @@ impl Builder {
                 ))
             }
             Op::TailOp(o) => Box::new(Tail::new(need(parent)?, o.count)),
+            Op::UnnestOp(o) => {
+                let e = self.compile_expr_opt(&o.expr)?;
+                Box::new(Unnest::new(&self.rctx, need(parent)?, e, &o.field))
+            }
             Op::TopOp(o) => {
                 // The compiler allows only a positive limit.
                 let limit = usize::try_from(o.limit)
@@ -383,7 +388,8 @@ impl Builder {
                 | Expr::UnaryExpr(_)
                 | Expr::DotExpr(_)
                 | Expr::RecordExpr(_)
-                | Expr::CallExpr(_) => Grow::boxed(evaluator),
+                | Expr::CallExpr(_)
+                | Expr::SubqueryExpr(_) => Grow::boxed(evaluator),
                 _ => evaluator,
             })
         })
@@ -410,6 +416,7 @@ impl Builder {
                 Ok(Box::new(Literal::new(self.sctx(), val)))
             }
             Expr::UnaryExpr(e) => self.compile_unary(e),
+            Expr::SubqueryExpr(e) => self.compile_subquery(e),
             e => Err(unsupported_error(&format!(
                 "vector expression type {}",
                 e.kind()
@@ -518,6 +525,21 @@ impl Builder {
             "-" => Err(unsupported_error("unary minus")),
             op => Err(Error::new(format!("unknown unary operator {op}"))),
         }
+    }
+
+    /// Go's `compileVamSubquery`.  A materialized (uncorrelated) subquery
+    /// runs its body once, with no parent.  Any other subquery's body is
+    /// compiled with the subquery's input as its parent.
+    fn compile_subquery(&mut self, query: &dag::SubqueryExpr) -> Result<BoxEval> {
+        if query.materialized {
+            let exits = self.compile_seq(&query.body, Vec::new())?;
+            let body = need(self.combine(exits))?;
+            return Ok(Box::new(CachedSubquery::new(&self.rctx, body, query.sql)));
+        }
+        let (mut subquery, input) = Subquery::new(&self.rctx, query.sql);
+        let exits = self.compile_seq(&query.body, vec![Box::new(input)])?;
+        subquery.set_body(self.combine(exits));
+        Ok(Box::new(subquery))
     }
 
     /// Go's `compileVamDotExpr`.
