@@ -1678,3 +1678,23 @@ differences.
   nulls string states).  Found by running partial aggregates on chunks
   of the input; a small input on Go's command line goes to one path, so
   it doesn't show there.  Not yet fixed in Go.
+
+## joins: full joins drop unmatched rows (Go bug, fixed in Rust)
+
+- What: Go's full joins don't emit all the unmatched rows.  The hash
+  join emits the left side's but not the right side's, and the nested
+  loop join emits neither:
+  `printf '{k:1}\n{k:2}\n' > l.sup; printf '{k:2}\n{k:3}\n' > r.sup`, then
+  `super -s -c 'select l.k as lk, r.k as rk from l.sup l full join r.sup r on l.k=r.k'`
+  prints `{lk:2,rk:2}` and `{lk:1,rk:null}` but not `{lk:null,rk:3}`,
+  and with `on l.k>r.k` prints nothing rather than all four rows with
+  a null.  Go's `HashJoin` tracks hits and drains unmatched rows only
+  on the left side, and `nestedLoopJoin` tracks them only for left,
+  right and anti joins.  The Rust runtime emits both sides' unmatched
+  rows, whichever side it builds its table from.
+- Why: a full outer join keeps the rows of both sides.
+- Where: `HashJoin` in `crates/superdb-runtime/src/op/hashjoin.rs` and
+  `NestedLoopJoin` in `op/nestedloopjoin.rs`; the cases in
+  `crates/superdb-runtime/tests/join.rs` (`DIVERGENT`).  Go's
+  `runtime/op/hashjoin.go` and `nestedloopjoin.go`.  Not yet fixed in
+  Go.

@@ -20,11 +20,15 @@ use crate::expr::call::Call;
 use crate::expr::compare::Compare;
 use crate::expr::dot::{DotEntity, DotExpr, new_dotted_expr};
 use crate::expr::function;
+use crate::expr::hashkey::HashKey;
 use crate::expr::literal::Literal;
 use crate::expr::logic::{And, Not, Or};
 use crate::expr::recordexpr::{RecordElem, RecordExpr};
 use crate::expr::{BoxEval, Grow};
-use crate::op::{Count, FileScan, Filter, Head, Output, Outputs, Tail, Values};
+use crate::op::hashjoin::Style;
+use crate::op::{
+    Count, FileScan, Filter, HashJoin, Head, NestedLoopJoin, Output, Outputs, Tail, Values,
+};
 use crate::vio::{BoxPuller, VecPuller};
 
 /// Builds a query's operators (Go's `rungen.Builder`).
@@ -91,8 +95,106 @@ impl Builder {
 
     /// Go's `compileVam`.  An empty result stands for Go's nil leaf.
     fn compile(&mut self, o: &dag::Op, parents: Vec<BoxPuller>) -> Result<Vec<BoxPuller>> {
-        let parent = combine(parents)?;
-        Ok(self.compile_leaf(o, parent)?.into_iter().collect())
+        use dag::Op;
+        match o {
+            Op::ForkOp(fork) => {
+                let parent = combine(parents)?;
+                self.compile_fork(fork, parent)
+            }
+            Op::HashJoinOp(o) => {
+                let (left, right) = join_parents(parents)?;
+                let left_key = self.compile_tuple_key(&o.left_key, o.tuple)?;
+                let right_key = self.compile_tuple_key(&o.right_key, o.tuple)?;
+                let join = HashJoin::new(
+                    &self.rctx,
+                    Style::parse(&o.style)?,
+                    left,
+                    right,
+                    left_key,
+                    right_key,
+                    &o.left_alias,
+                    &o.right_alias,
+                )?;
+                Ok(vec![Box::new(join)])
+            }
+            Op::JoinOp(o) => {
+                let (left, right) = join_parents(parents)?;
+                let style = Style::parse(&o.style)?;
+                let cond = match &o.cond {
+                    Some(e) => Some(self.compile_expr(e)?),
+                    // Go would crash on its first pull.
+                    None if style != Style::Cross => {
+                        return Err(Error::new("internal error: join has no condition"));
+                    }
+                    None => None,
+                };
+                let join = NestedLoopJoin::new(
+                    &self.rctx,
+                    left,
+                    right,
+                    style,
+                    &o.left_alias,
+                    &o.right_alias,
+                    cond,
+                );
+                Ok(vec![Box::new(join)])
+            }
+            _ => {
+                let parent = combine(parents)?;
+                Ok(self.compile_leaf(o, parent)?.into_iter().collect())
+            }
+        }
+    }
+
+    /// Go's `compileVamFork`.  Only a fork without a parent, whose paths
+    /// each start with a data source (e.g., the two inputs of a join over
+    /// two scans), is supported so far.
+    fn compile_fork(
+        &mut self,
+        fork: &dag::ForkOp,
+        parent: Option<BoxPuller>,
+    ) -> Result<Vec<BoxPuller>> {
+        if parent.is_some() {
+            return Err(unsupported_error("fork with a parent"));
+        }
+        let mut exits = Vec::new();
+        for seq in &fork.paths {
+            exits.extend(self.compile_seq(seq, Vec::new())?);
+        }
+        Ok(exits)
+    }
+
+    /// Go's `compileTupleKey`: compiles the key of a hash join.  If
+    /// `tuple` is true, the key is a record that stands for several keys
+    /// (the optimizer has combined the keys of a join on several equality
+    /// conditions), so each of its fields is compiled as a hash key, e.g.,
+    /// so an option in it matches its payload as it does in a single key.
+    fn compile_tuple_key(&mut self, e: &Option<dag::Expr>, tuple: bool) -> Result<BoxEval> {
+        let Some(e) = e else {
+            return Err(Error::new("null expression not allowed"));
+        };
+        let dag::Expr::RecordExpr(rec) = e else {
+            return self.compile_expr(e);
+        };
+        if !tuple
+            || !rec
+                .elems
+                .iter()
+                .all(|elem| matches!(elem, dag::RecordElem::Field(_)))
+        {
+            return self.compile_expr(e);
+        }
+        let mut elems = Vec::with_capacity(rec.elems.len());
+        for elem in &rec.elems {
+            if let dag::RecordElem::Field(f) = elem {
+                let key = self.compile_expr_opt(&f.value)?;
+                elems.push(RecordElem::Field(
+                    f.name.clone(),
+                    Box::new(HashKey::new(&self.rctx, key)),
+                ));
+            }
+        }
+        Ok(Box::new(RecordExpr::new(&self.rctx, elems)))
     }
 
     /// Go's `compileVamLeaf`.
@@ -345,6 +447,16 @@ fn combine(mut parents: Vec<BoxPuller>) -> Result<Option<BoxPuller>> {
         1 => Ok(parents.pop()),
         _ => Err(unsupported_error("combining parallel paths")),
     }
+}
+
+/// The two parents of a join (Go's `ErrJoinParents` if there aren't two).
+fn join_parents(parents: Vec<BoxPuller>) -> Result<(BoxPuller, BoxPuller)> {
+    let Ok([left, right]) = <[BoxPuller; 2]>::try_from(parents) else {
+        return Err(Error::new(
+            "join requires two upstream parallel query paths",
+        ));
+    };
+    Ok((left, right))
 }
 
 /// Go's `vio.NewPuller(vector.NewNull(1))`.
