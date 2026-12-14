@@ -53,8 +53,6 @@ pub fn go_quote(b: &[u8]) -> String {
     out
 }
 
-/// Whether `v` has a value of a super type in it (and so needs
-/// defusing).
 /// Go's `sup.QuotedString` of bytes that may not be UTF-8: each byte of
 /// an invalid sequence is written as the escape `\ufffd`, unlike a valid
 /// U+FFFD, which is written as is.
@@ -71,6 +69,8 @@ pub fn sup_quote_bytes(b: &[u8]) -> String {
     out
 }
 
+/// Whether `v` has a value of a super type in it (and so needs
+/// defusing).
 pub fn contains_super(v: &Value) -> bool {
     stacker::maybe_grow(64 * 1024, 2 << 20, || match v {
         Value::Super(..) => true,

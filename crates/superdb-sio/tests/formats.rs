@@ -939,13 +939,32 @@ fn decode_bsup(b: &[u8]) -> Result<Vec<Value>, String> {
 
 /// Reads `data` as `format` with Rust: the values (defused) and error.
 fn rust_read(format: &str, data: &[u8]) -> (Vec<Value>, Option<String>) {
+    // Go reads its standard input, which can't seek.
+    rust_read_input(
+        format,
+        Input::from_reader(std::io::Cursor::new(data.to_vec())),
+    )
+}
+
+/// A reader that returns at most `n` bytes from each read.
+struct Chunked {
+    data: std::io::Cursor<Vec<u8>>,
+    n: usize,
+}
+
+impl std::io::Read for Chunked {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = b.len().min(self.n);
+        self.data.read(&mut b[..n])
+    }
+}
+
+fn rust_read_input(format: &str, input: Input) -> (Vec<Value>, Option<String>) {
     let sctx = Context::new();
     let opts = ReaderOpts {
         format: format.into(),
         ..ReaderOpts::default()
     };
-    // Go reads its standard input, which can't seek.
-    let input = Input::from_reader(std::io::Cursor::new(data.to_vec()));
     let input = match anyio::gunzip(input) {
         Ok(i) => i,
         Err(e) => return (Vec::new(), Some(e.to_string())),
@@ -1315,4 +1334,82 @@ fn divergence_rewrites() {
         rewrite_cr_before_delim(b"a\n\"x\"\r,y\n\"z\r\",w", b','),
         b"a\n\"x\"\r\ny\n\"z\"\r\nw"
     );
+}
+
+/// Every format reads the same values and error whether its input
+/// arrives a byte at a time, a few bytes at a time, or whole.  (The SUP
+/// lexer once failed with "unexpected EOF" after the last value if the
+/// final read came up short of a lookahead.)
+#[test]
+fn reads_dont_depend_on_read_sizes() {
+    let mut cases = handwritten_cases();
+    cases.extend(ambiguous_cases());
+    for (name, text) in writer_cases().into_iter().step_by(5) {
+        cases.push(ReadCase {
+            name,
+            format: "sup".into(),
+            flags: Vec::new(),
+            data: text.into_bytes(),
+        });
+    }
+    let src = std::env::var_os("SUPER_SRC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+    if src.join("sio/zeekio").is_dir() {
+        cases.extend(ztest_inputs(&src));
+    }
+    let gz = |b: &[u8]| {
+        let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        w.write_all(b).unwrap();
+        w.finish().unwrap()
+    };
+    for (format, data) in [
+        ("sup", &b"{a:1}"[..]),
+        ("sup", b"{a:1}\n{b:2}"),
+        ("auto", b"{a:1}"),
+    ] {
+        cases.push(ReadCase {
+            name: format!("gzip {data:?}"),
+            format: format.into(),
+            flags: Vec::new(),
+            data: gz(data),
+        });
+    }
+    let mut items = Vec::new();
+    for c in cases {
+        for format in [c.format.clone(), "auto".to_string()] {
+            for n in [1, 7] {
+                items.push((c.name.clone(), format.clone(), c.data.clone(), n));
+            }
+        }
+    }
+    items.sort_by(|a, b| (&a.1, &a.2, a.3).cmp(&(&b.1, &b.2, b.3)));
+    items.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3);
+    let results = parallel(&items, |(name, format, data, n)| {
+        let whole = rust_read_input(format, Input::from_bytes(data.clone()));
+        let chunked = rust_read_input(
+            format,
+            Input::from_reader(Chunked {
+                data: std::io::Cursor::new(data.clone()),
+                n: *n,
+            }),
+        );
+        let show = |r: &(Vec<Value>, Option<String>)| format!("{:?} {:?}", r.0, r.1);
+        if show(&whole) == show(&chunked) {
+            Ok(())
+        } else {
+            Err((
+                None,
+                format!(
+                    "{name} -i {format} in {n}-byte reads\ninput: {:?}\nwhole: {}\nchunked: {}",
+                    String::from_utf8_lossy(data),
+                    show(&whole),
+                    show(&chunked)
+                ),
+            ))
+        }
+    });
+    let mut tally = Tally::default();
+    results.into_iter().for_each(|r| tally.add(r));
+    tally.finish("reads_dont_depend_on_read_sizes");
 }

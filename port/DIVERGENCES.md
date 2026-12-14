@@ -2064,11 +2064,13 @@ differences.
 
 - What: after a gzip member, Go's reader expects another member or the
   end of the input, so bytes after one fail: `(gzip -c a.sup; echo)
-  | super -s -` fails with `unexpected EOF`, and ten or more other bytes
-  with `gzip: invalid header`, except in JSON, whose reader drops the
-  error.  Rust, as gzip(1) does, ends the input at bytes after a
-  member that don't begin another.  Go also reads a stream of only a gzip header,
-  or one cut off before a member's trailer, as if it were complete;
+  | super -s -` fails with `unexpected EOF`, and ten or more other
+  bytes with `gzip: invalid header`.  (Go's JSON reader drops the
+  `unexpected EOF` of a tail under ten bytes, but not the header
+  error.)  Rust, as gzip(1) does, ends the input at bytes after a
+  member that don't begin another.  Go also reads a stream of only a
+  gzip header, or one cut off before a member's trailer, as if it were
+  complete;
   Rust fails with `unexpected EOF`.  Rust's error for corrupt deflate
   data is `flate: corrupt input`, without the offset Go's has.
 - Where: `crates/superdb-sio/src/anyio/gzip.rs`; Go's
@@ -2105,3 +2107,25 @@ differences.
   Rust says `invalid JSON value`.
 - Where: `crates/superdb-sio/src/jsonio/valreader.rs`; Go's
   `sio/jsonio/valreader.go`.  Not yet fixed in Go.
+
+## anyio: detection replays more of a stream than Go's
+
+- What: to detect the format of a stream (a pipe), Go replays its
+  start from a buffer with a `MaxBufferSize` of 10 MiB that, grown by
+  `slices.Grow`, holds up to about 10.4 MB.  Rust's holds 16 MiB, so
+  it detects every stream Go does and some Go doesn't (e.g., a first
+  JSON value of 12 MB).
+- Where: `crates/superdb-sio/src/anyio/input.rs` (`Track`); Go's
+  `sio/anyio/recorder.go`.
+
+## sup: the lexer's lookahead at the end of input depends on reads (Go bug, fixed in Rust)
+
+- What: Go's SUP lexer `peek(n)` returns nothing at the end of the
+  input only if the read that came up short brought in no bytes, so
+  whether the last value reads can depend on how the input arrives: a
+  pipe that delivers `{a:`, `1` and `}` separately fails with
+  `unexpected EOF` after `{a:1}`, which reads whole.  Rust returns
+  nothing whenever fewer than `n` bytes are left.
+- Where: `crates/superdb/src/sup/lexer.rs` (`peek`); Go's
+  `sup/lexer.go`.  The format harness checks every format read a byte
+  at a time (`reads_dont_depend_on_read_sizes`).  Not yet fixed in Go.

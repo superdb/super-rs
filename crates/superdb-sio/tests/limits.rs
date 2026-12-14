@@ -247,9 +247,10 @@ fn time_long_field(n: usize) -> Duration {
         .unwrap()
 }
 
-/// A long CSV field takes time in proportion to its length.  (Each
-/// read of the CSV preprocessor once moved what was left of a field to
-/// the front of its buffer, which is quadratic in the field's length.)
+/// A long CSV field takes time in proportion to its length, and not
+/// much.  (Each read of the CSV preprocessor once moved what was left of
+/// a field to the front of its buffer, which is quadratic in the field's
+/// length.)
 #[test]
 fn long_csv_field_scales() {
     let small = time_long_field(1 << 20);
@@ -259,4 +260,26 @@ fn long_csv_field_scales() {
         large <= small * 24 + Duration::from_millis(50),
         "1 MiB field: {small:?}, 8 MiB field: {large:?}"
     );
+    // And the cost per byte is small: a 1 MiB field takes about 30 ms in
+    // a debug build, where it took 2.4 s when each character's
+    // printability check rebuilt a table and each failed number parse
+    // built an error message.
+    assert!(small < Duration::from_millis(400), "1 MiB field: {small:?}");
+}
+
+/// A value of 8 MiB at the start of a stream is detected, as Go's
+/// detection, which replays up to about 10.4 MB of a stream, detects it.
+#[test]
+fn large_first_value_on_a_stream() {
+    let s = "x".repeat(8 << 20);
+    for (format, data) in [
+        ("json", format!("\"{s}\"\n")),
+        ("sup", format!("\"{s}\"::string\n")),
+    ] {
+        let sctx = Context::new();
+        let input = Input::from_reader(io::Cursor::new(data.into_bytes()));
+        let mut r = anyio::new_reader(&sctx, input, &ReaderOpts::default())
+            .unwrap_or_else(|e| panic!("{format}: {e}"));
+        assert!(r.read().unwrap().is_some(), "{format}");
+    }
 }

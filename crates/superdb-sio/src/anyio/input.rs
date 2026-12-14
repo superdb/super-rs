@@ -13,8 +13,7 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 /// Format detection reads the start of an input once for each format it
 /// tries.  A seekable input is read again by seeking back, as Go does for
 /// an `io.ReadSeeker`; any other is replayed from a record of the bytes
-/// read so far, which, as in Go, may grow to no more than about 8 MiB
-/// (see [`Track`]).
+/// read so far, which may grow to 16 MiB (see [`Track`]).
 pub struct Input(Src);
 
 enum Src {
@@ -94,9 +93,12 @@ pub(crate) fn read_bom(r: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
-/// Go's `InitBufferSize` and `MaxBufferSize` for a [`Track`]'s record.
+/// The first and the largest size of a [`Track`]'s record.  Go's
+/// `Recorder` has a `MaxBufferSize` of 10 MiB, but, as it grows its
+/// buffer with `slices.Grow`, holds up to about 10.4 MB; a record of
+/// 16 MiB holds whatever Go's does (port/DIVERGENCES.md).
 const INIT_BUFFER_SIZE: usize = 8 * 1024;
-const MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024;
+const MAX_BUFFER_SIZE: usize = 16 * 1024 * 1024;
 
 /// Go's `ErrBufferOverflow`.
 const BUFFER_OVERFLOW: &str = "buffer exceeded max size trying to infer input format";
@@ -185,18 +187,15 @@ impl Read for Attempt<'_> {
                 if *eof || b.is_empty() {
                     return Ok(0);
                 }
-                // Go's Recorder.fill: read once into the free capacity,
-                // growing it first if there's none, but not to 10 MiB.
+                // As Go's Recorder.fill: read once into the free
+                // capacity, doubling it first if there's none, up to the
+                // largest size.
                 let len = buf.len();
                 if len == *cap {
-                    let mut new_cap = 2 * *cap;
-                    while new_cap < len + INIT_BUFFER_SIZE {
-                        new_cap *= 2;
-                    }
-                    if new_cap >= MAX_BUFFER_SIZE {
+                    if *cap >= MAX_BUFFER_SIZE {
                         return Err(io::Error::other(BUFFER_OVERFLOW));
                     }
-                    *cap = new_cap;
+                    *cap = (2 * *cap).min(MAX_BUFFER_SIZE);
                 }
                 buf.resize(*cap, 0);
                 let n = loop {
@@ -276,18 +275,18 @@ mod tests {
         }
     }
 
-    /// As Go's Recorder, a stream's record may grow to 8 MiB but not to
-    /// 16 MiB, its next capacity, which would pass 10 MiB.
+    /// A stream's record may grow to 16 MiB but no further.  (Go's holds
+    /// up to about 10.4 MB, so an 8 MiB value is detected in both.)
     #[test]
     fn record_is_bounded() {
         let mut t = Track::new(stream(20 << 20));
         assert_eq!(
-            read_up_to(&mut t.attempt().unwrap(), 8 << 20)
+            read_up_to(&mut t.attempt().unwrap(), 16 << 20)
                 .unwrap()
                 .len(),
-            8 << 20
+            16 << 20
         );
-        let err = read_up_to(&mut t.attempt().unwrap(), (8 << 20) + 1).unwrap_err();
+        let err = read_up_to(&mut t.attempt().unwrap(), (16 << 20) + 1).unwrap_err();
         assert_eq!(err.to_string(), BUFFER_OVERFLOW);
         // A seekable input isn't bounded.
         let mut t = Track::new(Input::from_bytes(vec![b'x'; 20 << 20]));

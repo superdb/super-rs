@@ -275,9 +275,17 @@ impl<'r> Lexer<'r> {
         Ok(self.cursor()[0])
     }
 
-    /// Go's `peek`: the next `n` bytes, or nothing at the end of the input.
+    /// Go's `peek`: the next `n` bytes, or nothing if fewer are left.
+    /// Go returns nothing only if the input ended before the read that
+    /// came up short, so its result depends on how the input arrives
+    /// (port/DIVERGENCES.md); here fewer than `n` bytes is nothing,
+    /// however they were read.
     pub(crate) fn peek(&mut self, n: usize) -> LexResult<Vec<u8>> {
-        no_eof(self.check(n).map(|_| self.cursor()[..n].to_vec()))
+        match self.check(n) {
+            Ok(()) => Ok(self.cursor()[..n].to_vec()),
+            Err(LexError::Eof | LexError::UnexpectedEof) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Go's `match`: skips white space and matches `b`.
