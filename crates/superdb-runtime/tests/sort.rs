@@ -735,3 +735,45 @@ fn deep_values() {
         assert_eq!(inner(topped.unwrap()), ["1", "1", "2"]);
     }
 }
+
+/// Values of super(all) sort by the values under them, as Go's top
+/// sorts them.  (Go's sort compares their bodies byte by byte, giving
+/// `2 0 null {x:1} 1 "a"`; see port/DIVERGENCES.md.)
+#[test]
+fn super_all_values() {
+    let input = vec![r#"1::any "a"::any 0::any {x:1}::any null::any 2"#.to_string()];
+    let sources = vec![("stdio:stdin".to_string(), input.join("\n"))];
+    let key = || dag::SortExpr {
+        key: Some(dag::ThisExpr { chain: vec![] }.into()),
+        order: dag::Which::Asc,
+        nulls: dag::Nulls::Last,
+    };
+    let sort = dag_of(
+        dag::SortOp {
+            exprs: vec![key()],
+            reverse: false,
+        }
+        .into(),
+    );
+    let top = dag_of(
+        dag::TopOp {
+            limit: 10,
+            exprs: vec![key()],
+            reverse: false,
+        }
+        .into(),
+    );
+    let want = ["0", "1", "2", "\"a\"", "{x:1}", "null"];
+    for main in [sort, top] {
+        let got = run(&main, &sources).unwrap();
+        let got: Vec<&str> = got.iter().map(|l| l.trim_end_matches("::any")).collect();
+        assert_eq!(got, want);
+    }
+    check_all(
+        vec![Case {
+            split: false,
+            ..case("sort this", "top 10 this", &input)
+        }],
+        &[],
+    );
+}

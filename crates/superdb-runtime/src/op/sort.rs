@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use superdb_dag::{ChainElem, Nulls, Which};
 use superdb_vector::scode::Builder;
 use superdb_vector::types::{Type, TypeView, view};
-use superdb_vector::{Any, Dynamic, DynamicValueBuilder, pick, stitch_vec, value_at};
+use superdb_vector::{Any, Dynamic, DynamicValueBuilder, pick, stitch_vec, type_at, value_at};
 
 use crate::context::Context;
 use crate::error::Result;
@@ -51,7 +51,8 @@ pub struct Sort {
     batches: Vec<Batch>,
     /// The (batch, slot) of each value of `batches`.
     rows: Vec<(u32, u32)>,
-    /// The bytes of the values in `batches`.
+    /// The bytes of the values in `batches`, of the copies of their sort
+    /// keys, and of `rows`.
     nbytes: usize,
     spiller: Option<MergeSort>,
     /// The values are sorted and the spiller is merging them.
@@ -115,6 +116,10 @@ impl Sort {
             self.cmp = Some(new_comparator(&self.rctx, exprs, &vec, self.guess_reverse));
         }
         let keys = self.cmp.as_mut().unwrap().eval(&vec);
+        // The copies of the keys and the rows count toward the limit as
+        // well (Go counts only the values, and keys of short strings can
+        // take more memory than their values).
+        self.nbytes += keys.mem_size() + vec.len() as usize * size_of::<(u32, u32)>();
         let n = self.batches.len() as u32;
         self.rows.extend((0..vec.len()).map(|slot| (n, slot)));
         self.batches.push(Batch { vec, keys });
@@ -371,10 +376,9 @@ pub(crate) fn new_comparator(
     guess_reverse: bool,
 ) -> Comparator {
     if exprs.is_empty() {
-        let typ = match vec {
-            Any::Dynamic(d) => d.type_of(0),
-            _ => vec.typ(),
-        };
+        // The type of the first value, as Go's ValueAt gives it (a vector
+        // that wraps a Dynamic, e.g., a View, has no type of its own).
+        let typ = type_at(vec, 0);
         let chain: Vec<ChainElem> = guess_sort_key(&typ)
             .into_iter()
             .map(|id| ChainElem {
@@ -661,5 +665,80 @@ mod tests {
         assert_eq!(guess("{a:{b:\"x\",c:{d:1}}}"), "a.c.d");
         assert_eq!(guess("{a:{b:\"x\"}}"), "a");
         assert_eq!(guess("{d:1s}"), "d");
+    }
+
+    /// The sort key is guessed from the type of the first value of a
+    /// vector that wraps a Dynamic (which has no type of its own), and
+    /// the values of such a vector are copied, without a panic.
+    #[test]
+    fn guesses_from_wrapped_dynamic() {
+        let sctx = superdb::Context::new();
+        let mut b = DynamicValueBuilder::new();
+        for v in ["{s:\"a\",x:2}", "\"b\"", "{x:1}"] {
+            let v = superdb::sup::Reader::new(&sctx, v.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            b.write_value(&sctx, &v);
+        }
+        let d = b.build(&sctx);
+        assert!(matches!(d, Any::Dynamic(_)));
+        let wrapped: [Any; 3] = [
+            superdb_vector::View::new(d.clone(), vec![2, 1, 0]).into(),
+            superdb_vector::Const::new(d.clone(), 2).into(),
+            superdb_vector::NoRip { any: d.clone() }.into(),
+        ];
+        let rctx = rctx();
+        for vec in wrapped {
+            // The first value is {x:1}, {s:"a",x:2} and {s:"a",x:2}.
+            let typ = type_at(&vec, 0);
+            assert_eq!(guess_sort_key(&typ), ["x"], "{}", vec.go_type());
+            let _ = new_comparator(&rctx, Vec::new(), &vec, false);
+            let mut s = sort(Streams::boxed(vec![]), Which::Asc);
+            s.append(&vec);
+            assert_eq!(s.rows.len(), vec.len() as usize);
+        }
+    }
+
+    fn sup(vec: &Any) -> Vec<String> {
+        let mut f = superdb::sup::Formatter::new();
+        superdb_vector::to_values(vec)
+            .unwrap()
+            .iter()
+            .map(|v| f.format(v))
+            .collect()
+    }
+
+    /// Keys of short strings take more memory than their values, and they
+    /// count toward the limit, so the sort spills before its memory is
+    /// several times the limit.
+    #[test]
+    fn counts_key_memory() {
+        let sctx = superdb::Context::new();
+        let vecs: Vec<Any> = (0..20)
+            .map(|c| {
+                let mut b = DynamicValueBuilder::new();
+                for i in 0..1000 {
+                    let v = superdb::Value::String(((c * 7 + i) % 10).to_string());
+                    b.write_value(&sctx, &v);
+                }
+                b.build(&sctx)
+            })
+            .collect();
+        // 20,000 values of 1 byte each, which alone never reach the limit.
+        let mut s = spilling(Streams::boxed(vec![vecs.clone()]), Which::Asc, 100_000);
+        s.append(&vecs[0]);
+        // A value's byte, its key's byte and end offset, and its row.
+        assert!(s.nbytes >= 1000 * (1 + 1 + 8 + 8), "{}", s.nbytes);
+        let mut s = spilling(Streams::boxed(vec![vecs]), Which::Asc, 100_000);
+        let first = s.pull(false).unwrap().unwrap();
+        assert!(s.spiller.is_some(), "didn't spill");
+        assert_eq!(first.len(), 1024);
+        let mut got = sup(&first);
+        while let Some(vec) = s.pull(false).unwrap() {
+            got.extend(sup(&vec));
+        }
+        assert_eq!(got.len(), 20_000);
+        assert!(got.windows(2).all(|w| w[0] <= w[1]));
     }
 }
