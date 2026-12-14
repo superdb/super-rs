@@ -15,8 +15,7 @@ use std::sync::Arc;
 use superdb_vector::types::{Field, Type, TypeView, view};
 use superdb_vector::{
     APPLY_NONE, Any, Array, Const, Dynamic, Empty, Error as ErrorVec, Kind, Null, OptionVec,
-    Record, Set, TypeValue, defuse_any, is_dynamic, pick, push_view_or_const, type_value_value,
-    under,
+    Record, Set, TypeValue, defuse_any, pick, push_view_or_const, type_value_value, under,
 };
 
 use super::apply_all;
@@ -285,10 +284,10 @@ impl SuperDefuse {
             }
         };
         let inner = merge_same_types(&sctx, &self.eval1(&values));
-        if !is_dynamic(&inner) {
-            return new(inner, offsets);
-        }
-        let (tags, inners, offsets) = split_list_by_types(&sctx, &offsets, &inner, false);
+        // The elements have a super type (or this wouldn't be called), so
+        // empty lists are split out as lists of none, whatever the other
+        // lists' elements defuse to, as in Go.
+        let (tags, inners, offsets) = split_list_by_types(&sctx, &offsets, &inner, true);
         let mut vals: Vec<Any> = inners
             .into_iter()
             .zip(offsets)
@@ -306,7 +305,7 @@ impl SuperDefuse {
         };
         let keys = self.eval1(&vmap.keys);
         let vals = self.eval1(&vmap.values);
-        split_map(&self.rctx.sctx, &vmap.offsets, &keys, &vals, false)
+        split_map(&self.rctx.sctx, &vmap.offsets, &keys, &vals, true)
     }
 
     fn defuse_error(&mut self, input: &Any) -> Any {

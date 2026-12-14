@@ -1149,8 +1149,10 @@ differences.
     gives the match.
   - defuse of `{a:[1::(int64|string)]::foo}` with
     `type foo=[int64|string]` panics ("interface conversion:
-    vector.Any is *vector.Named, not *vector.Array"); Rust treats the
-    named type as a barrier and returns the value.
+    vector.Any is *vector.Named, not *vector.Array"); Rust treats a
+    named record, array, set or map as a barrier and returns the value.
+    A named union is defused as in Go, which drops the name: on
+    `{a:1::nu}` with `type nu=int64|string`, both give `{a:1}`.
 - Why: a panic is a bug.  Rust reads these through helpers that look
   through named vectors.
 - Where: `crates/superdb-runtime/src/expr/function/` (`types.rs`
@@ -1276,7 +1278,8 @@ differences.
   none, as an empty union does elsewhere in defuse.
 - Where: `crates/superdb-runtime/src/expr/defuse.rs` (`defuse1`,
   `split_list_by_types` and `split_map` with `split_empty`,
-  `has_union`); Go's `runtime/expr/defuse.go`.  Not yet fixed in Go.
+  `has_union`); Go's `runtime/expr/defuse.go`.  Not yet fixed in
+  Go.
 
 ## superdefuse: union subtypes among other values (Go bug)
 
@@ -1287,10 +1290,18 @@ differences.
   superdefuse(this)` panics ("index out of range [-1]"), and with both
   in one array it panics too.  Rust gives `[1]::[int64|string]` and
   `[2]`, and `[1,2]::[int64|string]` for the one array (the element
-  type is the union of the subtypes' members).
+  type is the union of the subtypes' members).  Map values downcast
+  from different unions to one type, as in `map{"k":super(map{2.::
+  (bool|float64):false}::(map{bool|float64:bool}|map{float64:bool}),
+  <map{float64:bool}>),"j":super(map{1.:true}::(...),<map{float64:
+  bool}>)}`, are kept apart (Rust gives `"k":map{2.:false}`); Go drops
+  the entries (see "defuse and superdefuse drop every map entry" in
+  "functions: wrong results").
 - Why: Go takes a piece whose type is a union for none of its members'
   types when it splits the elements of lists by type, and builds a
-  union type with a union member.
+  union type with a union member.  Rust flattens union pieces into
+  their members and merges pieces of one type before it splits lists
+  and maps, so each type is one piece.
 - Where: `crates/superdb-runtime/src/expr/defuse.rs`
   (`flatten_pieces`, `type_of_range`), shared by superdefuse; Go's
   `runtime/expr/defuse.go` (`SubsetOfList`, `typeOfRange`).  Not yet

@@ -415,6 +415,10 @@ fn superdefuse_union_subtypes() {
     let one = "super(1::(int64|string|bool),<int64|string>)";
     let two = "super(2::(int64|string|bool),<int64>)";
     let tru = "super(true::(int64|string|bool),<bool>)";
+    let mu = "(map{bool|float64:bool}|map{float64:bool})";
+    let mk = format!("super(map{{2.::(bool|float64):false}}::{mu},<map{{float64:bool}}>)");
+    let mj = format!("super(map{{1.:true}}::{mu},<map{{float64:bool}}>)");
+    let me = format!("super(map{{}}::map{{float64:bool}}::{mu},<map{{float64:bool}}>)");
     let cases = [
         (format!("[{one}]\n[{two}]"), "[1]::[int64|string]\n[2]"),
         (format!("[{one}]\n[{tru}]"), "[1]::[int64|string]\n[true]"),
@@ -440,6 +444,28 @@ fn superdefuse_union_subtypes() {
             format!("[{{a:{one}}},{{a:{two}}}]"),
             "[{a:1::(int64|string)},{a:2}]",
         ),
+        // Map values and keys downcast from different unions to one type
+        // stay apart.
+        (
+            format!("map{{\"k\":{mk},\"j\":{mj}}}"),
+            "map{\"j\":map{1.:true},\"k\":map{2.:false}}",
+        ),
+        (
+            format!("map{{\"k\":{mk},\"j\":{me}}}"),
+            "map{\"j\":map{}::map{float64:bool},\"k\":map{2.:false}}",
+        ),
+        (
+            format!("map{{{mk}:\"k\",{mj}:\"j\"}}"),
+            "map{map{2.:false}:\"k\",map{1.:true}:\"j\"}",
+        ),
+        // An empty list doesn't take its neighbors' element type.
+        (
+            format!(
+                "[{}]\n[]::[super(bool|float64|int64)]",
+                "super(1::(bool|float64|int64),<int64>)"
+            ),
+            "[1]\n[]",
+        ),
     ];
     let main = values(call("superdefuse", vec![this()]));
     for (input, want) in cases {
@@ -461,4 +487,31 @@ fn grep_pattern_stream_safe_nfc() {
     let pattern = call("concat", vec![field("p"), field("q")]);
     let main = values(call("grep", vec![pattern, field("s")]));
     assert_eq!(run(&main, &input).unwrap(), "true\n");
+}
+
+/// Defuse defuses named unions below the top level, as Go does (dropping
+/// the name), and treats named records, arrays, sets and maps as
+/// barriers (where Go panics).
+#[test]
+fn defuse_named_unions() {
+    let main = values(call("defuse", vec![this()]));
+    for (input, want) in [
+        ("type nu=int64|string\n{a:1::nu}", "{a:1}"),
+        ("type nu=int64|string\n[1::nu,\"a\"::nu]", "[1,\"a\"]"),
+        ("type nu=int64|string\n1::nu", "1"),
+        (
+            "type n2=int64|string\ntype nn=n2\n{a:1::nn,b:[\"x\"::nn]}",
+            "{a:1,b:[\"x\"]}",
+        ),
+        (
+            "type nr=int64|{b:int64|string}\n{a:{b:1::(int64|string)}::nr}",
+            "{a:{b:1}}",
+        ),
+        (
+            "type foo=[int64|string]\n{a:[1::(int64|string)]::foo}",
+            "type foo=[int64|string]\n{a:[1]::[int64|string]::foo}",
+        ),
+    ] {
+        assert_eq!(run(&main, input).unwrap(), format!("{want}\n"), "{input}");
+    }
 }

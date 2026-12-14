@@ -42,15 +42,27 @@ const THREADS: usize = 6;
 /// reads, after the line-oriented SUP of `-s`.
 const PRETTY: [usize; 2] = [4, 1];
 
-/// How long a Go run may take before it's killed and retried with
-/// [`RETRY_TIMEOUT`].
+/// How long a Go run may take before it's killed and retried.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a Go run that exceeded [`TIMEOUT`] may take when it's run
-/// again, one at a time, before it's counted as hung.  Runs take well under
-/// a second, but `cargo test` runs other tests alongside this one's
-/// parallel runs, and a loaded machine can stretch a run past [`TIMEOUT`].
-const RETRY_TIMEOUT: Duration = Duration::from_secs(300);
+/// again before it's counted as hung.  Runs take well under a second, but
+/// `cargo test` runs other tests alongside this one's parallel runs, and a
+/// loaded machine can stretch a run past [`TIMEOUT`].
+const RETRY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The total time all retries may take, so that several real hangs don't
+/// each add [`RETRY_TIMEOUT`]: once it's spent, a run that exceeds
+/// [`TIMEOUT`] counts as hung.
+const RETRY_BUDGET: Duration = Duration::from_secs(300);
+
+/// Held for reading by each run and for writing by a retry, so a retry
+/// runs with none of this test's other Go runs (other tests' processes
+/// still run).
+static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// What's left of [`RETRY_BUDGET`].
+static BUDGET: Mutex<Duration> = Mutex::new(RETRY_BUDGET);
 
 /// Cases where Go is wrong, by the name of the case in
 /// `tests/data/sup-cases.txt` and the DIVERGENCES.md entry that explains
@@ -217,15 +229,27 @@ struct Output {
 }
 
 /// Runs `sup` with `args` on `stdin`, killing it after [`TIMEOUT`] and
-/// then running it again alone, killing it after [`RETRY_TIMEOUT`].
+/// then, while [`RETRY_BUDGET`] lasts, running it again with none of this
+/// test's other runs (see [`GATE`]), killing it after [`RETRY_TIMEOUT`] or
+/// when the budget runs out.
 fn run(sup: &Path, args: &[&str], stdin: &[u8]) -> Output {
-    let out = run_for(sup, args, stdin, TIMEOUT);
+    let out = {
+        let _run = GATE.read().unwrap_or_else(|e| e.into_inner());
+        run_for(sup, args, stdin, TIMEOUT)
+    };
     if !out.hung {
         return out;
     }
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-    run_for(sup, args, stdin, RETRY_TIMEOUT)
+    let _alone = GATE.write().unwrap_or_else(|e| e.into_inner());
+    let mut budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    let timeout = RETRY_TIMEOUT.min(*budget);
+    if timeout.is_zero() {
+        return out;
+    }
+    let start = Instant::now();
+    let out = run_for(sup, args, stdin, timeout);
+    *budget = budget.saturating_sub(start.elapsed());
+    out
 }
 
 /// Runs `sup` with `args` on `stdin`, killing it after `timeout`.

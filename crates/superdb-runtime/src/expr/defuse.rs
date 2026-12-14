@@ -1,9 +1,11 @@
 //! Removing unions from values (Go's `runtime/expr/defuse.go`), and the
 //! helpers for splitting lists by element type that superdefuse shares.
 //!
-//! Go's `Defuse` takes a vector apart with type assertions that panic on a
-//! named vector (whose kind is that of its underlying vector) and recurses
-//! forever on an empty union vector.  Here a named vector is a barrier, as
+//! Go's `Defuse` switches on a vector's kind, which looks through names,
+//! so it defuses a named union (dropping the name) but takes a named
+//! record, array, set or map apart with type assertions that panic, and
+//! it recurses forever on an empty union vector.  Here a named union is
+//! defused as in Go, a named vector of another kind is a barrier, as
 //! it is to superdefuse, and an empty union vector defuses to an empty
 //! vector of type none, as the elements of an empty list do.
 
@@ -73,7 +75,7 @@ fn defuse1(sctx: &Context, vec: &Any) -> Any {
             _ => vec.clone(),
         },
         Kind::Union => {
-            let Some(d) = union_dynamic(vec) else {
+            let Some(d) = union_dynamic_named(vec) else {
                 return vec.clone();
             };
             let out = apply_all(APPLY_NONE, |vecs| defuse(sctx, &vecs[0]), vec![d]);
@@ -96,17 +98,31 @@ fn defuse1(sctx: &Context, vec: &Any) -> Any {
 }
 
 /// Whether `typ` has a union that defuse removes: one it reaches through
-/// records, arrays, sets and maps (as `defuse1` does), not under a named
-/// type, which defuse treats as a barrier.
+/// records, arrays, sets and maps (as `defuse1` does), named or not, but
+/// not under a named type of another kind, which defuse treats as a
+/// barrier.
 fn has_union(typ: &Type) -> bool {
-    use superdb_vector::types::{TypeView, view};
     superdb_vector::stack::grow(|| match view(typ) {
         TypeView::Union(_) => true,
+        TypeView::Named(..) => matches!(view(typ.under()), TypeView::Union(_)),
         TypeView::Record(fields) => fields.iter().any(|f| has_union(&f.ty)),
         TypeView::Array(t) | TypeView::Set(t) => has_union(t),
         TypeView::Map(k, v) => has_union(k) || has_union(v),
         _ => false,
     })
+}
+
+/// The Dynamic of the union vector `vec`, which may be named (as Go's
+/// `Defuse` defuses a named union), or `None` if it isn't one.
+fn union_dynamic_named(vec: &Any) -> Option<Any> {
+    match vec {
+        Any::Named(n) => union_dynamic_named(&n.any),
+        Any::Const(c) if vec.kind() == Kind::Union => {
+            union_dynamic_named(&pick(&c.any, &vec![0; vec.len() as usize]))
+        }
+        Any::View(v) if vec.kind() == Kind::Union => union_dynamic_named(&pick(&v.any, &v.index)),
+        _ => union_dynamic(vec),
+    }
 }
 
 /// The Dynamic of the union vector `vec` (which may be a constant or view
@@ -306,14 +322,14 @@ pub(crate) fn split_map(
 /// none is a union (see [`flatten_pieces`]).
 fn subset_of_list(
     sctx: &Context,
-    elements: &Any,
+    elements: &Pieces,
     parent_offsets: &[u32],
     index: &[u32],
     typ: &Type,
 ) -> (Any, Vec<u32>) {
     // Go doesn't deunion here and panics on a union vector, e.g., the keys
     // of maps whose values are a Dynamic (SlotTypesInList deunions).
-    let elements = deunion(elements);
+    let elements = deunion(&elements.0);
     let dynamic = match &elements {
         Any::Dynamic(d) => Some(d),
         _ => None,
@@ -440,14 +456,24 @@ fn type_of_range(sctx: &Context, d: &Dynamic, all_types: &[Type], start: u32, en
     }
 }
 
+/// Elements whose pieces, if they're a Dynamic, have distinct types and
+/// none is a union, as [`subset_of_list`] needs: it finds the piece of each
+/// type by its type.  Only [`flatten_pieces`] makes them.
+struct Pieces(Any);
+
 /// `elements` with each piece that's a union vector (or a view or constant
 /// of one) replaced by the pieces of its members, and pieces of the same
-/// type merged, so that each type is one piece and none is a union, as
-/// [`subset_of_list`] needs.  Superdefuse downcasts values to union
-/// subtypes, so its pieces can be unions whose members are other pieces'
-/// types.  (Go takes a union piece for none of its members' types and
-/// panics or mixes up values; see DIVERGENCES.md.)
-fn flatten_pieces(sctx: &Context, elements: &Any) -> Any {
+/// type merged, so that each type is one piece and none is a union.
+/// Superdefuse downcasts values to union subtypes, so its pieces can be
+/// unions whose members are other pieces' types, and it can have several
+/// pieces of one type (e.g., map values downcast from different unions).
+/// (Go takes a union piece for none of its members' types and panics or
+/// mixes up values; see DIVERGENCES.md.)
+fn flatten_pieces(sctx: &Context, elements: &Any) -> Pieces {
+    Pieces(flatten_unions_in(sctx, elements))
+}
+
+fn flatten_unions_in(sctx: &Context, elements: &Any) -> Any {
     let Any::Dynamic(d) = elements else {
         return elements.clone();
     };
@@ -460,14 +486,14 @@ fn flatten_pieces(sctx: &Context, elements: &Any) -> Any {
         })
         .collect();
     if unions.iter().all(Option::is_none) {
-        return elements.clone();
+        return crate::expr::merge::merge_same_types(sctx, elements);
     }
     let mut bases = Vec::with_capacity(d.values.len());
     let mut flat: Vec<Option<std::sync::Arc<Dynamic>>> = Vec::with_capacity(d.values.len());
     let mut values = Vec::new();
     for (v, u) in d.values.iter().zip(unions) {
         bases.push(values.len() as u32);
-        match u.map(|u| flatten_pieces(sctx, &u)) {
+        match u.map(|u| flatten_unions_in(sctx, &u)) {
             Some(Any::Dynamic(inner)) => {
                 values.extend(inner.values.iter().cloned());
                 flat.push(Some(inner));
@@ -523,8 +549,8 @@ struct MapSlotKey {
 /// `mtyp`.
 fn subset_of_map(
     sctx: &Context,
-    keys: &Any,
-    vals: &Any,
+    keys: &Pieces,
+    vals: &Pieces,
     offsets: &[u32],
     index: &[u32],
     mtyp: &MapSlotKey,
@@ -627,5 +653,23 @@ mod tests {
         let vec = superdb_vector::from_values(&sctx, &[named]).unwrap();
         let out = defuse(&sctx, &vec);
         assert_eq!(sups(&out), sups(&vec));
+    }
+
+    /// A constant (or view) that isn't a union has no union Dynamic.
+    /// Picking from a constant gives a constant, so without the check on
+    /// its kind this recursed until the stack overflowed.
+    #[test]
+    fn union_dynamic_of_non_union() {
+        let sctx = Context::new();
+        let one = vec_of(&sctx, &["1"]);
+        let c: Any = superdb_vector::Const::new(one.clone(), 3).into();
+        assert!(union_dynamic(&c).is_none());
+        assert!(union_dynamic_named(&c).is_none());
+        let u = vec_of(&sctx, &["1::(int64|string)"]);
+        let cu: Any = superdb_vector::Const::new(u, 2).into();
+        let Some(Any::Dynamic(d)) = union_dynamic(&cu) else {
+            panic!("no Dynamic");
+        };
+        assert_eq!(d.tags.len(), 2);
     }
 }
