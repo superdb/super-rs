@@ -15,6 +15,8 @@ compiler/parser/ztests/method-calls.yaml/1  9dfbd15d
 compiler/parser/ztests/method-calls.yaml/2  6ba84a0f
 compiler/parser/ztests/named-value-cast.yaml  dff4b550
 compiler/parser/ztests/quoted-named-type.yaml  a04a531e
+compiler/semantic/ztests/agg-missing.yaml/2  103891d0
+
 compiler/semantic/ztests/cast-type.yaml/6  2ea78a16
 compiler/semantic/ztests/checker-compare.yaml/13  0c188ff2
 compiler/semantic/ztests/checker-compare.yaml/14  4d811582
@@ -299,8 +301,16 @@ runtime/ztests/expr/shape-cast-to-union.yaml  70062b37
 runtime/ztests/expr/shape-rec-named.yaml  7fdca9c6
 runtime/ztests/expr/super-all.yaml/2  a497fd01
 runtime/ztests/expr/union-duplicate-type.yaml/3  dfb45a27
+runtime/ztests/op/aggregate/array_agg.yaml/1  b9deed6a
+
 runtime/ztests/op/aggregate/array_agg.yaml/2  32277f98
 runtime/ztests/op/aggregate/collect-anon-unions.yaml  979dbffd
+runtime/ztests/op/aggregate/collect-distinct-unions.yaml  06f1a66a
+
+runtime/ztests/op/aggregate/collect-named-union.yaml  87bf2da0
+
+runtime/ztests/op/aggregate/collect.yaml/1  bd52de8c
+
 runtime/ztests/op/aggregate/collect.yaml/2  3bfa1d8f
 runtime/ztests/op/aggregate/count-by-this-plain.yaml  9fb34460
 runtime/ztests/op/aggregate/count-star.yaml  d279b126
@@ -308,6 +318,8 @@ runtime/ztests/op/aggregate/count.yaml  ea3ba45f
 runtime/ztests/op/aggregate/dcount.yaml/1  2edd1f18
 runtime/ztests/op/aggregate/distinct-null.yaml  79e740fc
 runtime/ztests/op/aggregate/fuse.yaml  8399fdd6
+runtime/ztests/op/aggregate/keys.yaml  9d71a70d
+
 runtime/ztests/op/aggregate/logical.yaml  de22f646
 runtime/ztests/op/aggregate/math-coercion.yaml  cf79bc91
 runtime/ztests/op/aggregate/math-mixed-types-error.yaml/1  2aebd581
@@ -317,6 +329,8 @@ runtime/ztests/op/aggregate/max-filter.yaml  988426e1
 runtime/ztests/op/aggregate/min-filter.yaml  45343c31
 runtime/ztests/op/aggregate/minmax-nan.yaml  b876c7d4
 runtime/ztests/op/aggregate/null.yaml  2d837b2b
+runtime/ztests/op/aggregate/option-key.yaml/6  a0d1faa7
+
 runtime/ztests/op/aggregate/option-key.yaml/7  892ab40c
 runtime/ztests/op/aggregate/option-key.yaml/8  13b94f6a
 runtime/ztests/op/aggregate/quantile.yaml/2  7dcfc915
