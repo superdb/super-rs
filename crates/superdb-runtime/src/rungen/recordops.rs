@@ -11,23 +11,23 @@ use superdb_dag as dag;
 
 use super::Builder;
 use crate::error::{Error, Result};
+use crate::expr::BoxEval;
 use crate::expr::dropper::Dropper;
 use crate::expr::lval::{Lval, LvalElem};
 use crate::expr::putter::Putter;
-use crate::expr::recordexpr::{RecordElem, RecordExpr};
+use crate::expr::recordexpr::{PutField, RecordElem, RecordExpr};
 use crate::expr::renamer::Renamer;
-use crate::expr::{BoxEval, Grow};
 use crate::op::Values;
 use crate::vio::BoxPuller;
 
 impl Builder {
     /// Go's `PutOp` case: `put a:=x, b.c:=y` becomes `values {...this,
     /// a:x, b:{...this.b, c:y}}` with put's record expressions, wrapped in
-    /// a [`Putter`].
+    /// a [`Putter`].  (Go adds the spreads with `mergeRecordExprWithChain`;
+    /// here put's record expressions add them: see [`PutField`].)
     pub(super) fn compile_put(&mut self, o: &dag::PutOp, parent: BoxPuller) -> Result<BoxPuller> {
-        let mut rec = record_expr_from_assignments(&o.args)?;
-        merge_record_expr_with_chain(&mut rec, &[]);
-        let e = self.compile_record_expr_of(&rec, true)?;
+        let rec = record_expr_from_assignments(&o.args)?;
+        let e = Box::new(self.compile_put_record_expr(&rec)?);
         let putter: BoxEval = Box::new(Putter::new(&self.rctx, e));
         Ok(Box::new(Values::new(parent, vec![putter])))
     }
@@ -90,43 +90,60 @@ impl Builder {
         })
     }
 
-    /// Go's `compileVamRecordExprOf`: compiles `e` and, if `put` is true,
-    /// compiles it and the record expressions nested in its fields as the
-    /// put operator's record expressions (see
-    /// [`merge_record_expr_with_chain`] and [`RecordExpr::new_put`]).
+    /// Go's `compileVamRecordExprOf`: compiles `e` as a record expression
+    /// or, if `put` is true, as the put operator's (see
+    /// [`Builder::compile_put_record_expr`]).
     pub(super) fn compile_record_expr_of(
         &mut self,
         e: &dag::RecordExpr,
         put: bool,
     ) -> Result<BoxEval> {
+        if put {
+            return Ok(Box::new(self.compile_put_record_expr(e)?));
+        }
+        let elems = e
+            .elems
+            .iter()
+            .map(|elem| self.compile_record_elem(elem))
+            .collect::<Result<_>>()?;
+        Ok(Box::new(RecordExpr::new(&self.rctx, elems)))
+    }
+
+    /// Compiles `e` as a put record expression, which spreads the value
+    /// being put into before its elements (Go's `mergeRecordExprWithChain`
+    /// with `compileVamRecordExprOf`).  A field whose value is a record
+    /// expression (one put added for a path, or one in the query) becomes
+    /// a put record expression that puts into that field.
+    fn compile_put_record_expr(&mut self, e: &dag::RecordExpr) -> Result<RecordExpr> {
         let mut elems = Vec::with_capacity(e.elems.len());
         for elem in &e.elems {
-            match elem {
-                dag::RecordElem::Field(f) => {
-                    let e = match &f.value {
-                        // A nested record expression's evaluator recurses
-                        // in evaluation and drop, so it grows the stack
-                        // as compile_expr's evaluators do.
-                        Some(dag::Expr::RecordExpr(rec)) if put => {
-                            Grow::boxed(superdb_vector::stack::grow(|| {
-                                self.compile_record_expr_of(rec, true)
-                            })?)
-                        }
-                        value => self.compile_expr_opt(value)?,
-                    };
-                    elems.push(RecordElem::Field(f.name.clone(), e));
-                }
-                dag::RecordElem::Spread(s) => {
-                    let e = self.compile_expr_opt(&s.expr)?;
-                    elems.push(RecordElem::Spread(e));
-                }
-            }
+            elems.push(match elem {
+                dag::RecordElem::Field(f) => match &f.value {
+                    Some(dag::Expr::RecordExpr(rec)) => {
+                        // Paths are as long as the parser allows.
+                        let rec =
+                            superdb_vector::stack::grow(|| self.compile_put_record_expr(rec))?;
+                        RecordElem::Put(
+                            f.name.clone(),
+                            Box::new(PutField::new(&self.rctx, &f.name, rec)),
+                        )
+                    }
+                    _ => self.compile_record_elem(elem)?,
+                },
+                dag::RecordElem::Spread(_) => self.compile_record_elem(elem)?,
+            });
         }
-        Ok(Box::new(if put {
-            RecordExpr::new_put(&self.rctx, elems)
-        } else {
-            RecordExpr::new(&self.rctx, elems)
-        }))
+        Ok(RecordExpr::new_put(&self.rctx, elems))
+    }
+
+    /// Compiles an element of a record expression.
+    fn compile_record_elem(&mut self, elem: &dag::RecordElem) -> Result<RecordElem> {
+        Ok(match elem {
+            dag::RecordElem::Field(f) => {
+                RecordElem::Field(f.name.clone(), self.compile_expr_opt(&f.value)?)
+            }
+            dag::RecordElem::Spread(s) => RecordElem::Spread(self.compile_expr_opt(&s.expr)?),
+        })
     }
 }
 
@@ -193,35 +210,5 @@ fn add_path_here(rec: &mut dag::RecordExpr, path: &[String], expr: Option<dag::E
             "internal error: put of {} into a field that isn't a record expression",
             path.join(".")
         ),
-    }
-}
-
-/// Go's `mergeRecordExprWithChain`: makes `rec`, the record expression of
-/// a put into the value at `chain`, start by spreading that value, and
-/// does the same for the record expressions nested in its fields, so each
-/// record keeps the fields it has and gets the fields of the put.
-fn merge_record_expr_with_chain(rec: &mut dag::RecordExpr, chain: &[String]) {
-    let this = dag::Expr::ThisExpr(Box::new(dag::ThisExpr {
-        chain: chain
-            .iter()
-            .map(|id| dag::ChainElem {
-                id: id.clone(),
-                noneish: false,
-                nullish: false,
-            })
-            .collect(),
-    }));
-    rec.elems.insert(
-        0,
-        dag::RecordElem::Spread(Box::new(dag::Spread { expr: Some(this) })),
-    );
-    for elem in &mut rec.elems {
-        if let dag::RecordElem::Field(f) = elem
-            && let Some(dag::Expr::RecordExpr(child)) = &mut f.value
-        {
-            let mut chain = chain.to_vec();
-            chain.push(f.name.clone());
-            superdb_vector::stack::grow(|| merge_record_expr_with_chain(child, &chain));
-        }
     }
 }

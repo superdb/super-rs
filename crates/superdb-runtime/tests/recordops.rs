@@ -17,10 +17,12 @@
 //! These tests need Go's `super`: set SUPER to its path.  Without it,
 //! they pass without checking anything.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use superdb_dag as dag;
 use superdb_runtime::exec::{Environment, Query};
@@ -144,6 +146,36 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
             "error({message:\"rename: no such field k\",on:{a:2}})",
         ],
     ),
+    // ... and in unions, where Go leaves the values unchanged, the
+    // members that aren't records are unchanged too.
+    (
+        "rename this[k] := a",
+        "{k:\"c\",a:1}::({k:string,a:int64}|int64) 1::({k:string,a:int64}|int64)",
+        &[
+            "{k:\"c\",c:1}::(int64|{k:string,c:int64})",
+            "1::(int64|{k:string,c:int64})",
+        ],
+    ),
+    // ... and where the record holding the field is a union member that
+    // isn't a record, or isn't there, the value is unchanged, as for a
+    // static path.
+    (
+        "rename x[x.k] := x.a",
+        "{x:{k:\"c\",a:1}::({k:string,a:int64}|int64)} {x:1::({k:string,a:int64}|int64)} {x:1} {y:1} {x:{a:1}}",
+        &[
+            "{x:{k:\"c\",c:1}::(int64|{k:string,c:int64})}",
+            "{x:1::(int64|{k:string,a:int64})}",
+            "{x:1}",
+            "{y:1}",
+            "error({message:\"rename: no such field k\",on:{x:{a:1}}})",
+        ],
+    ),
+    // ... and on maps, where the key is renamed as for a static path.
+    (
+        "rename this[n] := a",
+        "map{\"n\":\"c\",\"a\":\"v\"}",
+        &["map{\"c\":\"v\",\"n\":\"c\"}"],
+    ),
     // rename that renames nothing: Go drops the name of the record's
     // type.
     (
@@ -157,6 +189,13 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
         "type foo={a:int64,b:int64}\n{x:{a:1,b:2}::foo} {y:1}",
         &["{x:{c:1,b:2}}", "{y:1}"],
     ),
+    // A rename that changes nothing in a map keeps its type, where Go
+    // narrows the type of the map's values.
+    (
+        "rename x.c:=x.a",
+        "map{\"a\":{},\"x\":1::(int64|string)}",
+        &["map{\"a\":{},\"x\":1}::map{string:int64|string|{}}"],
+    ),
     // Records in unions: Go's put fails on them, and drop and rename
     // leave them unchanged.
     (
@@ -166,6 +205,11 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
             "{a:1,b:2,c:1}",
             "error({message:\"put: not a record\",on:1::(int64|{a:int64,b:int64})})",
         ],
+    ),
+    (
+        "put c:=1",
+        "map{\"a\":1}::(map{string:int64}|int64)",
+        &["map{\"a\":1,\"c\":1}"],
     ),
     (
         "drop a",
@@ -640,34 +684,164 @@ fn go_bugs() {
 }
 
 /// Paths as long as the parser allows (it takes 10,000 levels) on values
-/// as deeply nested, on a thread with a small stack.  (Go's put is
-/// quadratic in the depth, so this doesn't run Go.)
+/// as deeply nested, on a thread with a small stack.  Each query runs at
+/// an eighth of that depth too, and must make no more than about eight
+/// times as many allocations, of about eight times as many bytes, at
+/// full depth: a query whose memory grows with the square of the depth
+/// (as put's did, at 4.8 GB for this test) allocates far more.  Bytes
+/// count as well as allocations since a structure grown by doubling, as
+/// a cache per level was, makes few allocations of many bytes.  What
+/// reading the input and counting allocate is left out (it grows faster
+/// than the depth too, but it isn't the operators').  Counting
+/// allocations, unlike timing, doesn't depend on the machine.  (Go's put
+/// is quadratic in the depth, so this doesn't run Go.)
 #[test]
 fn deep_paths() {
     let Some(sup) = go_super() else {
         return;
     };
-    let depth = 9000;
-    let path = vec!["a"; depth].join(".");
-    let input = format!("{}1{}", "{a:".repeat(depth), "}".repeat(depth));
-    let queries = [
-        format!("put {path}:=2 | count()"),
-        format!("drop {path} | count()"),
-        format!(
-            "rename {}.b:={path} | count()",
-            vec!["a"; depth - 1].join(".")
-        ),
-        format!("cut {path} | count()"),
-    ];
-    for query in &queries {
-        let main = compile(&sup, query).unwrap();
-        let input = input.clone();
-        let out = std::thread::Builder::new()
-            .stack_size(1 << 20)
-            .spawn(move || run_rust(&main, &input))
-            .unwrap()
-            .join()
-            .unwrap();
-        assert_eq!(out, Ok(vec!["1".to_string()]), "{}", &query[..20]);
+    for op in ["put", "drop", "rename", "cut"] {
+        // Go can't encode the DAG of a cut much over 3,300 levels deep:
+        // its BSUP encoder takes 10,000 levels, and the record expression
+        // takes three a level.
+        let large = if op == "cut" { 3200 } else { 9000 };
+        let small = large / 8;
+        let s = deep_path_allocations(&sup, op, small)
+            .minus(deep_path_allocations(&sup, "pass", small));
+        let l = deep_path_allocations(&sup, op, large)
+            .minus(deep_path_allocations(&sup, "pass", large));
+        assert!(
+            l.count <= s.count * 9 + 1000 && l.bytes <= s.bytes * 9 + 100_000,
+            "{op}: {small} and {large} levels make {s:?} and {l:?}"
+        );
     }
 }
+
+/// The query for [`deep_paths`] of `op` (put, drop, rename, cut or pass)
+/// on a path `depth` levels deep.  It ends with `count(this)` rather than
+/// `count()`, for which the optimizer would remove a cut.
+fn deep_path_query(op: &str, depth: usize) -> String {
+    let path = vec!["a"; depth].join(".");
+    let op = match op {
+        "put" => format!("put {path}:=2"),
+        "drop" => format!("drop {path}"),
+        "rename" => format!("rename {}.b:={path}", vec!["a"; depth - 1].join(".")),
+        "cut" => format!("cut {path}"),
+        _ => "pass".to_string(),
+    };
+    format!("{op} | count(this)")
+}
+
+/// Runs the [`deep_path_query`] of `op` and `depth` on a value nested
+/// `depth` levels deep, and returns the allocations running it made.
+/// The runtime runs a query on threads of its own, so allocations are
+/// counted for the whole process, which runs only [`deep_path_child`].
+fn deep_path_allocations(sup: &Path, op: &str, depth: usize) -> Allocations {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "deep_path_child", "--ignored", "--nocapture"])
+        .env("SUPER", sup)
+        .env("DEEP_PATH", format!("{op} {depth}"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("allocations "))
+        .unwrap_or_else(|| {
+            panic!(
+                "{op} at depth {depth}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+    let (count, bytes) = line.split_once(' ').unwrap();
+    Allocations {
+        count: count.parse().unwrap(),
+        bytes: bytes.parse().unwrap(),
+    }
+}
+
+/// For [`deep_path_allocations`], which sets DEEP_PATH to the operator
+/// and the depth: runs the query on a thread with a 1 MiB stack and
+/// prints the allocations it made.
+#[test]
+#[ignore]
+fn deep_path_child() {
+    let (Some(sup), Ok(spec)) = (go_super(), std::env::var("DEEP_PATH")) else {
+        return;
+    };
+    let (op, depth) = spec.split_once(' ').unwrap();
+    let depth: usize = depth.parse().unwrap();
+    let input = format!("{}1{}", "{a:".repeat(depth), "}".repeat(depth));
+    let main = compile(&sup, &deep_path_query(op, depth)).unwrap();
+    let start = allocations();
+    let out = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || run_rust(&main, &input))
+        .unwrap()
+        .join()
+        .unwrap();
+    let end = allocations();
+    assert_eq!(out, Ok(vec!["1".to_string()]), "{op} at depth {depth}");
+    println!(
+        "allocations {} {}",
+        end.count - start.count,
+        end.bytes - start.bytes
+    );
+}
+
+/// Counts the allocations made by the process and the bytes they ask for
+/// (as superdb-compiler's tests/optimizer_limits.rs counts them for a
+/// thread).
+struct CountingAlloc;
+
+/// The number of allocations (and reallocations) made, and the bytes they
+/// asked for.
+#[derive(Clone, Copy, Debug)]
+struct Allocations {
+    count: u64,
+    bytes: u64,
+}
+
+impl Allocations {
+    /// The allocations of `self` beyond those of `base`.
+    fn minus(self, base: Allocations) -> Allocations {
+        Allocations {
+            count: self.count.saturating_sub(base.count),
+            bytes: self.bytes.saturating_sub(base.bytes),
+        }
+    }
+}
+
+static COUNT: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn allocations() -> Allocations {
+    Allocations {
+        count: COUNT.load(Ordering::Relaxed),
+        bytes: BYTES.load(Ordering::Relaxed),
+    }
+}
+
+fn count_allocation(bytes: usize) {
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_allocation(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count_allocation(size);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAlloc = CountingAlloc;

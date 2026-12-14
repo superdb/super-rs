@@ -1961,7 +1961,15 @@ differences.
   (skipped in Go: "dynamic fields are unimplemented in vam").  A name
   that's an error gives `rename: <message>`, one that isn't a string is
   cast to one, and a missing field gives the vector runtime's
-  `no such field` error.
+  `no such field` error.  Where a name can't be computed because the
+  path before it doesn't lead to a record (or a map with string keys),
+  as for `rename x[x.k]:=x.a` on `{x:1}` or `{y:1}`, the value is
+  unchanged, as it is when a static path is absent.  In a union,
+  each member is renamed on its own, so members that aren't records
+  are unchanged.  On a map with string keys, Rust renames the key, as
+  it does for a static path: `rename this[n]:=a` on
+  `map{"n":"c","a":"v"}` gives `map{"c":"v","n":"c"}`, where Go (which
+  doesn't crash here) leaves the map unchanged.
 - Where: `crates/superdb-runtime/src/expr/renamer.rs` and
   `expr/lval.rs`; the cases in `crates/superdb-runtime/tests/recordops.rs`
   (`DIVERGENT`).  Go's `runtime/expr/renamer.go`.  Not yet fixed in Go.
@@ -2010,9 +2018,32 @@ differences.
   record member whose fields are all dropped becomes `{}`.  put wraps
   an error around each value of a member that isn't a record, keeping
   the value's union type, as Go does.
+- Maps with string keys in unions are the same: Go's put, drop and
+  rename treat them as values that aren't maps, and Rust changes them
+  as it does maps outside unions.  `put c:=1` on
+  `map{"a":1}::(map{string:int64}|int64)` gives `map{"a":1,"c":1}` in
+  Rust and `error({message:"put: not a record",...})` in Go.
 - Where: `crates/superdb-runtime/src/expr/putter.rs`, `expr/dropper.rs`
   (`drop_union`) and `expr/renamer.rs` (`rename_union`), with
   `as_union` and `rebuild_union` in `expr/mapspread.rs`; the cases in
   `crates/superdb-runtime/tests/recordops.rs` (`DIVERGENT`).  Go's
   `runtime/expr/putter.go`, `dropper.go` and `renamer.go`.  Not yet
   fixed in Go.
+
+## rename: renaming nothing in a map keeps its type (Rust behavior we keep)
+
+- What: a rename that changes nothing inside a map with string keys
+  narrows the map's value type in Go but not in Rust:
+  `echo 'map{"a":{},"x":1::(int64|string)}' | super -s -c 'rename x.c:=x.a' -`
+  gives `map{"a":{},"x":1}` in Go and
+  `map{"a":{},"x":1}::map{string:int64|string|{}}` in Rust.  Go's
+  `renameMap` rebuilds the map's values even when nothing in them is
+  renamed, and the rebuilt union has only the types present.  Rust
+  gives the value unchanged when nothing is renamed, the same
+  principle as the fix for "rename: renaming nothing drops a record's
+  type name" above.  (drop still narrows the type in this case, in
+  both Go and Rust, and is left as it is.)
+- Where: `Renamer::rename_map` and `rename_path` in
+  `crates/superdb-runtime/src/expr/renamer.rs`; the case in
+  `crates/superdb-runtime/tests/recordops.rs` (`DIVERGENT`).  Go's
+  `runtime/expr/renamer.go`.

@@ -41,23 +41,31 @@ impl Lval {
     }
 
     /// Go's `Eval`, for each value of `this`: the path of each value, or
-    /// the error that computing it gave.
-    pub fn eval(&mut self, rctx: &Context, this: &Any) -> Vec<Result<Vec<String>, String>> {
+    /// the error that computing it gave, or `None` if the path doesn't
+    /// apply to the value.  A path doesn't apply where computing an
+    /// element fails and the path before that element doesn't lead to a
+    /// record or a map with string keys (e.g., `x[x.k]` where `x` is an
+    /// integer or is missing), so the value has no field there to rename,
+    /// as when a static path is absent.
+    pub fn eval(&mut self, rctx: &Context, this: &Any) -> Vec<LvalPath> {
         let n = this.len() as usize;
-        let mut paths: Vec<Result<Vec<String>, String>> = vec![Ok(Vec::new()); n];
+        let mut paths: Vec<LvalPath> = vec![Ok(Some(Vec::new())); n];
         for elem in &mut self.elems {
             match elem {
                 LvalElem::Static(name) => {
-                    for p in paths.iter_mut().flatten() {
-                        p.push(name.clone());
+                    for p in paths.iter_mut() {
+                        if let Ok(Some(path)) = p {
+                            path.push(name.clone());
+                        }
                     }
                 }
                 LvalElem::Expr(e) => {
                     let names = eval_names(rctx, e, this);
-                    for (p, name) in paths.iter_mut().zip(names) {
-                        if let Ok(path) = p {
+                    for (slot, (p, name)) in paths.iter_mut().zip(names).enumerate() {
+                        if let Ok(Some(path)) = p {
                             match name {
                                 Ok(name) => path.push(name),
+                                Err(_) if !leads_to_fields(this, slot, path) => *p = Ok(None),
                                 Err(err) => *p = Err(err),
                             }
                         }
@@ -66,6 +74,37 @@ impl Lval {
             }
         }
         paths
+    }
+}
+
+/// The path an lval gives for a value: see [`Lval::eval`].
+pub type LvalPath = Result<Option<Vec<String>>, String>;
+
+/// Reports whether `path` leads, in the value of `this` at `slot`, to a
+/// record or to a map with string keys.
+fn leads_to_fields(this: &Any, slot: usize, path: &[String]) -> bool {
+    let Ok(val) = to_value(this, slot as u32) else {
+        return false;
+    };
+    let mut v = deref(&val);
+    for name in path {
+        let next = match v {
+            Value::Record(fields) => fields.iter().find(|(f, _)| f == name).map(|(_, v)| v),
+            Value::Map(k, _, entries) if *k.under() == Type::STRING => entries
+                .iter()
+                .find(|(key, _)| matches!(deref(key), Value::String(s) if s == name))
+                .map(|(_, v)| v),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        v = deref(next);
+    }
+    match v {
+        Value::Record(_) => true,
+        Value::Map(k, _, _) => *k.under() == Type::STRING,
+        _ => false,
     }
 }
 

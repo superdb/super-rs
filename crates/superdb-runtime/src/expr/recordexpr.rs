@@ -16,8 +16,9 @@ use superdb_vector::{
     APPLY_NONE, Any, Error as ErrorVec, Map, Record, pick, push_view_or_const, under,
 };
 
+use super::dot::{DotEntity, DotExpr};
 use super::mapspread::{map_to_records, put_map, string_keyed_map};
-use super::{BoxEval, CATCH_ERROR, CATCH_NULL, Evaluator, SuperDefuse, apply_all, catch};
+use super::{BoxEval, CATCH_ERROR, CATCH_NULL, Evaluator, SuperDefuse, This, apply_all, catch};
 use crate::context::Context;
 
 /// An element of a record expression (Go's `RecordElem`).
@@ -26,6 +27,35 @@ pub enum RecordElem {
     Field(String, BoxEval),
     /// A spread of a record's fields (Go's `SpreadElem`).
     Spread(BoxEval),
+    /// In a put record expression, a spread of the value being put into,
+    /// which is always the first element (see [`RecordExpr::new_put`]).
+    Base,
+    /// In a put record expression, a field whose value is a nested put
+    /// record expression, which puts into this field of the value being
+    /// put into (see [`PutField`]).
+    Put(String, Box<PutField>),
+}
+
+/// A nested put record expression: for `put a.b:=x`, the value of field
+/// `a` is `{...this.a, b:x}`.  Go spells out `this.a` (and `this.a.b` a
+/// level down, and so on), which makes a path d levels deep take d²
+/// field names and accesses in all.  Here the value being put into at
+/// each level is the field of the one a level up, so each level accesses
+/// one field.
+pub struct PutField {
+    /// The access of the field (as `this.<name>`) in the value being put
+    /// into a level up.
+    dot: DotExpr,
+    /// The record expression, whose value being put into is that field.
+    rec: RecordExpr,
+}
+
+impl PutField {
+    /// A put into field `name`, by the put record expression `rec`.
+    pub fn new(rctx: &Arc<Context>, name: &str, rec: RecordExpr) -> PutField {
+        let dot = DotExpr::new(rctx, DotEntity::Other(Box::new(This)), name, false, false);
+        PutField { dot, rec }
+    }
 }
 
 /// A record expression (Go's `recordExpr`).
@@ -50,14 +80,16 @@ impl RecordExpr {
     }
 
     /// Go's `NewPutRecordExpr`: a record expression for the put operator,
-    /// whose first element spreads the value being put into.  When that
-    /// value is a map with string keys, the result is the map with the
-    /// fields' keys set rather than a record.
-    pub fn new_put(rctx: &Arc<Context>, elems: Vec<RecordElem>) -> RecordExpr {
-        RecordExpr {
-            put: true,
-            ..RecordExpr::new(rctx, elems)
-        }
+    /// which starts by spreading the value being put into (a
+    /// [`RecordElem::Base`] put in front of `elems`) and then adds
+    /// `elems`.  When that value is a map with string keys, the result is
+    /// the map with the fields' keys set rather than a record.  At the top
+    /// level, the value being put into is `this`.
+    pub fn new_put(rctx: &Arc<Context>, mut elems: Vec<RecordElem>) -> RecordExpr {
+        elems.insert(0, RecordElem::Base);
+        let mut rec = RecordExpr::new(rctx, elems);
+        rec.put = true;
+        rec
     }
 
     /// Go's `mapToRecords` method: a map with string keys spreads its keys
@@ -87,7 +119,7 @@ impl RecordExpr {
             return self.put_map_from(1, &m, &vecs[1..]);
         }
         for (k, vec) in vecs.iter().enumerate() {
-            if !matches!(self.elems[k], RecordElem::Spread(_)) {
+            if !matches!(self.elems[k], RecordElem::Spread(_) | RecordElem::Base) {
                 continue;
             }
             if let Any::Union(u) = under(vec) {
@@ -106,7 +138,7 @@ impl RecordExpr {
             let vec = catch(&self.rctx.sctx, CATCH_ERROR | CATCH_NULL, vec, "")
                 .unwrap_or_else(|| vec.clone());
             match &self.elems[k] {
-                RecordElem::Field(name, _) => {
+                RecordElem::Field(name, _) | RecordElem::Put(name, _) => {
                     // Only pure nones disappear in record expressions.
                     // Named nones survive in their named type.
                     if vec.typ() == Type::NONE {
@@ -115,7 +147,7 @@ impl RecordExpr {
                     }
                     fields.add_or_update(name, vec);
                 }
-                RecordElem::Spread(_) => fields.spread(&vec),
+                RecordElem::Spread(_) | RecordElem::Base => fields.spread(&vec),
             }
         }
         // The record type fails if a field's type can't be translated into
@@ -220,12 +252,12 @@ impl RecordExpr {
         };
         for (k, vec) in vecs.iter().enumerate() {
             match &self.elems[start + k] {
-                RecordElem::Field(name, _) => {
+                RecordElem::Field(name, _) | RecordElem::Put(name, _) => {
                     let vec = catch(sctx, CATCH_ERROR | CATCH_NULL, vec, "")
                         .unwrap_or_else(|| vec.clone());
                     set(name, vec);
                 }
-                RecordElem::Spread(_) => {
+                RecordElem::Spread(_) | RecordElem::Base => {
                     let mut u = under(vec).clone();
                     if let Any::Union(union) = &u {
                         u = Any::Dynamic(union.dynamic().clone());
@@ -265,36 +297,60 @@ fn is_string_keyed_map(typ: &Type) -> bool {
     matches!(view(typ.under()), TypeView::Map(k, _) if *k.under() == Type::STRING)
 }
 
-impl Evaluator for RecordExpr {
-    fn eval(&mut self, this: &Any) -> Any {
+impl RecordExpr {
+    /// Evaluates the expression on `this`, where `base` is the value being
+    /// put into (for a put record expression; ignored otherwise), defusing
+    /// spread values with `defuse`.  Nested put record expressions share
+    /// their parent's `defuse`, whose cache of which types have super
+    /// types then serves every level: with a cache per level, each would
+    /// check the whole type below it, d² checks in all for d levels.
+    fn eval_at(&mut self, this: &Any, base: &Any, defuse: &mut SuperDefuse) -> Any {
         if self.elems.is_empty() {
             let typ = self.rctx.sctx.must_lookup_type_record(vec![]);
             return Record::new(typ, vec![], this.len()).into();
         }
         let mut elem_vecs = Vec::with_capacity(self.elems.len());
-        for (k, elem) in self.elems.iter_mut().enumerate() {
+        for elem in self.elems.iter_mut() {
             let vec = match elem {
                 RecordElem::Field(_, e) => e.eval(this),
+                // The value being put into, which stays a map if it's a
+                // map (see eval_elems).
+                RecordElem::Base => defuse.eval(base),
+                RecordElem::Put(_, p) => {
+                    let base = p.dot.eval(base);
+                    // Nested put record expressions recurse.
+                    superdb_vector::stack::grow(|| p.rec.eval_at(this, &base, defuse))
+                }
                 RecordElem::Spread(e) => {
-                    let vec = self.defuse.eval(&e.eval(this));
-                    if self.put && k == 0 {
-                        // The value being put into, which stays a map if
-                        // it's a map (see eval_elems).
-                        vec
-                    } else {
-                        // A map with string keys spreads its keys as
-                        // fields.
-                        let sctx = &self.rctx.sctx;
-                        apply_all(
-                            APPLY_NONE,
-                            |vecs| RecordExpr::map_to_records(sctx, &vecs[0]),
-                            vec![vec],
-                        )
-                    }
+                    let vec = defuse.eval(&e.eval(this));
+                    // A map with string keys spreads its keys as fields.
+                    let sctx = &self.rctx.sctx;
+                    apply_all(
+                        APPLY_NONE,
+                        |vecs| RecordExpr::map_to_records(sctx, &vecs[0]),
+                        vec![vec],
+                    )
                 }
             };
             elem_vecs.push(vec);
         }
         apply_all(APPLY_NONE, |vecs| self.eval_elems(vecs), elem_vecs)
+    }
+}
+
+impl Evaluator for RecordExpr {
+    fn eval(&mut self, this: &Any) -> Any {
+        let mut defuse = std::mem::replace(&mut self.defuse, SuperDefuse::new(&self.rctx));
+        let out = self.eval_at(this, this, &mut defuse);
+        self.defuse = defuse;
+        out
+    }
+}
+
+impl Drop for RecordExpr {
+    /// Drops nested put record expressions without overflowing the stack.
+    fn drop(&mut self) {
+        let elems = std::mem::take(&mut self.elems);
+        superdb_vector::stack::grow(|| drop(elems))
     }
 }

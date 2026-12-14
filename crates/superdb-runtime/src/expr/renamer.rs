@@ -17,11 +17,11 @@ use std::sync::Arc;
 use superdb::Field;
 use superdb_vector::types::{Type, TypeView, record_fields, view};
 use superdb_vector::{
-    APPLY_NONE, Any, Dynamic, Error as ErrorVec, Kind, Map, Record, StringVec, Union, combine,
-    pick, push_view_or_const, under,
+    APPLY_NONE, Any, Dict, Dynamic, Error as ErrorVec, Kind, Map, Record, StringVec, Union,
+    combine, pick, push_view_or_const, under,
 };
 
-use super::lval::{Lval, check_rename_field};
+use super::lval::{Lval, LvalPath, check_rename_field};
 use super::mapspread::{
     Entries, as_union, map_keys, new_map_like, rebuild_map, rebuild_union, string_keyed_map,
 };
@@ -79,7 +79,14 @@ impl Renamer {
             let paths = paths.clone();
             return self.rename_static(vec, &paths);
         }
-        if !matches!(under(vec).kind(), Kind::Record | Kind::Union | Kind::Map) {
+        // A union's members are renamed one by one, so that those that
+        // aren't records or maps are unchanged, as they are outside unions.
+        if let Some(u) = as_union(vec) {
+            let d = u.dynamic();
+            let members = d.values.iter().map(|m| self.eval_one(m)).collect();
+            return rebuild_union(&self.rctx.sctx, d.tags.clone(), members);
+        }
+        if !matches!(under(vec).kind(), Kind::Record | Kind::Map) {
             return vec.clone();
         }
         // Go evaluates an lval with an expression on a value with no
@@ -380,16 +387,21 @@ impl Evaluator for Renamer {
 
 /// The renames of the value at `slot`, from the paths of each lval at each
 /// slot, or the error message that evaluating or checking them gives (Go's
-/// `evalFields`, with its errors prefixed as `EvalToValAndError` does).
+/// `evalFields`, with its errors prefixed as `EvalToValAndError` does).  A
+/// rename whose paths don't apply to the value (see [`Lval::eval`]) is
+/// left out.
 fn renames_at(
-    srcs: &[Vec<Result<Vec<String>, String>>],
-    dsts: &[Vec<Result<Vec<String>, String>>],
+    srcs: &[Vec<LvalPath>],
+    dsts: &[Vec<LvalPath>],
     slot: usize,
 ) -> Result<Renames, String> {
     let mut out: Renames = (Vec::new(), Vec::new());
     for (src, dst) in srcs.iter().zip(dsts) {
         let src = src[slot].clone().map_err(|e| format!("rename: {e}"))?;
         let dst = dst[slot].clone().map_err(|e| format!("rename: {e}"))?;
+        let (Some(src), Some(dst)) = (src, dst) else {
+            continue;
+        };
         check_rename_field(&src, &dst).map_err(|e| format!("rename: {e}"))?;
         out.0.push(src);
         out.1.push(dst);
@@ -471,14 +483,27 @@ fn change_type(rec: &Record, typ: &Type) -> Record {
     superdb_vector::stack::grow(|| {
         let mut fields = rec.fields.clone();
         for (i, f) in record_fields(typ).iter().enumerate() {
-            if let TypeView::Record(_) = view(&f.ty)
-                && let Any::Record(inner) = push_view_or_const(&rec.fields[i])
-            {
-                fields[i] = change_type(&inner, &f.ty).into();
+            if let TypeView::Record(_) = view(&f.ty) {
+                fields[i] = change_vec_type(&rec.fields[i], &f.ty);
             }
         }
         Record::new(typ.clone(), fields, rec.len())
     })
+}
+
+/// [`change_type`] for a vector of records, which may be under a view, a
+/// constant or a dict.  A dict keeps its index and gets its records with
+/// type `typ`.  (Go's `ChangeType` panics on a dict.)
+fn change_vec_type(vec: &Any, typ: &Type) -> Any {
+    if let Any::Dict(d) = vec {
+        let any = change_vec_type(&d.any, typ);
+        return Dict::new(any, d.index.clone(), d.counts.clone()).into();
+    }
+    match push_view_or_const(vec) {
+        Any::Record(rec) => change_type(&rec, typ).into(),
+        // Values of a plain record type are in one of the above.
+        other => panic!("rename: values of a record type in a {:?}", other.kind()),
+    }
 }
 
 /// Go's `complement`: the slots of a vector of length `n` that aren't in
@@ -499,4 +524,35 @@ fn complement(slots: &[u32], n: u32) -> Vec<u32> {
 /// Go's `rowOf`: the index of the map whose entries include `off`.
 fn row_of(offsets: &[u32], off: u32) -> u32 {
     offsets[1..].partition_point(|&end| end <= off) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::merge::tests::{sups, vec_of};
+
+    /// Renaming a field of a record nested in a dict changes the type of
+    /// the dict's records and keeps its index.
+    #[test]
+    fn change_type_of_dict() {
+        let sctx = superdb::Context::new();
+        let distinct = vec_of(&sctx, &["{a:1}", "{a:2}"]);
+        let dict: Any = Dict::new(distinct, vec![1, 0, 1], vec![1, 2]).into();
+        let rec = Record::new(
+            sctx.lookup_type_record(vec![Field::new("x", dict.typ())])
+                .unwrap(),
+            vec![dict],
+            3,
+        );
+        let src = vec![vec!["x".to_string(), "a".to_string()]];
+        let dst = vec![vec!["x".to_string(), "b".to_string()]];
+        let typ = compute_type(&sctx, &rec.typ, &src, &dst).unwrap();
+        let out = change_type(&rec, &typ);
+        let Any::Dict(d) = &out.fields[0] else {
+            panic!("not a dict: {:?}", out.fields[0].kind())
+        };
+        assert_eq!(d.index, [1, 0, 1]);
+        assert_eq!(d.any.typ(), record_fields(&typ)[0].ty);
+        assert_eq!(sups(&out.into()), ["{x:{b:2}}", "{x:{b:1}}", "{x:{b:2}}"]);
+    }
 }
