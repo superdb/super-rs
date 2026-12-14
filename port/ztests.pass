@@ -632,6 +632,10 @@ runtime/ztests/expr/slice.yaml/3  4025042b
 runtime/ztests/expr/slice.yaml/4  9c125d80
 runtime/ztests/expr/spread-map.yaml/2  70718a7c
 runtime/ztests/expr/super-all.yaml/2  a497fd01
+runtime/ztests/expr/type-assertion.yaml/10  120bf0d5
+runtime/ztests/expr/type-assertion.yaml/11  d2f5335c
+runtime/ztests/expr/type-assertion.yaml/12  566285ee
+runtime/ztests/expr/type-assertion.yaml/6  c16bbb2e
 runtime/ztests/expr/type-assertion.yaml/8  c3347016
 runtime/ztests/expr/udf-mutual-recursion.yaml/2  aad7ef6e
 runtime/ztests/expr/unary-not.yaml  8f4bcb98

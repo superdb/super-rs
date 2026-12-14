@@ -2110,3 +2110,80 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/index.rs` (`lookup_map`);
   Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
+
+## cast: a net keeps the address bits outside its prefix (Go bug, fixed in Rust)
+
+- What: Go's cast of a string to a net keeps the address as written,
+  with bits set past the prefix, though it formats the net masked:
+
+      super -s -c 'values "10.1.2.3/8"::net, "10.1.2.3/8"::net::string, "10.1.2.3/8"::net == 10.0.0.0/8'
+
+  gives `10.0.0.0/8`, `"10.1.2.3/8"` and `false`, so two nets that
+  print alike differ, and the hidden bits survive a trip through BSUP.
+  A net literal (`10.1.2.3/8`) is masked when it's parsed.  Rust masks
+  the cast's net too, which gives `10.0.0.0/8`, `"10.0.0.0/8"` and
+  `true`.
+- Why: a value that prints as one net and compares and casts as
+  another is a bug.
+- Where: `crates/superdb-runtime/src/expr/cast/strconv.rs`
+  (`parse_prefix`), used by `cast/ip.rs`; Go's
+  `runtime/expr/cast/ip.go` (`castToNet`, which keeps
+  `netip.ParsePrefix`'s result unmasked).  Checked by `go_bugs_fixed`
+  in `crates/superdb-runtime/tests/cast.rs`.  Not yet fixed in Go.
+
+## upcast: a view of named values to an option type recurses forever (Go bug, fixed in Rust)
+
+- What: Go's upcast to an option type pushes a view of values of a
+  named type down with `PushViewOrConst`, which returns the view
+  unchanged, and calls itself on it again until the stack overflows.
+  Such a view appears when a batch casts values of a named type to
+  several types, e.g.
+
+      printf 'type mystr=string\n{a:"a"::mystr,b:<enum(x)>}\n{a:"a"::mystr,b:<option(int64)>}\n' |
+        super -s -c 'values upcast(a,b)' -
+
+  crashes ("goroutine stack exceeds 1000000000-byte limit"), though
+  each row alone gives an error.  The Rust port had the same loop (the
+  view under the name is pushed, but the name wrapped around it isn't),
+  and overflowed its stack too.  Rust now pushes the view under the
+  name, keeps the name, and gives each row's result alone:
+  `error({message:"upcast: value not a subtype of enum(x)",on:"a"::mystr})`
+  and the same for `option(int64)`.
+- Why: a crash is a bug, and a result must not depend on the batch.
+- Where: `crates/superdb-runtime/src/expr/function/fuse.rs`
+  (`Upcast::to_option`); Go's `runtime/expr/function/upcast.go`
+  (`toOption`).  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/cast.rs`.  Not yet fixed in Go.
+
+## downcast: a result per element panics in a batch (Go bug, fixed in Rust)
+
+- What: a consequence of the downcast bug in "functions: wrong
+  results" (a result per element instead of per list when every
+  element fails): with other results in the same record, the extra
+  results make Go's record expression panic.
+
+      printf '{a:[1.5::(float64|string),[1,"a"]],b:<[[int64]]>}\n{a:[[1],[2]],b:<[string]>}\n' |
+        super -s -c 'values {d:downcast(a,b),t:typeof(downcast(a,b))}' -
+
+  panics ("slice bounds out of range [:3] with capacity 2").  Rust gives
+  a result per row.
+- Where: `crates/superdb-runtime/src/expr/downcast.rs`; Go's
+  `runtime/expr/downcast.go`.  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/cast.rs`.  Not yet fixed in Go.
+
+## cast: an empty container cast to a string keeps its type
+
+- What: Go casts a value to a string by formatting it as SUP at the top
+  level, where it leaves out the type of an empty container (see "SUP:
+  an empty container at the top level loses its type"), so
+  `[]::[int64]` casts to `"[]"` and `map{}::map{string:int64}` to
+  `"map{}"`.  Rust's formatter keeps the type, so they cast to
+  `"[]::[int64]"` and `"map{}::map{string:int64}"`, which cast back to
+  the same values.  The same goes for casts to bytes and errors, and
+  for the ztests `runtime/ztests/expr/cast/map.yaml` and
+  `cast/record-to-map.yaml/1`, which print such empty containers at
+  the top level, so they're on the skip list.
+- Where: `crates/superdb/src/sup/formatter.rs`, used by
+  `crates/superdb-runtime/src/expr/cast/string.rs`.  The cast
+  differential test (`crates/superdb-runtime/tests/cast.rs`) lists the
+  case as an expected difference.
