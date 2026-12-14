@@ -271,6 +271,8 @@ impl SuperDefuse {
         let (mut key_err_count, mut val_err_count) = (0, 0);
         let mut err_indexes: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
         let mut tags = vec![0u32; m.len() as usize];
+        // i indexes the offsets, the key and value tags and tags alike.
+        #[allow(clippy::needless_range_loop)]
         for i in 0..m.len() as usize {
             let offlen = m.offsets[i + 1] - m.offsets[i];
             let (key_err, val_err) = (keys.tags[i] == 1, vals.tags[i] == 1);
