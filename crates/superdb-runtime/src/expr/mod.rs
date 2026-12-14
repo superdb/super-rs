@@ -3,6 +3,8 @@
 //! | Module         | Go source                                        |
 //! |----------------|--------------------------------------------------|
 //! | this module    | `eval.go` (`Evaluator`, `Catch*`), `This` in `dot.go` |
+//! | [`agg`]        | `agg/` (aggregate functions)                     |
+//! | [`aggregator`] | `aggregator.go`                                  |
 //! | [`call`]       | `Call` in `eval.go`                              |
 //! | [`cast`]       | the `cast` package                               |
 //! | [`function`]   | the `function` package                           |
@@ -20,6 +22,8 @@
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
 //! | [`typeassert`] | `IsType` in `typeassert.go`                      |
 
+pub mod agg;
+pub mod aggregator;
 pub mod call;
 pub mod cast;
 pub mod coerce;
