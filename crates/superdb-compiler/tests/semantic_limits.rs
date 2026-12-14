@@ -3,6 +3,7 @@
 //! returns must clone, compare, marshal and drop there too.
 
 mod cputime;
+mod depth;
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -51,6 +52,8 @@ fn shape_parts(shape: &str) -> (&'static str, &'static str, &'static str) {
         "conds" => ("b ? x : (", "x", ")"),
         "subqueries" => ("(values ", "x", ")"),
         "fstrings" => ("f\"{", "x", "}\""),
+        // Not in SHAPES: quadratic (see deepest_lambdas_compile_on_a_tiny_stack).
+        "lambdas" => ("map([1], lambda y:", "y", ")"),
         _ => panic!("unknown shape {shape}"),
     }
 }
@@ -131,14 +134,11 @@ const QUADRATIC: &[&str] = &[
 #[test]
 fn deepest_queries_compile_on_a_small_stack() {
     for shape in SHAPES.iter().filter(|s| !QUADRATIC.contains(s)) {
-        // The deepest nesting the parser accepts for the shape, within a
-        // factor of two.
-        let mut n = parser::MAX_DEPTH;
-        while !compile_on_small_stack(nested(shape, n), true) {
-            n /= 2;
-            assert!(n > 0, "{shape}: no depth parses");
-        }
+        // The deepest nesting the parser accepts for the shape: dropping
+        // a scope chain (lambdas) recursively overflows only near it.
+        let n = depth::deepest(|n| nested(shape, n));
         assert!(n >= parser::MAX_DEPTH / 8, "{shape}: only {n} levels parse");
+        assert!(compile_on_small_stack(nested(shape, n), true));
     }
 }
 
@@ -154,6 +154,18 @@ fn quadratic_queries_compile_on_a_tiny_stack() {
             "{shape}: doesn't parse"
         );
     }
+}
+
+/// Each lambda nests a scope in the one around it.  Looking names up
+/// through them makes the semantic pass quadratic in their depth (in Go
+/// too), so they're tested apart, at the deepest nesting the parser
+/// accepts on a stack just bigger than the semantic pass's red zone,
+/// where dropping the chain of scopes recursively would overflow.
+#[test]
+fn deepest_lambdas_compile_on_a_tiny_stack() {
+    let n = depth::deepest(|n| nested("lambdas", n));
+    assert!(n >= parser::MAX_DEPTH / 2, "lambdas: only {n} levels parse");
+    assert!(compile_on_stack(nested("lambdas", n), true, 256 << 10));
 }
 
 /// The best of three CPU times to marshal the DAG of `shape` nested `n` times.

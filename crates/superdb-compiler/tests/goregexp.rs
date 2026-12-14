@@ -9,9 +9,8 @@
 //! 1.27 or later (its `Regexp.Equal` compares case folding), which
 //! `goregexp/go.mod` asks for.
 //!
-//! goregexp's Unicode tables (`\p{...}`) come from regex_syntax, whose
-//! Unicode version differs from Go's, so the classes of a pattern with
-//! `\p` or `\P` in it are compared without their characters.
+//! goregexp's Unicode tables are generated from Go 1.27's, so classes are
+//! compared exactly, characters and all.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -57,7 +56,7 @@ fn compare(what: &str, patterns: &[String], want: &[String]) {
     let mut bad = Vec::new();
     for (p, w) in patterns.iter().zip(want) {
         let got = goregexp::dump(p);
-        if !same(p, &got, w) {
+        if got != *w {
             bad.push(format!("  pattern {p:?}\n    go:   {w}\n    rust: {got}"));
         }
     }
@@ -68,35 +67,6 @@ fn compare(what: &str, patterns: &[String], want: &[String]) {
         patterns.len(),
         bad[..bad.len().min(20)].join("\n")
     );
-}
-
-/// Whether goregexp's dump `got` of `pattern` is Go's `want`, ignoring the
-/// characters of classes where `pattern` uses Unicode tables.
-fn same(pattern: &str, got: &str, want: &str) -> bool {
-    if pattern.contains("\\p") || pattern.contains("\\P") {
-        mask_classes(got) == mask_classes(want)
-    } else {
-        got == want
-    }
-}
-
-/// `dump` with the characters of each class (op 4) dropped.
-fn mask_classes(dump: &str) -> String {
-    let mut out = String::new();
-    let mut rest = dump;
-    while let Some(i) = rest.find('[') {
-        let (head, tail) = rest.split_at(i);
-        out.push_str(head);
-        let end = tail.find(']').unwrap() + 1;
-        let class = head
-            .rsplit(['(', ','])
-            .next()
-            .is_some_and(|node| node.starts_with("4/"));
-        out.push_str(if class { "[..]" } else { &tail[..end] });
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 #[test]
@@ -178,6 +148,11 @@ const PIECES: &[&str] = &[
     "\\PN",
     "\\pX",
     "\\p{^Lu}",
+    "\\pC",
+    "\\p{Sidetic}",
+    "(?i)\\p{Lc}",
+    "(?i)\\pL",
+    "(?i)[\u{a7d3}]",
     "[a-c]",
     "[^a]",
     "[a-\\d]",

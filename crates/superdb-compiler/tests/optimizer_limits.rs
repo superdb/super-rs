@@ -4,6 +4,7 @@
 //! the semantic pass alone).
 
 mod cputime;
+mod depth;
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -154,16 +155,15 @@ fn optimize_on_stack(text: String, parallel: usize, size: usize) -> Option<Durat
 #[test]
 fn deepest_queries_optimize_on_a_small_stack() {
     for shape in SHAPES.iter().filter(|s| !QUADRATIC.contains(s)) {
-        // The deepest nesting the semantic pass accepts for the shape,
-        // within a factor of two.
-        let mut n = parser::MAX_DEPTH;
-        while optimize_on_small_stack(nested(shape, n), 1).is_none() {
-            n /= 2;
-            assert!(n > 0, "{shape}: no depth analyzes");
-        }
+        // The deepest nesting the parser accepts for the shape.
+        let n = depth::deepest(|n| nested(shape, n));
         assert!(
             n >= parser::MAX_DEPTH / 16,
-            "{shape}: only {n} levels analyze"
+            "{shape}: only {n} levels parse"
+        );
+        assert!(
+            optimize_on_small_stack(nested(shape, n), 1).is_some(),
+            "{shape}: {n} levels don't analyze"
         );
     }
 }

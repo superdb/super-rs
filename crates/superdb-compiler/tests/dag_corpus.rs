@@ -1183,8 +1183,6 @@ fn same_values(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Returns the path to the first place where `a` and `b` differ and the
-/// values there.
 /// Appends every difference between `a` and `b` to `out`, as
 /// [`first_difference`] finds the first: the paths where they differ, with
 /// a value from each.  Where arrays differ in length, it lists their
@@ -1223,6 +1221,8 @@ fn differences(a: &Value, b: &Value, path: String, out: &mut Vec<(String, String
     out.push((p, x, y));
 }
 
+/// Returns the path to the first place where `a` and `b` differ and the
+/// values there.
 fn first_difference(a: &Value, b: &Value, path: String) -> (String, String, String) {
     match (a, b) {
         (Value::Record(fa), Value::Record(fb))

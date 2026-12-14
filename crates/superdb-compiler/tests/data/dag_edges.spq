@@ -393,3 +393,12 @@ from 'a.csup' | where a ~ '^a(?:$|\\z)b'
 values 1 | fork (fork (values 1) (values 2)) (values 3) | aggregate s:=sum(this)
 from 'a.json' | fork (values 1) (values 2) | aggregate s:=sum(this)
 from 'a.json' | fork (where a==1) (where b==1) | aggregate s:=sum(x) by k
+from 'a.csup' | where a ~ '[x\\pC]'
+from 'a.csup' | where a ~ '^ab[c\\pC]'
+from 'a.csup' | where a ~ '^abc(?:\\P{C}|x)*$'
+from 'a.csup' | where a ~ '^ab[c\\p{Sidetic}]'
+from 'a.csup' | where a ~ '^ab[c\\p{Tai_Yo}\\p{Cs}]'
+from 'a.csup' | where a ~ '(?i)[ꟓ]'
+from 'a.csup' | where a ~ 'x(?i)ꟓ'
+from 'a.csup' | where a ~ '^ab(?i)\\p{Lc}'
+from 'a.csup' | where a ~ '^ab[(?i)\\p{Lc}]'

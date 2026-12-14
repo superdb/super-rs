@@ -14,17 +14,17 @@
 //! allocation count gates the size and height limits) carry over.
 //!
 //! Go's Unicode tables (for `\p{...}`) and its simple case folding
-//! (`unicode.SimpleFold`) come from `regex_syntax`, whose Unicode version
-//! may differ from Go's.  A class's characters matter here only where a
-//! class of one character becomes a literal and where the factoring
-//! compares classes.
+//! (`unicode.SimpleFold`) are generated from Go 1.27's (Unicode 17.0), in
+//! [`gounicode`].  A class's characters matter here where a class of one
+//! character becomes a literal, where the factoring compares classes, and
+//! where the optimizer turns a pattern into a string match.
 //!
 //! [`parse`] gives the simplified tree as a [`Node`], which keeps only the
 //! top of the tree that the optimizer looks at.
 
 use std::collections::HashMap;
 
-use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
+mod gounicode;
 
 use crate::semantic::grow;
 
@@ -1351,13 +1351,13 @@ impl Parser {
             sign = -sign;
             name = n;
         }
-        let Some((tab, tsign)) = unicode_table(name) else {
+        let Some((tab, fold, tsign)) = unicode_table(name) else {
             return Err(Error(Code::InvalidCharRange));
         };
         if tsign < 0 {
             sign = -sign;
         }
-        if self.flags & FOLD_CASE == 0 {
+        if self.flags & FOLD_CASE == 0 || !fold {
             if sign > 0 {
                 append_class(&mut r, &tab);
             } else {
@@ -1925,323 +1925,31 @@ fn canonical_name(name: &str) -> String {
     out
 }
 
-/// Go's `unicode.Categories` keys (Unicode 17.0.0, Go 1.27).
-const CATEGORIES: &[&str] = &[
-    "C", "Cc", "Cf", "Cn", "Co", "Cs", "L", "LC", "Ll", "Lm", "Lo", "Lt", "Lu", "M", "Mc", "Me",
-    "Mn", "N", "Nd", "Nl", "No", "P", "Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps", "S", "Sc", "Sk",
-    "Sm", "So", "Z", "Zl", "Zp", "Zs",
-];
-
-/// Go's `unicode.Scripts` keys.
-const SCRIPTS: &[&str] = &[
-    "Adlam",
-    "Ahom",
-    "Anatolian_Hieroglyphs",
-    "Arabic",
-    "Armenian",
-    "Avestan",
-    "Balinese",
-    "Bamum",
-    "Bassa_Vah",
-    "Batak",
-    "Bengali",
-    "Beria_Erfe",
-    "Bhaiksuki",
-    "Bopomofo",
-    "Brahmi",
-    "Braille",
-    "Buginese",
-    "Buhid",
-    "Canadian_Aboriginal",
-    "Carian",
-    "Caucasian_Albanian",
-    "Chakma",
-    "Cham",
-    "Cherokee",
-    "Chorasmian",
-    "Common",
-    "Coptic",
-    "Cuneiform",
-    "Cypriot",
-    "Cypro_Minoan",
-    "Cyrillic",
-    "Deseret",
-    "Devanagari",
-    "Dives_Akuru",
-    "Dogra",
-    "Duployan",
-    "Egyptian_Hieroglyphs",
-    "Elbasan",
-    "Elymaic",
-    "Ethiopic",
-    "Garay",
-    "Georgian",
-    "Glagolitic",
-    "Gothic",
-    "Grantha",
-    "Greek",
-    "Gujarati",
-    "Gunjala_Gondi",
-    "Gurmukhi",
-    "Gurung_Khema",
-    "Han",
-    "Hangul",
-    "Hanifi_Rohingya",
-    "Hanunoo",
-    "Hatran",
-    "Hebrew",
-    "Hiragana",
-    "Imperial_Aramaic",
-    "Inherited",
-    "Inscriptional_Pahlavi",
-    "Inscriptional_Parthian",
-    "Javanese",
-    "Kaithi",
-    "Kannada",
-    "Katakana",
-    "Kawi",
-    "Kayah_Li",
-    "Kharoshthi",
-    "Khitan_Small_Script",
-    "Khmer",
-    "Khojki",
-    "Khudawadi",
-    "Kirat_Rai",
-    "Lao",
-    "Latin",
-    "Lepcha",
-    "Limbu",
-    "Linear_A",
-    "Linear_B",
-    "Lisu",
-    "Lycian",
-    "Lydian",
-    "Mahajani",
-    "Makasar",
-    "Malayalam",
-    "Mandaic",
-    "Manichaean",
-    "Marchen",
-    "Masaram_Gondi",
-    "Medefaidrin",
-    "Meetei_Mayek",
-    "Mende_Kikakui",
-    "Meroitic_Cursive",
-    "Meroitic_Hieroglyphs",
-    "Miao",
-    "Modi",
-    "Mongolian",
-    "Mro",
-    "Multani",
-    "Myanmar",
-    "Nabataean",
-    "Nag_Mundari",
-    "Nandinagari",
-    "New_Tai_Lue",
-    "Newa",
-    "Nko",
-    "Nushu",
-    "Nyiakeng_Puachue_Hmong",
-    "Ogham",
-    "Ol_Chiki",
-    "Ol_Onal",
-    "Old_Hungarian",
-    "Old_Italic",
-    "Old_North_Arabian",
-    "Old_Permic",
-    "Old_Persian",
-    "Old_Sogdian",
-    "Old_South_Arabian",
-    "Old_Turkic",
-    "Old_Uyghur",
-    "Oriya",
-    "Osage",
-    "Osmanya",
-    "Pahawh_Hmong",
-    "Palmyrene",
-    "Pau_Cin_Hau",
-    "Phags_Pa",
-    "Phoenician",
-    "Psalter_Pahlavi",
-    "Rejang",
-    "Runic",
-    "Samaritan",
-    "Saurashtra",
-    "Sharada",
-    "Shavian",
-    "Siddham",
-    "Sidetic",
-    "SignWriting",
-    "Sinhala",
-    "Sogdian",
-    "Sora_Sompeng",
-    "Soyombo",
-    "Sundanese",
-    "Sunuwar",
-    "Syloti_Nagri",
-    "Syriac",
-    "Tagalog",
-    "Tagbanwa",
-    "Tai_Le",
-    "Tai_Tham",
-    "Tai_Viet",
-    "Tai_Yo",
-    "Takri",
-    "Tamil",
-    "Tangsa",
-    "Tangut",
-    "Telugu",
-    "Thaana",
-    "Thai",
-    "Tibetan",
-    "Tifinagh",
-    "Tirhuta",
-    "Todhri",
-    "Tolong_Siki",
-    "Toto",
-    "Tulu_Tigalari",
-    "Ugaritic",
-    "Vai",
-    "Vithkuqi",
-    "Wancho",
-    "Warang_Citi",
-    "Yezidi",
-    "Yi",
-    "Zanabazar_Square",
-];
-
-/// Go's `unicode.CategoryAliases`.
-const CATEGORY_ALIASES: &[(&str, &str)] = &[
-    ("Cased_Letter", "LC"),
-    ("Close_Punctuation", "Pe"),
-    ("Combining_Mark", "M"),
-    ("Connector_Punctuation", "Pc"),
-    ("Control", "Cc"),
-    ("Currency_Symbol", "Sc"),
-    ("Dash_Punctuation", "Pd"),
-    ("Decimal_Number", "Nd"),
-    ("Enclosing_Mark", "Me"),
-    ("Final_Punctuation", "Pf"),
-    ("Format", "Cf"),
-    ("Initial_Punctuation", "Pi"),
-    ("Letter", "L"),
-    ("Letter_Number", "Nl"),
-    ("Line_Separator", "Zl"),
-    ("Lowercase_Letter", "Ll"),
-    ("Mark", "M"),
-    ("Math_Symbol", "Sm"),
-    ("Modifier_Letter", "Lm"),
-    ("Modifier_Symbol", "Sk"),
-    ("Nonspacing_Mark", "Mn"),
-    ("Number", "N"),
-    ("Open_Punctuation", "Ps"),
-    ("Other", "C"),
-    ("Other_Letter", "Lo"),
-    ("Other_Number", "No"),
-    ("Other_Punctuation", "Po"),
-    ("Other_Symbol", "So"),
-    ("Paragraph_Separator", "Zp"),
-    ("Private_Use", "Co"),
-    ("Punctuation", "P"),
-    ("Separator", "Z"),
-    ("Space_Separator", "Zs"),
-    ("Spacing_Mark", "Mc"),
-    ("Surrogate", "Cs"),
-    ("Symbol", "S"),
-    ("Titlecase_Letter", "Lt"),
-    ("Unassigned", "Cn"),
-    ("Uppercase_Letter", "Lu"),
-    ("cntrl", "Cc"),
-    ("digit", "Nd"),
-    ("punct", "P"),
-];
-
 /// Go's `unicodeTable`: the ranges of the Unicode class `name` (a
-/// category, a script or an alias of either, matched as Go matches them)
-/// and its sign, or `None` if Go doesn't know the name.  The ranges come
-/// from regex_syntax, whose Unicode version may differ from Go's.
-fn unicode_table(name: &str) -> Option<(Vec<i32>, i32)> {
-    let name = canonical_name(name);
-    let (query, sign) = match name.as_str() {
-        "Any" => return Some((vec![0, MAX_RUNE], 1)),
-        "Ascii" => return Some((vec![0, 0x7f], 1)),
-        // Invert Cn (unassigned).
-        "Assigned" => ("gc=Cn".to_string(), -1),
-        "Lc" => ("gc=LC".to_string(), 1),
-        name => {
-            let canon = |n: &str| canonical_name(n) == name;
-            if CATEGORIES.contains(&name) {
-                (format!("gc={name}"), 1)
-            } else if SCRIPTS.contains(&name) {
-                (format!("sc={name}"), 1)
-            } else if let Some((_, actual)) = CATEGORY_ALIASES.iter().find(|(a, _)| canon(a)) {
-                (format!("gc={actual}"), 1)
-            } else {
-                let actual = SCRIPTS.iter().find(|s| canon(s))?;
-                (format!("sc={actual}"), 1)
-            }
-        }
-    };
-    // Go's C is Cc, Cf, Co and Cs, without Cn.
-    let query = if query == "gc=C" {
-        "gc=Cc}\\p{gc=Cf}\\p{gc=Co}\\p{gc=Cs".to_string()
-    } else {
-        query
-    };
-    Some((unicode_ranges(&query), sign))
-}
-
-/// The ranges of `\p{query}` (and, for a query with `}\p{` in it, the
-/// union of the classes), or none if regex_syntax doesn't know a script
-/// from a newer Unicode version than its own.
-fn unicode_ranges(query: &str) -> Vec<i32> {
-    let Ok(hir) = regex_syntax::ParserBuilder::new()
-        .build()
-        .parse(&format!("[\\p{{{query}}}]"))
-    else {
-        return Vec::new();
-    };
-    match hir.kind() {
-        HirKind::Class(Class::Unicode(c)) => c
-            .iter()
-            .flat_map(|r| [r.start() as i32, r.end() as i32])
-            .collect(),
-        // A class of one character.
-        HirKind::Literal(lit) => match std::str::from_utf8(&lit.0) {
-            Ok(s) => s.chars().flat_map(|c| [c as i32, c as i32]).collect(),
-            Err(_) => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
-}
-
-/// The orbit of `r` under simple case folding, in increasing order.
-fn fold_orbit(r: i32) -> Vec<i32> {
-    let Some(c) = u32::try_from(r).ok().and_then(char::from_u32) else {
-        return vec![r];
-    };
-    let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
-    if class.try_case_fold_simple().is_err() {
-        return vec![r];
-    }
-    class
-        .iter()
-        .flat_map(|rg| rg.start() as i32..=rg.end() as i32)
-        .collect()
+/// category, a script or an alias of either, matched as Go matches them),
+/// whether Go has a fold table for it (whose code points are the class's
+/// case-fold orbits), and its sign, or `None` if Go doesn't know the name.
+fn unicode_table(name: &str) -> Option<(Vec<i32>, bool, i32)> {
+    let (table, fold, negate) = gounicode::unicode_class(&canonical_name(name))?;
+    let ranges = gounicode::table_ranges(table)
+        .into_iter()
+        .flat_map(|(lo, hi)| [lo as i32, hi as i32])
+        .collect();
+    Some((ranges, fold, if negate { -1 } else { 1 }))
 }
 
 /// Go's `unicode.SimpleFold`: the next rune in `r`'s orbit, wrapping.
 fn simple_fold(r: i32) -> i32 {
-    if !(0..=MAX_RUNE).contains(&r) {
-        return r;
+    match u32::try_from(r) {
+        Ok(u) => gounicode::simple_fold(u) as i32,
+        Err(_) => r,
     }
-    let orbit = fold_orbit(r);
-    orbit
-        .iter()
-        .find(|&&c| c > r)
-        .or(orbit.first())
-        .copied()
-        .unwrap_or(r)
+}
+
+/// The other runes in `r`'s case-fold orbit, in `SimpleFold` order.
+fn fold_orbit(r: i32) -> impl Iterator<Item = i32> {
+    std::iter::successors(Some(simple_fold(r)), move |&f| Some(simple_fold(f)))
+        .take_while(move |&f| f != r)
 }
 
 /// Go's `minFoldRune`: the minimum rune fold-equivalent to `r`.
@@ -2249,28 +1957,17 @@ fn min_fold_rune(r: i32) -> i32 {
     if !(MIN_FOLD..=MAX_FOLD).contains(&r) {
         return r;
     }
-    fold_orbit(r).into_iter().min().unwrap_or(r)
+    fold_orbit(r).fold(r, i32::min)
 }
 
-/// `class` and everything that folds to its characters, cleaned.
+/// `class` and the case-fold orbits of its runes (Go's table and fold
+/// table merged), cleaned.
 fn case_fold_closure(class: &[i32]) -> Vec<i32> {
-    let ranges = class.chunks(2).filter_map(|p| {
-        let lo = char::from_u32(p[0] as u32)?;
-        let hi = char::from_u32(p[1] as u32)?;
-        Some(ClassUnicodeRange::new(lo, hi))
-    });
-    let mut c = ClassUnicode::new(ranges);
-    let _ = c.try_case_fold_simple();
-    let mut out: Vec<i32> = c
-        .iter()
-        .flat_map(|r| [r.start() as i32, r.end() as i32])
-        .collect();
-    // Surrogates, which a ClassUnicode can't hold, fold to themselves.
+    let mut out = class.to_vec();
     for p in class.chunks(2) {
-        let (lo, hi) = (p[0].max(0xD800), p[1].min(0xDFFF));
-        if lo <= hi {
-            out.extend([lo, hi]);
-        }
+        gounicode::for_each_folding(p[0] as u32, p[1] as u32, |c| {
+            out.extend(fold_orbit(c as i32).flat_map(|f| [f, f]));
+        });
     }
     clean_class(&mut out);
     out
@@ -2346,9 +2043,7 @@ fn append_folded_range(r: &mut Vec<i32>, mut lo: i32, mut hi: i32) {
     for c in lo..=hi {
         append_range(r, c, c);
         for f in fold_orbit(c) {
-            if f != c {
-                append_range(r, f, f);
-            }
+            append_range(r, f, f);
         }
     }
 }
