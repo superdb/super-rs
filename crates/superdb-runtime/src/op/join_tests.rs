@@ -467,3 +467,20 @@ fn parent_errors() {
         assert_eq!(j.pull(false).unwrap_err().to_string(), "boom");
     }
 }
+
+/// A join whose thread fails to start fails with an error.
+#[test]
+fn join_thread_fails_to_start() {
+    for kind in [Kind::Hash, Kind::Loop] {
+        let rctx = rctx();
+        let ok = || -> BoxPuller { Box::new(VecPuller::new(batches(&rctx, LEFT, 2))) };
+        let mut j = join(&rctx, kind, Style::Inner, ok(), ok());
+        super::hashjoin::FAIL_SPAWN.set(true);
+        let res = j.pull(false);
+        super::hashjoin::FAIL_SPAWN.set(false);
+        assert_eq!(
+            res.unwrap_err().to_string(),
+            "starting a join thread: failed for a test"
+        );
+    }
+}

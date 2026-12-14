@@ -412,15 +412,32 @@ pub(crate) fn pull_race(
 ) -> Result<(BufPuller, BufPuller)> {
     let done = AtomicBool::new(false);
     let (ra, rb) = std::thread::scope(|s| {
-        let hb = std::thread::Builder::new()
-            .name("pull_race".into())
-            .spawn_scoped(s, || pull_until_eos_or_done(rctx, &done, b))
-            .map_err(|e| Error::new(format!("starting a join thread: {e}")))?;
+        let hb = spawn_race_thread(s, || pull_until_eos_or_done(rctx, &done, b))?;
         let ra = pull_until_eos_or_done(rctx, &done, a);
         let rb = hb.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
         Ok::<_, Error>((ra, rb))
     })?;
     Ok((ra?, rb?))
+}
+
+fn spawn_race_thread<'scope, 'env, T: Send + 'scope>(
+    s: &'scope std::thread::Scope<'scope, 'env>,
+    f: impl FnOnce() -> T + Send + 'scope,
+) -> Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if FAIL_SPAWN.get() {
+        return Err(Error::new("starting a join thread: failed for a test"));
+    }
+    std::thread::Builder::new()
+        .name("pull_race".into())
+        .spawn_scoped(s, f)
+        .map_err(|e| Error::new(format!("starting a join thread: {e}")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: pull_race fails to start its thread.
+    pub(crate) static FAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn pull_until_eos_or_done(
