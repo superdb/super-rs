@@ -42,8 +42,15 @@ const THREADS: usize = 6;
 /// reads, after the line-oriented SUP of `-s`.
 const PRETTY: [usize; 2] = [4, 1];
 
-/// How long a Go run may take before it's killed and counted as hung.
+/// How long a Go run may take before it's killed and retried with
+/// [`RETRY_TIMEOUT`].
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a Go run that exceeded [`TIMEOUT`] may take when it's run
+/// again, one at a time, before it's counted as hung.  Runs take well under
+/// a second, but `cargo test` runs other tests alongside this one's
+/// parallel runs, and a loaded machine can stretch a run past [`TIMEOUT`].
+const RETRY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Cases where Go is wrong, by the name of the case in
 /// `tests/data/sup-cases.txt` and the DIVERGENCES.md entry that explains
@@ -209,8 +216,20 @@ struct Output {
     hung: bool,
 }
 
-/// Runs `sup` with `args` on `stdin`, killing it after [`TIMEOUT`].
+/// Runs `sup` with `args` on `stdin`, killing it after [`TIMEOUT`] and
+/// then running it again alone, killing it after [`RETRY_TIMEOUT`].
 fn run(sup: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    let out = run_for(sup, args, stdin, TIMEOUT);
+    if !out.hung {
+        return out;
+    }
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    run_for(sup, args, stdin, RETRY_TIMEOUT)
+}
+
+/// Runs `sup` with `args` on `stdin`, killing it after `timeout`.
+fn run_for(sup: &Path, args: &[&str], stdin: &[u8], timeout: Duration) -> Output {
     let mut child = Command::new(sup)
         .args(args)
         .stdin(Stdio::piped())
@@ -241,7 +260,7 @@ fn run(sup: &Path, args: &[&str], stdin: &[u8]) -> Output {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if start.elapsed() > TIMEOUT {
+        if start.elapsed() > timeout {
             let _ = child.kill();
             hung = true;
             break child.wait().unwrap();
