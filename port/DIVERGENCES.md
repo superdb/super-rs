@@ -1223,7 +1223,7 @@ differences.
 - Where: `ValuesReader` in `crates/superdb-runtime/src/exec.rs`; Go's
   `sbuf/batch.go`.  Not yet fixed in Go.
 
-## runtime: merge deadlocks on a diamond DAG (Go bug, not yet ported)
+## runtime: merge deadlocks on a diamond DAG (Go bug, fixed in Rust)
 
 - What: when a fork's branches meet again at a merge and the branches
   carry different values, Go hangs:
@@ -1233,15 +1233,70 @@ differences.
   unbuffered channels.  The merge holds one branch's batch while it
   waits for the other branch's first batch, so that branch's goroutine
   stops pulling, and the router blocks sending it the next batch before
-  it reaches the other branch, which is waiting for it.
+  it reaches the other branch, which is waiting for it.  Rust returns
+  the 200,000 values in order.
 - Why: a hang is a bug.  Joins don't hang this way: `pullRace` reads
   both parents concurrently into unbounded buffers until one ends
   (`fork (pass) (pass) | join on left.x=right.x` completes on 200000
   records, buffering them all).
-- Where: Go's `runtime/op/merge.go` and `router.go`.  The Rust runtime
-  has no merge or fork yet; whoever ports them must give the merge's
-  inputs (or the fork's branches) the buffering the joins have, and add
-  this repro as a test.  Not yet fixed in Go.
+- How: the parents' threads still hand over one batch at a time, as in
+  Go, but while the merge waits for one parent it also takes what the
+  others send and queues it, so no branch waits on the merge while the
+  merge waits on another.  It buffers only when it must (here, the
+  first branch's batches until the second's first arrives), not a
+  whole input whenever the merge's consumer is slow.  The output is
+  Go's: it doesn't depend on scheduling.
+- Also: in Go, an error from passing done upstream would hang the
+  merge, since the parent's goroutine waits to send the error while the
+  merge waits to wake it (found by reading `merge.go`; not reproduced
+  from the command line).  Rust returns the error from the next pull.
+- Where: `crates/superdb-runtime/src/op/merge.rs` (`Merge::next_msg`);
+  tests `diamond` and `error_on_done` there and `diamond` in
+  `tests/fanout.rs`.  Not yet fixed in Go.
+
+## runtime: a combine pulled after done hangs or leaks the old stream (Go bug, fixed in Rust)
+
+- What: a pipeline that's pulled again after done (as a subquery's is,
+  once per value) goes wrong when a combine joins the paths of a fork or
+  switch before the done:
+  `super -s -c 'values [1,2],[3,4] | values [unnest this | fork (pass) (pass) | head 1]'`
+  hangs, and with `head 3` the second value is `[]` rather than three of
+  3, 4, 3, 4.
+  `super -s -c 'values [1,2,5],[3,4,6] | values [unnest this | switch case this>1 ( pass ) case this<=1 ( pass ) | head 1]'`
+  hangs on some runs and on others gives `[1]` and `[2]`, a value of
+  the first stream in the second.  After done, Go's combine neither
+  waits for its parents to stop nor resets its count of parents at the
+  end of the stream, and what they sent before done (data or end of
+  stream) is still in its channel for the next stream.  The merge
+  versions (`... | merge this | head 2`) are right.
+- Why: wrong results and hangs.
+- How: on done, each of the combine's parents passes done upstream
+  (unless its stream has ended), acknowledges, and waits to resume; the
+  combine discards what they send until every parent has acknowledged,
+  keeping only an error from passing done, which the next pull returns.
+  The next pull then starts a new stream on every parent.
+- Where: `crates/superdb-runtime/src/op/combine.rs`; tests
+  `done_then_next_stream` there, `head_after_fork` in `op/fork.rs` and
+  `head_after_switch` in `op/switch.rs`.  (The Rust runtime doesn't run
+  subqueries yet, so these repros aren't ztests.)  Not yet fixed in Go.
+
+## runtime: fork and switch nesting is bounded by threads
+
+- What: Go runs each fork's router, each combine's parent and each
+  merge's parent on a goroutine; Rust on a thread (PORT.md, "Runtime
+  design").  A process has a bounded number of threads (4,096 on
+  macOS), and each level of `fork (fork (...) (pass)) (pass)` takes three
+  (the router and the combine's two parents), so on macOS forks nested
+  more than about 1,300 deep fail with an error like `starting a
+  combine thread: Resource temporarily unavailable (os error 35)`.  Go
+  runs them up to the parser's limit (about 5,000 levels in parentheses).
+- Why: one thread per goroutine is the design, and no real query nests
+  forks that deeply.  Building and dropping a DAG nested to the parser's
+  limit is stack-safe, and a query that can't get its threads fails
+  cleanly.
+- Where: `crates/superdb-runtime/src/op/{router,combine,merge}.rs`;
+  tests `nested_forks_run` and `nested_forks_build` in
+  `tests/fanout.rs`, and `tests/fanout_threads.rs`.
 
 ## functions: panics on arguments of named types (Go bug)
 
