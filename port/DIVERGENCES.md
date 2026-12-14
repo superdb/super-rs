@@ -1964,12 +1964,16 @@ differences.
   `no such field` error.  Where a name can't be computed because the
   path before it doesn't lead to a record (or a map with string keys),
   as for `rename x[x.k]:=x.a` on `{x:1}` or `{y:1}`, the value is
-  unchanged, as it is when a static path is absent.  In a union,
-  each member is renamed on its own, so members that aren't records
-  are unchanged; a renamed value gets the union's type with its own
-  member's type renamed, so values of one member with different
-  renames get different union types, and a value's type never depends
-  on its neighbors'.  On a map with string keys, Rust renames the key,
+  unchanged, as it is when a static path is absent.  So in a union,
+  values that aren't records (or maps) are unchanged, keeping the
+  union's type and its name, and a renamed value is renamed in every
+  member of its union that has the field, as by a static rename, at
+  the top level as nested: `rename this[k]:=a` on
+  `{a:1,k:"b"}::({a:int64}|{a:int64,k:string})` gives
+  `{b:1,k:"b"}::({b:int64}|{b:int64,k:string})`.  Values with
+  different renames get different union types, so a value's type never
+  depends on its neighbors'.  An error wraps the value with its union
+  type.  On a map with string keys, Rust renames the key,
   as it does for a static path: `rename this[n]:=a` on
   `map{"n":"c","a":"v"}` gives `map{"c":"v","n":"c"}`, where Go (which
   doesn't crash here) leaves the map unchanged.  Likewise a computed

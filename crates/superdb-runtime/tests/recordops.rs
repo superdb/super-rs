@@ -161,10 +161,31 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
     (
         "rename this[k] := a",
         "{a:1}::({a:int64}|{a:int64,k:string})",
-        &["error({message:\"rename: no such field k\",on:{a:1}})"],
+        &["error({message:\"rename: no such field k\",on:{a:1}::({a:int64}|{a:int64,k:string})})"],
+    ),
+    // ... where every record member with the field is renamed, at the top
+    // level as nested and as for a static rename ...
+    (
+        "rename this[k] := a",
+        "{a:1,k:\"b\"}::({a:int64}|{a:int64,k:string})",
+        &["{b:1,k:\"b\"}::({b:int64}|{b:int64,k:string})"],
+    ),
+    (
+        "rename x[x.k] := x.a",
+        "{x:{a:1,k:\"b\"}::({a:int64}|{a:int64,k:string})}",
+        &["{x:{b:1,k:\"b\"}::({b:int64}|{b:int64,k:string})}"],
+    ),
+    // ... where an error wraps the value with its union type, as for a
+    // static rename ...
+    (
+        "rename this[k] := b",
+        "{a:1,b:2,k:\"a\"}::(int64|{a:int64,b:int64,k:string})",
+        &[
+            "error({message:\"rename: duplicate field: \\\"a\\\"\",on:{a:1,b:2,k:\"a\"}::(int64|{a:int64,b:int64,k:string})})",
+        ],
     ),
     // ... and where rows of a member get different renames, each gets the
-    // union with its own member renamed.
+    // union with its own renames.
     (
         "rename this[k] := a",
         "{a:1,k:\"b\"}::(int64|{a:int64,k:string}) {a:2,k:\"c\"}::(int64|{a:int64,k:string})",
@@ -624,19 +645,29 @@ fn random_all_shapes() {
 }
 
 /// Computed renames on unions whose members have no values, or aren't
-/// records, which Go leaves unchanged as the port does.
+/// records, or don't have the paths, which Go leaves unchanged as the port
+/// does.
 #[test]
 fn computed_renames_on_unions() {
     let Some(sup) = go_super() else {
         return;
     };
     let failures: Vec<String> = [
-        "1::(int64|{a:int64})",
-        "1::(map{string:string}|int64)",
-        "1::(int64|{a:int64}) 2::(int64|{a:int64})",
+        ("rename this[k] := a", "1::(int64|{a:int64})"),
+        ("rename this[k] := a", "1::(map{string:string}|int64)"),
+        (
+            "rename this[k] := a",
+            "1::(int64|{a:int64}) 2::(int64|{a:int64})",
+        ),
+        // A value that isn't renamed keeps its union's name.
+        ("rename this[k] := a", "type u=(int64|{a:int64}) 3::u"),
+        (
+            "rename x[x.k] := x.a",
+            "type u=(int64|{a:int64}) 3::u {a:1}::u",
+        ),
     ]
     .iter()
-    .filter_map(|input| check(&sup, "rename this[k] := a", input))
+    .filter_map(|(query, input)| check(&sup, query, input))
     .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -24,7 +24,6 @@ use superdb_vector::{
 use super::listexpr::merge_into_one;
 use super::lval::{Lval, LvalPath, check_rename_field};
 use super::mapspread::{Entries, as_union, map_keys, new_map_like, rebuild_map, string_keyed_map};
-use super::merge::merge_same_types;
 use super::{Evaluator, SuperDefuse, apply_all};
 use crate::context::Context;
 
@@ -82,10 +81,11 @@ impl Renamer {
         if vec.is_empty() {
             return vec.clone();
         }
-        if let Some(u) = as_union(vec) {
-            return self.rename_union_rows(&u);
-        }
-        if !matches!(under(vec).kind(), Kind::Record | Kind::Map) {
+        // A union is renamed as a whole, as a nested one is: values whose
+        // paths don't apply (e.g., integers in a union with records) are
+        // unchanged (see Lval::eval), and the others are renamed in every
+        // member with the field, as a static rename does.
+        if !matches!(under(vec).kind(), Kind::Record | Kind::Union | Kind::Map) {
             return vec.clone();
         }
         // Go evaluates an lval with an expression on a value with no
@@ -147,61 +147,6 @@ impl Renamer {
             }
         }
         Dynamic::new(tags, outs).into()
-    }
-
-    /// Renames by computed paths in the members of union `u` one by one,
-    /// so that the members that aren't records or maps are unchanged, as
-    /// they are outside unions.  The rows of a member may get different
-    /// renames (or errors), so a member may become several vectors.  Each
-    /// that isn't an error goes back into a union: `u`'s type with that
-    /// member's type replaced by the vector's.  So a row's type depends
-    /// only on its own value and renames, not on those of its neighbors,
-    /// and a row that isn't renamed keeps `u`'s type.
-    fn rename_union_rows(&mut self, u: &Union) -> Any {
-        let d = u.dynamic();
-        let rev = d.reverse_tag_map();
-        let types: Vec<Type> = d.values.iter().map(Any::typ).collect();
-        let mut outs: Vec<Any> = Vec::new();
-        let mut tags = vec![0u32; d.tags.len()];
-        for (m, member) in d.values.iter().enumerate() {
-            if member.is_empty() {
-                continue;
-            }
-            let (member_tags, parts) = match self.eval_one(member) {
-                Any::Dynamic(out) => (out.tags.clone(), out.values.clone()),
-                out => (vec![0; member.len() as usize], vec![out]),
-            };
-            let base = outs.len() as u32;
-            for (j, &slot) in rev[m].iter().enumerate() {
-                tags[slot as usize] = base + member_tags[j];
-            }
-            for part in parts {
-                outs.push(match part.kind() {
-                    Kind::Error => part,
-                    _ => self.in_union(&types, m, part),
-                });
-            }
-        }
-        if outs.len() == 1 {
-            return outs.pop().expect("one vector");
-        }
-        merge_same_types(&self.rctx.sctx, &Dynamic::new(tags, outs).into())
-    }
-
-    /// `part` as values of the union of `types` with `types[m]` replaced by
-    /// the type of `part`.
-    fn in_union(&self, types: &[Type], m: usize, part: Any) -> Any {
-        let n = part.len() as usize;
-        let mut part = Some(part);
-        let vecs = types
-            .iter()
-            .enumerate()
-            .map(|(t, typ)| match t == m {
-                true => part.take().expect("one member"),
-                false => Empty::new(typ.clone()).into(),
-            })
-            .collect();
-        merge_into_one(&self.rctx.sctx, vec![m as u32; n], vecs)
     }
 
     /// Renames by the paths of `renames` in `vec`, whose values have one
