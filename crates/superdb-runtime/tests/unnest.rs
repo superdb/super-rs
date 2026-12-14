@@ -200,6 +200,11 @@ const ORDERED: &[&str] = &[
     "unnest a with b | values a",
     "unnest a | unnest this",
     "unnest a | unnest this | unnest this",
+    "unnest [a,a]",
+    "unnest [a,b] | unnest this",
+    "unnest set[a,b]",
+    "values (unnest [a,b,a] | count())",
+    "unnest a with id into (values [a,id])",
     "unnest a with id | unnest a with id",
     "unnest a with id | unnest a",
     "unnest a | where this==1",
@@ -234,8 +239,6 @@ const ORDERED: &[&str] = &[
 /// passes, and running at all fails the test, so it gets moved to
 /// [`ORDERED`] once its parts are ported.
 const UNSUPPORTED: &[&str] = &[
-    // The array literal (ArrayExpr).
-    "unnest [a,a]",
     // Arithmetic.
     "unnest v:=a with id,b:=b+1",
 ];
@@ -300,6 +303,10 @@ fn check(sup: &Path, c: Case, input: &str, format: &str) -> Result<(), String> {
         (Err(want), Ok(_)) => return Err(format!("{query}: Go fails ({want}), Rust doesn't")),
         (Ok(_), Err(got)) => return Err(format!("{query}: Rust fails: {got}")),
     };
+    // Go drops the decorator of an empty container at the top level
+    // (port/DIVERGENCES.md, "SUP: an empty container at the top level
+    // loses its type"), so compare Go's form of Rust's lines.
+    got = got.into_iter().map(go_top_level_form).collect();
     if !c.ordered {
         want.sort();
         got.sort();
@@ -319,6 +326,19 @@ fn check(sup: &Path, c: Case, input: &str, format: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// How Go formats `line`, a top-level value in SUP: without the
+/// decorator if it's an empty array, set or map.
+fn go_top_level_form(line: String) -> String {
+    for empty in ["[]::", "set[]::", "map{}::"] {
+        if let Some(rest) = line.strip_prefix(empty)
+            && !rest.is_empty()
+        {
+            return empty.trim_end_matches("::").to_string();
+        }
+    }
+    line
 }
 
 /// Checks every query on `input`, in `format`, in parallel.
