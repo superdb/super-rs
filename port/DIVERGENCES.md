@@ -1947,3 +1947,113 @@ differences.
   `op/hashjoin.rs` (`HashJoin::pull` and `pull_race`) and
   `op/nestedloopjoin.rs`; Go's `runtime/op/router.go`, `hashjoin.go`
   and `nestedloopjoin.go`.  Not yet fixed in Go or Rust.
+
+## zeekio: the writer panics on a value that isn't a record (Go bug, fixed in Rust)
+
+- What: `echo 1 | super -i sup -f zeek -` panics in Go with a nil
+  pointer dereference.  Rust fails with `Zeek output encountered
+  non-record value: 1`, as the CSV writer does for its format.
+- Why: Go's Zeek writer passes the value to a flattener that assumes
+  a record.
+- Where: `crates/superdb-sio/src/zeekio/writer.rs`; Go's
+  `sio/zeekio/writer.go`.  The format harness
+  (`crates/superdb-sio/tests/formats.rs`) lists Go's panics as known.
+  Not yet fixed in Go.
+
+## zeekio: the writer's type error shows a Go struct (Go bug, fixed in Rust)
+
+- What: for a type Zeek can't represent, Go's error formats the type
+  with `%s`: `echo '{a:1::(int64|string)}' | super -i sup -f zeek -`
+  says `type &{%!s(int=48) [%!s(*super.TypeOfInt64=&{}) ...]}: type
+  cannot be represented in zeek format`, and `{a:null}` says `type
+  &{}: ...`.  Rust names the type in SUP: `type int64|string: ...`,
+  `type null: ...`.
+- Where: `crates/superdb-sio/src/zeekio/writer.rs` (`incompatible`);
+  Go's `sio/zeekio/writer.go` (`ErrIncompatibleZeekType`).  Not yet
+  fixed in Go.
+
+## zeekio: the writer escapes a code point, not its UTF-8 bytes (Go bug, fixed in Rust)
+
+- What: Go's Zeek writer escapes an unprintable non-ASCII character as
+  `\x` and the low bytes of its code point, which reads back as other
+  characters: `{a:"x​y"}` is written `x\x20\x0by` and reads back
+  as `"x \u000by"`.  Rust escapes each UTF-8 byte (`x\xe2\x80\x8by`),
+  as Zeek does, so the string round-trips.
+- Where: `crates/superdb-sio/src/zeekio/writer.rs` (`format_string`);
+  Go's `sio/zeekio/format.go`.  Not yet fixed in Go.
+
+## zeekio: the reader decodes `\x` with one bad hex digit (Go bug, fixed in Rust)
+
+- What: Go's `parseZeekEscape` accepts `\xhh` when either `h` is a hex
+  digit (it tests with `||`), so `a\xg4b` reads as `"a\\xf4b"` (the
+  `g` decodes as 15, giving byte 0xf4, which is then hex-escaped as
+  invalid UTF-8).  Rust decodes `\x` only before two hex digits and otherwise
+  keeps the backslash, as Go does for other unknown escapes:
+  `"a\\xg4b"`.
+- Where: `crates/superdb-sio/src/zeekio/escape.rs`; Go's
+  `sio/zeekio/escape.go`.  Not yet fixed in Go.
+
+## zeekio: the reader escapes a U+FFFD in a string that isn't UTF-8 (Go bug, fixed in Rust)
+
+- What: when an unescaped Zeek string isn't valid UTF-8, Go escapes
+  its invalid bytes as `\xhh`, but `utf8.DecodeRune` returns
+  `RuneError` for a valid U+FFFD too, so Go escapes U+FFFD's three
+  bytes as well: the string `\xef\xbf\xbd` then `b\xa0` (a real
+  U+FFFD, `b`, an escaped 0xa0) reads as `"\\xef\\xbf\\xbdb\\xa0"`.
+  Rust keeps the U+FFFD: `"�b\\xa0"`.
+- Where: `crates/superdb-sio/src/zeekio/escape.rs` (`escape_zeek_hex`);
+  Go's `sio/zeekio/escape.go` (`EscapeZeekHex`).  Not yet fixed in Go.
+
+## csvio: a quoted field in a final line without a newline (Go bug, fixed in Rust)
+
+- What: Go's CSV preprocessor rewrites a field like `"x,y" z` (text
+  after a quoted part) as one quoted field, except at the end of input
+  without a final newline: `printf 'a,b\n1,"x,y" z' | super -i csv -`
+  fails with `record on line 2: wrong number of fields`, while the
+  same input with a newline reads `{a:1.,b:"x,y z"}`.  Rust reads both.
+- Where: `crates/superdb-sio/src/csvio/preprocess.rs`; Go's
+  `sio/csvio/preprocess.go`, which drops the pending field at EOF.
+  Not yet fixed in Go.
+
+## csvio: a `\r` before a delimiter ends the line (Go bug, fixed in Rust)
+
+- What: after a quoted field, Go's preprocessor moves a `\r` into the
+  line ending even when a delimiter, not a newline, follows it, so
+  `printf 'a\n"x"\r,y\n' | super -i csv -` reads two records,
+  `{a:"x"}` and `{a:"y"}`.  Rust moves the `\r` only at the end of a
+  line and fails as encoding/csv does for the field count: `record on
+  line 2: wrong number of fields`.
+- Where: `crates/superdb-sio/src/csvio/preprocess.rs`; Go's
+  `sio/csvio/preprocess.go`.  Not yet fixed in Go.
+
+## anyio: CSV and TSV detection fails on a first line over 4 KiB (Go bug, fixed in Rust)
+
+- What: Go's `isCSVStream` reads the first line with `ReadSlice('\n')`
+  on a 4096-byte bufio.Reader, so a CSV whose header is longer isn't
+  detected (`csv: line 1: bufio: buffer full` in the detection error):
+  a 1000-column header such as `c0,c1,...,c999` fails in Go.  Rust
+  looks at the whole first line.
+- Where: `crates/superdb-sio/src/anyio/reader.rs` (`is_csv_stream`);
+  Go's `sio/anyio/reader.go`.  The format harness checks it
+  (`detects_wide_csv`).  Not yet fixed in Go.
+
+## lineio: invalid UTF-8 becomes U+FFFD when read
+
+- What: Go's line reader keeps a line's bytes as they are, so
+  `printf 'a\xffb\n' | super -i line -f line -` writes the 0xff back.
+  Rust replaces each invalid byte with U+FFFD, as the JSON reader does
+  ("jsonio: invalid UTF-8 in strings becomes U+FFFD when read").
+- Why: `superdb::Value::String` must be valid UTF-8.
+- Where: `crates/superdb-sio/src/lineio.rs`.
+
+## csvio, tsv and zeekio: values formatted with Go's SUP formatter bugs
+
+- What: the CSV, TSV and Zeek writers format values with SUP's
+  formatter, so they have its divergences: Go writes a float -0 as
+  `0` ("SUP formats -0.0 as `0.`"), and the CSV and TSV writers write
+  an empty array, set or map field as `[]`, `set[]` or `|{}|` without
+  its type ("SUP: an empty container at the top level loses its
+  type").  Rust writes `-0` and `[]::[int64]`.
+- Where: `crates/superdb-sio/src/csvio/mod.rs`,
+  `crates/superdb-sio/src/zeekio/writer.rs`.  The format harness
+  computes Go's output from Rust's for these.
