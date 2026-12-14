@@ -1946,7 +1946,9 @@ differences.
 - Where: `crates/superdb-runtime/src/op/router.rs`,
   `op/hashjoin.rs` (`HashJoin::pull` and `pull_race`) and
   `op/nestedloopjoin.rs`; Go's `runtime/op/router.go`, `hashjoin.go`
-  and `nestedloopjoin.go`.  Not yet fixed in Go or Rust.
+  and `nestedloopjoin.go`.  Not yet fixed in Go or Rust.  The same
+  done handling hangs subquery bodies: see "subquery: done after a fork
+  or switch merges hangs (shared with Go, not yet fixed)".
 
 ## subquery: a body that passes done before it pulls its value hangs (Go bug, fixed in Rust)
 
@@ -1965,13 +1967,15 @@ differences.
   `head 0`, which Go runs.
 - Why: a hang is a bug.
 - How: before it sends a value, the Rust subquery takes out any value
-  its body didn't pull for the last one.  (Bodies whose fork or switch
-  branches pass done also hang in Go, for the reasons in "runtime: done
-  after EOS or head 0 in a branch hangs a fork or switch"; each value is
-  a new stream for the body, so the router's fix covers them, e.g.,
-  `values (unnest a | fork (head 0) (pass) | count())`.)
+  its body didn't pull for the last one.  (A body whose fork branch has
+  `head 0`, e.g., `values (unnest a | fork (head 0) (pass) | count())`,
+  also hangs in Go, for the reasons in "runtime: done after EOS or head
+  0 in a branch hangs a fork or switch"; each value is a new stream for
+  the body, and the router's fix covers these.  It doesn't cover done
+  that arrives after the branches merge: see "subquery: done after a
+  fork or switch merges hangs (shared with Go, not yet fixed)".)
 - Where: `Subquery::eval` in `crates/superdb-runtime/src/op/subquery.rs`;
-  tests `done_before_pull` and `fork_in_body_go_hangs` in
+  tests `done_before_pull` and `head_zero_in_branch_go_hangs` in
   `crates/superdb-runtime/tests/unnest.rs`.  Go's
   `runtime/op/subquery.go`.  Not yet fixed in Go.
 
@@ -2016,3 +2020,37 @@ differences.
   `nonarray_error_in_fused_record` in
   `crates/superdb-runtime/tests/unnest.rs`.  Go's
   `runtime/op/unnest.go`.  Not yet fixed in Go.
+
+## subquery: done after a fork or switch merges hangs (shared with Go, not yet fixed)
+
+- What: a subquery body that passes done after its fork or switch
+  branches merge can hang, in Go always and in Rust sometimes.  On 30
+  rows of `{a:[i,i+1]}` (i = 0 to 29):
+
+  | query                                              | Go     | Rust (this branch) | Rust (review) |
+  |----------------------------------------------------|--------|--------------------|---------------|
+  | `values (fork (pass) (pass) \| head 1)`            | 5 of 5 | 16 of 40           | 15 of 40      |
+  | `values (unnest a \| fork (pass) (pass) \| head 1)` | 5 of 5 | 11 of 40           | 11 of 40      |
+  | `unnest a into (fork (pass) (pass) \| head 1)`      | 5 of 5 | 10 of 40           | about 1 in 35 |
+
+  and on `{a:[1,2,3]} {a:[4,5]} {a:[]} {a:[6]}`,
+  `values (unnest a | switch this case 1 (count()) case 2 (count()) default (count()) | head 1 | count())`
+  hangs Rust 8 of 200 runs (Go: every run).  (Go killed after 3s, Rust
+  after 3s, on the in-process runtime, M-series Mac.)  Each value is a
+  new stream for the body.  In Rust, a route that has returned EOS for
+  stream i treats done as a no-op (its `at_eos` shortcut in
+  `Route::pull`), but the combine has already resumed it for stream
+  i+1, so `head`'s done for stream i+1 hits the stale shortcut and
+  never reaches the router, which then waits on a route no one pulls.
+- Why: a hang is a bug, but this is the router's done handling, the
+  design bug shared with Go behind "joins: hangs on a fork into a join
+  (shared with Go, not yet fixed)", so it's fixed with that, after
+  parity (PORT.md, "After parity"), not patched here.  A reviewer's
+  suggested design: tag done with a stream number, so the router
+  applies a done for its current stream and drops a stale one.
+- Where: `Route::pull` in `crates/superdb-runtime/src/op/router.rs` and
+  `op/combine.rs`; Go's `runtime/op/router.go` and `combine.go`.  No
+  test runs these queries (they would hang CI), and
+  `crates/superdb-runtime/tests/unnest.rs` keeps every fork or switch in
+  a subquery body free of done after the merge.  Not yet fixed in Go or
+  Rust.

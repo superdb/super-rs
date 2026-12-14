@@ -305,9 +305,14 @@ exactly:
   DataFusion).
 * **Done handling in the router.**  A join over the branches of one
   fork hangs when a `head` in a branch and another after the join both
-  pass done, or when one side fails.  Go hangs too.  Fix it in the
-  router's done handling (port/DIVERGENCES.md, "joins: hangs on a
-  fork into a join (shared with Go, not yet fixed)").
+  pass done, or when one side fails, and a subquery body hangs when it
+  passes done after a fork or switch merges (e.g., `values (unnest a |
+  fork (pass) (pass) | head 1)`), because a stale done from one stream
+  is taken for the next.  Go hangs too.  Fix it in the router's done
+  handling, perhaps by tagging done with a stream number so the router
+  drops a stale one (port/DIVERGENCES.md, "joins: hangs on a fork into
+  a join (shared with Go, not yet fixed)" and "subquery: done after a
+  fork or switch merges hangs (shared with Go, not yet fixed)").
 
 ## How a task runs
 
