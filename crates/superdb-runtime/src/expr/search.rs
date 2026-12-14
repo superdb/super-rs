@@ -7,13 +7,13 @@
 //! give the same results.
 
 use superdb::Type;
+use superdb_regexp::Regexp;
 use superdb_vector::types::{TypeView, view};
 use superdb_vector::{
     APPLY_RIP_OPTIONS, APPLY_RIP_SUPERS, APPLY_RIP_UNIONS, Any, Bool, Kind, StringVec, or, pick,
     under, unwrap_view_or_const,
 };
 
-use super::function::goregexp::Regexp;
 use super::logic::flatten_bool;
 use super::{BoxEval, CATCH_ALL, CATCH_OPTION, apply_all, catch};
 
