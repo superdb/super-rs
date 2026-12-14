@@ -24,10 +24,12 @@ use crate::expr::hashkey::HashKey;
 use crate::expr::literal::Literal;
 use crate::expr::logic::{And, Not, Or};
 use crate::expr::recordexpr::{RecordElem, RecordExpr};
+use crate::expr::sortcmp::{Comparator, SortExpr};
 use crate::expr::{BoxEval, Grow};
 use crate::op::hashjoin::Style;
 use crate::op::{
-    Count, FileScan, Filter, HashJoin, Head, NestedLoopJoin, Output, Outputs, Tail, Values,
+    Combine, Count, ExprSwitch, FileScan, Filter, Fork, HashJoin, Head, Merge, NestedLoopJoin,
+    Output, Outputs, Switch, Tail, Values,
 };
 use crate::vio::{BoxPuller, VecPuller};
 
@@ -87,19 +89,36 @@ impl Builder {
         seq: &dag::Seq,
         mut parents: Vec<BoxPuller>,
     ) -> Result<Vec<BoxPuller>> {
-        for o in seq {
-            parents = self.compile(o, parents)?;
-        }
-        Ok(parents)
+        // Forks and switches nest sequences as deeply as the parser
+        // allows.
+        superdb_vector::stack::grow(|| {
+            for o in seq {
+                parents = self.compile(o, parents)?;
+            }
+            Ok(parents)
+        })
     }
 
     /// Go's `compileVam`.  An empty result stands for Go's nil leaf.
     fn compile(&mut self, o: &dag::Op, parents: Vec<BoxPuller>) -> Result<Vec<BoxPuller>> {
         use dag::Op;
         match o {
-            Op::ForkOp(fork) => {
-                let parent = combine(parents)?;
-                self.compile_fork(fork, parent)
+            Op::CombineOp(_) => Ok(self.combine(parents).into_iter().collect()),
+            Op::ForkOp(f) => {
+                let parent = self.combine(parents);
+                self.compile_fork(f, parent)
+            }
+            Op::MergeOp(m) => {
+                let exprs = self.compile_sort_exprs(&m.exprs)?;
+                let cmp = Comparator::new(&self.rctx, exprs);
+                Ok(vec![Box::new(Merge::new(&self.rctx, parents, cmp))])
+            }
+            Op::SwitchOp(s) => {
+                let parent = need(self.combine(parents))?;
+                match &s.expr {
+                    Some(e) => self.compile_expr_switch(s, e, parent),
+                    None => self.compile_switch(s, parent),
+                }
             }
             Op::HashJoinOp(o) => {
                 let (left, right) = join_parents(parents)?;
@@ -139,27 +158,38 @@ impl Builder {
                 );
                 Ok(vec![Box::new(join)])
             }
-            _ => {
-                let parent = combine(parents)?;
+            o => {
+                let parent = self.combine(parents);
                 Ok(self.compile_leaf(o, parent)?.into_iter().collect())
             }
         }
     }
 
-    /// Go's `compileVamFork`.  Only a fork without a parent, whose paths
-    /// each start with a data source (e.g., the two inputs of a join over
-    /// two scans), is supported so far.
+    /// Go's `combineVam`.
+    fn combine(&self, mut parents: Vec<BoxPuller>) -> Option<BoxPuller> {
+        match parents.len() {
+            0 => None,
+            1 => parents.pop(),
+            _ => Some(Box::new(Combine::new(&self.rctx, parents))),
+        }
+    }
+
+    /// Go's `compileVamFork`.
     fn compile_fork(
         &mut self,
         fork: &dag::ForkOp,
         parent: Option<BoxPuller>,
     ) -> Result<Vec<BoxPuller>> {
-        if parent.is_some() {
-            return Err(unsupported_error("fork with a parent"));
-        }
+        let f = parent.map(|p| Fork::new(&self.rctx, p));
         let mut exits = Vec::new();
         for seq in &fork.paths {
-            exits.extend(self.compile_seq(seq, Vec::new())?);
+            let mut parents: Vec<BoxPuller> = Vec::new();
+            if let Some(f) = &f
+                && !is_entry(seq, false)
+            {
+                parents.push(Box::new(f.add_branch()));
+            }
+            exits.extend(self.compile_seq(seq, parents)?);
         }
         Ok(exits)
     }
@@ -195,6 +225,63 @@ impl Builder {
             }
         }
         Ok(Box::new(RecordExpr::new(&self.rctx, elems)))
+    }
+
+    /// Go's `compileVamExprSwitch`.
+    fn compile_expr_switch(
+        &mut self,
+        swtch: &dag::SwitchOp,
+        e: &dag::Expr,
+        parent: BoxPuller,
+    ) -> Result<Vec<BoxPuller>> {
+        let e = self.compile_expr(e)?;
+        let s = ExprSwitch::new(&self.rctx, parent, e);
+        let mut exits = Vec::new();
+        for c in &swtch.cases {
+            let val = match &c.expr {
+                Some(e) => {
+                    let mut e = self.compile_expr(e)?;
+                    let val = self.eval_at_compile_time(&mut e)?;
+                    if is_error_value(&val) {
+                        return Err(Error::new("switch case is not a constant expression"));
+                    }
+                    Some(val)
+                }
+                None => None,
+            };
+            let route: BoxPuller = Box::new(s.add_case(val.as_ref())?);
+            exits.extend(self.compile_seq(&c.path, vec![route])?);
+        }
+        Ok(exits)
+    }
+
+    /// Go's `compileVamSwitch`.
+    fn compile_switch(
+        &mut self,
+        swtch: &dag::SwitchOp,
+        parent: BoxPuller,
+    ) -> Result<Vec<BoxPuller>> {
+        let s = Switch::new(&self.rctx, parent);
+        let mut exits = Vec::new();
+        for c in &swtch.cases {
+            let e = self
+                .compile_expr_opt(&c.expr)
+                .map_err(|e| e.prefixed("compiling switch case filter"))?;
+            let route: BoxPuller = Box::new(s.add_case(e));
+            exits.extend(self.compile_seq(&c.path, vec![route])?);
+        }
+        Ok(exits)
+    }
+
+    /// Go's `compileVamSortExprs`.
+    fn compile_sort_exprs(&mut self, exprs: &[dag::SortExpr]) -> Result<Vec<SortExpr>> {
+        exprs
+            .iter()
+            .map(|se| {
+                let e = self.compile_expr_opt(&se.key)?;
+                Ok(SortExpr::new(e, se.order, se.nulls))
+            })
+            .collect()
     }
 
     /// Go's `compileVamLeaf`.
@@ -440,12 +527,16 @@ impl Builder {
     }
 }
 
-/// Go's `combineVam`.
-fn combine(mut parents: Vec<BoxPuller>) -> Result<Option<BoxPuller>> {
-    match parents.len() {
-        0 => Ok(None),
-        1 => Ok(parents.pop()),
-        _ => Err(unsupported_error("combining parallel paths")),
+/// Go's `Value.IsError`.
+fn is_error_value(v: &superdb::Value) -> bool {
+    use superdb::Value;
+    let mut v = v;
+    loop {
+        v = match v {
+            Value::Named(_, x) | Value::Ref(_, x) => x,
+            Value::Error(_) | Value::Missing => return true,
+            _ => return false,
+        }
     }
 }
 
@@ -470,10 +561,11 @@ fn need(parent: Option<BoxPuller>) -> Result<BoxPuller> {
     parent.ok_or_else(|| Error::new("internal error: operator has no parent"))
 }
 
-/// Go's `isEntry`.
+/// Go's `isEntry`.  It recurses through forks, which nest as deeply as
+/// the parser allows.
 fn is_entry(seq: &dag::Seq, file_scan_is_entry: bool) -> bool {
     use dag::Op;
-    match seq.first() {
+    superdb_vector::stack::grow(|| match seq.first() {
         None => false,
         Some(
             Op::ListerScan(_)
@@ -490,7 +582,7 @@ fn is_entry(seq: &dag::Seq, file_scan_is_entry: bool) -> bool {
             !f.paths.is_empty() && f.paths.iter().all(|s| is_entry(s, file_scan_is_entry))
         }
         _ => false,
-    }
+    })
 }
 
 /// Go's `dag.IsConst`.

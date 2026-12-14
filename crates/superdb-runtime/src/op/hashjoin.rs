@@ -415,11 +415,11 @@ pub(crate) fn pull_race(
         let hb = std::thread::Builder::new()
             .name("pull_race".into())
             .spawn_scoped(s, || pull_until_eos_or_done(rctx, &done, b))
-            .expect("spawn pull_race thread");
+            .map_err(|e| Error::new(format!("starting a join thread: {e}")))?;
         let ra = pull_until_eos_or_done(rctx, &done, a);
         let rb = hb.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-        (ra, rb)
-    });
+        Ok::<_, Error>((ra, rb))
+    })?;
     Ok((ra?, rb?))
 }
 

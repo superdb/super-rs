@@ -63,6 +63,7 @@ ownership for parallel work as well as a unit of compilation.
 | `superdb-compiler`       | `compiler/{parser,ast,semantic,optimizer,sfmt,describe}` | |
 | `superdb-runtime`        | `runtime/*`, `compiler/rungen`              | rungen builds the runtime from the DAG, so it lives here |
 | `superdb-sio`            | `sio/*`                                     | One module per format |
+| `superdb-regexp`         | Go's `regexp`, `regexp/syntax`, `unicode`   | Go's regexps, shared by the compiler and the runtime |
 | `superdb-db`             | `db`, `dbid`                                | Later |
 | `superdb-service`        | `service`, `api`                            | Later |
 | `super` (bin)            | `cmd/super`, `cli`                          | |
@@ -200,7 +201,9 @@ structure:
   Finding: Go's joins read both parents concurrently into unbounded
   buffers until one ends (`pullRace`), so a fork into a join doesn't
   hang, but a fork into a merge can (port/DIVERGENCES.md).  Port the
-  joins' buffering, and give merge the same.
+  joins' buffering.  The Rust merge queues what its other parents send
+  while it waits for one, which avoids the hang but can queue a fast
+  parent's whole input while it waits for a slow one.
 
 This keeps each operator a straight translation of Go's, which is what
 lets many sessions port operators in parallel.  P1 proves the trait,

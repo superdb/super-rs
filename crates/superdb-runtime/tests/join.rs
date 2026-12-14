@@ -492,3 +492,64 @@ fn divergent_cases_differ_from_go() {
         assert_ne!(go, want, "{query}");
     }
 }
+
+/// Runs `f` on a thread and fails if it takes longer than `secs`.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(out) => out,
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => panic!("timed out after {secs}s"),
+        Err(_) => std::panic::resume_unwind(handle.join().unwrap_err()),
+    }
+}
+
+/// Joins over both branches of one fork (PORT.md's pullRace case), on an
+/// input that spans many batches, so the fork's router feeds both sides
+/// of the join at once.  Without the race, the join would read one side
+/// to its end while the router waits to send to the other, and hang.
+#[test]
+fn joins_over_one_fork() {
+    let Some(sup) = go_super() else {
+        eprintln!("SUPER not set: skipping");
+        return;
+    };
+    const N: usize = 300_000;
+    let input: String = (0..N).map(|i| format!("{{x:{i}}}\n")).collect();
+    let queries = [
+        "fork (pass) (pass) | join on left.x=right.x | count()",
+        "fork (pass) (where x>=250000) | join on left.x=right.x | count()",
+        "fork (where x>=250000) (pass) | join on left.x=right.x | count()",
+        "fork (pass) (where x<1000) | left join on left.x=right.x | count()",
+        "fork (where x<1000) (pass) | right join on left.x=right.x | count()",
+        "fork (pass) (where x<1000) | anti join on left.x=right.x | count()",
+        "fork (pass) (where x<3) | join on left.x<right.x | count()",
+        "fork (where x<3) (pass) | join on left.x>right.x | count()",
+        "fork (pass) (pass) | join on left.x=right.x | head 1 | count()",
+        "fork (pass) (pass) | join on left.x=right.x | head 0 | count()",
+        "fork (pass) (where x<3) | join on left.x<right.x | head 5 | count()",
+        "fork (pass) (pass) | join on left.x=right.x | where left.x=123456 | values right.x",
+    ];
+    for query in queries {
+        let query = format!("from L.sup | {query}");
+        let dir = Dir::new(&input, "");
+        let go = run_go(&sup, &dir.0, &["-dynamic", "-s", "-c", &query])
+            .unwrap_or_else(|e| panic!("Go fails on {query}: {e}"));
+        let want: Vec<String> = String::from_utf8(go)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let compile = ["compile", "-dag", "-O", "-P", "1", "-dynamic", "-f", "bsup"];
+        let args: Vec<&str> = compile.into_iter().chain([query.as_str()]).collect();
+        let bsup = run_go(&sup, &dir.0, &args).unwrap();
+        let main = Arc::new(dag::Main::from_bsup(&bsup).expect("reading DAG"));
+        for _ in 0..3 {
+            let (m, input) = (main.clone(), input.clone());
+            let got = within(120, move || run_rust(&m, &input, "")).unwrap();
+            assert_eq!(got, want, "{query}");
+        }
+    }
+}
