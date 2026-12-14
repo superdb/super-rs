@@ -155,6 +155,81 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
+/// Cases like [`DIVERGENT`] whose results depend on the order of the
+/// values, which Go's aggregate gives each function grouped by type
+/// within a batch, so on the batch boundaries and the other functions of
+/// the aggregate (DIVERGENCES.md, "aggregate: values out of order within
+/// a batch"); the port gives them in order.  They don't run on chunks
+/// combined out of order (see [`values_in_order`]).
+const DIVERGENT_ORDER: &[(&str, &str, &[&str])] = &[
+    // sum rips x, so collect sees the ints of the batch before its string.
+    (
+        "aggregate c:=collect(x), s:=sum(x)",
+        r#"{x:1} {x:"a"} {x:2}"#,
+        &[r#"{c:[1,"a",2],s:error("mixture of string and numeric values")}"#],
+    ),
+    // A union key is ripped apart from the plain keys of its group.
+    (
+        "aggregate c:=collect(x) by k",
+        "{k:1,x:1} {k:1::(int64|string),x:2} {k:1,x:3}",
+        &["{k:1,c:[1,2,3]}"],
+    ),
+    // The first and last records have one type, so Go takes their
+    // values first.
+    (
+        "aggregate a:=any(x) by k",
+        r#"{k:1,x:null::(string|null)} {k:1::(int64|string),x:"b"} {k:1,x:"a"::(string|null)}"#,
+        &[r#"{k:1,a:"b"}"#],
+    ),
+    (
+        "aggregate a:=any(x), s:=sum(x)",
+        r#"{x:null::(string|null)} {x:2} {x:"a"::(string|null)}"#,
+        &[r#"{a:2,s:error("mixture of string and numeric values")}"#],
+    ),
+    // The key j comes from records of different types, which Go rips
+    // apart although the values of j have one type.
+    (
+        "aggregate c:=collect(x) by j",
+        r#"{j:"a",x:1} {j:1,x:"s"} {j:"a",x:"t"} {j:"a",x:2}"#,
+        &[r#"{j:"a",c:[1,"t",2]}"#, r#"{j:1,c:["s"]}"#],
+    ),
+    // distinct rips the values of x (strings from records of different
+    // types) by their tags.
+    (
+        "aggregate c:=collect(distinct x)",
+        r#"{x:"b"} {y:1,x:"a"} {x:"c"} {x:"b"}"#,
+        &[r#"{c:["b","a","c"]}"#],
+    ),
+    // Floats add in order (Go adds the ints first: 1379.89).
+    (
+        "aggregate r:=sum(x)",
+        "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
+        &["{r:1379.8899999999999}"],
+    ),
+    (
+        "aggregate r:=sum(x) by k",
+        "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
+        &["{k:1,r:1379.8899999999999}"],
+    ),
+    (
+        "aggregate r:=avg(x) by k",
+        "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
+        &["{k:1,r:459.9633333333333}"],
+    ),
+    // fuse skips the nones a filter makes of the values it drops (Go
+    // fuses them in: <int64|none> and <none>).
+    (
+        "aggregate f:=fuse(x) filter (x==1)",
+        "{x:1} {x:2}",
+        &["{f:<int64>}"],
+    ),
+    (
+        "aggregate f:=fuse(x) filter (x==1) by k",
+        "{k:1,x:1} {k:1,x:2} {k:2,x:2}",
+        &["{k:1,f:<int64>}", "{k:2,f:null}"],
+    ),
+];
+
 /// The first input of the big_ints test.
 const BIG_INTS: &str = "{k:1,x:9223372036854775807} {k:1,x:1} {k:2,x:18446744073709551615} {k:2,x:1::uint8} {k:2,x:2::uint8}";
 
@@ -371,6 +446,7 @@ fn check(sup: &Path, query: &str, input: &str, chunks: bool) -> Result<(), Strin
     let ctx = format!("query: {query}\ninput: {input}");
     let divergent = DIVERGENT
         .iter()
+        .chain(DIVERGENT_ORDER)
         .find(|(q, i, _)| *q == query && *i == input)
         .map(|(_, _, want)| want.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let want = match run_go(sup, &["-s", "-c", query, "-"], input) {
@@ -545,7 +621,11 @@ fn queries_for(funcs: &[&str]) -> Vec<String> {
     for f in funcs {
         qs.push(format!("aggregate r:={f}"));
         qs.push(format!("aggregate r:={f} by k"));
-        qs.push(format!("aggregate r:={f} filter (x != 2) by k"));
+        // Go's fuse fuses in the nones a filter makes, which the port
+        // doesn't (see DIVERGENT_ORDER).
+        if !f.starts_with("fuse(") {
+            qs.push(format!("aggregate r:={f} filter (x != 2) by k"));
+        }
     }
     qs
 }
@@ -633,7 +713,6 @@ fn int_and_float_sums() {
         ],
         &[
             "{k:1,x:120.89} {k:1,x:341} {k:1,x:918}",
-            "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
             "{k:1,x:1e16} {k:1,x:1} {k:1,x:1}",
             "{k:1,x:1} {k:1,x:1e16} {k:1,x:1::uint64} {k:2,x:0.1} {k:2,x:3::uint8}",
         ],
@@ -691,6 +770,28 @@ fn keys_of_every_kind() {
             "{k:00000000-0000-0000-0000-000000000001,x:1} {k:00000000-0000-0000-0000-000000000001,x:2}",
             "{k:1ms,x:1} {k:2024-01-01T00:00:00Z,x:2} {k:1ms,x:3}",
         ],
+    );
+}
+
+/// The cases of [`DIVERGENT_ORDER`], whole and split into partial
+/// aggregates over the whole input.
+#[test]
+fn values_in_order() {
+    for (q, input, _) in DIVERGENT_ORDER {
+        check_all_with(&[q], &[input], false);
+    }
+}
+
+/// any skips an option's none, as Go's does.
+#[test]
+fn any_skips_option_none() {
+    check_all(
+        &[
+            "any(x)",
+            "any(x) by k",
+            "aggregate a:=any(x), c:=collect(x) by k",
+        ],
+        &["{k:1,x?:none::int64} {k:1,x:1} {k:2,x?:none::int64} {k:2,x?:3}"],
     );
 }
 

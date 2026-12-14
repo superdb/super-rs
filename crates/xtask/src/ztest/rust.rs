@@ -29,10 +29,11 @@ use super::{SpqResult, SpqRunner, ZTest, is_dynamic, shell};
 /// parallelism 1 rather than `GOMAXPROCS`, so a test's DAG doesn't
 /// depend on the machine.  The Rust runtime then runs the DAG with the
 /// input as "stdio:stdin" and writes its output as SUP (`-f=sup
-/// -pretty=0`).
+/// -pretty=0`, unless the test's flags set `-pretty`).
 ///
 /// A compile error is the query's error.  The only flags taken are
-/// `-dynamic` and `-i`; any other flag fails the test as unsupported.
+/// `-dynamic`, `-i` and `-pretty`; any other flag fails the test as
+/// unsupported.
 /// A panic in the runtime fails the test.
 pub struct RustRuntime {
     /// The Go `super` binary that compiles queries.
@@ -63,6 +64,13 @@ impl RustRuntime {
                     args.extend(["-i".into(), format.into()]);
                 }
                 Some(("i", format)) => args.extend(["-i".into(), format.into()]),
+                // Output flags, which `pretty` reads.
+                None if name == "pretty" => {
+                    if it.next().is_none() {
+                        return Err(format!("flag needs an argument: {f}"));
+                    }
+                }
+                Some(("pretty", _)) => {}
                 _ => {
                     return Err(format!("not yet supported by the Rust runtime: flag {f}"));
                 }
@@ -73,6 +81,27 @@ impl RustRuntime {
             args.push("stdio:stdin".into());
         }
         Ok(args)
+    }
+
+    /// The indentation of `z`'s SUP output: the value of its `-pretty`
+    /// flag (the last if several, as Go's flag package takes it), else 0.
+    /// An unparsable value is an error, as in Go.
+    fn pretty(z: &ZTest) -> Result<usize, String> {
+        let flags: Vec<&str> = z.flags.split_whitespace().collect();
+        let mut pretty = 0;
+        let mut it = flags.iter();
+        while let Some(&f) = it.next() {
+            let value = match f.trim_start_matches('-').split_once('=') {
+                None if f.trim_start_matches('-') == "pretty" => it.next().copied(),
+                Some(("pretty", v)) => Some(v),
+                _ => continue,
+            };
+            let value = value.unwrap_or_default();
+            pretty = value
+                .parse()
+                .map_err(|_| format!("invalid value {value:?} for flag -pretty: parse error"))?;
+        }
+        Ok(pretty)
     }
 
     /// Compiles `z`'s query with Go.  Returns the DAG as BSUP, or the
@@ -111,7 +140,7 @@ impl RustRuntime {
 
 impl SpqRunner for RustRuntime {
     fn run(&self, z: &ZTest, timeout: Duration) -> Result<SpqResult, String> {
-        let args = match Self::compile_args(z) {
+        let args = match Self::compile_args(z).and_then(|a| Ok((a, Self::pretty(z)?))) {
             Ok(args) => args,
             Err(e) => {
                 return Ok(SpqResult {
@@ -120,6 +149,7 @@ impl SpqRunner for RustRuntime {
                 });
             }
         };
+        let (args, pretty) = args;
         let dir = crate::cleanup::TempDir::new("ztest-rust").map_err(|e| e.to_string())?;
         let dag = match self.compile(z, args, dir.path(), timeout) {
             Ok(dag) => dag,
@@ -148,7 +178,7 @@ impl SpqRunner for RustRuntime {
             .spawn(move || {
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     match superdb_dag::Main::from_bsup(&dag) {
-                        Ok(main) => run_query(&thread_rctx, Arc::new(env), &main),
+                        Ok(main) => run_query(&thread_rctx, Arc::new(env), &main, pretty),
                         Err(e) => (
                             Vec::new(),
                             Some(format!("reading the DAG from super compile: {e}")),
@@ -190,8 +220,12 @@ fn run_query(
     rctx: &Arc<superdb_runtime::Context>,
     env: Arc<Environment>,
     main: &superdb_dag::Main,
+    pretty: usize,
 ) -> (Vec<u8>, Option<String>) {
-    let mut w = SupWriter::default();
+    let mut w = SupWriter {
+        f: superdb::sup::Formatter::with_pretty(pretty),
+        out: Vec::new(),
+    };
     let err = match Query::new(rctx, env, main) {
         Err(e) => Some(e),
         Ok(mut q) => {
@@ -204,9 +238,8 @@ fn run_query(
     (w.out, err.map(|e| e.to_string()))
 }
 
-/// Writes values as SUP, one per line (Go's `supio.Writer` with
-/// `-pretty=0`).
-#[derive(Default)]
+/// Writes values as SUP, each followed by a newline (Go's `supio.Writer`),
+/// indented as the test's `-pretty` flag says.
 struct SupWriter {
     f: superdb::sup::Formatter,
     out: Vec<u8>,

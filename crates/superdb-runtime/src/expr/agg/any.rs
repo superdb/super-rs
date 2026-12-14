@@ -1,7 +1,7 @@
 //! The any aggregate function (Go's `runtime/expr/agg/any.go`).
 
-use superdb_vector::scode::Builder;
-use superdb_vector::types::Type;
+use superdb_vector::scode::{self, Builder};
+use superdb_vector::types::{Type, TypeView, view};
 use superdb_vector::{Any, Kind, fused};
 
 use super::{AggFunc, TypedBytes, build_values, extend};
@@ -40,7 +40,14 @@ impl AggFunc for AnyAgg {
             let Some(under) = val.under() else {
                 continue;
             };
-            if under.typ != Type::NULL && under.typ != Type::MISSING && under.typ != Type::NONE {
+            // An option's none is skipped as a none is (Go's IsNone).
+            let option_none = matches!(view(&under.typ), TypeView::Option(_))
+                && scode::decode_option(&under.body).is_none();
+            if under.typ != Type::NULL
+                && under.typ != Type::MISSING
+                && under.typ != Type::NONE
+                && !option_none
+            {
                 self.vals[g as usize] = Some(val);
             }
         }

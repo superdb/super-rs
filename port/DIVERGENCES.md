@@ -1690,9 +1690,11 @@ differences.
     below), but an error for a group can't be independent of plan shape
     without carrying the unsigned sum in partial results, and wrapping is
     what + does on overflow of one type.
-  - a sum with floats adds its values in order of arrival, as Go's does
-    (e.g., `{x:120.89} {x:341} {x:918}` sums to 1379.8899999999999 in
-    both), converting the integer sum so far (as above) to a float when
+  - a sum with floats adds its values in order of arrival (e.g.,
+    `{x:120.89} {x:341} {x:918}` sums to 1379.8899999999999 in both;
+    Go adds a batch's values grouped by type, so `{x:341} {x:120.89}
+    {x:918}` sums to 1379.89 in Go, see "aggregate: values out of order
+    within a batch"), converting the integer sum so far (as above) to a float when
     the first float arrives.  It depends on the order of the values and
     on how parallel paths split them, as float rounding already makes
     any float sum do, and also because integers wrap before they're
@@ -1782,6 +1784,72 @@ differences.
   nulls string states).  Found by running partial aggregates on chunks
   of the input; a small input on Go's command line goes to one path, so
   it doesn't show there.  Not yet fixed in Go.
+
+## aggregate: values out of order within a batch (Go bug, fixed in Rust)
+
+- What: Go's aggregate applies its consume function to the group keys
+  and the arguments of all of its aggregate functions together
+  (`vector.Apply` with `ApplyRipUnions|ApplyRipSupers`), which rips
+  every vector that mixes types (a Dynamic, a union or a super value)
+  and calls consume once per combination of types.  So each function
+  sees the values of a batch grouped by the types of all the keys and
+  arguments, not in input order, and functions whose results depend on
+  that order (collect, array_agg, any, fuse, collect(distinct ...), and
+  sums and averages of floats) give results that depend on where the
+  batch boundaries fall and on the other functions of the aggregate.
+  A group's values are reordered when:
+  - another function's argument mixes types:
+    `echo '{x:1} {x:"a"} {x:2}' | super -s -c 'aggregate c:=collect(x), s:=sum(x)' -`
+    gives `c:[1,2,"a"]` (collect alone gives `[1,"a",2]`), and
+    `echo '{x:null::(string|null)} {x:2} {x:"a"::(string|null)}' | super -s -c 'aggregate a:=any(x), s:=sum(x)' -`
+    gives `a:"a"::(string|null)`, not 2;
+  - the group's keys come in more than one type that rip to one table:
+    `echo '{k:1,x:1} {k:1::(int64|string),x:2} {k:1,x:3}' | super -s -c 'collect(x) by k' -`
+    gives `[1,3,2]`;
+  - the input is a Dynamic of record types, so even a key of one type
+    is a Dynamic with a tag per record type:
+    `echo '{j:"a",x:1} {j:1,x:"s"} {j:"a",x:"t"} {j:"a",x:2}' | super -s -c 'collect(x) by j' -`
+    gives `{j:"a",collect:[1,2,"t"]}`;
+  - a function rips its own argument: sum and avg get their argument
+    ripped (`{x:341} {x:120.89} {x:918}` sums to 1379.89, adding the
+    ints first, where arrival order gives 1379.8899999999999), and the
+    distinct modifier consumes a Dynamic tag by tag, so
+    `echo '{x:"b"} {y:1,x:"a"} {x:"c"} {x:"b"}' | super -s -c 'collect(distinct x)' -`
+    gives `["b","c","a"]`.
+  Values of different batches are never reordered, so the results change
+  as values move across batch boundaries (100 values in a batch read from
+  SUP): putting values in front of the input that a `where` drops changes
+  them.  The ztest runtime/ztests/op/aggregate/per-group-types.yaml (its
+  first test) expects Go's order, `collect:["y",[1,2]]` for the input
+  `{k:8,v:[1,2]} {k:8,v:"y"}`.
+- The port rips only the keys, to find each value's table and group,
+  and gives each function the values of a table's slots in input order,
+  ripping its argument into runs of consecutive slots of one type
+  (`consume_in_order` in `crates/superdb-runtime/src/op/aggregate.rs`);
+  the distinct modifier consumes a Dynamic in runs of one tag in order
+  (`crates/superdb-runtime/src/expr/agg/distinct.rs`).  The results of
+  the examples above are `[1,"a",2]`, 2, `[1,2,3]`, `[1,"t",2]`,
+  1379.8899999999999 and `["b","a","c"]`, however the batches fall.
+  (collect(distinct x) still lists the distinct values of each type
+  together, the types in order of first appearance, as Go's tables do.)
+  Groups are still created in Go's order.  Partial aggregates over
+  parallel paths can still combine their results in any order, as in Go.
+- Where: `crates/superdb-runtime/src/op/aggregate.rs` and
+  `expr/agg/distinct.rs`; Go's `runtime/op/aggregate/aggregate.go`,
+  `scalar.go` and `runtime/expr/agg/distinct.go`.  Found by the random
+  differential test `crates/superdb-runtime/tests/aggregate_random.rs`.
+  Not yet fixed in Go.
+
+## aggregate: fuse with a filter fuses in none (Go bug, fixed in Rust)
+
+- What: a filter clause makes a none of each value it drops, which the
+  aggregate functions skip, but Go's fuse fuses the none type in:
+  `echo '{x:1} {x:2}' | super -s -c 'aggregate f:=fuse(x) filter (x==1)' -`
+  gives `{f:<int64|none>}`, and a group whose values are all dropped
+  gives `<none>` rather than null.  The port's fuse skips nones, giving
+  `{f:<int64>}` and null.
+- Where: `crates/superdb-runtime/src/expr/agg/fuse.rs`; Go's
+  `runtime/expr/agg/fuse.go`.  Not yet fixed in Go.
 
 ## sort: a guessed sort key orders as top's does (Go inconsistency)
 

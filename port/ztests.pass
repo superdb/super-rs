@@ -656,6 +656,8 @@ runtime/ztests/op/aggregate/collect-distinct-unions.yaml  06f1a66a
 runtime/ztests/op/aggregate/collect-named-union.yaml  87bf2da0
 runtime/ztests/op/aggregate/collect.yaml/1  bd52de8c
 runtime/ztests/op/aggregate/collect.yaml/2  3bfa1d8f
+runtime/ztests/op/aggregate/collect_map.yaml/1  c82cb033
+runtime/ztests/op/aggregate/collect_map.yaml/2  c27ef8f6
 runtime/ztests/op/aggregate/count-by-string.yaml  2e11e6af
 runtime/ztests/op/aggregate/count-by-this-plain.yaml  9fb34460
 runtime/ztests/op/aggregate/count-by-this.yaml  aeb56cc2
@@ -690,6 +692,7 @@ runtime/ztests/op/aggregate/mixed-output-types.yaml  8a8f6bee
 runtime/ztests/op/aggregate/multiple-fields-assign.yaml  302ba186
 runtime/ztests/op/aggregate/multiple-fields.yaml  2b37e114
 runtime/ztests/op/aggregate/named-types.yaml  a251fb45
+runtime/ztests/op/aggregate/named-values.yaml  0f9cfe47
 runtime/ztests/op/aggregate/nested-agg-name.yaml  b1e9edad
 runtime/ztests/op/aggregate/not-present.yaml  505a9aa4
 runtime/ztests/op/aggregate/null-inputs.yaml  6e842a94
@@ -948,11 +951,13 @@ sup/ztests/named-in-union.yaml  91a6d7ca
 sup/ztests/named-none.yaml/1  59737771
 sup/ztests/named-none.yaml/2  ab2d0c90
 sup/ztests/named-none.yaml/3  3d9ec095
+sup/ztests/named-primitive.yaml  83aa8e2d
 sup/ztests/negative-duration.yaml  30d09546
 sup/ztests/optional-none.yaml/1  b0463fd6
 sup/ztests/optional-none.yaml/2  5a602cc9
 sup/ztests/optional-none.yaml/3  dbf6121e
 sup/ztests/optional-none.yaml/4  179f6839
+sup/ztests/pretty-type-value.yaml  18a86db9
 sup/ztests/quoted-tv-field.yaml  0a307f31
 sup/ztests/set.yaml  dfb94663
 sup/ztests/time-overflow.yaml  e00a1204

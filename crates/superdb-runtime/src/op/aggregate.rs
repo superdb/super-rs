@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use superdb_vector::types::{Type, TypeView, view};
 use superdb_vector::{
-    APPLY_NONE, APPLY_RIP_SUPERS, APPLY_RIP_UNIONS, Any, Kind, Null, RecordBuilder, apply,
-    under_option,
+    APPLY_NONE, APPLY_RIP_SUPERS, APPLY_RIP_UNIONS, Any, Kind, Null, RecordBuilder, Uint, apply,
+    pick, under_option, unwrap_view,
 };
 
 use crate::context::Context;
@@ -159,15 +159,8 @@ impl Puller for Aggregate {
                 }
             }
             let nkeys = self.key_exprs.len();
-            let state = &mut self.state;
-            apply(
-                APPLY_RIP_UNIONS | APPLY_RIP_SUPERS,
-                &mut |args: &[Any]| {
-                    state.consume(&args[..nkeys], &args[nkeys..]);
-                    Some(Null::new(args[0].len()).into())
-                },
-                args,
-            );
+            let (keys, vals) = (args[..nkeys].to_vec(), &args[nkeys..]);
+            self.state.consume_batch(keys, vals);
             if let Some(err) = self.state.err.take() {
                 return Err(err);
             }
@@ -176,35 +169,200 @@ impl Puller for Aggregate {
 }
 
 impl State {
-    /// Go's `consume`.
-    fn consume(&mut self, keys: &[Any], vals: &[Any]) {
+    /// Consumes a batch: its key vectors and the arguments of the
+    /// aggregate functions (Go's `consume`, applied to the keys and
+    /// arguments together).
+    ///
+    /// Go applies `consume` to the keys and arguments together, ripping
+    /// every one that mixes types, so each function sees the values of a
+    /// batch grouped by the types of all the keys and arguments rather
+    /// than in input order.  Functions whose results depend on that order
+    /// (collect, any, fuse, sums of floats, ...) then give results that
+    /// depend on the batch boundaries and on the other aggregates in the
+    /// operator (port/DIVERGENCES.md, "aggregate: values out of order
+    /// within a batch").  Here only the keys are ripped, to find each
+    /// value's table and group, and each table's functions see the values
+    /// of its slots in input order, each argument ripped into runs of
+    /// consecutive slots of one type ([`consume_in_order`]).
+    fn consume_batch(&mut self, keys: Vec<Any>, vals: &[Any]) {
         if self.err.is_some() || keys.is_empty() || keys[0].is_empty() {
             return;
         }
+        // For each table touched, its slots and their groups, in the
+        // order the tables were touched.
+        let mut touched: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
+        for (keys, slots) in rip_with_slots(APPLY_RIP_UNIONS | APPLY_RIP_SUPERS, keys) {
+            if keys[0].is_empty() {
+                continue;
+            }
+            let Some(k) = self.table_for(&keys) else {
+                return;
+            };
+            let (key_ids, created) = match self.tables[k].table.find_or_insert(&keys) {
+                Ok(found) => found,
+                Err(err) => {
+                    self.err = Some(err);
+                    return;
+                }
+            };
+            let t = &mut self.tables[k];
+            if created > 0 {
+                for f in &mut t.funcs {
+                    f.resize(t.table.len());
+                }
+            }
+            match touched.iter_mut().find(|(tk, _, _)| *tk == k) {
+                Some((_, s, g)) => {
+                    s.extend_from_slice(&slots);
+                    g.extend_from_slice(&key_ids);
+                }
+                None => touched.push((k, slots, key_ids)),
+            }
+        }
+        let n = vals.first().map_or(0, |v| v.len()) as usize;
+        for (k, slots, groups) in touched {
+            // The slots of a table touched by more than one piece of the
+            // keys (e.g., 1 and 1::(int64|string)) are back in order.
+            let (slots, groups) = sort_slots(slots, groups);
+            let all = slots.len() == n;
+            let t = &mut self.tables[k];
+            for (f, arg) in t.funcs.iter_mut().zip(vals) {
+                let res = consume_in_order(arg, (!all).then_some(&slots[..]), |range, vec| {
+                    if self.shared.partials_in {
+                        f.consume_as_partial(&groups[range], vec)
+                    } else {
+                        f.consume(&groups[range], vec);
+                        Ok(())
+                    }
+                });
+                if let Err(err) = res {
+                    self.err = Some(err);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Returns the index of the table for the types of `keys`, making it if
+    /// need be, or `None` after setting the error if a key isn't ripped.
+    fn table_for(&mut self, keys: &[Any]) -> Option<usize> {
         let mut key_types = Vec::with_capacity(keys.len());
         for k in keys {
             if matches!(k, Any::Dynamic(_)) {
                 self.err = Some(Error::new("internal error: aggregate key not ripped"));
-                return;
+                return None;
             }
             key_types.push(k.typ());
         }
-        let k = match self.index.get(&key_types) {
-            Some(&k) => k,
-            None => {
-                let funcs = self.patterns.iter().map(|p| p()).collect();
-                self.tables.push(SuperTable {
-                    table: vhash::Table::new(key_types.clone()),
-                    funcs,
-                });
-                self.index.insert(key_types, self.tables.len() - 1);
-                self.tables.len() - 1
-            }
-        };
-        if let Err(err) = self.tables[k].update(self.shared.partials_in, keys, vals) {
-            self.err = Some(err);
+        if let Some(&k) = self.index.get(&key_types) {
+            return Some(k);
+        }
+        let funcs = self.patterns.iter().map(|p| p()).collect();
+        self.tables.push(SuperTable {
+            table: vhash::Table::new(key_types.clone()),
+            funcs,
+        });
+        self.index.insert(key_types, self.tables.len() - 1);
+        Some(self.tables.len() - 1)
+    }
+}
+
+/// Returns `slots` sorted, with `groups` (one per slot) in the same order.
+fn sort_slots(slots: Vec<u32>, groups: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    if slots.windows(2).all(|w| w[0] < w[1]) {
+        return (slots, groups);
+    }
+    let mut pairs: Vec<(u32, u32)> = slots.into_iter().zip(groups).collect();
+    pairs.sort_unstable();
+    pairs.into_iter().unzip()
+}
+
+/// Rips `vecs` as [`apply`] does with `opt`, returning each piece (the
+/// ripped vectors of one combination of types) with the slots of `vecs`
+/// it holds, in increasing order.
+fn rip_with_slots(opt: superdb_vector::ApplyOpt, mut vecs: Vec<Any>) -> Vec<(Vec<Any>, Vec<u32>)> {
+    let n = vecs.first().map_or(0, |v| v.len());
+    // The slot numbers go along as a vector that apply picks from but
+    // doesn't rip.
+    vecs.push(Uint::new(Type::UINT32, (0..u64::from(n)).collect()).into());
+    let mut pieces = Vec::new();
+    apply(
+        opt,
+        &mut |vecs: &[Any]| {
+            let (last, rest) = vecs.split_last().expect("slot vector");
+            pieces.push((rest.to_vec(), slot_numbers(last)));
+            Some(Null::new(last.len()).into())
+        },
+        vecs,
+    );
+    pieces
+}
+
+/// The values of a vector of slot numbers made by [`rip_with_slots`],
+/// which apply may have picked from.
+fn slot_numbers(vec: &Any) -> Vec<u32> {
+    let (vec, index) = unwrap_view(vec);
+    let Any::Uint(u) = vec else {
+        panic!("aggregate: slot numbers aren't a uint vector");
+    };
+    match index {
+        Some(index) => index.iter().map(|&i| u.values[i as usize] as u32).collect(),
+        None => u.values.iter().map(|&v| v as u32).collect(),
+    }
+}
+
+/// Calls `consume` with the values of `arg` at `slots` (all of its slots
+/// if `None`) in order, ripped into runs of consecutive slots whose values
+/// have one type, as [`apply`] would rip them but without reordering:
+/// `consume` gets the range of the run's positions among the slots and
+/// its values.  An argument in a [`NoRip`](superdb_vector::NoRip) goes to
+/// `consume` whole.  Stops at the first error `consume` returns.
+fn consume_in_order(
+    arg: &Any,
+    slots: Option<&[u32]>,
+    mut consume: impl FnMut(std::ops::Range<usize>, &Any) -> Result<()>,
+) -> Result<()> {
+    let (vec, no_rip) = match arg {
+        Any::NoRip(r) => (&r.any, true),
+        vec => (vec, false),
+    };
+    let vec = match slots {
+        Some(slots) => pick(vec, slots),
+        None => vec.clone(),
+    };
+    let n = vec.len() as usize;
+    if no_rip {
+        return consume(0..n, &vec);
+    }
+    let mut pieces = rip_with_slots(APPLY_RIP_UNIONS | APPLY_RIP_SUPERS, vec![vec]);
+    if pieces.len() == 1 {
+        let (vecs, _) = pieces.pop().expect("one piece");
+        return consume(0..n, &vecs[0]);
+    }
+    // The piece holding each slot and the slot's position in it.
+    let mut owner = vec![(0, 0); n];
+    for (p, (_, piece_slots)) in pieces.iter().enumerate() {
+        for (pos, &slot) in piece_slots.iter().enumerate() {
+            owner[slot as usize] = (p, pos as u32);
         }
     }
+    let mut start = 0;
+    while start < n {
+        let (p, first) = owner[start];
+        let mut end = start + 1;
+        while end < n && owner[end].0 == p {
+            end += 1;
+        }
+        let piece = &pieces[p].0[0];
+        if end - start == piece.len() as usize {
+            consume(start..end, piece)?;
+        } else {
+            let index: Vec<u32> = (first..first + (end - start) as u32).collect();
+            consume(start..end, &pick(piece, &index))?;
+        }
+        start = end;
+    }
+    Ok(())
 }
 
 /// The groups of one tuple of key types and their aggregate functions
@@ -216,23 +374,6 @@ struct SuperTable {
 }
 
 impl SuperTable {
-    fn update(&mut self, partials_in: bool, keys: &[Any], args: &[Any]) -> Result<()> {
-        let (key_ids, created) = self.table.find_or_insert(keys)?;
-        if created > 0 {
-            for f in &mut self.funcs {
-                f.resize(self.table.len());
-            }
-        }
-        for (f, arg) in self.funcs.iter_mut().zip(args) {
-            if partials_in {
-                f.consume_as_partial(&key_ids, arg)?;
-            } else {
-                f.consume(&key_ids, arg);
-            }
-        }
-        Ok(())
-    }
-
     fn materialize(mut self, shared: &Shared) -> Any {
         if self.table.is_empty() {
             return Null::new(0).into();
@@ -379,32 +520,28 @@ impl Puller for ScalarAggregate {
             if vals.is_empty() {
                 continue;
             }
+            // Each function sees its argument's values in input order (see
+            // State::consume_batch).
             let partials_in = self.partials_in;
             let funcs = self.funcs.as_mut().expect("funcs while pulling");
             let mut err = None;
-            let mut zeros: Vec<u32> = Vec::new();
-            apply(
-                APPLY_RIP_UNIONS | APPLY_RIP_SUPERS,
-                &mut |vecs: &[Any]| {
-                    let n = vecs[0].len();
-                    zeros.clear();
-                    zeros.resize(n as usize, 0);
-                    for (f, vec) in funcs.iter_mut().zip(vecs) {
-                        if partials_in {
-                            if let Err(e) = f.consume_as_partial(&zeros, vec) {
-                                err.get_or_insert(e);
-                            }
-                            continue;
-                        }
-                        if n > 0 && f.consume_all(vec) {
-                            continue;
-                        }
-                        f.consume(&zeros, vec);
+            let zeros: Vec<u32> = vec![0; vals[0].len() as usize];
+            for (f, vec) in funcs.iter_mut().zip(&vals) {
+                let res = consume_in_order(vec, None, |range, vec| {
+                    if partials_in {
+                        return f.consume_as_partial(&zeros[range], vec);
                     }
-                    Some(Null::new(n).into())
-                },
-                vals,
-            );
+                    if !vec.is_empty() && f.consume_all(vec) {
+                        return Ok(());
+                    }
+                    f.consume(&zeros[range], vec);
+                    Ok(())
+                });
+                if let Err(e) = res {
+                    err = Some(e);
+                    break;
+                }
+            }
             if let Some(err) = err {
                 return Err(err);
             }
