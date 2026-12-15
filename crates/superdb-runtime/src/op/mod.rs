@@ -14,6 +14,7 @@
 //! | [`hashjoin`] | `hashjoin.go`                   |
 //! | [`head`]     | `head.go`                       |
 //! | [`jointable`]| `jointable.go`                  |
+//! | [`materialized`] | `materialized.go`           |
 //! | [`merge`]    | `merge.go`                      |
 //! | [`mux`]      | `mux.go`                        |
 //! | [`nestedloopjoin`] | `nestedloopjoin.go`       |
@@ -45,6 +46,7 @@ pub mod head;
 #[cfg(test)]
 mod join_tests;
 pub(crate) mod jointable;
+pub mod materialized;
 pub mod merge;
 pub mod mux;
 pub mod nestedloopjoin;

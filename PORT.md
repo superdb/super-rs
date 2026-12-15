@@ -124,7 +124,7 @@ Go as a bug to fix before cutover, not a merge blocker during the port.
 
 Record every intended difference from Go, and every Go bug found while
 porting, in `port/DIVERGENCES.md`, with a repro.  Don't fix Go bugs in
-Go: Go is headed for a freeze.  Fix them in Rust, so the port behaves
+Go: Go is headed for retirement at cutover.  Fix them in Rust, so the port behaves
 correctly rather than copying Go's bug.  Where a ztest, a comparison
 harness or Go's own output encodes the bug, the Rust test lists that
 case as an expected difference, and a ztest goes on the skip list with
@@ -260,12 +260,17 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
   `>=` (#21), function calls: casts, type, value, string, math, regexp
   and grok functions, flatten and fuse (#26, #27), the aggregate
   functions (#23), and subqueries (correlated and materialized), which
-  give the `unnest` expression and `(query)` values.
-* Not yet: arithmetic, `in`, `??`, unary minus, array, set and map
-  expressions, conditionals, indexing, put/drop/rename/cut,
-  fuse/infer, user-defined functions and materialized queries,
-  among others; `cargo xtask ztest` lists each failing test's first
-  unsupported part.
+  give the `unnest` expression and `(query)` values; arithmetic
+  (`+ - * / %` and unary minus), `??`, and conditionals (`?:` and
+  CASE), user-defined functions and operators, lambdas and `map`, and
+  materialized queries.
+* Search and pattern matching: `search` terms (strings, globs,
+  regexps, numbers, IPs, nets and other values), grep, `~` and `like`
+  (regexp and string matches), match expressions and type assertions.
+* Not yet: `in`, array, set and map
+  expressions, indexing, put/drop/rename/cut,
+  fuse/infer, among others; `cargo xtask ztest` lists each
+  failing test's first unsupported part.
 
 Detailed rows for whichever streams are starting go here when they
 start.
@@ -274,8 +279,8 @@ start.
 
 Rust compiler + Rust runtime = the Rust `super` binary.  Done when every
 `compiler/` and `runtime/` ztest passes with Rust compilation, plus the
-`cmd/super` ztests, script-style ztests and book examples.  Go is
-feature-frozen at the start of this phase (see Go freeze below).
+`cmd/super` ztests, script-style ztests and book examples.  Go keeps
+taking features (see Go development and repo endgame below).
 
 ### P4: Database and service
 
@@ -313,7 +318,18 @@ exactly:
   handling, perhaps by tagging done with a stream number so the router
   drops a stale one (port/DIVERGENCES.md, "joins: hangs on a fork into
   a join (shared with Go, not yet fixed)" and "subquery: done after a
-  fork or switch merges hangs (shared with Go, not yet fixed)").
+  fork or switch merges hangs (shared with Go, not yet fixed)").  The
+  router thread a fork spawns is detached and never joined, because a
+  join could hang on a parent pull that's blocked; once the hang is
+  fixed, have `Mux::drop` join it, and put the fork case back in
+  tests/udf_leak.rs.
+* **Done handling in the merge.**  The unit test
+  `op::merge::tests::done_then_next_stream` is ignored because it
+  flakes: a parent sometimes gets no done at all, though the query
+  stops reading long before that parent's stream could end.  Find out
+  whether the merge drops a done on its way upstream; fix the merge,
+  or the test if its reasoning is wrong, and turn the test back on.
+  Look at it together with the router's done handling.
 
 ## How a task runs
 
@@ -342,13 +358,12 @@ exactly:
    different model or a fresh agent) over the code for that phase.
    Verify every finding before patching, and patch on top of main.
 
-## Go freeze and repo endgame
+## Go development and repo endgame
 
-* **Until P3:** Go development continues.  Every Go change already
-  lands with ztests, so the pinned-SHA bump picks it up as new or
-  changed tests for the port.
-* **Start of P3: feature freeze.**  Go takes bug fixes only, each with a
-  ztest.  New features go into Rust only.
+* **Until cutover:** Go development continues, features included; Go
+  isn't frozen at P3.  Every Go change already lands with ztests, so
+  moving port/SUPER_PIN picks it up as new or changed tests, and the
+  port ports the new features after each pin bump.
 * **Cutover: hard freeze.**  Tag the last Go release, then rename the
   repos: superdb/super becomes superdb/super-go (archived), and this
   repo, superdb/super-rs, becomes superdb/super.  The Go repo has to be
