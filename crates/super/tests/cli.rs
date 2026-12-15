@@ -26,7 +26,8 @@ fn write_bsup(dir: &Path, path: &str) -> Vec<u8> {
 
 /// A BSUP file whose super footer claims sizes far beyond Go's limits
 /// fails with Go's messages instead of allocating them while typing the
-/// file (which aborted the process).
+/// file (which aborted the process), as do short reads and a fused type
+/// that doesn't decode.
 #[test]
 fn crafted_bsup_footer_sizes() {
     let dir = tempfile::tempdir().unwrap();
@@ -54,6 +55,18 @@ fn crafted_bsup_footer_sizes() {
         (
             patch(good.len() - 8, 1 << 62),
             "out-of-range value: super footer: found 4611686018427387904, max 104857600",
+        ),
+        // Sections past the end of the file are read short.
+        (patch(footer + 14, 100_000), "unexpected EOF"),
+        (good[..26].to_vec(), "unexpected EOF"),
+        // A fused type that doesn't decode.
+        (
+            {
+                let mut b = good.clone();
+                b[footer + 38..footer + 41].copy_from_slice(&[0x7f, 0xff, 0xff]);
+                b
+            },
+            "super footer fused type: bad type value encoding",
         ),
     ];
     for (bytes, msg) in cases {

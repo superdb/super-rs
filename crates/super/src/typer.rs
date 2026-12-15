@@ -239,17 +239,23 @@ fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
     let mut f = open_file(path)?;
     let mut off = f.metadata().map_err(|e| e.to_string())?.len();
     let mut fuser = Fuser::new(sctx);
-    let read_at = |f: &mut std::fs::File, at: u64, buf: &mut [u8], what: &str| {
+    // Go's readHeaderBytes: a read that ends early is "unexpected EOF"
+    // (its io.ErrUnexpectedEOF), and any other error is Go's
+    // *fs.PathError.
+    let read_at = |f: &mut std::fs::File, at: u64, buf: &mut [u8]| {
         f.seek(SeekFrom::Start(at))
             .and_then(|_| f.read_exact(buf))
-            .map_err(|_| format!("{what}: short read"))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => "unexpected EOF".to_string(),
+                _ => crate::goerr::file_error("read", path, &e),
+            })
     };
     while off > 0 {
         if off < 8 {
             return Err(format!("short super footer: {off} bytes"));
         }
         let mut size = [0u8; 8];
-        read_at(&mut f, off - 8, &mut size, "super footer")?;
+        read_at(&mut f, off - 8, &mut size)?;
         let footer_size = u64::from_le_bytes(size);
         check_size("super footer", footer_size, MAX_META_SIZE)?;
         if footer_size == 0 {
@@ -262,7 +268,7 @@ fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
         }
         let footer_off = off - footer_size;
         let mut h = [0u8; SUPER_FOOTER_SIZE];
-        read_at(&mut f, footer_off, &mut h, "super footer")?;
+        read_at(&mut f, footer_off, &mut h)?;
         if &h[..4] != b"SUPS" {
             return Err(format!("invalid super footer ending at offset {off} bytes"));
         }
@@ -286,15 +292,12 @@ fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
         check_size("super frame", super_frame_size, MAX_SUPER_FRAME_SIZE)?;
         if fused_size != 0 {
             let mut tv = vec![0u8; fused_size as usize];
-            read_at(
-                &mut f,
-                footer_off + SUPER_FOOTER_SIZE as u64,
-                &mut tv,
-                "super footer fused type",
-            )?;
+            read_at(&mut f, footer_off + SUPER_FOOTER_SIZE as u64, &mut tv)?;
+            // Go's LookupByValue reports any failure to decode as "bad
+            // type value encoding" (and ignores bytes after the type).
             let typ = sctx
                 .lookup_by_value(&tv)
-                .map_err(|e| format!("super footer fused type: {e}"))?;
+                .map_err(|_| "super footer fused type: bad type value encoding".to_string())?;
             fuser.fuse(&typ).map_err(|e| e.to_string())?;
         }
         off = footer_off
