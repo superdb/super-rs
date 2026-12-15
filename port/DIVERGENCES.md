@@ -2930,7 +2930,14 @@ differences.
   directory where the temporary file can't be made (a read-only
   directory, where Go's write succeeds).  A read-only target fails as
   Go's does ("open <path>: permission denied") rather than being
-  replaced.
+  replaced.  A replaced file keeps the old one's permission bits, owner
+  and group, as Go's truncate keeps them (so a 0640 or 0664 file stays
+  so; the write clears setuid and setgid in both, as the kernel does).
+  Where the new file can't be given the old one's owner or group
+  (another user's file, which only root could give it) or the rename is
+  refused with EPERM or EACCES (another user's file in a sticky
+  directory), the write is in place, as Go's.  A replacement doesn't
+  keep extended attributes or ACLs.
 - Why: P4's writers must finish or roll back cleanly on SIGINT and
   SIGTERM (P4-PLAN.md, section 6), and an all-or-nothing writer is how a
   write rolls back.  It is also what S3 does (an object appears when its

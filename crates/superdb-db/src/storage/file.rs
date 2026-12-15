@@ -86,8 +86,11 @@ impl Engine for FileSystem {
     /// Go's write, it writes in place as Go does: a target that exists and
     /// isn't a regular file (a symbolic link, which is written through,
     /// or a device or FIFO), a file with several hard links (whose shared
-    /// content Go writes), and a writable file in a directory where no
-    /// temporary file can be made.
+    /// content Go writes), a writable file in a directory where no
+    /// temporary file can be made, and a file whose owner or group a new
+    /// file can't be given (another user's file), or whose rename is
+    /// refused (as in a sticky directory).  A replaced file keeps the old
+    /// one's permission bits, owner and group, as Go's write keeps them.
     fn put(&self, uri: &Uri) -> Result<Box<dyn Writer>> {
         let path = path_of(uri)?;
         if path.as_os_str().is_empty() {
@@ -100,13 +103,21 @@ impl Engine for FileSystem {
                 // Go's open fails on a file it can't write, so check that
                 // before replacing it.
                 let file = open_for_put(path, false)?;
+                let in_place = |file: File| -> Result<Box<dyn Writer>> {
+                    file.set_len(0)
+                        .map_err(|e| file_error("truncate", path, &e))?;
+                    Ok(Box::new(FileWriter::in_place(file, path)))
+                };
                 match FileReplacer::create(path, FILE_MODE) {
-                    Ok(r) => Ok(Box::new(FileWriter::Replace(r))),
-                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                        file.set_len(0)
-                            .map_err(|e| file_error("truncate", path, &e))?;
-                        Ok(Box::new(FileWriter::in_place(file, path)))
+                    // The new file keeps the old one's mode, owner and
+                    // group, as Go's write in place does, or else the
+                    // write is in place.
+                    Ok(mut r) if r.keep_owner_and_mode(&m) => {
+                        r.copy_if_rename_denied();
+                        Ok(Box::new(FileWriter::Replace(r)))
                     }
+                    Ok(_) => in_place(file),
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => in_place(file),
                     Err(e) => Err(file_error("open", path, &e)),
                 }
             }
@@ -754,5 +765,39 @@ mod tests {
             err2,
             format!("openfdat {}: permission denied", noexec.display())
         );
+    }
+
+    /// Whether the tests run as root, which writes don't clear setuid
+    /// and setgid for.
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempfile().unwrap();
+        tmp.metadata().unwrap().uid() == 0
+    }
+
+    /// A replaced file keeps the old one's permission bits, as Go's write
+    /// in place (O_TRUNC) keeps them, whatever the umask.  As in Go, the
+    /// write clears setuid and setgid (the kernel does, for a write by
+    /// anyone but root) and keeps the sticky bit.
+    #[cfg(unix)]
+    #[test]
+    fn put_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = FileSystem::new();
+        for mode in [0o600, 0o640, 0o664, 0o2640, 0o4755, 0o1644] {
+            let f = tmp.path().join(format!("f{mode:o}"));
+            std::fs::write(&f, "old").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut want = std::fs::metadata(&f).unwrap().permissions().mode();
+            if !is_root() {
+                want &= !0o6000;
+            }
+            put(&fs, &uri(&f), b"new").unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+            let got = std::fs::metadata(&f).unwrap().permissions().mode();
+            assert_eq!(got, want, "{mode:o}");
+        }
     }
 }

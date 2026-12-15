@@ -12,7 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use superdb_sio::{goerr, uri};
@@ -36,6 +36,9 @@ pub struct FileReplacer {
     /// The error of a failed write, which close returns again, as Go's
     /// does.
     failed: Option<String>,
+    /// Whether close, if the rename is refused (EPERM or EACCES), copies
+    /// the new content into the target in place instead.
+    copy_if_denied: bool,
 }
 
 impl FileReplacer {
@@ -75,7 +78,42 @@ impl FileReplacer {
             write_name: path.to_path_buf(),
             perm: None,
             failed: None,
+            copy_if_denied: false,
         }
+    }
+
+    /// Gives the temporary file the permission bits (setuid, setgid and
+    /// sticky included), owner and group of `old`, the file it replaces,
+    /// as Go's write in place keeps them.  Returns false if it can't,
+    /// e.g., when `old` belongs to another user, which only root can give
+    /// a file; the caller should then write in place instead.
+    #[cfg(unix)]
+    pub(crate) fn keep_owner_and_mode(&self, old: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(new) = self.file.metadata() else {
+            return false;
+        };
+        if (new.uid(), new.gid()) != (old.uid(), old.gid())
+            && std::os::unix::fs::fchown(&self.file, Some(old.uid()), Some(old.gid())).is_err()
+        {
+            return false;
+        }
+        // After the chown, which can clear setuid and setgid.
+        self.file
+            .set_permissions(permissions(old.mode() & 0o7777))
+            .is_ok()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn keep_owner_and_mode(&self, _: &std::fs::Metadata) -> bool {
+        true
+    }
+
+    /// Makes [`close`](FileReplacer::close) copy the new content into the
+    /// target in place if the rename is refused with EPERM or EACCES (as
+    /// in a sticky directory), where Go's write in place succeeds.
+    pub(crate) fn copy_if_rename_denied(&mut self) {
+        self.copy_if_denied = true;
     }
 
     /// The path of the file being replaced.
@@ -97,15 +135,46 @@ impl FileReplacer {
             std::fs::set_permissions(&tmp, permissions(perm))
                 .map_err(|e| Error::other(goerr::path_error("chmod", &tmp, &e)))?;
         }
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
-            Error::other(format!(
-                "rename {} {}: {}",
-                tmp.display(),
-                self.path.display(),
-                goerr::errno_text(&e)
-            ))
-        })?;
+        match std::fs::rename(&tmp, &self.path) {
+            Ok(()) => {}
+            Err(e)
+                if self.copy_if_denied
+                    && matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) =>
+            {
+                // Dropping the replacer then removes the temporary file.
+                return self.copy_to_target();
+            }
+            Err(e) => {
+                return Err(Error::other(format!(
+                    "rename {} {}: {}",
+                    tmp.display(),
+                    self.path.display(),
+                    goerr::errno_text(&e)
+                )));
+            }
+        }
         self.tmp = None;
+        Ok(())
+    }
+
+    /// Writes the temporary file's content into the target in place,
+    /// truncating it first, with the errors Go's write in place has.
+    fn copy_to_target(&mut self) -> Result<()> {
+        let mut target = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    Error::not_exist()
+                } else {
+                    Error::other(goerr::path_error("open", &self.path, &e))
+                }
+            })?;
+        let path = &self.path;
+        let werr = |e: io::Error| Error::other(goerr::path_error("write", path, &e));
+        self.file.seek(io::SeekFrom::Start(0)).map_err(werr)?;
+        io::copy(&mut self.file, &mut target).map_err(werr)?;
         Ok(())
     }
 
