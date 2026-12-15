@@ -130,29 +130,26 @@ impl Writer for NullWriter {
 /// A BSUP writer, which buffers values into frames until it's closed.
 struct BsupWriter<W: Write> {
     writer: Option<superdb::bsup::Writer<W>>,
-    /// For column frames, the number of values after which a frame ends,
-    /// checked after each batch (Go's `-framecap`), else `None`.
-    batch_cap: Option<usize>,
+    /// The number of values after which a frame ends, checked after each
+    /// batch (Go's `-framecap`).
+    frame_cap: usize,
 }
 
 impl<W: Write> BsupWriter<W> {
     fn new(w: W, opts: &WriterOpts) -> BsupWriter<W> {
-        // Go's column writer ends a frame after the vector that brings it
-        // to the frame cap (so every vector ends a frame with a cap of 0),
-        // and its row writer after the value that does.
-        let column_frames = !opts.bsup_rows;
+        // Go's column and row writers both end a frame after the pushed
+        // vector that brings it to the frame cap (so every vector ends a
+        // frame with a cap of 0), and neither ends one for its size, so
+        // the frame ends are left to write_batch.
         let bopts = superdb::bsup::WriterOptions {
-            frame_values: if column_frames {
-                usize::MAX
-            } else {
-                opts.bsup_frame_cap.max(1)
-            },
-            column_frames,
+            frame_values: usize::MAX,
+            frame_bytes: usize::MAX,
+            column_frames: !opts.bsup_rows,
             ..Default::default()
         };
         BsupWriter {
             writer: Some(superdb::bsup::Writer::with_options(w, bopts)),
-            batch_cap: column_frames.then_some(opts.bsup_frame_cap),
+            frame_cap: opts.bsup_frame_cap,
         }
     }
 }
@@ -172,7 +169,7 @@ impl<W: Write> Writer for BsupWriter<W> {
         for v in vals {
             w.write_value(v)?;
         }
-        if self.batch_cap.is_some_and(|cap| w.frame_len() >= cap) {
+        if w.frame_len() >= self.frame_cap {
             w.end_frame()?;
         }
         Ok(())

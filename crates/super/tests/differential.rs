@@ -308,7 +308,16 @@ const CASES: &[Case] = &[
     case("framecap-1", &["-framecap", "1", "many.sup"]),
     case("framecap-150", &["-framecap", "150", "many.sup"]),
     case("framecap-default", &["many.sup"]),
-    case("framecap-rows", &["-B", "-framecap", "150", "many.sup"]),
+    case("framecap-rows-0", &["-rows", "-framecap", "0", "many.sup"]),
+    case("framecap-rows-1", &["-rows", "-framecap", "1", "many.sup"]),
+    case(
+        "framecap-rows-150",
+        &["-rows", "-framecap", "150", "many.sup"],
+    ),
+    case(
+        "framecap-rows-mixed-0",
+        &["-rows", "-framecap", "0", "many.sup", "mixed.sup", "a.sup"],
+    ),
     writes(
         "split-framecap",
         &["-split", "out", "-framecap", "100", "many.sup", "mixed.sup"],

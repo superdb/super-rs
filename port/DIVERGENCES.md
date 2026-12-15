@@ -2518,7 +2518,9 @@ differences.
   and `values 1,"a"`, has bytes that differ from Go's, though both
   hold the same values (`super -s` reads them the same way).  The same
   values read from a file, `echo 1 | super -`, give identical bytes, as
-  do record values (`values {a:1}`), at any `-framecap`.
+  do record values (`values {a:1}`), at any `-framecap`, in row and
+  column frames, except for the integer encoding difference below
+  ("BSUP int64 columns don't trim trailing zeros").
 - Why: vector shape at the seam between the runtime and the output,
   not a writer bug.  Go's runtime hands its BSUP writer constant (and
   for mixed types, dynamic) vectors, which Go's column writer encodes
@@ -2589,3 +2591,24 @@ differences.
 - Where: `crates/super/src/typer.rs` (`check_size`); Go's
   `bsup/header.go` (`checkSize`).  Checked by `crafted_bsup_footer_sizes`
   in `crates/super/tests/cli.rs`.  Not yet fixed in Go.
+
+## BSUP int64 columns don't trim trailing zeros
+
+- What: Rust's column writer can encode an int64 column in more bytes
+  than Go's, with the same values.  `seq 2 100 29902 | sed
+  's/.*/{min:&}/' | super -` (300 values in one frame) gives a `min`
+  segment of 312 bytes in Rust and 248 in Go.  The zone maps of a large
+  output show it most (about 540 frames of `{a,s}`: 2,959 bytes of zone
+  maps in Rust, 2,447 in Go), since their `min` and `max` often step
+  evenly.  Data frames differ only when their deltas share trailing zero
+  bits.
+- Why: Go compresses int64 columns with intcomp's signed codec
+  (`CompressInt64`), whose bit-packed groups store the deltas' common
+  trailing zeros (`ntz`) once and zigzag-encode signs.  Rust encodes
+  int64 and uint64 alike with the unsigned codec (deltas of 100 take 2
+  more bits each).  Both decode to the same values, and Rust's reader
+  decodes Go's signed groups.  Open for the BSUP writer owner: port the
+  signed encoder to match Go's bytes.
+- Where: `crates/superdb/src/bsup/intcomp.rs` (`compress_uint64s`) and
+  `colwriter.rs`; Go's `github.com/ronanh/intcomp` `CompressInt64`
+  (`deltapackint64.go`).
