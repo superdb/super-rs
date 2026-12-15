@@ -29,10 +29,8 @@ fn lower_first(s: &str) -> String {
 }
 
 /// Go's `*fs.PathError` message, "op path: errno text", for the path
-/// made absolute, since Go's storage engine opens files and makes
-/// directories by absolute path.
+/// opened (absolute for a bare path; see `superdb_runtime::uri`).
 pub fn path_error(op: &str, path: &str, e: &io::Error) -> String {
-    let path = superdb_runtime::exec::go_abs(path);
     format!("{op} {path}: {}", errno_text(e))
 }
 

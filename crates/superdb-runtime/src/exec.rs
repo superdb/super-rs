@@ -17,6 +17,7 @@ use crate::context::{Context, unsupported_error};
 use crate::error::{Error, Result};
 use crate::op::{Mux, Outputs};
 use crate::rungen::Builder;
+pub use crate::uri::{Uri, go_abs};
 use crate::vio::{BoxPuller, Puller};
 
 /// The number of values in a batch read from an input (Go's
@@ -79,18 +80,24 @@ impl Environment {
     ) -> Result<BoxPuller> {
         let input = match self.sources.get(path) {
             Some(b) => Input::from_bytes(b.clone()),
-            None if self.stream_stdin && path == "stdio:stdin" => {
-                Input::from_reader(std::io::stdin())
-            }
-            None if remote_scheme(path).is_some() => {
-                let scheme = remote_scheme(path).expect("remote");
-                return Err(unsupported_error(&format!("{scheme} input")));
-            }
-            None => {
-                let file = local_path(path);
-                let f = std::fs::File::open(file).map_err(|e| open_error(file, &e))?;
-                Input::from_seekable(GoFile::new(f, file))
-            }
+            None => match Uri::parse(path) {
+                Uri::Remote(scheme) => {
+                    return Err(unsupported_error(&format!("{scheme} input")));
+                }
+                Uri::Stdio(p) if self.stream_stdin => {
+                    Uri::stdio_input(&p).map_err(Error::new)?;
+                    Input::from_reader(std::io::stdin())
+                }
+                Uri::Stdio(_) => {
+                    // Without streaming (as in tests), standard input has
+                    // only the bytes given as its source.
+                    return Err(Error::new("file does not exist"));
+                }
+                Uri::File(file) => {
+                    let f = std::fs::File::open(&file).map_err(|e| open_error(&file, &e))?;
+                    Input::from_seekable(GoFile::new(f, &file))
+                }
+            },
         };
         let mut opts = self.reader_opts.clone();
         if !format.is_empty() {
@@ -106,42 +113,16 @@ impl Environment {
     }
 }
 
-/// The scheme of a path that names a remote object, which Go's storage
-/// engine reads over HTTP or from S3 ("http", "https", or "s3"), or
-/// `None` for a local path.
-pub fn remote_scheme(path: &str) -> Option<&'static str> {
-    ["http", "https", "s3"].into_iter().find(|scheme| {
-        path.len() > scheme.len() + 3
-            && path[..scheme.len()].eq_ignore_ascii_case(scheme)
-            && path[scheme.len()..].starts_with("://")
-    })
-}
-
-/// The local file a path names: the path itself, or the path of a
-/// "file:" URI (as Go's `storage.ParseURI` reads "file:/a/b" and
-/// "file:///a/b").
-pub fn local_path(path: &str) -> &str {
-    if let Some(rest) = path.strip_prefix("file://") {
-        if rest.starts_with('/') {
-            return rest;
-        }
-    } else if let Some(rest) = path.strip_prefix("file:")
-        && rest.starts_with('/')
-    {
-        return rest;
-    }
-    path
-}
-
 /// Go's error for a file that can't be opened, from its local storage
 /// engine: "file does not exist" for a missing file (Go's
-/// `fs.ErrNotExist`), else Go's `*fs.PathError` ("open /abs/path:
-/// reason", with the system's reason in Go's lowercase wording).
+/// `fs.ErrNotExist`), else Go's `*fs.PathError` ("open path: reason",
+/// with the system's reason in Go's lowercase wording), for the path
+/// opened (see [`Uri`]).
 fn open_error(path: &str, e: &std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         return Error::new("file does not exist");
     }
-    Error::new(format!("open {}: {}", go_abs(path), go_reason(e)))
+    Error::new(format!("open {path}: {}", go_reason(e)))
 }
 
 /// The system's reason for `e` in Go's wording: the C library's message
@@ -161,9 +142,8 @@ fn go_reason(e: &std::io::Error) -> String {
 }
 
 /// A local file whose read and seek errors read as Go's `*fs.PathError`
-/// for the file's absolute path (e.g., "read /a/b: is a directory"), as
-/// Go's local storage engine, which opens files by absolute path,
-/// reports them.
+/// for the path it was opened by (e.g., "read /a/b: is a directory"),
+/// as Go's local storage engine reports them.
 struct GoFile {
     file: std::fs::File,
     name: String,
@@ -173,7 +153,7 @@ impl GoFile {
     fn new(file: std::fs::File, path: &str) -> GoFile {
         GoFile {
             file,
-            name: go_abs(path),
+            name: path.to_string(),
         }
     }
 
@@ -192,51 +172,6 @@ impl std::io::Seek for GoFile {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         self.file.seek(pos).map_err(|e| self.error("seek", e))
     }
-}
-
-/// Go's `os.Getwd`: `$PWD` if it's absolute and names the working
-/// directory (so a path through a symbolic link stays as the shell has
-/// it), else the working directory's path.
-fn go_getwd() -> Option<String> {
-    #[cfg(unix)]
-    if let Some(pwd) = pwd_if_cwd() {
-        return Some(pwd);
-    }
-    Some(std::env::current_dir().ok()?.display().to_string())
-}
-
-/// `$PWD`, if it's absolute and names the working directory.
-#[cfg(unix)]
-fn pwd_if_cwd() -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let dot = std::fs::metadata(".").ok()?;
-    let pwd = std::env::var("PWD").ok()?;
-    let m = std::fs::metadata(&pwd).ok()?;
-    (pwd.starts_with('/') && m.dev() == dot.dev() && m.ino() == dot.ino()).then_some(pwd)
-}
-
-/// Go's `filepath.Abs`: `path` joined to the working directory if it's
-/// relative, then cleaned (Go's `filepath.Clean`).
-pub fn go_abs(path: &str) -> String {
-    let joined = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        match go_getwd() {
-            Some(dir) => format!("{dir}/{path}"),
-            None => return path.to_string(),
-        }
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for p in joined.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            p => parts.push(p),
-        }
-    }
-    format!("/{}", parts.join("/"))
 }
 
 /// The runtime's error for an error of `superdb_sio`.

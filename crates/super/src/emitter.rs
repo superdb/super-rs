@@ -7,6 +7,7 @@ use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 
 use superdb::{Context, Value};
+use superdb_runtime::uri::Uri;
 use superdb_sio::anyio::{self, BoxWriter, WriterOpts};
 
 use crate::goerr;
@@ -88,21 +89,23 @@ impl Output for FlushingOutput {
     }
 }
 
-/// Opens standard output (as Go's "stdio:stdout") or a file for writing
-/// with Go's local storage engine's errors.
+/// Opens the output `path` names (standard output if it's empty) for
+/// writing, as Go's storage engines do, with their errors.  Also returns
+/// whether it's a terminal.
 fn open_stream(path: &str) -> Result<(Box<dyn Write + Send>, bool), String> {
-    if path.is_empty() || path == "stdio:stdout" {
-        let fd = io::stdout()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(|e| e.to_string())?;
-        let is_tty = crate::terminal::stdout_is_terminal();
-        return Ok((Box::new(std::fs::File::from(fd)), is_tty));
+    if path.is_empty() {
+        return open_stdio(false);
     }
-    if let Some(scheme) = superdb_runtime::exec::remote_scheme(path) {
-        return Err(crate::unsupported(&format!("{scheme} output")));
-    }
-    let path = superdb_runtime::exec::local_path(path);
+    open_uri(&Uri::parse(path))
+}
+
+/// Opens an output by its URI (see `superdb_runtime::uri`).
+fn open_uri(uri: &Uri) -> Result<(Box<dyn Write + Send>, bool), String> {
+    let path = match uri {
+        Uri::Remote(scheme) => return Err(crate::unsupported(&format!("{scheme} output"))),
+        Uri::Stdio(p) => return open_stdio(Uri::stdio_output(p)?),
+        Uri::File(p) => p,
+    };
     // Go's checkPath: make the file's directory.
     let dir = goerr::dir(path);
     if dir != "." {
@@ -118,15 +121,39 @@ fn open_stream(path: &str) -> Result<(Box<dyn Write + Send>, bool), String> {
     Ok((Box::new(f), false))
 }
 
+/// Opens standard error (if `stderr`) or standard output, and says
+/// whether it's standard output on a terminal.
+fn open_stdio(stderr: bool) -> Result<(Box<dyn Write + Send>, bool), String> {
+    let fd = if stderr {
+        io::stderr().as_fd().try_clone_to_owned()
+    } else {
+        io::stdout().as_fd().try_clone_to_owned()
+    }
+    .map_err(|e| e.to_string())?;
+    let is_tty = !stderr && crate::terminal::stdout_is_terminal();
+    Ok((Box::new(std::fs::File::from(fd)), is_tty))
+}
+
 /// Go's `NewFileFromPath`: a writer to standard output (`path` empty) or
-/// a file, buffered unless `unbuffered` or the output is a terminal.
+/// the output `path` names, buffered unless `unbuffered` or the output is
+/// a terminal.
 pub fn open_file(
     sctx: &Context,
     path: &str,
     unbuffered: bool,
     opts: &WriterOpts,
 ) -> Result<Box<dyn Output>, String> {
-    let (stream, is_tty) = open_stream(path)?;
+    buffered_writer(sctx, open_stream(path)?, unbuffered, opts)
+}
+
+/// A writer to `stream`, buffered unless `unbuffered` or it's a
+/// terminal.
+fn buffered_writer(
+    sctx: &Context,
+    (stream, is_tty): (Box<dyn Write + Send>, bool),
+    unbuffered: bool,
+    opts: &WriterOpts,
+) -> Result<Box<dyn Output>, String> {
     let stream: Box<dyn Write + Send> = if !unbuffered && !is_tty {
         Box::new(BufWriter::with_capacity(64 * 1024, stream))
     } else {
@@ -162,22 +189,13 @@ fn extension(format: &str) -> &'static str {
     }
 }
 
-/// Joins a directory and a file name as Go's `URI.JoinPath`.
-fn join(dir: &str, name: &str) -> String {
-    let dir = superdb_runtime::exec::local_path(dir);
-    if dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 /// Go's `emitter.Split`: one file per type in a directory, named by the
 /// order in which types first appear (`0.sup`, `1.sup`, ..., after
 /// `prefix-` if a prefix is given).
 pub struct Split {
     sctx: Context,
-    dir: String,
+    /// The directory, resolved as Go's `storage.ParseURI` does.
+    dir: Uri,
     prefix: String,
     unbuffered: bool,
     ext: &'static str,
@@ -201,7 +219,7 @@ impl Split {
         }
         Ok(Split {
             sctx: sctx.clone(),
-            dir: dir.to_string(),
+            dir: Uri::parse(dir),
             prefix: if prefix.is_empty() {
                 String::new()
             } else {
@@ -235,12 +253,8 @@ impl Output for Split {
         for (key, group) in groups {
             if !self.writers.contains_key(&key) {
                 let name = format!("{}{}{}", self.prefix, self.writers.len(), self.ext);
-                let w = open_file(
-                    &self.sctx,
-                    &join(&self.dir, &name),
-                    self.unbuffered,
-                    &self.opts,
-                )?;
+                let stream = open_uri(&self.dir.join(&name))?;
+                let w = buffered_writer(&self.sctx, stream, self.unbuffered, &self.opts)?;
                 self.writers.insert(key.clone(), w);
             }
             self.writers
@@ -286,7 +300,8 @@ impl Write for Counting {
 /// new one once the current one has at least `size` bytes.
 pub struct SizeSplitter {
     sctx: Context,
-    dir: String,
+    /// The directory, resolved as Go's `storage.ParseURI` does.
+    dir: Uri,
     prefix: String,
     opts: WriterOpts,
     size: u64,
@@ -311,7 +326,7 @@ impl SizeSplitter {
         }
         Ok(SizeSplitter {
             sctx: sctx.clone(),
-            dir: dir.to_string(),
+            dir: Uri::parse(dir),
             prefix: if prefix.is_empty() {
                 String::new()
             } else {
@@ -326,12 +341,9 @@ impl SizeSplitter {
     }
 
     fn next_file(&mut self) -> Result<(), String> {
-        let path = join(
-            &self.dir,
-            &format!("{}{}{}", self.prefix, self.seq, self.ext),
-        );
+        let name = format!("{}{}{}", self.prefix, self.seq, self.ext);
         self.seq += 1;
-        let (stream, _) = open_stream(&path)?;
+        let (stream, _) = open_uri(&self.dir.join(&name))?;
         let n = Arc::new(Mutex::new(0));
         let counting = Counting {
             inner: stream,

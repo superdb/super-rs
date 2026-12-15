@@ -37,6 +37,9 @@ struct Case {
     /// by Go's `super -s`) rather than byte for byte (see "BSUP of
     /// constant vectors" in port/DIVERGENCES.md).
     bsup_stdout: bool,
+    /// The case uses something the Rust port doesn't support yet (remote
+    /// storage), so Rust's standard error must say so in place of Go's.
+    unsupported: bool,
 }
 
 const fn case(name: &'static str, args: &'static [&'static str]) -> Case {
@@ -47,6 +50,7 @@ const fn case(name: &'static str, args: &'static [&'static str]) -> Case {
         outputs: &[],
         expected_stdout_diff: None,
         bsup_stdout: false,
+        unsupported: false,
     }
 }
 
@@ -58,6 +62,7 @@ const fn stdin(name: &'static str, args: &'static [&'static str], input: &'stati
         outputs: &[],
         expected_stdout_diff: None,
         bsup_stdout: false,
+        unsupported: false,
     }
 }
 
@@ -73,6 +78,15 @@ const fn writes(
         outputs,
         expected_stdout_diff: None,
         bsup_stdout: false,
+        unsupported: false,
+    }
+}
+
+/// A case that uses remote storage, which Rust says it doesn't support.
+const fn unsupported(name: &'static str, args: &'static [&'static str]) -> Case {
+    Case {
+        unsupported: true,
+        ..case(name, args)
     }
 }
 
@@ -143,6 +157,7 @@ const CASES: &[Case] = &[
         outputs: &[],
         expected_stdout_diff: None,
         bsup_stdout: true,
+        unsupported: false,
     },
     case("values-s", &["-s", "-c", "values 1,\"a\",{x:[1,2]}"]),
     case("values-S", &["-S", "-c", "values {x:{y:1}}"]),
@@ -328,6 +343,51 @@ const CASES: &[Case] = &[
     case("split-onto-file", &["-s", "-split", "a.sup", "b.sup"]),
     case("file-under-file", &["-s", "a.sup/x"]),
     case("from-under-file", &["-s", "-c", "from a.sup/x"]),
+    // Go treats a path as a URI only for a known, lowercase scheme.
+    unsupported("o-s3-rooted", &["-s", "-o", "s3:/b/o", "a.sup"]),
+    unsupported("o-s3-opaque", &["-s", "-o", "s3:b", "a.sup"]),
+    unsupported("o-http-opaque", &["-s", "-o", "http:x", "a.sup"]),
+    unsupported("split-s3", &["-s", "-split", "s3:/b/d", "a.sup"]),
+    unsupported("in-s3-rooted", &["-s", "s3:/b/x"]),
+    unsupported("in-http-opaque", &["-s", "http:x"]),
+    case(
+        "o-stdio-stderr-opaque",
+        &["-s", "-o", "stdio:stderr", "a.sup"],
+    ),
+    case("o-stdio-foo", &["-s", "-o", "stdio:foo", "a.sup"]),
+    case("o-stdio-stderr", &["-s", "-o", "stdio:/stderr", "a.sup"]),
+    case("o-stdio-stdout", &["-s", "-o", "stdio:///stdout", "a.sup"]),
+    case("split-stdio", &["-s", "-split", "stdio:x", "a.sup"]),
+    case("o-file-relative", &["-s", "-o", "file:rel.sup", "a.sup"]),
+    case("split-file-relative", &["-s", "-split", "file:sp", "a.sup"]),
+    case("in-file-relative", &["-s", "file:a.sup"]),
+    case("in-file-uncleaned", &["-s", "file:///nosuch/../a.sup"]),
+    case("in-stdio-foo", &["-s", "stdio:foo"]),
+    case("in-uppercase-s3", &["-s", "S3://b/x"]),
+    case("in-uppercase-https", &["-s", "HTTPS://h/x"]),
+    case("o-uppercase-s3", &["-s", "-o", "S3://b/x.sup", "a.sup"]),
+    // Go opens a bare path by its absolute path, cleaned lexically, so
+    // "x/.." is gone even when x doesn't exist or is a symbolic link
+    // (lnk is sub/real, and sub/a.sup differs from a.sup).
+    case("in-cleaned-nosuch", &["-s", "nosuch/../a.sup"]),
+    case("in-cleaned-link", &["-s", "lnk/../a.sup"]),
+    case(
+        "from-cleaned-nosuch",
+        &["-s", "-c", "from 'nosuch/../a.sup'"],
+    ),
+    case("from-cleaned-link", &["-s", "-c", "from 'lnk/../a.sup'"]),
+    case(
+        "o-cleaned-nosuch",
+        &["-s", "-o", "nosuch/../o1.sup", "a.sup"],
+    ),
+    case("o-cleaned-link", &["-s", "-o", "lnk/../o2.sup", "a.sup"]),
+    case(
+        "split-cleaned-link",
+        &["-s", "-split", "lnk/../sp", "a.sup"],
+    ),
+    // Go reads -I files by the path as given.
+    case("I-nosuch-parent", &["-s", "-I", "nosuch/../q.spq"]),
+    case("I-link-parent", &["-s", "-I", "lnk/../q.spq"]),
     Case {
         name: "version",
         args: &["-version"],
@@ -335,6 +395,7 @@ const CASES: &[Case] = &[
         outputs: &[],
         expected_stdout_diff: Some("each build's own version"),
         bsup_stdout: false,
+        unsupported: false,
     },
 ];
 
@@ -368,7 +429,14 @@ fn super_matches_go() {
                 g.stdout, r.stdout
             ));
         }
-        if g.stderr != r.stderr {
+        if c.unsupported {
+            if !r.stderr.contains("not yet supported") {
+                diffs.push(format!(
+                    "stderr: rust doesn't say unsupported: {:?}",
+                    r.stderr
+                ));
+            }
+        } else if g.stderr != r.stderr {
             diffs.push(format!(
                 "stderr:\n  go:   {:?}\n  rust: {:?}",
                 g.stderr, r.stderr
@@ -385,6 +453,12 @@ fn super_matches_go() {
                 "output files:\n  go:   {:?}\n  rust: {:?}",
                 show_files(&g.files),
                 show_files(&r.files)
+            ));
+        }
+        if g.tree != r.tree {
+            diffs.push(format!(
+                "files after:\n  go:   {:?}\n  rust: {:?}",
+                g.tree, r.tree
             ));
         }
         if !diffs.is_empty() {
@@ -408,6 +482,8 @@ struct Outcome {
     status: Option<i32>,
     /// The case's output files, `None` for one that doesn't exist.
     files: Vec<(&'static str, Option<Vec<u8>>)>,
+    /// Every path in the directory after the command ran.
+    tree: Vec<String>,
 }
 
 /// Runs `bin` for case `c` in a fresh copy of the input files.
@@ -419,6 +495,11 @@ fn run(bin: &Path, c: &Case) -> Outcome {
     // Enough values for several frames, read in several batches.
     let many: String = (1..=25_050).map(|i| format!("{{a:{i}}}\n")).collect();
     fs::write(dir.path().join("many.sup"), many).expect("write input file");
+    // lnk/.. is sub, where the kernel resolves it, not ".".
+    fs::create_dir_all(dir.path().join("sub/real")).expect("make sub/real");
+    fs::write(dir.path().join("sub/a.sup"), "{sub:1}\n").expect("write sub/a.sup");
+    fs::write(dir.path().join("sub/q.spq"), "values 'sub'").expect("write sub/q.spq");
+    std::os::unix::fs::symlink("sub/real", dir.path().join("lnk")).expect("make lnk");
     let mut child = Command::new(bin)
         .args(c.args)
         .current_dir(dir.path())
@@ -454,7 +535,33 @@ fn run(bin: &Path, c: &Case) -> Outcome {
         stderr: norm(&out.stderr),
         status: out.status.code(),
         files,
+        tree: tree(dir.path()),
     }
+}
+
+/// The paths under `dir`, relative to it and sorted, with a slash after
+/// each directory (symbolic links aren't followed).
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).expect("read dir") {
+            let path = e.expect("dir entry").path();
+            let rel = path
+                .strip_prefix(root)
+                .expect("under root")
+                .display()
+                .to_string();
+            if fs::symlink_metadata(&path).expect("stat").is_dir() {
+                out.push(format!("{rel}/"));
+                walk(root, &path, out);
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
 }
 
 /// The values in the BSUP `bsup`, as Go's `super -s` writes them.

@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use superdb::{Context, Fuser, Type};
 use superdb_compiler::compiler::FileTyper;
+use superdb_runtime::uri::Uri;
 use superdb_sio::anyio::{self, Input, ReaderOpts};
 
 /// The inputs of a query, shared by the compiler, which types them, and
@@ -51,13 +52,13 @@ impl Sources {
     }
 }
 
-/// Go's `isSeekable`: whether `path` is a regular local file (or doesn't
-/// exist, so that the error comes when it's opened).
-fn is_seekable(path: &str) -> bool {
-    if path.contains("://") || path.starts_with("stdio:") {
+/// Go's `isSeekable`: whether the input is a regular local file (or
+/// doesn't exist, so that the error comes when it's opened).
+fn is_seekable(uri: &Uri) -> bool {
+    let Uri::File(path) = uri else {
         return false;
-    }
-    if matches!(path, "/dev/stdin" | "/dev/fd/0") {
+    };
+    if matches!(path.as_str(), "/dev/stdin" | "/dev/fd/0") {
         return false;
     }
     match std::fs::metadata(path) {
@@ -80,25 +81,27 @@ impl Sources {
         format: &str,
         delim: &str,
     ) -> Result<Option<Type>, String> {
+        // The runtime looks inputs up by their paths as given (with "-"
+        // as "stdio:stdin"), so buffers are keyed by them.
         let path = if path == "-" { "stdio:stdin" } else { path };
-        if superdb_runtime::exec::remote_scheme(path).is_some() {
+        let uri = Uri::parse(path);
+        if let Uri::Remote(_) = uri {
             // Remote inputs aren't supported yet: the runtime says so.
             return Ok(None);
         }
-        let path = superdb_runtime::exec::local_path(path);
-        let seekable = is_seekable(path);
+        let seekable = is_seekable(&uri);
         if !seekable {
             if !self.static_ {
                 return Ok(None);
             }
-            self.buffer(path)?;
+            self.buffer(path, &uri)?;
         }
         let mut opts = self.reader_opts.clone();
         opts.format = format.to_string();
         if let Some(&c) = delim.as_bytes().first() {
             opts.csv.delim = char::from(c);
         }
-        let (input, gzipped) = self.open(path)?;
+        let (input, gzipped) = self.open(path, &uri)?;
         let rctx = Context::new();
         let (mut reader, read_format) =
             anyio::new_reader_with_format(&rctx, input, &opts).map_err(sio_err)?;
@@ -106,7 +109,10 @@ impl Sources {
         // its type from its super footers, and SUP reads its values.
         match read_format.as_str() {
             "bsup" if seekable && !gzipped => {
-                let typ = bsup_fused_type(sctx, path)?;
+                let Uri::File(file) = &uri else {
+                    unreachable!("seekable inputs are files")
+                };
+                let typ = bsup_fused_type(sctx, file)?;
                 if typ.is_some() || !self.static_ {
                     return Ok(typ);
                 }
@@ -120,16 +126,19 @@ impl Sources {
         fuse_values(sctx, &rctx, &mut reader)
     }
 
-    /// Opens `path`, from memory if it was read into memory.  Also
-    /// returns whether it's gzipped (so not seekable as BSUP).
-    fn open(&self, path: &str) -> Result<(Input, bool), String> {
+    /// Opens the input at `path` (which `uri` resolves), from memory if
+    /// it was read into memory.  Also returns whether it's gzipped (so
+    /// not seekable as BSUP).
+    fn open(&self, path: &str, uri: &Uri) -> Result<(Input, bool), String> {
         if let Some(b) = self.buffers.borrow().get(path) {
             let gz = b.starts_with(&[0x1f, 0x8b]);
             let input = anyio::gunzip(Input::from_bytes(b.clone())).map_err(sio_err)?;
             return Ok((input, gz));
         }
-        let mut f =
-            std::fs::File::open(path).map_err(|e| crate::goerr::file_error("open", path, &e))?;
+        let Uri::File(file) = uri else {
+            unreachable!("only files are read in place")
+        };
+        let mut f = open_file(file)?;
         let mut magic = [0u8; 2];
         let gz = f.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
         f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -139,23 +148,33 @@ impl Sources {
 
     /// Go's `Source.buffer`: reads a source that can be read only once
     /// into memory.
-    fn buffer(&self, path: &str) -> Result<(), String> {
+    fn buffer(&self, path: &str, uri: &Uri) -> Result<(), String> {
         if self.buffers.borrow().contains_key(path) {
             return Ok(());
         }
         let mut b = Vec::new();
-        if path == "stdio:stdin" {
-            std::io::stdin()
-                .read_to_end(&mut b)
-                .map_err(|e| e.to_string())?;
-        } else {
-            std::fs::File::open(path)
-                .and_then(|mut f| f.read_to_end(&mut b))
-                .map_err(|e| crate::goerr::file_error("open", path, &e))?;
+        match uri {
+            Uri::Stdio(p) => {
+                Uri::stdio_input(p)?;
+                std::io::stdin()
+                    .read_to_end(&mut b)
+                    .map_err(|e| e.to_string())?;
+            }
+            Uri::File(file) => {
+                open_file(file)?
+                    .read_to_end(&mut b)
+                    .map_err(|e| e.to_string())?;
+            }
+            Uri::Remote(_) => unreachable!("remote inputs aren't typed"),
         }
         self.buffers.borrow_mut().insert(path.to_string(), b);
         Ok(())
     }
+}
+
+/// Opens a local file with Go's storage engine's errors.
+fn open_file(file: &str) -> Result<std::fs::File, String> {
+    std::fs::File::open(file).map_err(|e| crate::goerr::file_error("open", file, &e))
 }
 
 /// Fuses the types of the values of `reader` (created in `rctx`) into a
@@ -217,8 +236,7 @@ fn check_version(v: u16) -> Result<(), String> {
 /// Go's `bsup.Seekable.FusedType`: fuses the fused types of a BSUP
 /// file's super footers, read backward from the end of the file.
 fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
-    let mut f =
-        std::fs::File::open(path).map_err(|e| crate::goerr::file_error("open", path, &e))?;
+    let mut f = open_file(path)?;
     let mut off = f.metadata().map_err(|e| e.to_string())?.len();
     let mut fuser = Fuser::new(sctx);
     let read_at = |f: &mut std::fs::File, at: u64, buf: &mut [u8], what: &str| {
