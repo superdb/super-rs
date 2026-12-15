@@ -31,6 +31,9 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
+pub use url::Url;
+use url::go_quote;
+
 /// A path, resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Uri {
@@ -45,206 +48,40 @@ pub enum Uri {
     Remote(Remote),
 }
 
-/// A remote URI, as Go's `url.Parse` splits it: the scheme, then either an
-/// opaque part (`s3:bucket`) or an authority and a path (`s3://bucket/key`),
-/// then a query and a fragment.
-///
-/// The parts are kept as written (escaped), and the path is decoded on
-/// demand ([`Remote::path`]).  That is equivalent to Go's `Path` and
-/// `RawPath` pair: [`Remote::escaped_path`] gives what Go's `EscapedPath`
-/// does.  The authority (user info, host and port) is printed as written,
-/// where Go re-escapes it; the two differ only for user info or hosts with
-/// characters that need escaping, which storage URIs don't have.
+/// A remote URI: a URL parsed as Go's `url.Parse` parses it (see
+/// [`Url`]), which prints and joins as Go's does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
     /// "http", "https" or "s3".
     pub scheme: &'static str,
-    /// The opaque part of a URI like `s3:bucket` (no `/` after the colon),
-    /// else empty.
-    opaque: String,
-    /// The authority after `//`, e.g., the bucket of `s3://bucket/key`.
-    authority: String,
-    /// Whether the URI had a path but no `//` authority (`s3:/x`), which Go
-    /// prints without one (its `OmitHost`).
-    omit_host: bool,
-    /// The path as written (escaped), e.g., `/key`.
-    raw_path: String,
-    /// The query after `?`, if any, as written.
-    query: Option<String>,
-    /// The fragment after `#`, as written.
-    fragment: String,
+    // Boxed to keep `Uri` small; a Url is several times its other variants.
+    url: Box<Url>,
 }
 
 impl Remote {
-    /// Splits the part of a URI after `scheme:`, failing as Go's
-    /// `url.Parse` does on a malformed escape in the path.
-    fn parse(scheme: &'static str, rest: &str) -> Result<Remote, String> {
-        let (rest, fragment) = match rest.split_once('#') {
-            Some((r, f)) => (r, f.to_string()),
-            None => (rest, String::new()),
-        };
-        let (rest, query) = match rest.split_once('?') {
-            Some((r, q)) => (r, Some(q.to_string())),
-            None => (rest, None),
-        };
-        let mut remote = Remote {
-            scheme,
-            opaque: String::new(),
-            authority: String::new(),
-            omit_host: false,
-            raw_path: String::new(),
-            query,
-            fragment,
-        };
-        if let Some(after) = rest.strip_prefix("//") {
-            let i = after.find('/').unwrap_or(after.len());
-            remote.authority = after[..i].to_string();
-            remote.raw_path = after[i..].to_string();
-        } else if rest.starts_with('/') {
-            remote.omit_host = true;
-            remote.raw_path = rest.to_string();
-        } else {
-            remote.opaque = rest.to_string();
-        }
-        percent_decode(&remote.raw_path)?;
-        Ok(remote)
+    /// The host and port (Go's `URL.Host`), decoded, e.g., the bucket of
+    /// `s3://bucket/key`.  Bytes that don't decode to UTF-8 are replaced.
+    pub fn host(&self) -> String {
+        String::from_utf8_lossy(self.url.host()).into_owned()
     }
 
-    /// The host and port (and any user info), e.g., an S3 bucket.
-    pub fn authority(&self) -> &str {
-        &self.authority
-    }
-
-    /// The decoded path, e.g., `/key` for `s3://bucket/key` (Go's
-    /// `URL.Path`).  Bytes that don't decode to UTF-8 are replaced.
+    /// The decoded path (Go's `URL.Path`), e.g., `/key` for
+    /// `s3://bucket/key`.  Bytes that don't decode to UTF-8 are replaced.
     pub fn path(&self) -> String {
-        let b = percent_decode(&self.raw_path).unwrap_or_default();
-        String::from_utf8_lossy(&b).into_owned()
+        String::from_utf8_lossy(self.url.path()).into_owned()
     }
 
-    /// The path, escaped as Go's `URL.EscapedPath` escapes it: as written
-    /// when that is a valid escaping, and otherwise re-escaped.
+    /// The path, escaped as Go's `URL.EscapedPath` escapes it.
     pub fn escaped_path(&self) -> String {
-        if valid_encoded_path(&self.raw_path) {
-            return self.raw_path.clone();
-        }
-        let b = percent_decode(&self.raw_path).unwrap_or_default();
-        escape_path(&b)
-    }
-
-    /// Go's `URL.JoinPath` with one element.  A joined path that doesn't
-    /// unescape leaves the path as it was, as Go's (which ignores the
-    /// error from its `setPath`) does.
-    fn join(&self, name: &str) -> Remote {
-        let p = url_join(&self.escaped_path(), name);
-        let mut r = self.clone();
-        if percent_decode(&p).is_ok() {
-            r.raw_path = p;
-        }
-        r
+        self.url.escaped_path()
     }
 }
 
 impl fmt::Display for Remote {
     /// Go's `URL.String`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:", self.scheme)?;
-        if !self.opaque.is_empty() {
-            f.write_str(&self.opaque)?;
-        } else {
-            let path = self.escaped_path();
-            if !(self.omit_host && self.authority.is_empty()) {
-                if !self.authority.is_empty() || !path.is_empty() {
-                    f.write_str("//")?;
-                }
-                f.write_str(&self.authority)?;
-            }
-            if !path.is_empty() && !path.starts_with('/') && !self.authority.is_empty() {
-                f.write_str("/")?;
-            }
-            f.write_str(&path)?;
-        }
-        if let Some(q) = &self.query {
-            write!(f, "?{q}")?;
-        }
-        if !self.fragment.is_empty() {
-            write!(f, "#{}", self.fragment)?;
-        }
-        Ok(())
+        self.url.fmt(f)
     }
-}
-
-/// Go's `URL.JoinPath` on an escaped path: `path.Join`, keeping a relative
-/// path relative and a trailing slash on the last element.
-fn url_join(escaped: &str, name: &str) -> String {
-    let mut p = if escaped.starts_with('/') {
-        clean(&format!("{escaped}/{name}"))
-    } else {
-        clean(&format!("/{escaped}/{name}"))[1..].to_string()
-    };
-    if name.ends_with('/') && !p.ends_with('/') {
-        p.push('/');
-    }
-    p
-}
-
-/// Go's `shouldEscape(c, encodePath)`.
-fn should_escape_path(c: u8) -> bool {
-    !(c.is_ascii_alphanumeric()
-        || matches!(
-            c,
-            b'-' | b'_'
-                | b'.'
-                | b'~'
-                | b'$'
-                | b'&'
-                | b'+'
-                | b','
-                | b'/'
-                | b':'
-                | b';'
-                | b'='
-                | b'@'
-        ))
-}
-
-/// Go's `escape(s, encodePath)`: `%XX` (upper-case hex) for each byte that
-/// needs it.
-fn escape_path(b: &[u8]) -> String {
-    let mut out = String::with_capacity(b.len());
-    for &c in b {
-        if should_escape_path(c) {
-            out.push_str(&format!("%{c:02X}"));
-        } else {
-            out.push(c as char);
-        }
-    }
-    out
-}
-
-/// Go's `validEncoded(s, encodePath)`: whether `s` has no byte that needs
-/// escaping, counting the sub-delimiters, `[`, `]` and `%` as fine.
-fn valid_encoded_path(s: &str) -> bool {
-    s.bytes().all(|c| {
-        matches!(
-            c,
-            b'!' | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b':'
-                | b'@'
-                | b'['
-                | b']'
-                | b'%'
-        ) || !should_escape_path(c)
-    })
 }
 
 /// The schemes Go knows (its `knownScheme`).
@@ -273,17 +110,23 @@ impl Uri {
         let Some(scheme) = scheme(path) else {
             return Ok(Uri::File(go_abs(path).into()));
         };
-        let rest = &path[scheme.len() + 1..];
-        let parse_err = |e| format!("parse {}: {e}", go_quote(path));
-        let url_path = url_path(rest).map_err(parse_err)?;
+        let url = Url::parse(path)?;
         Ok(match scheme {
-            "file" => Uri::File(bytes_path(url_path)),
-            "stdio" => Uri::Stdio {
-                path: String::from_utf8_lossy(&url_path).into_owned(),
-                uri: path.to_string(),
-            },
-            _ => Uri::Remote(Remote::parse(scheme, rest).map_err(parse_err)?),
+            "file" => Uri::File(bytes_path(url.path().to_vec())),
+            "stdio" => Uri::stdio(&url),
+            _ => Uri::Remote(Remote {
+                scheme,
+                url: Box::new(url),
+            }),
         })
+    }
+
+    /// The `Uri::Stdio` of a `stdio:` URL.
+    fn stdio(url: &Url) -> Uri {
+        Uri::Stdio {
+            path: String::from_utf8_lossy(url.path()).into_owned(),
+            uri: url.to_string(),
+        }
     }
 
     /// The URI of `name` in the directory this URI names (Go's
@@ -294,11 +137,18 @@ impl Uri {
                 let p = p.to_string_lossy();
                 Uri::File(clean(&join2(&p, name)).into())
             }
-            Uri::Stdio { path, uri } => Uri::Stdio {
-                path: clean(&join2(path, name)),
-                uri: uri.clone(),
+            // `uri` is Go's string of a parsed URL, which parses back.
+            Uri::Stdio { path, uri } => match Url::parse(uri) {
+                Ok(url) => Uri::stdio(&url.join(name)),
+                Err(_) => Uri::Stdio {
+                    path: clean(&join2(path, name)),
+                    uri: uri.clone(),
+                },
             },
-            Uri::Remote(r) => Uri::Remote(r.join(name)),
+            Uri::Remote(r) => Uri::Remote(Remote {
+                scheme: r.scheme,
+                url: Box::new(r.url.join(name)),
+            }),
         }
     }
 
@@ -317,7 +167,7 @@ impl Uri {
     pub fn stdio_input(path: &str, uri: &str) -> Result<(), String> {
         match path {
             "" | "stdin" => Ok(()),
-            _ => Err(format!("cannot read from {}", go_quote(uri))),
+            _ => Err(format!("cannot read from {}", go_quote(uri.as_bytes()))),
         }
     }
 
@@ -333,8 +183,8 @@ impl Uri {
 }
 
 impl fmt::Display for Uri {
-    /// Go's `URI.String`: the file path of a local file, the URI as
-    /// written for standard I/O, and the URL form of a remote URI.  (Go
+    /// Go's `URI.String`: the file path of a local file, and the URL form
+    /// of a standard I/O or remote URI.  (Go
     /// prints a `file:` URI with a host, which names no local path, in URL
     /// form; here such a URI is the local file its path names.)
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -348,26 +198,19 @@ impl fmt::Display for Uri {
 
 /// Go's `URI.String` for `path`, as `anyio.ReadFormatFromPath` and
 /// `isSeekable` compare it: the file path for a bare path or a local
-/// `file:` URI (one with a path and no host), and otherwise the URI as
-/// written.
+/// `file:` URI (one with a path and no host), and otherwise the URL as Go
+/// prints it (or as written, if it doesn't parse).
 pub fn go_string(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }
-    match scheme(path) {
-        None => go_abs(path),
-        Some("file") => {
-            let rest = &path[5..];
-            let local = match rest.strip_prefix("//") {
-                Some(after) => after.starts_with('/'),
-                None => rest.starts_with('/'),
-            };
-            match url_path(rest) {
-                Ok(p) if local && !p.is_empty() => String::from_utf8_lossy(&p).into_owned(),
-                _ => path.to_string(),
-            }
-        }
-        Some(_) => path.to_string(),
+    if scheme(path).is_none() {
+        return go_abs(path);
+    }
+    match Url::parse(path) {
+        Ok(u) if u.is_local_file() => String::from_utf8_lossy(u.path()).into_owned(),
+        Ok(u) => u.to_string(),
+        Err(_) => path.to_string(),
     }
 }
 
@@ -384,12 +227,6 @@ fn bytes_path(b: Vec<u8>) -> PathBuf {
     }
 }
 
-/// Go's `%q` for the strings these errors quote, which are ASCII but for
-/// rare exceptions (escaped as Rust's `{:?}` does, close to Go's).
-fn go_quote(s: &str) -> String {
-    format!("{s:?}")
-}
-
 /// Joins two paths with a slash (Go's `path.Join` before cleaning), where
 /// an empty first path adds nothing.
 fn join2(dir: &str, name: &str) -> String {
@@ -398,54 +235,6 @@ fn join2(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
-}
-
-/// The path of the part of a URL after its scheme, as `url.Parse` gives
-/// it: after the authority of `//host/path`, the rest of `/path`, or
-/// empty for an opaque part (which `url.Parse` doesn't decode); without
-/// a query or fragment; and percent-decoded.
-pub(crate) fn url_path(rest: &str) -> Result<Vec<u8>, String> {
-    let rest = rest.split(['?', '#']).next().unwrap_or("");
-    let p = if let Some(after) = rest.strip_prefix("//") {
-        match after.find('/') {
-            Some(i) => &after[i..],
-            None => "",
-        }
-    } else if rest.starts_with('/') {
-        rest
-    } else {
-        ""
-    };
-    percent_decode(p)
-}
-
-/// Decodes `%XX` escapes, failing as Go's `url.PathUnescape` does on a
-/// malformed one.
-fn percent_decode(s: &str) -> Result<Vec<u8>, String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = |k: usize| b.get(k).and_then(|&c| (c as char).to_digit(16));
-            match (hex(i + 1), hex(i + 2)) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => {
-                    // Go quotes the escape and at most two bytes after it.
-                    let end = (i + 3).min(b.len());
-                    let esc = String::from_utf8_lossy(&b[i..end]);
-                    return Err(format!("invalid URL escape {}", go_quote(&esc)));
-                }
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    Ok(out)
 }
 
 /// Go's `os.Getwd`: `$PWD` if it's absolute and names the working
@@ -657,7 +446,7 @@ mod tests {
             assert_eq!(u.to_string(), string, "{uri}");
             assert_eq!(u.join("x.bsup").to_string(), joined, "{uri}");
             assert_eq!(r.path(), path, "{uri}");
-            assert_eq!(r.authority(), host, "{uri}");
+            assert_eq!(r.host(), host, "{uri}");
             // Go's String parses back to an equal URI.
             assert_eq!(Uri::parse(string).unwrap().to_string(), string, "{uri}");
         }
@@ -665,6 +454,49 @@ mod tests {
             Uri::parse("s3://b/x%zz"),
             Err(r#"parse "s3://b/x%zz": invalid URL escape "%zz""#.into())
         );
+    }
+
+    /// Go's `url.Parse` errors and `URL.String` escaping, from Go 1.27 run
+    /// on these inputs: (input, String or error, JoinPath("x.bsup")).
+    #[test]
+    fn url_parse_as_go() {
+        for (uri, want, joined) in [
+            ("s3://b/x#a b", "s3://b/x#a%20b", "s3://b/x/x.bsup#a%20b"),
+            (
+                "http://h/x?q#f#g",
+                "http://h/x?q#f%23g",
+                "http://h/x/x.bsup?q#f%23g",
+            ),
+            (
+                "http://u@h@i/x",
+                "http://u%40h@i/x",
+                "http://u%40h@i/x/x.bsup",
+            ),
+            ("s3:/%2f ", "s3:%2F/%20", "s3:/%20/x.bsup"),
+            ("s3://b/x%00", "s3://b/x%00", "s3://b/x%00/x.bsup"),
+            ("stdio:/x", "stdio:/x", "stdio:/x/x.bsup"),
+        ] {
+            let u = Uri::parse(uri).unwrap();
+            assert_eq!(u.to_string(), want, "{uri}");
+            assert_eq!(u.join("x.bsup").to_string(), joined, "{uri}");
+        }
+        for (uri, err) in [
+            ("s3://b/x#%zz", r#"invalid URL escape "%zz""#),
+            ("s3://b c/x", r#"invalid character " " in host name"#),
+            ("s3://b%zz/x", r#"invalid URL escape "%zz""#),
+            ("http://h:abc/x", r#"invalid port ":abc" after host"#),
+            ("http://[::1/x", "missing ']' in host"),
+            ("http://user:pa ss@h/x", "net/url: invalid userinfo"),
+            (
+                "http://h/x\ttab",
+                "net/url: invalid control character in URL",
+            ),
+            ("file:/x\x01", "net/url: invalid control character in URL"),
+            ("stdio:x\x7f", "net/url: invalid control character in URL"),
+        ] {
+            let want = format!("parse {}: {err}", go_quote(uri.as_bytes()));
+            assert_eq!(Uri::parse(uri), Err(want), "{uri:?}");
+        }
     }
 
     /// Go's TestURIStdio, TestURIFileString, TestURIParseEmpty and
@@ -734,339 +566,5 @@ mod tests {
     }
 }
 
-/// Go's Windows forms of `storage.ParseURI` for a bare path and of
-/// `URI.Filepath` (`uri_windows.go`), with the parts of Go's Windows
-/// `path/filepath` they use (`VolumeName`, `Clean`, `IsAbs`, `Abs`).
-///
-/// They are functions of strings, with the working directory passed in,
-/// so that their tests run on every platform.  A URI's path is in slash form with a `/` in front of a drive
-/// letter (`/c:/test/folder`), and a UNC path keeps its two leading
-/// slashes (`//host/share`).
-pub mod windows {
-    /// Whether `c` separates path elements on Windows.
-    fn is_slash(c: u8) -> bool {
-        c == b'\\' || c == b'/'
-    }
-
-    /// Whether `path` starts with `prefix`, ignoring case and treating
-    /// both slashes alike (Go's `pathHasPrefixFold`).
-    fn has_prefix_fold(path: &[u8], prefix: &[u8]) -> bool {
-        if path.len() < prefix.len() {
-            return false;
-        }
-        let ok = path.iter().zip(prefix).all(|(&a, &b)| {
-            if is_slash(b) {
-                is_slash(a)
-            } else {
-                a.eq_ignore_ascii_case(&b)
-            }
-        });
-        ok && (path.len() == prefix.len() || is_slash(path[prefix.len()]))
-    }
-
-    /// The length of a UNC volume `\\host\share` whose prefix (`\\`, or
-    /// `\\.\UNC\`) is `prefix_len` bytes long (Go's `uncLen`).
-    fn unc_len(path: &[u8], prefix_len: usize) -> usize {
-        let mut count = 0;
-        for (i, &c) in path.iter().enumerate().skip(prefix_len) {
-            if is_slash(c) {
-                count += 1;
-                if count == 2 {
-                    return i;
-                }
-            }
-        }
-        path.len()
-    }
-
-    /// The length of the volume name at the start of `path`: a drive
-    /// (`c:`), a UNC volume (`\\host\share`) or a device path (`\\.\x`,
-    /// `\\?\x`, `\??\x`) (Go's `volumeNameLen`).
-    fn volume_name_len(path: &str) -> usize {
-        let p = path.as_bytes();
-        if p.len() >= 2 && p[1] == b':' {
-            return 2;
-        }
-        if p.is_empty() || !is_slash(p[0]) {
-            return 0;
-        }
-        if has_prefix_fold(p, br"\\.\UNC") {
-            return unc_len(p, br"\\.\UNC\".len());
-        }
-        if has_prefix_fold(p, br"\\.") || has_prefix_fold(p, br"\\?") || has_prefix_fold(p, br"\??")
-        {
-            if p.len() == 3 {
-                return 3;
-            }
-            // The volume is the prefix and the element after it.
-            return match p[4..].iter().position(|&c| is_slash(c)) {
-                Some(i) => 4 + i,
-                None => p.len(),
-            };
-        }
-        if p.len() >= 2 && is_slash(p[1]) {
-            return unc_len(p, 2);
-        }
-        0
-    }
-
-    /// Go's `filepath.VolumeName` (before `FromSlash`): the volume at the
-    /// start of `path`, e.g., `c:` or `\\host\share`.
-    pub fn volume_name(path: &str) -> &str {
-        &path[..volume_name_len(path)]
-    }
-
-    /// Go's `filepath.FromSlash`.
-    pub fn from_slash(path: &str) -> String {
-        path.replace('/', "\\")
-    }
-
-    /// Go's `filepath.ToSlash`.
-    pub fn to_slash(path: &str) -> String {
-        path.replace('\\', "/")
-    }
-
-    /// Go's `filepath.IsAbs`: a UNC or device path, or a drive with a root
-    /// (`c:\x`; `c:x` and `\x` are relative).
-    pub fn is_abs(path: &str) -> bool {
-        let l = volume_name_len(path);
-        if l == 0 {
-            return false;
-        }
-        let p = path.as_bytes();
-        if is_slash(p[0]) && is_slash(p[1]) {
-            return true;
-        }
-        p.get(l).is_some_and(|&c| is_slash(c))
-    }
-
-    /// Go's `filepath.Clean` on Windows: removes `.` and empty elements
-    /// and each `..` with the element before it, keeps the volume, and
-    /// writes backslashes.
-    pub fn clean(original: &str) -> String {
-        let vol_len = volume_name_len(original);
-        let path = &original[vol_len..];
-        let o = original.as_bytes();
-        if path.is_empty() {
-            if vol_len > 1 && is_slash(o[0]) && is_slash(o[1]) {
-                // A UNC volume alone.
-                return from_slash(original);
-            }
-            return format!("{original}.");
-        }
-        let p = path.as_bytes();
-        let rooted = is_slash(p[0]);
-        let n = p.len();
-        // `out` is the cleaned path after the volume.
-        let mut out: Vec<u8> = Vec::with_capacity(n);
-        let (mut r, mut dotdot) = (0, 0);
-        if rooted {
-            out.push(b'\\');
-            (r, dotdot) = (1, 1);
-        }
-        while r < n {
-            if is_slash(p[r]) || p[r] == b'.' && (r + 1 == n || is_slash(p[r + 1])) {
-                // An empty or "." element.
-                r += 1;
-            } else if p[r] == b'.' && p[r + 1] == b'.' && (r + 2 == n || is_slash(p[r + 2])) {
-                r += 2;
-                if out.len() > dotdot {
-                    // Back up to the previous separator, dropping it.
-                    let mut w = out.len() - 1;
-                    while w > dotdot && !is_slash(out[w]) {
-                        w -= 1;
-                    }
-                    out.truncate(w);
-                } else if !rooted {
-                    if !out.is_empty() {
-                        out.push(b'\\');
-                    }
-                    out.extend_from_slice(b"..");
-                    dotdot = out.len();
-                }
-            } else {
-                if rooted && out.len() != 1 || !rooted && !out.is_empty() {
-                    out.push(b'\\');
-                }
-                while r < n && !is_slash(p[r]) {
-                    out.push(p[r]);
-                    r += 1;
-                }
-            }
-        }
-        if out.is_empty() {
-            out.push(b'.');
-        }
-        // Go's postClean, which applies only when the result isn't a prefix
-        // of the path as given (Go's lazybuf allocated a buffer).
-        if vol_len == 0 && !p.starts_with(&out) {
-            let first = out.iter().position(|&c| is_slash(c)).unwrap_or(out.len());
-            if out[..first].contains(&b':') {
-                // Keep `a/../c:` from becoming the drive `c:`.
-                out.splice(0..0, *br".\");
-            } else if out.len() >= 3 && is_slash(out[0]) && out[1] == b'?' && out[2] == b'?' {
-                // Keep `\a\..\??\c:\x` from becoming a device path.
-                out.splice(0..0, *br"\.");
-            }
-        }
-        let out = String::from_utf8(out).expect("cleaning keeps UTF-8");
-        from_slash(&format!("{}{out}", &original[..vol_len]))
-    }
-
-    /// Go's `filepath.Abs` on Windows, which resolves a relative path as
-    /// the system's `GetFullPathName` does, against `cwd` (an absolute
-    /// path): `\x` on the drive of `cwd`, and anything else in `cwd`.  (The
-    /// system resolves `d:x` against the working directory of drive `d:`,
-    /// which this takes to be its root.)
-    pub fn abs(path: &str, cwd: &str) -> String {
-        let path = if path.is_empty() { "." } else { path };
-        if is_abs(path) {
-            return clean(path);
-        }
-        let vol = volume_name(path);
-        let full = if !vol.is_empty() {
-            format!("{vol}\\{}", &path[vol.len()..])
-        } else if is_slash(path.as_bytes()[0]) {
-            format!("{}{path}", volume_name(cwd))
-        } else {
-            format!("{cwd}\\{path}")
-        };
-        clean(&full)
-    }
-
-    /// Go's `parseBarePath` on Windows: the URI path of a bare path,
-    /// absolute, in slash form, with a `/` in front of a drive letter.
-    pub fn parse_bare_path(path: &str, cwd: &str) -> String {
-        url_path_of(&abs(path, cwd))
-    }
-
-    /// The URI path of an absolute file path: in slash form, with a `/` in
-    /// front of a drive letter.
-    pub fn url_path_of(path: &str) -> String {
-        if volume_name_len(path) == 2 {
-            to_slash(&format!("/{path}"))
-        } else {
-            to_slash(path)
-        }
-    }
-
-    /// Go's `URI.Filepath` on Windows: the file path of a URI path, without
-    /// the `/` in front of a drive letter and with backslashes.
-    pub fn filepath(url_path: &str) -> String {
-        let mut p = url_path;
-        if p.starts_with('/') && volume_name_len(&p[1..]) == 2 {
-            p = &p[1..];
-        }
-        from_slash(p)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        const CWD: &str = r"c:\work\dir";
-
-        /// Go's `ParseURI` of a bare path, then `String` (which is
-        /// `Filepath` for a local file).
-        fn parse(path: &str) -> String {
-            filepath(&parse_bare_path(path, CWD))
-        }
-
-        // Go's TestURIWinVolume.
-        #[test]
-        fn volume() {
-            let path = r"c:\test\folder";
-            assert_eq!(parse_bare_path(path, CWD), "/c:/test/folder");
-            assert_eq!(parse(path), path);
-        }
-
-        // Go's TestURIWinFileScheme: `file:///c:/test/folder` has the URL
-        // path `/c:/test/folder`.
-        #[test]
-        fn file_scheme() {
-            assert_eq!(filepath("/c:/test/folder"), r"c:\test\folder");
-        }
-
-        // Go's TestURIWinRelative.
-        #[test]
-        fn relative() {
-            assert_eq!(parse(r"a\b\..\c"), r"c:\work\dir\a\c");
-            assert_eq!(parse(r"\x\y"), r"c:\x\y");
-            assert_eq!(parse(""), CWD);
-        }
-
-        // Go's TestURIWinUNCPath (superdb/zui#1284).
-        #[test]
-        fn unc_path() {
-            for p in [r"\\34.82.284.241\foo", "//34.82.284.241/foo"] {
-                assert_eq!(parse_bare_path(p, CWD), "//34.82.284.241/foo", "{p}");
-                assert_eq!(parse(p), r"\\34.82.284.241\foo", "{p}");
-            }
-        }
-
-        #[test]
-        fn volume_names() {
-            for (p, want) in [
-                (r"c:\x", "c:"),
-                ("c:", "c:"),
-                (r"\\host\share\x", r"\\host\share"),
-                ("//host/share", "//host/share"),
-                (r"\\.\UNC\host\share\x", r"\\.\UNC\host\share"),
-                (r"\\?\c:\x", r"\\?\c:"),
-                (r"\x", ""),
-                ("x", ""),
-            ] {
-                assert_eq!(volume_name(p), want, "{p}");
-            }
-        }
-
-        // Cases from Go's filepath tests (wincleantests and cleantests).
-        #[test]
-        fn cleans_as_go() {
-            for (p, want) in [
-                (r"c:", r"c:."),
-                (r"c:\", r"c:\"),
-                (r"c:\abc", r"c:\abc"),
-                (r"c:abc\..\..\.\.\", r"c:.."),
-                (r"c:\abc\def\..\..", r"c:\"),
-                (r"c:\..\abc", r"c:\abc"),
-                (r"c:..\abc", r"c:..\abc"),
-                (r"\", r"\"),
-                (r"/", r"\"),
-                (r"\\i\..\c$", r"\\i\..\c$"),
-                (r"\\i\..\i\c$", r"\\i\..\i\c$"),
-                (r"\\i\..\I\c$", r"\\i\..\I\c$"),
-                (r"\\host\share\foo\..\bar", r"\\host\share\bar"),
-                (r"//host/share/foo/../baz", r"\\host\share\baz"),
-                (r"\\host\share\foo\..\..\..\..\bar", r"\\host\share\bar"),
-                (r"\\.\C:\a\..\..\..\..\bar", r"\\.\C:\bar"),
-                (r"\\.\C:\\\\a", r"\\.\C:\a"),
-                (r"\\a\b\..\c", r"\\a\b\c"),
-                (r"\\a\b", r"\\a\b"),
-                (r".\c:", r".\c:"),
-                (r".\c:\foo", r".\c:\foo"),
-                (r".\c:foo", r".\c:foo"),
-                (r"//abc", r"\\abc"),
-                (r"///abc", r"\\\abc"),
-                (r"//abc//", r"\\abc\\"),
-                (r"\\?\C:\", r"\\?\C:\"),
-                (r"\\?\C:\a", r"\\?\C:\a"),
-                (r"a/../c:", r".\c:"),
-                (r"a\..\c:", r".\c:"),
-                (r"a/../c:/a", r".\c:\a"),
-                (r"a/../../c:", r"..\c:"),
-                (r"foo:bar", r"foo:bar"),
-                (r"\a\..\??\c:\x", r"\.\??\c:\x"),
-                ("", "."),
-                ("abc/def/../..", "."),
-                ("../../abc", r"..\..\abc"),
-                ("abc//def//ghi", r"abc\def\ghi"),
-                ("abc/def/../ghi", r"abc\ghi"),
-                (r"c:\a\b\..\c", r"c:\a\c"),
-                ("/abc/def/../../..", r"\"),
-            ] {
-                assert_eq!(clean(p), want, "{p}");
-            }
-        }
-    }
-}
+mod url;
+pub mod windows;
