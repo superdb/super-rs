@@ -244,7 +244,10 @@ const ORDERED: &[&str] = &[
     "fn f(v): v ?? 0 aggregate c:=count(), s:=sum(f(x)) by k:=id%3 | sort k",
     "fn f(v): v ?? 0 fn g(v): f(v)*2 aggregate s:=sum(g(n)) by k:=f(n) | sort k",
     "fn key(v): typeof(v) aggregate c:=count() by key(x) | sort this",
-    "fn f(v): v+1 aggregate m:=max(f(x)), c:=collect(f(id)) by k:=id%2 | sort k",
+    // collect is out of order in Go when its batch mixes types, as the
+    // input records do (port/DIVERGENCES.md, "aggregate: collect out of
+    // order within a batch"), so its values are sorted.
+    "fn f(v): v+1 aggregate m:=max(f(x)), c:=collect(f(id)) by k:=id%2 | values {k,m,c:(unnest c | sort this | collect(this))} | sort k",
     "fn lst(v): [v] aggregate c:=count() by l:=lst(n) | sort this",
     // Lambdas and functions passed as arguments.
     "values map(a, lambda v: v+1)",
