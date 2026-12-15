@@ -1,0 +1,68 @@
+//! Tests of the Rust `super` command that don't need Go's.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn super_cmd(dir: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_super"));
+    c.current_dir(dir).stdin(Stdio::null());
+    c
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Writes `values {a:1}` as BSUP to `path` with the Rust super.
+fn write_bsup(dir: &Path, path: &str) -> Vec<u8> {
+    let out = super_cmd(dir)
+        .args(["-o", path, "-c", "values {a:1}"])
+        .output()
+        .expect("run super");
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::read(dir.join(path)).expect("read BSUP")
+}
+
+/// A BSUP file whose super footer claims sizes far beyond Go's limits
+/// fails with Go's messages instead of allocating them while typing the
+/// file (which aborted the process).
+#[test]
+fn crafted_bsup_footer_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = write_bsup(dir.path(), "good.bsup");
+    let footer_size = u64::from_le_bytes(good[good.len() - 8..].try_into().unwrap()) as usize;
+    let footer = good.len() - footer_size;
+    let patch = |at: usize, v: u64| {
+        let mut b = good.clone();
+        b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    let cases = [
+        (
+            patch(footer + 14, 1 << 62),
+            "out-of-range value: footer fused types: found 4611686018427387904, max 104857600",
+        ),
+        (
+            patch(footer + 22, 1 << 63),
+            "out-of-range value: footer zone maps: found -9223372036854775808, max 104857600",
+        ),
+        (
+            patch(footer + 30, 1 << 62),
+            "out-of-range value: super frame: found 4611686018427387904, max 549755813888",
+        ),
+        (
+            patch(good.len() - 8, 1 << 62),
+            "out-of-range value: super footer: found 4611686018427387904, max 104857600",
+        ),
+    ];
+    for (bytes, msg) in cases {
+        fs::write(dir.path().join("bad.bsup"), bytes).unwrap();
+        let out = super_cmd(dir.path())
+            .args(["-s", "bad.bsup"])
+            .output()
+            .expect("run super");
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert_eq!(stderr(&out), format!("bad.bsup: {msg}\n"));
+    }
+}

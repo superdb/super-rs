@@ -176,8 +176,39 @@ fn fuse_values(
 
 /// The most bytes of BSUP metadata (Go's `bsup.MaxMetaSize`).
 const MAX_META_SIZE: u64 = 100 * 1024 * 1024;
+/// The most bytes of a BSUP super frame (Go's `bsup.MaxSuperFrameSize`).
+const MAX_SUPER_FRAME_SIZE: u64 = 256 * 2 * 1024 * 1024 * 1024;
 /// The size of a super footer's fixed part (Go's `SuperFooterSize`).
 const SUPER_FOOTER_SIZE: usize = 38;
+
+/// Go's `bsup.checkSize`: an error for a size read from a file that's
+/// larger than `max`.  Go converts the unsigned size to an int, so a size
+/// of 2^63 or more reads as negative.
+fn check_size(what: &str, size: u64, max: u64) -> Result<(), String> {
+    if size > max {
+        return Err(format!(
+            "out-of-range value: {what}: found {}, max {max}",
+            size as i64
+        ));
+    }
+    Ok(())
+}
+
+/// Go's `bsup.checkVersion` on a version as BSUP encodes it (the major
+/// version in the top 6 bits, the minor in the low 10).
+fn check_version(v: u16) -> Result<(), String> {
+    let (major, minor) = (v >> 10, v & 0x3ff);
+    let (cur_major, cur_minor) = (
+        u16::from(superdb::bsup::VERSION_MAJOR),
+        superdb::bsup::VERSION_MINOR,
+    );
+    if major != cur_major || (cur_major == 0 && minor != cur_minor) {
+        return Err(format!(
+            "version mismatch: expected {cur_major}.{cur_minor}, found {major}.{minor}"
+        ));
+    }
+    Ok(())
+}
 
 /// Go's `bsup.Seekable.FusedType`: fuses the fused types of a BSUP
 /// file's super footers, read backward from the end of the file.
@@ -198,11 +229,7 @@ fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
         let mut size = [0u8; 8];
         read_at(&mut f, off - 8, &mut size, "super footer")?;
         let footer_size = u64::from_le_bytes(size);
-        if footer_size > MAX_META_SIZE {
-            return Err(format!(
-                "super footer too big: {footer_size} bytes (max {MAX_META_SIZE})"
-            ));
-        }
+        check_size("super footer", footer_size, MAX_META_SIZE)?;
         if footer_size == 0 {
             return Err("super footer illegal size 0".into());
         }
@@ -218,12 +245,23 @@ fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
             return Err(format!("invalid super footer ending at offset {off} bytes"));
         }
         let le = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
-        let (fsize, fused_size, super_frame_size) = (le(&h[6..14]), le(&h[14..22]), le(&h[30..38]));
+        let (fsize, fused_size, zone_map_size, super_frame_size) = (
+            le(&h[6..14]),
+            le(&h[14..22]),
+            le(&h[22..30]),
+            le(&h[30..38]),
+        );
         if fsize != footer_size {
             return Err(format!(
                 "super footer size mismatch: {footer_size} vs {fsize} (ending at offset {off})"
             ));
         }
+        // Go's SuperFooter.check.
+        check_version(u16::from_le_bytes([h[4], h[5]]))?;
+        check_size("super footer", fsize, MAX_META_SIZE)?;
+        check_size("footer fused types", fused_size, MAX_META_SIZE)?;
+        check_size("footer zone maps", zone_map_size, MAX_META_SIZE)?;
+        check_size("super frame", super_frame_size, MAX_SUPER_FRAME_SIZE)?;
         if fused_size != 0 {
             let mut tv = vec![0u8; fused_size as usize];
             read_at(
