@@ -2,37 +2,44 @@
 //! from, as Go's Makefile does (`git describe --tags --dirty --always`
 //! passed with `-ldflags -X`), or with no tag to describe from, the
 //! crate's version followed by `-g` and git's output (e.g.,
-//! `v0.1.0-gd62ea0a-dirty`).  `SUPER_VERSION`, if set, overrides it.
-//! Without git, the version is "unknown", Go's last fallback.
+//! `v0.1.0-gd62ea0a-dirty`).  `SUPER_VERSION`, if set and not empty,
+//! overrides it.  Without git (as in a source tarball), it's the crate's
+//! version (`v0.1.0`), where Go's Makefile would give "unknown".
 
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SUPER_VERSION");
+    let crate_version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let version = match std::env::var("SUPER_VERSION") {
-        Ok(v) => v,
-        Err(_) => match git(&["describe", "--tags", "--dirty", "--always"]) {
+        Ok(v) if !v.is_empty() => v,
+        _ => match git(&["describe", "--tags", "--dirty", "--always"]) {
             // With no tag to describe from, git gives just the commit
             // (and "-dirty"), so start from the crate's version instead,
             // in describe's form.
             Some(v) if git(&["describe", "--tags", "--abbrev=0"]).is_none() => {
-                format!("v{}-g{v}", env!("CARGO_PKG_VERSION"))
+                format!("{crate_version}-g{v}")
             }
             Some(v) => v,
-            None => "unknown".to_string(),
+            None => crate_version,
         },
     };
     println!("cargo:rustc-env=SUPER_BUILD_VERSION={version}");
     // Rebuild when the commit or the index changes.  (An edit to a
     // tracked file that isn't staged doesn't trigger a rebuild, so
-    // "-dirty" can lag until the next commit or `git add`.)
+    // "-dirty" can lag until the next commit or `git add`.)  Cargo
+    // reruns this script on every build for a path that doesn't exist,
+    // so only paths that exist are named (packed-refs often doesn't).
     for (arg, files) in [
         ("--git-dir", &["HEAD", "index"][..]),
         ("--git-common-dir", &["refs/tags", "packed-refs"][..]),
     ] {
         if let Some(dir) = git(&["rev-parse", arg]) {
             for f in files {
-                println!("cargo:rerun-if-changed={dir}/{f}");
+                let path = format!("{dir}/{f}");
+                if std::path::Path::new(&path).exists() {
+                    println!("cargo:rerun-if-changed={path}");
+                }
             }
         }
     }

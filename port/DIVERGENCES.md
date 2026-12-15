@@ -2459,17 +2459,19 @@ differences.
   Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
 
-## super: -version without a tag to describe
+## super: -version without a tag to describe or without git
 
 - What: `super -version` prints `git describe --tags --dirty --always`
   of the source, as Go's Makefile stamps it, except that when the
   repository has no tag (super-rs has none yet) it prints the crate's
   version followed by `-g` and git's output (`v0.1.0-gd62ea0a-dirty`)
-  where Go's Makefile would print the bare commit (`d62ea0a-dirty`).
-  `SUPER_VERSION` at build time overrides it.
-- Why: a bare commit doesn't read as a version (and fails
+  where Go's Makefile would print the bare commit (`d62ea0a-dirty`),
+  and built outside git it prints the crate's version (`v0.1.0`) where
+  Go's Makefile prints "unknown".  A non-empty `SUPER_VERSION` at build
+  time overrides it.
+- Why: a bare commit or "unknown" doesn't read as a version (and fails
   cmd/super/ztests/version.yaml, which expects `v` and a number).  Once
-  super-rs is tagged, the output is git's.
+  super-rs is tagged, the output in git is git's.
 - Where: `crates/super/build.rs`.  The differential test lists the
   version as an expected difference, since the two builds' versions
   differ.
