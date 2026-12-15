@@ -1136,6 +1136,7 @@ runtime/ztests/op/aggregate/named-values.yaml  0f9cfe47
 runtime/ztests/op/aggregate/nan-key.yaml/1  0e23ec9f
 runtime/ztests/op/aggregate/nan-key.yaml/2  6f344c06
 runtime/ztests/op/aggregate/nested-agg-name.yaml  b1e9edad
+runtime/ztests/op/aggregate/none-key.yaml  83c2c8fa
 runtime/ztests/op/aggregate/not-present.yaml  505a9aa4
 runtime/ztests/op/aggregate/null-inputs.yaml  6e842a94
 runtime/ztests/op/aggregate/null-keys-assign.yaml  1f8f797d
