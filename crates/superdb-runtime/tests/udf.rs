@@ -544,6 +544,13 @@ fn go_bugs_fixed() {
             "<int64>",
             &[missing],
         ),
+        // Go's limit drops with each overflow ("UDFs: an overflow lowers
+        // the depth limit for later calls"): f(9999) alone succeeds in Go.
+        (
+            "fn f(k): k <= 0 ? 0 : f(k-1) values is_error(f(k))",
+            "{k:10000}\n{k:9999,s:1}",
+            &["true", "false"],
+        ),
         // Go crashes ("UDFs: recursion through a subquery has no depth
         // limit").
         (

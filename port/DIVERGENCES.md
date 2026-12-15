@@ -2943,3 +2943,23 @@ differences.
   `vector/vbuild/error.go` (`errorBuilder.Write`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/udf.rs`.  Not yet
   fixed in Go.
+
+## UDFs: an overflow lowers the depth limit for later calls (Go bug, fixed in Rust)
+
+- What: Go's `UDF.Call` counts the calls open in a function's evaluator
+  and returns the stack overflow error when the count passes 10,000,
+  but it returns before its `defer` that takes the count back down.
+  Each overflow leaves the count one higher, so later calls on the same
+  evaluator (the next part of a batch of mixed types, or the next
+  batch) overflow sooner, e.g.
+
+      super -s -c 'fn f(k): k <= 0 ? 0 : f(k-1) values {k:10000}, {k:9999,s:1} | values is_error(f(k))'
+
+  gives `true` and `true`, though `f(9999)` alone gives `0`.  The
+  result depends on the values before it.  Rust gives each copy of a
+  function's body its depth when it's compiled, so the limit doesn't
+  change: `true` and `false`.
+- Why: a value's result must not depend on its neighbors.
+- Where: `crates/superdb-runtime/src/expr/udf.rs` (`Udf::call`); Go's
+  `runtime/expr/udf.go` (`UDF.Call`).  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/udf.rs`.  Not yet fixed in Go.
