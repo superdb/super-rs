@@ -7,7 +7,7 @@
 //! names its function by tag, and a lambda is just another function.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use superdb_dag as dag;
 
@@ -15,7 +15,7 @@ use super::Builder;
 use crate::error::{Error, Result};
 use crate::expr::BoxEval;
 use crate::expr::mapcall::MapCall;
-use crate::expr::udf::Udf;
+use crate::expr::udf::{BodyPool, Udf};
 use crate::op::materialized::Materialized;
 use crate::vio::BoxPuller;
 
@@ -32,12 +32,21 @@ pub(super) struct Defs {
     /// The materialized queries built so far, indexed alike (Go's
     /// `materialized`).
     materialized: Arc<Mutex<Vec<Option<Arc<Materialized>>>>>,
+    /// The bodies of recursive calls not running (see [`Udf`]).  The
+    /// functions built before the query runs hold it (see
+    /// `Builder::pool_owner`).
+    pool: Weak<BodyPool>,
 }
 
 impl Defs {
     /// Go's `init`, for the functions and materialized queries.
-    pub(super) fn new(funcs: &[dag::FuncDef], materialized_defs: &[dag::MaterializedDef]) -> Defs {
+    pub(super) fn new(
+        funcs: &[dag::FuncDef],
+        materialized_defs: &[dag::MaterializedDef],
+        pool: &Arc<BodyPool>,
+    ) -> Defs {
         Defs {
+            pool: Arc::downgrade(pool),
             funcs: Arc::new(funcs.iter().map(|f| (f.tag.clone(), f.clone())).collect()),
             materialized_defs: Arc::new(materialized_defs.to_vec()),
             materialized: Arc::new(Mutex::new(vec![None; materialized_defs.len()])),
@@ -59,7 +68,8 @@ impl Builder {
     /// its body.  Here `udf_depths` holds, for each function whose body is
     /// being compiled, the depth of that copy, and a call to one of them
     /// gets a copy of the body, one deeper, that is compiled when it's
-    /// first called (see [`Udf`] and its `MAX_STACK_DEPTH`).
+    /// first called and kept in the query's pool for later calls at that
+    /// depth (see [`Udf`] and its `MAX_STACK_DEPTH`).
     pub(super) fn compile_udf(&mut self, tag: &str) -> Result<Udf> {
         let Some(f) = self.defs.funcs.get(tag).cloned() else {
             return Err(Error::new(format!(
@@ -71,15 +81,24 @@ impl Builder {
         if open.is_some() {
             let mut b = self.fork();
             b.udf_depths.insert(tag.to_string(), depth);
+            // Copies of the body compiled with the same open calls are
+            // the same, so they share a key.
+            let mut open: Vec<_> = b.udf_depths.iter().collect();
+            open.sort();
+            let key = format!("{tag}:{open:?}");
             // A call past MAX_STACK_DEPTH returns an error without
             // compiling the body.
             let compile = Box::new(move || b.compile_expr_opt(&f.expr));
-            return Ok(Udf::lazy(&self.rctx, &f.name, &f.params, depth, compile));
+            let pool = self.defs.pool.clone();
+            return Ok(Udf::pooled(
+                &self.rctx, &f.name, &f.params, depth, pool, key, compile,
+            ));
         }
         self.udf_depths.insert(tag.to_string(), depth);
         let body = self.compile_expr_opt(&f.expr);
         self.udf_depths.remove(tag);
-        Ok(Udf::new(&self.rctx, &f.name, &f.params, depth, body?))
+        let pool = self.pool_owner.clone();
+        Ok(Udf::new(&self.rctx, &f.name, &f.params, depth, body?, pool))
     }
 
     /// A builder for compiling the body of a recursive call when it runs:
@@ -97,6 +116,7 @@ impl Builder {
             mapper,
             defs: self.defs.clone(),
             udf_depths: self.udf_depths.clone(),
+            pool_owner: None,
         }
     }
 

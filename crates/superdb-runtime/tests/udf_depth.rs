@@ -99,12 +99,19 @@ fn main(funcs: Vec<dag::FuncDef>, e: dag::Expr, n: usize) -> dag::Main {
 /// Runs `main` on a thread with a default-sized stack and returns its
 /// output as SUP lines.
 fn run_small(main: dag::Main) -> Vec<String> {
+    run_counting(main).0
+}
+
+/// [`run_small`], also returning the number of bodies of recursive calls
+/// the query compiled as it ran.
+fn run_counting(main: dag::Main) -> (Vec<String>, usize) {
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
             let env = Environment::new();
             let rctx = superdb_runtime::Context::new(superdb::Context::new());
             let mut q = Query::new(&rctx, Arc::new(env), &main).unwrap();
+            let rctx = rctx.clone();
             let mut f = superdb::sup::Formatter::new();
             let mut out = Vec::new();
             while let Some(vec) = q.pull(false).unwrap() {
@@ -114,7 +121,8 @@ fn run_small(main: dag::Main) -> Vec<String> {
                     }
                 }
             }
-            out
+            drop(q);
+            (out, rctx.udf_bodies_compiled())
         })
         .unwrap()
         .join()
@@ -173,4 +181,27 @@ fn at_limit() {
     assert_eq!(run_small(main(funcs.clone(), e, 1)), ["1"]);
     let e = call("0", vec![prim("10001")]);
     assert_eq!(run_small(main(funcs, e, 1)), overflow("down", 1));
+}
+
+/// `fn f(n): n<=0 ? 1 : f(n-1)+f(n-1) values f(this)` on 250 rows of 12
+/// (three batches) makes 2^13 calls per row, but the calls at each depth
+/// share one copy of the body, so the query compiles a copy for each of
+/// depths 2 through 13 (the first is compiled before it runs) and no
+/// more, however many calls, rows or batches.
+#[test]
+fn copies_grow_with_depth_not_calls() {
+    let rec = || call("0", vec![binary("-", field("n"), prim("1"))]);
+    let body = dag::CondExpr {
+        cond: Some(binary("<=", field("n"), prim("0"))),
+        then: Some(prim("1")),
+        r#else: Some(binary("+", rec(), rec())),
+    }
+    .into();
+    let funcs = vec![func("0", "f", "n", body)];
+    let mut main = main(funcs, call("0", vec![this()]), 1);
+    let twelves = (0..250).map(|_| prim("12")).collect();
+    main.body[1] = dag::ValuesOp { exprs: twelves }.into();
+    let (got, bodies) = run_counting(main);
+    assert_eq!(got, vec!["4096".to_string(); 250]);
+    assert_eq!(bodies, 12);
 }
