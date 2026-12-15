@@ -165,6 +165,11 @@ impl Reporter {
         self.files.add_error(msg, n.pos(), n.end());
     }
 
+    /// Go's `AddError`: an error at a position (-1 for none).
+    pub fn add_error_at(&mut self, msg: &str, pos: i64, end: i64) {
+        self.files.add_error(msg, pos, end);
+    }
+
     /// Reports whether an error was reported within node `n`.
     pub fn has_error_within(&self, n: Node) -> bool {
         self.files.has_error_within(n.pos(), n.end())

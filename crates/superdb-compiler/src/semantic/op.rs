@@ -483,7 +483,13 @@ impl Translator {
         if !ok {
             return sem::Op::bad();
         }
-        let typ = self.file_type(name, &format, &delim);
+        let typ = match self.file_type(name, &format, &delim) {
+            Ok(t) => t,
+            Err(err) => {
+                self.error(n, err);
+                super::bad_type()
+            }
+        };
         sem::Op::FileScan(sem::FileScan {
             node: n,
             typ: Some(typ),
@@ -504,10 +510,17 @@ impl Translator {
         self.env.default_format.clone()
     }
 
-    /// Go's `fileType`.  Files aren't read to type them (Go's dynamic
-    /// mode), so the type is unknown.
-    fn file_type(&self, _path: &str, _format: &str, _delim: &str) -> Type {
-        self.unknown()
+    /// Go's `fileType` and `Environment.FileType`: the fused type of a
+    /// file, or the unknown type if it's dynamically typed (as every file
+    /// is with `dynamic` or without a file typer).
+    fn file_type(&self, path: &str, format: &str, delim: &str) -> Result<Type, String> {
+        let typ = match &self.env.file_typer {
+            Some(typer) if !self.env.dynamic => {
+                typer.0.file_type(&self.sctx, path, format, delim)?
+            }
+            _ => None,
+        };
+        Ok(typ.unwrap_or_else(|| self.unknown()))
     }
 
     fn from_file_glob(&mut self, glob_loc: Loc, pattern: &str, args: &[ast::OpArg]) -> sem::Op {
@@ -645,7 +658,13 @@ impl Translator {
         if scan.is_plain_get() {
             // A plain GET is read like any other input, so it can be
             // statically typed (see anyio.Source).
-            scan.typ = Some(self.file_type(u, &scan.format, &scan.delim));
+            scan.typ = Some(match self.file_type(u, &scan.format, &scan.delim) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.error(url_loc, err);
+                    super::bad_type()
+                }
+            });
         }
         sem::Op::HTTPScan(scan)
     }
@@ -1010,20 +1029,47 @@ impl Translator {
             }
             ast::Op::FileScan(o) => {
                 // The scan's type is a type of the data model (the fused type of
-                // the files) rather than a type checker type.  Files aren't read
-                // to type them (Go's dynamic mode), so it's unknown.
+                // the files) rather than a type checker type.
+                let mut fuser = Some(superdb::Fuser::new(&self.sctx));
                 let mut paths = o.paths.clone();
                 let mut formats = Vec::new();
-                // Go stops at the first file it can't type.
-                if let Some(p) = paths.first_mut() {
+                for p in paths.iter_mut() {
                     if p == "-" {
                         *p = "stdio:stdin".into();
                     }
-                    formats.push(self.file_format(p));
+                    let format = self.file_format(p);
+                    formats.push(format.clone());
+                    // Go stops computing formats at the first file it
+                    // can't type (which is the first one when inputs are
+                    // dynamically typed).
+                    let typ = match &self.env.file_typer {
+                        Some(typer) if !self.env.dynamic => {
+                            typer.0.file_type(&self.sctx, p, &format, "")
+                        }
+                        _ => Ok(None),
+                    };
+                    match typ {
+                        Ok(Some(t)) => {
+                            if let Some(f) = &mut fuser {
+                                let _ = f.fuse(&t);
+                            }
+                        }
+                        Ok(None) => {
+                            fuser = None;
+                            break;
+                        }
+                        Err(err) => {
+                            self.reporter.add_error_at(&format!("{p}: {err}"), -1, -1);
+                            fuser = None;
+                            break;
+                        }
+                    }
                 }
-                // Go computes a format for each path only until it fails
-                // to type one, which is the first in dynamic mode.
-                let typ = self.unknown();
+                let typ = match fuser.as_mut().and_then(|f| f.fused_type()) {
+                    Some(t) => t,
+                    None if fuser.is_some() => Type::NULL,
+                    None => self.unknown(),
+                };
                 (
                     push(
                         seq,
