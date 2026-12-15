@@ -2924,3 +2924,22 @@ differences.
   `compiler/rungen/vexpr.go` and `runtime/expr/udf.go`.  Checked by
   `through_subquery` in `crates/superdb-runtime/tests/udf_depth.rs`.
   Not yet fixed in Go.
+
+## subquery: an error constant from a subquery panics (Go bug, fixed in Rust)
+
+- What: a subquery whose value is an error that the runtime holds as a
+  constant (e.g., a field of a type value) panics in Go, e.g.
+
+      super -s -c 'values <int64> | values (values this.x)'
+
+  panics with "interface conversion: vector.Any is *vector.Const, not
+  *vector.Error", where `values <int64> | values this.x` gives
+  `error({message:"no such field 'x'",on:<int64>})`.  Go's
+  `Subquery.Eval` collects the body's results with a `DynamicBuilder`,
+  whose error builder takes every error vector to be a
+  `*vector.Error`.  Rust gives the error, as without the subquery.
+- Why: a panic is a bug.
+- Where: `crates/superdb-runtime/src/op/subquery.rs`; Go's
+  `vector/vbuild/error.go` (`errorBuilder.Write`).  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/udf.rs`.  Not yet
+  fixed in Go.
