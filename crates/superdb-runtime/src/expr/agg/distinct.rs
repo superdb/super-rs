@@ -146,6 +146,10 @@ impl AggFunc for Distinct {
         self.fun.order_sensitive()
     }
 
+    fn skips_filtered(&self) -> bool {
+        self.fun.skips_filtered()
+    }
+
     fn resize(&mut self, n: u32) {
         self.n = n;
     }

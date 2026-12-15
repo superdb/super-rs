@@ -153,6 +153,17 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
         r#"{x:"a"} {x:1}"#,
         &["{r:1}"],
     ),
+    // Go's any takes the none a filter makes of a value it drops.
+    (
+        "aggregate a:=any(x) filter (y!=1)",
+        "{x:1,y:1} {x:2,y:0}",
+        &["{a:2}"],
+    ),
+    (
+        "aggregate a:=any(x) filter (y!=1) by k",
+        "{k:1,x:1,y:1} {k:1,x:2,y:0} {k:2,x:3,y:1}",
+        &["{k:1,a:2}", "{k:2,a:null}"],
+    ),
     // fuse skips the nones a filter makes of the values it drops (Go
     // fuses them in: <int64|none> and <none>; DIVERGENCES.md,
     // "aggregate: fuse with a filter fuses in none").
@@ -763,6 +774,31 @@ fn values_in_order() {
     for (q, input, _) in DIVERGENT_ORDER {
         check_all_with(&[q], &[input], false);
     }
+}
+
+/// A plain none in the input is a value to any and fuse, as in Go (but
+/// a vector of nones only is skipped by any, as in Go).
+#[test]
+fn plain_none() {
+    check_all_with(
+        &[
+            "aggregate a:=any(x)",
+            "aggregate a:=any(x) by k",
+            "aggregate f:=fuse(x)",
+            "aggregate f:=fuse(x) by k",
+            "aggregate f:=fuse(this)",
+            "aggregate a:=any(this)",
+            "aggregate a:=any(x), f:=fuse(x), c:=collect(x), n:=count(x)",
+        ],
+        &[
+            "{x:1} {x:none}",
+            "{x:none} {x:2}",
+            "{k:1,x:none} {k:1,x:2} {k:2,x:none}",
+            "none",
+            "none 1",
+        ],
+        false,
+    );
 }
 
 /// any skips an option's none, as Go's does.

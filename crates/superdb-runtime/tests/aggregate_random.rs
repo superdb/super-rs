@@ -5,7 +5,8 @@
 //! values each, in Go and in the port).  Its group-by keys mix types:
 //! numbers, strings, nulls, missing fields, errors, unions, named types,
 //! NaNs and containers.  Its aggregated values mix nulls, missing fields,
-//! errors, unions, named types, options, and huge and tiny numbers.  One
+//! errors, unions, named types, options, plain nones, and huge and tiny
+//! numbers.  One
 //! query runs every aggregate function at once, with no keys, one key and
 //! two keys, with filters that keep some values and with a filter that
 //! keeps none (so that every group is empty).
@@ -32,8 +33,10 @@
 //!   over random chunks of the input, whose partial results combine in a
 //!   random order, as parallel paths split it, and Go on several parallel
 //!   paths (`GOMAXPROCS=4`), which split the aggregate in the same way.
-//!   These compare only the functions whose results don't depend on the
-//!   order of their values (see [`order_independent`]).
+//!   These compare the functions whose results don't depend on the
+//!   order of their values (see [`order_independent`]) exactly, and the
+//!   order-sensitive ones as their elements in any order, since the
+//!   partial results combine in any order.
 //!
 //! Outputs are compared as values, each line read and formatted again,
 //! and sorted, since Go returns the groups of different key types in an
@@ -260,7 +263,8 @@ const STRINGS_AND_BOOLS: &[&str] = &[
 
 /// Returns `n` random records `{k,j,x}` as SUP, one per line, with `k`
 /// from [`KEYS`], `j` from [`KEYS2`] and `x` from `xs`.  A field whose
-/// value is `-` is left out, and a `k` or an `x` is sometimes an option.
+/// value is `-` is left out, a `k` or an `x` is sometimes an option, and
+/// an `x` is sometimes a plain none.
 fn gen_input(seed: u64, n: usize, xs: &[&str]) -> String {
     let mut rng = Rng(seed);
     let mut out = String::new();
@@ -287,12 +291,14 @@ fn gen_input(seed: u64, n: usize, xs: &[&str]) -> String {
             fields.push(format!("j:{j}"));
         }
         if x != "-" {
-            // An option field (`x?:`), with or without a value.
+            // An option field (`x?:`), with or without a value, or a
+            // plain none.
             match rng.below(16) {
                 0 => fields.push(format!("x?:{x}")),
                 1 if !x.contains("::") && x != "null" && !x.starts_with("error") => {
                     fields.push("x?:none::int64".into())
                 }
+                2 if rng.below(2) == 0 => fields.push("x:none".into()),
                 _ => fields.push(format!("x:{x}")),
             }
         }
@@ -661,12 +667,11 @@ fn check_input(sup: &Path, seed: u64, input: &str, ints: bool) -> Vec<String> {
                 }
             };
             // Every function but the order-sensitive ones gives Go's
-            // result on one path.  Go's any ignores the values a filter
-            // keeps when the filter fails on other values, and Go's fuse
-            // fuses in the nones a filter makes of the values it drops
-            // (port/DIVERGENCES.md, "aggregate: any with a filter that
-            // fails on some values" and "aggregate: fuse with a filter
-            // fuses in none"), so they're compared only without filters.
+            // result on one path.  Go's any and fuse take in the nones a
+            // filter makes of the values it drops (port/DIVERGENCES.md,
+            // "aggregate: any with a filter takes a dropped value's none"
+            // and "aggregate: fuse with a filter fuses in none"), so
+            // they're compared only without filters.
             let names = |keep: &dyn Fn(&str) -> bool| -> Vec<String> {
                 FUNCS
                     .iter()
@@ -762,6 +767,50 @@ fn check_input(sup: &Path, seed: u64, input: &str, ints: bool) -> Vec<String> {
                         ));
                     }
                 }
+            }
+            // The order-sensitive functions, split into partial aggregates
+            // and on Go's parallel paths, give the same elements as whole,
+            // in an order that depends on how the partials combine.
+            let ordered: Vec<&str> = FUNCS.iter().copied().filter(|f| in_order(f)).collect();
+            let oq = query(&ordered, filter, by);
+            let octx = format!("seed {seed}, query: {oq}");
+            let omain = compile(sup, &oq, &full_input).expect("compiling");
+            let elements = |lines: &[String]| -> Vec<String> {
+                (0..ordered.len())
+                    .flat_map(|i| {
+                        let name = format!("r{i}");
+                        sorted_elements(&project(lines, &name), &name)
+                    })
+                    .collect()
+            };
+            match run_rust(&omain, &full_input).map(normalize) {
+                Ok(whole) => {
+                    let want = elements(&whole);
+                    for n in [2, 5, 17] {
+                        let chunks = chunks(&mut rng, &full_input, n);
+                        let mut order: Vec<usize> = (0..n).collect();
+                        for i in (1..n).rev() {
+                            order.swap(i, rng.below(i + 1));
+                        }
+                        let got = run_chunked(&omain, &chunks, &order).map(normalize);
+                        let got = got.map(|g| elements(&g));
+                        if got.as_ref() != Ok(&want) {
+                            failures.push(format!(
+                                "{octx}\nRust split into {n} chunks combined in order \
+                                 {order:?}, elements in any order\n{}",
+                                diff(&want, &got.unwrap_or_default())
+                            ));
+                        }
+                    }
+                    let go = go_run(&oq, &full_input, 4).map(|g| elements(&g));
+                    if go.as_ref() != Ok(&want) {
+                        failures.push(format!(
+                            "{octx}\nGo on parallel paths, elements in any order\n{}",
+                            diff(&want, &go.unwrap_or_default())
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{octx}\nRust fails: {e}")),
             }
             // The functions that don't depend on order give Go's results,
             // with the aggregate whole and split into partial aggregates,

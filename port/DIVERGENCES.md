@@ -1754,15 +1754,30 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/agg/union.rs`; Go's
   `runtime/sam/expr/agg/union.go`.  Not yet fixed in Go.
 
-## aggregate: any with a filter that fails on some values (Go bug)
+## aggregate: any with a filter takes a dropped value's none (Go bug)
 
-- What: when an aggregate's filter evaluates to an error for some
-  values, Go's any ignores the values the filter keeps:
+- What: a filter clause makes a none of each value it drops, but Go's
+  any skips nones only when a whole vector is none (its `IsNone` is
+  true only of an option's none), so when a batch mixes kept and
+  dropped values, it can take a dropped value's none as the group's
+  value:
+  `echo '{x:1,y:1} {x:2,y:0}' | GOMAXPROCS=1 super -s -c 'aggregate a:=any(x) filter (y!=1)' -`
+  gives `{a:none}` (typeof gives `<{a:none}>`), not the value the filter
+  kept, 2.  (On parallel paths, each value can land in a partial of
+  its own, and the combining any skips the partial that is all none,
+  giving null.)  When the filter evaluates to an error for some values, Go
+  ignores the values it keeps:
   `echo '{k:2,x:"a"} {k:2,x:1}' | super -s -c 'aggregate r:=any(x) filter (x != 2) by k' -`
-  gives `{k:2,r:null}` (collect gives `[1]`).  The port gives
-  `{k:2,r:1}`.
-- Where: `crates/superdb-runtime/src/expr/agg/any.rs`; Go's
-  `runtime/expr/agg/any.go` (on the Dynamic the filter makes).  Not yet
+  gives `{k:2,r:null}` (collect gives `[1]`).  A dropped value is wrong
+  in any order.  The port leaves the values a filter drops out of any's
+  values (`AggFunc::skips_filtered`, with
+  `Aggregator::eval_with_drops`), giving `{a:2}` and `{k:2,r:1}`.  A
+  plain none in the input is a value to any, as in Go:
+  `{x:none} {x:2}` gives `{a:none}` in both on one path (and an
+  option's none is skipped in both).
+- Where: `crates/superdb-runtime/src/expr/aggregator.rs`, `kept` in
+  `op/aggregate.rs` and `expr/agg/any.rs`; Go's
+  `runtime/expr/aggregator.go` and `runtime/expr/agg/any.go`.  Not yet
   fixed in Go.
 
 ## aggregate: sum's partial result loses strings (Go bug)
@@ -1851,9 +1866,13 @@ differences.
   aggregate functions skip, but Go's fuse fuses the none type in:
   `echo '{x:1} {x:2}' | super -s -c 'aggregate f:=fuse(x) filter (x==1)' -`
   gives `{f:<int64|none>}`, and a group whose values are all dropped
-  gives `<none>` rather than null.  The port's fuse skips nones, giving
-  `{f:<int64>}` and null.
-- Where: `crates/superdb-runtime/src/expr/agg/fuse.rs`; Go's
+  gives `<none>` rather than null.  The port leaves the values a filter
+  drops out of fuse's values (`AggFunc::skips_filtered`), giving
+  `{f:<int64>}` and null.  A plain none in the input is fused in, as in
+  Go: `{x:1} {x:none}` gives `<int64|none>` and `none` gives `<none>`
+  in both.
+- Where: `crates/superdb-runtime/src/expr/aggregator.rs` and `kept` in
+  `op/aggregate.rs`; Go's `runtime/expr/aggregator.go` and
   `runtime/expr/agg/fuse.go`.  Not yet fixed in Go.
 
 ## sort: a guessed sort key orders as top's does (Go inconsistency)

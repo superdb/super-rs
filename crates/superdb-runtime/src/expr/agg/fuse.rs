@@ -49,6 +49,10 @@ impl AggFunc for Fuse {
         true
     }
 
+    fn skips_filtered(&self) -> bool {
+        true
+    }
+
     fn resize(&mut self, n: u32) {
         extend(&mut self.types, n);
     }
@@ -61,13 +65,6 @@ impl AggFunc for Fuse {
                 Any::Dynamic(d) => d.type_of(slot as u32),
                 vec => vec.typ(),
             };
-            // Nones are skipped, as other aggregate functions skip them,
-            // so the values a filter clause drops (which it makes nones)
-            // add nothing.  Go fuses them in (port/DIVERGENCES.md,
-            // "aggregate: fuse with a filter fuses in none").
-            if typ == Type::NONE {
-                continue;
-            }
             if self.has_super.check(&typ) {
                 self.rctx.unsupported("defusing super values");
                 return;

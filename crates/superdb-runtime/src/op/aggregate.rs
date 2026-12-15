@@ -153,18 +153,22 @@ impl Puller for Aggregate {
                 let key = self.defuse.eval(&e.eval(&vec));
                 args.push(unwrap_options(&key));
             }
+            let mut drops = Vec::with_capacity(self.aggs.len());
             if self.state.shared.partials_in {
                 for e in &mut self.agg_exprs {
                     args.push(e.eval(&vec));
+                    drops.push(None);
                 }
             } else {
                 for a in &mut self.aggs {
-                    args.push(a.eval(&vec));
+                    let (arg, d) = a.eval_with_drops(&vec);
+                    args.push(arg);
+                    drops.push(d);
                 }
             }
             let nkeys = self.key_exprs.len();
             let vals = args.split_off(nkeys);
-            self.state.consume_batch(args, vals);
+            self.state.consume_batch(args, vals, drops);
             if let Some(err) = self.state.err.take() {
                 return Err(err);
             }
@@ -186,40 +190,65 @@ impl State {
     /// (port/DIVERGENCES.md, "aggregate: collect out of order within a
     /// batch").  They're left out of the apply and get their values in
     /// input order from [`State::consume_in_order`].
-    fn consume_batch(&mut self, keys: Vec<Any>, vals: Vec<Any>) {
+    ///
+    /// `drops` holds, for each function, the values its filter drops, if
+    /// the function leaves them out (see [`Aggregator::eval_with_drops`]).
+    /// They go along through the apply, picked as the arguments are.
+    fn consume_batch(&mut self, keys: Vec<Any>, vals: Vec<Any>, drops: Vec<Option<Any>>) {
         let nkeys = keys.len();
         let (sensitive, rest): (Vec<_>, Vec<_>) = vals
             .into_iter()
+            .zip(drops)
             .enumerate()
             .partition(|(i, _)| self.order_sensitive[*i]);
-        let (rest_funcs, mut args): (Vec<usize>, Vec<Any>) = rest.into_iter().unzip();
         let ordered_keys = (!sensitive.is_empty()).then(|| keys.clone());
-        args.splice(0..0, keys);
+        let nrest = rest.len();
+        let mut args = keys;
+        let mut rest_funcs = Vec::with_capacity(nrest);
+        let mut masks = Vec::new();
+        // For each function in rest_funcs, the position of its drops in
+        // masks.
+        let mut mask_at = Vec::with_capacity(nrest);
+        for (i, (val, drops)) in rest {
+            rest_funcs.push(i);
+            args.push(val);
+            mask_at.push(drops.map(|d| {
+                masks.push(d);
+                masks.len() - 1
+            }));
+        }
+        args.extend(masks);
         apply(
             APPLY_RIP_UNIONS | APPLY_RIP_SUPERS,
             &mut |args: &[Any]| {
-                self.consume(&args[..nkeys], &rest_funcs, &args[nkeys..]);
+                let (keys, rest) = args.split_at(nkeys);
+                let (vals, masks) = rest.split_at(nrest);
+                let drops: Vec<Option<&Any>> =
+                    mask_at.iter().map(|m| m.map(|m| &masks[m])).collect();
+                self.consume(keys, &rest_funcs, vals, &drops);
                 Some(Null::new(args[0].len()).into())
             },
             args,
         );
         if let Some(keys) = ordered_keys {
-            let (funcs, vals): (Vec<usize>, Vec<Any>) = sensitive.into_iter().unzip();
+            // No order-sensitive function leaves out filtered values.
+            let (funcs, vals): (Vec<usize>, Vec<Any>) =
+                sensitive.into_iter().map(|(i, (v, _))| (i, v)).unzip();
             self.consume_in_order(keys, &funcs, &vals);
         }
     }
 
     /// Go's `consume`, for the functions `funcs` (indexes of the
-    /// aggregations) and their arguments `vals`.  It makes the groups of
-    /// keys it hasn't seen.
-    fn consume(&mut self, keys: &[Any], funcs: &[usize], vals: &[Any]) {
+    /// aggregations), their arguments `vals` and the values their filters
+    /// drop, `drops`.  It makes the groups of keys it hasn't seen.
+    fn consume(&mut self, keys: &[Any], funcs: &[usize], vals: &[Any], drops: &[Option<&Any>]) {
         if self.err.is_some() || keys.is_empty() || keys[0].is_empty() {
             return;
         }
         let Some(k) = self.table_for(keys) else {
             return;
         };
-        if let Err(err) = self.tables[k].update(self.shared.partials_in, keys, funcs, vals) {
+        if let Err(err) = self.tables[k].update(self.shared.partials_in, keys, funcs, vals, drops) {
             self.err = Some(err);
         }
     }
@@ -314,6 +343,22 @@ impl State {
     }
 }
 
+/// The groups and the values of `arg` (one per group) that a filter
+/// kept, given `drops`, a vector of a 1 for each value it dropped and a
+/// 0 for each it kept (see [`Aggregator::eval_with_drops`]), or `None` if
+/// it kept them all.
+fn kept(groups: &[u32], arg: &Any, drops: Option<&Any>) -> Option<(Vec<u32>, Any)> {
+    let drops = slot_numbers(drops?);
+    if drops.iter().all(|&d| d == 0) {
+        return None;
+    }
+    let index: Vec<u32> = (0..drops.len() as u32)
+        .filter(|&i| drops[i as usize] == 0)
+        .collect();
+    let groups = index.iter().map(|&i| groups[i as usize]).collect();
+    Some((groups, pick(arg, &index)))
+}
+
 /// Returns `slots` sorted, with `groups` (one per slot) in the same order.
 fn sort_slots(slots: Vec<u32>, groups: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
     if slots.windows(2).all(|w| w[0] < w[1]) {
@@ -347,8 +392,8 @@ fn rip_with_slots(opt: superdb_vector::ApplyOpt, mut vecs: Vec<Any>) -> Vec<(Vec
     pieces
 }
 
-/// The values of a vector of slot numbers made by [`rip_with_slots`],
-/// which apply may have picked from.
+/// The values of a vector of slot numbers made by [`rip_with_slots`]
+/// (or of drops: see [`kept`]), which apply may have picked from.
 fn slot_numbers(vec: &Any) -> Vec<u32> {
     let (vec, index) = unwrap_view(vec);
     let Any::Uint(u) = vec else {
@@ -426,13 +471,15 @@ struct SuperTable {
 
 impl SuperTable {
     /// Finds or makes the groups of `keys` and gives the functions `funcs`
-    /// their arguments `args`.
+    /// their arguments `args`, less the values their filters drop,
+    /// `drops`.
     fn update(
         &mut self,
         partials_in: bool,
         keys: &[Any],
         funcs: &[usize],
         args: &[Any],
+        drops: &[Option<&Any>],
     ) -> Result<()> {
         let (key_ids, created) = self.table.find_or_insert(keys)?;
         if created > 0 {
@@ -440,12 +487,18 @@ impl SuperTable {
                 f.resize(self.table.len());
             }
         }
-        for (&i, arg) in funcs.iter().zip(args) {
+        for ((&i, arg), drops) in funcs.iter().zip(args).zip(drops) {
+            let kept = kept(&key_ids, arg, *drops);
+            let (groups, arg) = match &kept {
+                Some((ids, _)) if ids.is_empty() => continue,
+                Some((ids, arg)) => (&ids[..], arg),
+                None => (&key_ids[..], arg),
+            };
             let f = &mut self.funcs[i];
             if partials_in {
-                f.consume_as_partial(&key_ids, arg)?;
+                f.consume_as_partial(groups, arg)?;
             } else {
-                f.consume(&key_ids, arg);
+                f.consume(groups, arg);
             }
         }
         Ok(())
@@ -589,10 +642,16 @@ impl Puller for ScalarAggregate {
             let Some(vec) = self.parent.pull(false)? else {
                 return Ok(Some(self.result()));
             };
-            let vals: Vec<Any> = if self.partials_in {
-                self.agg_exprs.iter_mut().map(|e| e.eval(&vec)).collect()
+            let (vals, drops): (Vec<Any>, Vec<Option<Any>>) = if self.partials_in {
+                self.agg_exprs
+                    .iter_mut()
+                    .map(|e| (e.eval(&vec), None))
+                    .unzip()
             } else {
-                self.aggs.iter_mut().map(|a| a.eval(&vec)).collect()
+                self.aggs
+                    .iter_mut()
+                    .map(|a| a.eval_with_drops(&vec))
+                    .unzip()
             };
             if vals.is_empty() {
                 continue;
@@ -604,37 +663,60 @@ impl Puller for ScalarAggregate {
             let funcs = self.funcs.as_mut().expect("funcs while pulling");
             let (sensitive, rest): (Vec<_>, Vec<_>) = vals
                 .into_iter()
+                .zip(drops)
                 .enumerate()
                 .partition(|(i, _)| self.aggs[*i].order_sensitive);
-            let (rest_funcs, rest_vals): (Vec<usize>, Vec<Any>) = rest.into_iter().unzip();
+            let nrest = rest.len();
+            let mut rest_funcs = Vec::with_capacity(nrest);
+            let mut rest_vals = Vec::with_capacity(nrest);
+            let mut masks = Vec::new();
+            // For each function in rest_funcs, the position of the values
+            // its filter drops in masks (see State::consume_batch).
+            let mut mask_at = Vec::with_capacity(nrest);
+            for (i, (val, drops)) in rest {
+                rest_funcs.push(i);
+                rest_vals.push(val);
+                mask_at.push(drops.map(|d| {
+                    masks.push(d);
+                    masks.len() - 1
+                }));
+            }
+            rest_vals.extend(masks);
             let mut err = None;
             let mut zeros: Vec<u32> = Vec::new();
-            if !rest_vals.is_empty() {
+            if nrest > 0 {
                 apply(
                     APPLY_RIP_UNIONS | APPLY_RIP_SUPERS,
                     &mut |vecs: &[Any]| {
                         let n = vecs[0].len();
                         zeros.clear();
                         zeros.resize(n as usize, 0);
-                        for (&i, vec) in rest_funcs.iter().zip(vecs) {
+                        let (vals, masks) = vecs.split_at(nrest);
+                        for ((&i, vec), m) in rest_funcs.iter().zip(vals).zip(&mask_at) {
+                            let kept = kept(&zeros, vec, m.map(|m| &masks[m]));
+                            let (groups, vec) = match &kept {
+                                Some((ids, _)) if ids.is_empty() => continue,
+                                Some((ids, vec)) => (&ids[..], vec),
+                                None => (&zeros[..], vec),
+                            };
                             let f = &mut funcs[i];
                             if partials_in {
-                                if let Err(e) = f.consume_as_partial(&zeros, vec) {
+                                if let Err(e) = f.consume_as_partial(groups, vec) {
                                     err.get_or_insert(e);
                                 }
                                 continue;
                             }
-                            if n > 0 && f.consume_all(vec) {
+                            if !groups.is_empty() && f.consume_all(vec) {
                                 continue;
                             }
-                            f.consume(&zeros, vec);
+                            f.consume(groups, vec);
                         }
                         Some(Null::new(n).into())
                     },
                     rest_vals,
                 );
             }
-            for (i, vec) in &sensitive {
+            for (i, (vec, _)) in &sensitive {
                 if err.is_some() {
                     break;
                 }
