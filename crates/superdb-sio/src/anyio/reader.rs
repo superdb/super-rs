@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn probe_bsup_checks_headers() {
-        let v = 32;
+        let v = superdb::bsup::VERSION_MINOR;
         assert_eq!(probe_bsup(b""), Ok(()));
         assert_eq!(probe_bsup(b"SUP"), Err("short file".into()));
         assert_eq!(
@@ -373,7 +373,11 @@ mod tests {
         );
         assert_eq!(
             probe_bsup(b"SUPR is not a frame header, really\n"),
-            Err("version mismatch: expected 0.32, found 26.288".into())
+            Err(format!(
+                "version mismatch: expected {}.{}, found 26.288",
+                superdb::bsup::VERSION_MAJOR,
+                superdb::bsup::VERSION_MINOR
+            ))
         );
         assert_eq!(
             probe_bsup(&row_header(v, 1 << 40, 0)),
@@ -384,7 +388,7 @@ mod tests {
             Err("out-of-range value: typedefs section: found -1, max 104857600".into())
         );
         let mut footer = b"SUPS".to_vec();
-        footer.extend(32u16.to_le_bytes());
+        footer.extend(v.to_le_bytes());
         footer.extend([0; 32]);
         assert_eq!(
             probe_bsup(&footer),
