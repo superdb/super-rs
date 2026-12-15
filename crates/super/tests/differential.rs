@@ -338,6 +338,12 @@ const CASES: &[Case] = &[
         &["-split", "out", "-framecap", "100", "many.sup", "mixed.sup"],
         &["out/0.bsup", "out/1.bsup", "out/2.bsup"],
     ),
+    // Go's int64 codec, also in zone maps.
+    case("ints-step-100", &["step100.sup"]),
+    case("ints-step-128-sorted", &["-c", "sort x", "step128.sup"]),
+    // Unsorted, the groups have negative deltas, so no trailing zeros.
+    case("ints-negative-deltas", &["-framecap", "100", "step128.sup"]),
+    case("zone-maps-540-frames", &["-framecap", "100", "records.sup"]),
     case("o-existing-dir", &["-s", "-o", ".", "a.sup"]),
     case("o-under-file", &["-s", "-o", "a.sup/x", "b.sup"]),
     case("split-onto-file", &["-s", "-split", "a.sup", "b.sup"]),
@@ -527,6 +533,21 @@ fn run(bin: &Path, c: &Case) -> Outcome {
     // Enough values for several frames, read in several batches.
     let many: String = (1..=25_050).map(|i| format!("{{a:{i}}}\n")).collect();
     fs::write(dir.path().join("many.sup"), many).expect("write input file");
+    // Integers whose deltas share trailing zero bits, which Go's int64
+    // codec stores once per group.
+    let step100: String = (0..300)
+        .map(|i| format!("{{x:{}}}\n", 2 + 100 * i))
+        .collect();
+    fs::write(dir.path().join("step100.sup"), step100).expect("write input file");
+    let step128: String = (0..1000u64)
+        .map(|i| format!("{{x:{}}}\n", ((i * 7919 % 1000) * 128) << (i % 3)))
+        .collect();
+    fs::write(dir.path().join("step128.sup"), step128).expect("write input file");
+    // About 540 frames of zone maps.
+    let records: String = (1..=54_000)
+        .map(|i| format!("{{a:{i},s:\"s{i}\"}}\n"))
+        .collect();
+    fs::write(dir.path().join("records.sup"), records).expect("write input file");
     // lnk/.. is sub, where the kernel resolves it, not ".".
     fs::create_dir_all(dir.path().join("sub/real")).expect("make sub/real");
     fs::write(dir.path().join("sub/a.sup"), "{sub:1}\n").expect("write sub/a.sup");
