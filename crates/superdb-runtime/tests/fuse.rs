@@ -32,11 +32,15 @@ fn go_super() -> Option<PathBuf> {
     std::env::var_os("SUPER").map(PathBuf::from)
 }
 
-/// Runs `super` with `args` and `input` on standard input.  Returns its
+/// Runs `super` with `args` and `input` on standard input, on one path
+/// (`GOMAXPROCS=1`) as the Rust runtime runs Go's one-path DAG: on
+/// parallel paths, Go's aggregate fuses types in another order, which
+/// can change the order of a fused record's fields.  Returns its
 /// standard output or, if it fails, its standard error in `Err`.
 fn run_go(sup: &Path, args: &[&str], input: &str) -> Result<String, String> {
     let mut child = Command::new(sup)
         .args(args)
+        .env("GOMAXPROCS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
