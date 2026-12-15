@@ -174,7 +174,7 @@ fn sigint_cancels_the_query() {
 }
 
 /// debug values go to standard error without being defused (Go writes
-/// them with a plain supio writer).
+/// them with a plain supio writer), and a done pull debugs nothing.
 #[test]
 fn debug_writes_to_stderr() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,5 +192,13 @@ fn debug_writes_to_stderr() {
     assert_eq!(
         run("values 1::any | debug this"),
         ("1\n".into(), "1::any\n".into())
+    );
+    assert_eq!(
+        run("values 1 | debug {d:this} | head 0"),
+        (String::new(), String::new())
+    );
+    assert_eq!(
+        run("values 1 | debug {d:this} | fork (head 0) (head 0)"),
+        (String::new(), String::new())
     );
 }

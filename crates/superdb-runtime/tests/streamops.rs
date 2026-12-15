@@ -447,6 +447,15 @@ fn edge_cases() {
         &["uniq -c", "distinct this", "skip 2"],
         "1 1 1::(int64|null) {x:1} {x?:1} {x?:1} NaN NaN -0. 0.",
     );
+    // Nothing downstream wants values, so debug sees none.
+    check_all(
+        &[
+            "debug {d:this} | head 0",
+            "debug {d:this} | fork (head 0) (head 0)",
+            "values 1 | debug {d:this} | head 0",
+        ],
+        "1 2",
+    );
     // An option key matches a key equal to its payload, and an option's
     // none matches a plain none (a missing field).
     check_all(

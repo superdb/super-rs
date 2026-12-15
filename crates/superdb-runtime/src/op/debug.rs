@@ -51,7 +51,14 @@ impl Debug {
 
 impl Puller for Debug {
     fn pull(&mut self, done: bool) -> Result<Option<Any>> {
-        let Some(vec) = self.parent.pull(done)? else {
+        if done {
+            // Nothing downstream wants what the parent returns, so don't
+            // debug it.  (Go debugs whatever its parent returns on a done
+            // pull, but its parents return none there.)
+            self.parent.pull(true)?;
+            return Ok(None);
+        }
+        let Some(vec) = self.parent.pull(false)? else {
             return Ok(None);
         };
         let Some(outputs) = &self.outputs else {
