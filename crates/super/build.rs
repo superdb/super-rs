@@ -13,14 +13,21 @@ fn main() {
     let crate_version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let version = match std::env::var("SUPER_VERSION") {
         Ok(v) if !v.is_empty() => v,
-        _ => match git(&["describe", "--tags", "--dirty", "--always"]) {
-            // With no tag to describe from, git gives just the commit
-            // (and "-dirty"), so start from the crate's version instead,
-            // in describe's form.
-            Some(v) if git(&["describe", "--tags", "--abbrev=0"]).is_none() => {
-                format!("{crate_version}-g{v}")
+        _ => match git(&["describe", "--tags", "--always"]) {
+            Some(v) => {
+                // git describe's "-dirty", computed without letting git
+                // rewrite the index (as `describe --dirty` does), which
+                // would make the next build see the index as changed.
+                let dirty = git(&["status", "--porcelain", "-uno"]).map_or("", |_| "-dirty");
+                if git(&["describe", "--tags", "--abbrev=0"]).is_none() {
+                    // With no tag to describe from, git gives just the
+                    // commit, so start from the crate's version instead,
+                    // in describe's form.
+                    format!("{crate_version}-g{v}{dirty}")
+                } else {
+                    format!("{v}{dirty}")
+                }
             }
-            Some(v) => v,
             None => crate_version,
         },
     };
@@ -45,10 +52,12 @@ fn main() {
     }
 }
 
-/// The trimmed output of git with `args`, run in this crate's directory,
-/// or `None` if git fails.
+/// The trimmed output of git with `args`, run in this crate's directory
+/// without taking optional locks (so without refreshing the index), or
+/// `None` if git fails or prints nothing.
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .arg("--no-optional-locks")
         .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
