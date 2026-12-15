@@ -125,13 +125,18 @@ fn crafted_bsup_footer_sizes_on_stdin() {
     }
 }
 
-/// SIGINT cancels the query, which fails with "context canceled", and
-/// super exits 1, as Go's does, also when it started with SIGINT
-/// ignored (as a background job of a non-interactive shell does).
+/// SIGINT or SIGTERM cancels the query and super exits 1, as Go's does,
+/// also when it started with SIGINT ignored (as a background job of a
+/// non-interactive shell does).  Go also prints "context canceled";
+/// Rust's super exits quietly.
 #[test]
 fn sigint_cancels_the_query() {
     let bin = env!("CARGO_BIN_EXE_super");
-    for ignore in ["", "trap '' INT; "] {
+    for (sig, ignore) in [
+        (libc::SIGINT, ""),
+        (libc::SIGINT, "trap '' INT; "),
+        (libc::SIGTERM, ""),
+    ] {
         // super reads a standard input that never ends.
         let mut child = Command::new("sh")
             .arg("-c")
@@ -153,13 +158,17 @@ fn sigint_cancels_the_query() {
             // SAFETY: kill(2) on the child this test started, which
             // hasn't been reaped (the waiter hasn't returned).
             unsafe {
-                libc::kill(pid, libc::SIGINT);
+                libc::kill(pid, sig);
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let out = waiter.join().unwrap();
         drop(stdin);
-        assert_eq!(out.status.code(), Some(1), "ignore={ignore:?} {out:?}");
-        assert_eq!(stderr(&out), "context canceled\n", "ignore={ignore:?}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "sig={sig} ignore={ignore:?} {out:?}"
+        );
+        assert_eq!(stderr(&out), "", "sig={sig} ignore={ignore:?}");
     }
 }

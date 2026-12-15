@@ -6,7 +6,8 @@
 //! background by a non-interactive shell), and cancels the command's
 //! context when the first one arrives.  The query then fails with
 //! "context canceled" and `super` exits 1.  Later signals are caught
-//! and dropped.
+//! and dropped.  Rust's `super` does the same but exits 1 without the
+//! message (see `main`).
 //!
 //! Here a signal handler writes a byte to a pipe, which is
 //! async-signal-safe, and a watcher thread reading the pipe cancels the

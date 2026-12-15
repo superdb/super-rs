@@ -56,7 +56,11 @@ fn main() {
     match res {
         Ok(Ok(())) => {}
         Ok(Err(msg)) => {
-            eprintln!("{msg}");
+            // A query that SIGINT or SIGTERM canceled ends quietly, where
+            // Go's prints "context canceled" (see port/DIVERGENCES.md).
+            if !signals::signaled() {
+                eprintln!("{msg}");
+            }
             std::process::exit(1);
         }
         // The panic's message was printed by the panic hook.

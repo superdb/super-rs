@@ -2660,3 +2660,17 @@ differences.
   decodes the fused type.
 - Where: `crates/superdb/src/context.rs` (`Error::Redefined`); Go's
   `bsup` reader and `super.Context`.
+
+## super: SIGINT and SIGTERM end super quietly
+
+- What: when SIGINT or SIGTERM cancels a running query (e.g., Ctrl-C on
+  `super -s -` reading a terminal), Go's super prints "context
+  canceled" and exits 1.  Rust's super cancels the query the same way
+  and exits 1, but prints nothing.  Both catch the signals even when
+  started with SIGINT ignored, and both leave an `-o` file as written so
+  far.
+- Why: a decision for the port (Steve): an interrupt the user asked for
+  isn't an error worth reporting.
+- Where: `crates/super/src/main.rs` (the error print) and
+  `crates/super/src/signals.rs`.  Checked by `sigint_cancels_the_query`
+  in `crates/super/tests/cli.rs`.
