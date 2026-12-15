@@ -862,6 +862,24 @@ const SUPER_VALUES: &[&[(&str, &str)]] = &[
     ],
 ];
 
+/// Super values nested in a super value's subtype, as [`SUPER_VALUES`]
+/// lists them.  The records compare by x and then by s.  Go's defuse
+/// leaves the super values under a super value as they are (see
+/// port/DIVERGENCES.md), so its order of the defused values isn't a
+/// reference for these.
+const SUPER_IN_SUPER_VALUES: &[(&str, &str)] = &[
+    ("{x:[1::any]::any,s:5}", "{x:[1],s:5}"),
+    ("{x:[2::any]::any,s:1}", "{x:[2],s:1}"),
+    ("{x:[2],s:2}", "{x:[2],s:2}"),
+    ("{x:[2::any],s:3}", "{x:[2],s:3}"),
+    (
+        "{x:super([2::any]::([super(all)]|string),<[super(all)]>),s:6}",
+        "{x:[2],s:6}",
+    ),
+    ("{x:[3],s:0}", "{x:[3],s:0}"),
+    ("{x:[1.5],s:4}", "{x:[1.5],s:4}"),
+];
+
 /// The values of `sorted` in a mixed-up order: those at odd indexes,
 /// last first, then those at even indexes.
 fn shuffle<T: Copy>(sorted: &[T]) -> Vec<T> {
@@ -892,7 +910,8 @@ fn super_values_sort_and_top() {
             failures.push(format!("{what}\n  got:  {got:?}\n  want: {want:?}"));
         }
     };
-    for case in SUPER_VALUES {
+    let cases = SUPER_VALUES.iter().map(|c| (*c, true));
+    for (case, go_agrees) in cases.chain([(SUPER_IN_SUPER_VALUES, false)]) {
         let input: Vec<&str> = shuffle(case).iter().map(|(v, _)| *v).collect();
         let want: Vec<String> = case.iter().map(|(_, w)| w.to_string()).collect();
         let sources = vec![("stdio:stdin".to_string(), input.join("\n"))];
@@ -917,7 +936,7 @@ fn super_values_sort_and_top() {
         }
         let got = run(&top, &sources).unwrap();
         check(format!("top: {input:?}"), got, &want);
-        if let Some(sup) = go_super() {
+        if let Some(sup) = go_super().filter(|_| go_agrees) {
             let go = run_go(
                 &sup,
                 &["-s", "-c", "values defuse(this) | sort this", "-"],
@@ -962,7 +981,7 @@ fn super_values_guessed_key() {
 #[test]
 fn super_values_merge() {
     let mut failures = Vec::new();
-    for case in SUPER_VALUES {
+    for case in SUPER_VALUES.iter().chain([&SUPER_IN_SUPER_VALUES]) {
         let want: Vec<String> = case.iter().map(|(_, w)| w.to_string()).collect();
         // The values at even indexes in chunk0 and odd ones in chunk1.
         let chunks: [Vec<&str>; 2] = [0, 1].map(|k| {

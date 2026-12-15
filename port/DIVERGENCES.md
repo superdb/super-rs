@@ -577,6 +577,31 @@ differences.
   `runtime/sam/expr/function/defuse.go`.  The SUP harness lists the
   case as a known difference.
 
+## superdefuse: super values under a super value aren't defused (Go bug, fixed in Rust)
+
+- What: Go's vector `SuperDefuse`, behind the `superdefuse` and `defuse`
+  functions and the defusing of function arguments (and in Rust of sort
+  keys), returns the values under a super value as they are, so super values in
+  its subtype stay: `echo '[2::any]::any' | super -s -superfused -c
+  'values superdefuse(this)' -` gives `[2::any]` (and `defuse(this)`
+  likewise), where `echo '[2::any]' | ...` gives `[2]`.  The same holds
+  for a super type with subtypes, as in
+  `super([2::any]::([super(all)]|string),<[super(all)]>)`.  Rust defuses
+  the values under a super value in turn, so both give `[2]` with type
+  `[int64]`.  In sort keys, this puts `{x:[2::any]::any}` with `{x:[2]}`
+  and `{x:[2::any]}`, where it otherwise sorted apart: sorting
+  `{s:0,x:[3]} {s:1,x:[2::any]::any} {s:2,x:[2]} {s:3,x:[2::any]}
+  {s:4,x:[1.5]} {s:5,x:[1::any]::any}` by `x, s` gives s = 5 1 2 3 0 4
+  in Rust and 2 3 0 4 5 1 without the fix.
+- Why: a defused value should have no super types in it.
+- Where: `SuperDefuse::eval_here` (the `Kind::Super` case) in
+  `crates/superdb-runtime/src/expr/superdefuse.rs`; Go's
+  `runtime/expr/superdefuse.go` (`eval`, the `KindSuper` case);
+  `tests/functions.rs` (`superdefuse_nested_in_super_values`) and
+  `tests/sort.rs` (`SUPER_IN_SUPER_VALUES`).  `typeof` still gives the
+  subtype of a super value as is (`[super(all)]` for `[2::any]::any`),
+  as Go's does, since it computes types without reading values.
+
 ## SUP durations with two minus signs (Go bug)
 
 - What: Go's SUP reader takes `--1s` as `-1s`.  Rust fails with a
