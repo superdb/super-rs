@@ -1434,7 +1434,12 @@ differences.
     and `[]` for the empty one.
   - downcast puts an error inside an option: on `{x?:"a"::(int64|string)}`,
     `values downcast(this, <{x?:int64}>)` prints a garbage integer.
-    Rust returns the error.
+    Rust returns the error.  With a union in the option the same bug
+    panics: `printf '{a?:"z"}\n' | super -s -c 'values downcast(this,<{a?:int64|bytes}>)' -`
+    gives "panic: invalid union tag" (in the SUP formatter, from
+    `TypeUnion.Untag`).  Rust returns
+    `error({message:"downcast: invalid subtype int64|bytes",on:"z"})`,
+    as Go does for `{a:"z"}`.
   - search skips a view's index on error and option vectors, which
     would give a result of the wrong length (found by reading).
   - grep with a pattern that is a literal containing a surrogate
@@ -1590,7 +1595,8 @@ differences.
   wraps negative, and `"1e30"::time` gives 2262-04-11T23:47:16.854775807Z.
   Rust makes each a cast error.  One consequence:
   `"9223372036854775807"::duration`, which Go reads as the float 2^63
-  and saturates, is an error in Rust.
+  and saturates, is an error in Rust.  On arm64, NaN (and the strings
+  "NaN" and "nan") casts to 0, 0s and 1970-01-01T00:00:00Z.
 - Why: a platform-dependent result is a bug, and a value the input
   doesn't hold is wrong.
 - Where: `crates/superdb-runtime/src/expr/cast/number.rs`,
@@ -2187,3 +2193,21 @@ differences.
   `crates/superdb-runtime/src/expr/cast/string.rs`.  The cast
   differential test (`crates/superdb-runtime/tests/cast.rs`) lists the
   case as an expected difference.
+
+## upcast: a union in an array to an array of a super type panics (Go bug, fixed in Rust)
+
+- What: Go's upcast of an array holding union values to an array of
+  `super(all)` panics:
+
+      echo '["a"::(int64|string)]' | super -s -c 'values upcast(this,<[super(all)]>)' -
+
+  gives "panic: interface conversion: vector.Any is *vector.Empty, not
+  *vector.Super" in `vbuild.MergeSameTypesInDynamic` (called from
+  `Upcast.deunionAndUpcast`), which merges the empty vector of the
+  union's unused tag with the super vector of the used one.  Rust gives
+  `["a"]`.
+- Why: a crash is a bug.
+- Where: `crates/superdb-runtime/src/expr/function/fuse.rs` (`Upcast`);
+  Go's `runtime/expr/function/upcast.go` (`deunionAndUpcast`) and
+  `vector/vbuild/merge.go`.  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/cast.rs`.  Not yet fixed in Go.

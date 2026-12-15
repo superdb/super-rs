@@ -42,6 +42,31 @@ fn go_super() -> Option<PathBuf> {
     std::env::var_os("SUPER").map(PathBuf::from)
 }
 
+/// Whether Go's `super` (SUPER) is an arm64 executable (ELF or 64-bit
+/// Mach-O), where Go's float conversions differ from amd64's.  Go's
+/// platform, not this test's, decides Go's output.
+fn go_arm64() -> bool {
+    static ARM64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARM64.get_or_init(|| {
+        let Some(path) = go_super() else {
+            return false;
+        };
+        let mut head = [0u8; 20];
+        let ok = std::fs::File::open(&path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+            .is_ok();
+        ok && match head[..4] {
+            // ELF: e_machine is EM_AARCH64.
+            [0x7f, b'E', b'L', b'F'] => u16::from_le_bytes([head[18], head[19]]) == 0xb7,
+            // Mach-O: cputype is CPU_TYPE_ARM64.
+            [0xcf, 0xfa, 0xed, 0xfe] => {
+                u32::from_le_bytes([head[4], head[5], head[6], head[7]]) == 0x0100_000c
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Runs `super` with `args` and `input` on standard input.  Returns its
 /// standard output or, if it fails, its standard error in `Err`.
 fn run_go(sup: &Path, args: &[&str], input: &str) -> Result<String, String> {
@@ -607,8 +632,9 @@ fn fields(line: &str) -> Vec<(String, String)> {
 /// - "cast: a type name may not be empty": Rust's cast to the name ""
 ///   is an error.
 /// - "cast: out-of-range numbers are errors": where Rust has a cast error,
-///   Go has the platform's conversion of an out-of-range float (one of
-///   [`SATURATED`]), so those are taken to be the same.
+///   Go may have the platform's conversion of an out-of-range float (one
+///   of [`SATURATED`]).  Each Rust cast error must line up with one such
+///   value of Go's; everything else must match (see [`holes_match`]).
 /// - "SUP: an empty container at the top level loses its type": Go's
 ///   casts to string format an empty container without its type.
 /// - "SUP formats -0.0 as `0.`", in a value cast to bytes.
@@ -638,33 +664,163 @@ fn expected_difference(want: &str, got: &str) -> bool {
     }
     // Values cast to strings hold their errors, quoted.
     let (got, want) = (got.replace("\\\"", "\""), want.replace("\\\"", "\""));
-    let g = without_cast_errors(&got);
-    if g == got {
+    if !got.contains(CAST_ERROR) {
         return false;
     }
-    let w = without_cast_errors(&want);
-    let (g, w) = (without_saturated(&g), without_saturated(&w));
-    sorted_set(&g) == sorted_set(&w)
+    // A container with an error may have lost its type's decorator (e.g.,
+    // a named type) to the error that's in Rust's.
+    let (g, w) = (
+        without_final_decorator(&got),
+        without_final_decorator(&want),
+    );
+    match (set_elements(&g), set_elements(&w)) {
+        (Some((gn, ge)), Some((wn, we))) => gn == wn && set_holes_match(ge, we),
+        _ => holes_match(&g, &w),
+    }
 }
 
 /// A field `name:set[...]` with the elements of its set sorted as
-/// strings and without duplicates, since the elements of sets that
-/// differ in some elements can sort differently.
+/// strings, since the elements of sets that differ in some elements can
+/// sort differently.
 fn sorted_set(field: &str) -> String {
-    let Some((name, val)) = field.split_once(':') else {
-        return field.to_string();
+    match set_elements(field) {
+        Some((name, mut elems)) => {
+            elems.sort();
+            format!("{name}:set[{}]", elems.join(","))
+        }
+        None => field.to_string(),
+    }
+}
+
+/// The name and the elements of a field `name:set[...]`, or of a set cast
+/// to a string, `name:"set[...]"` (with its quotes unescaped), whose
+/// name is then given with a quote, `name"`.
+fn set_elements(field: &str) -> Option<(String, Vec<String>)> {
+    let (name, val) = field.split_once(':')?;
+    let (name, val) = match val.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Some(v) => (format!("{name}\""), v),
+        None => (name.to_string(), val),
     };
-    let Some(body) = val.strip_prefix("set[").and_then(|v| v.strip_suffix(']')) else {
-        return field.to_string();
-    };
-    let mut elems: Vec<String> = fields(&format!("{{{body}}}"))
+    let body = val.strip_prefix("set[")?.strip_suffix(']')?;
+    let elems = fields(&format!("{{{body}}}"))
         .into_iter()
         .map(|(n, v)| if n.is_empty() { v } else { format!("{n}:{v}") })
         .collect();
-    elems.sort();
-    // Go's saturated values may be equal, where Rust's errors aren't.
-    elems.dedup();
-    format!("{name}:set[{}]", elems.join(","))
+    Some((name, elems))
+}
+
+/// Whether the elements of a set, Rust's `got`, match Go's `want`, in
+/// any order: after taking out equal
+/// pairs, each element of `got` must match one of `want` by
+/// [`holes_match`], and each of `want` must be matched.  Go's
+/// saturated values may be equal where Rust's errors aren't, so Go's
+/// set may have fewer elements.
+fn set_holes_match(mut got: Vec<String>, mut want: Vec<String>) -> bool {
+    got.retain(|g| match want.iter().position(|w| w == g) {
+        Some(i) => {
+            want.remove(i);
+            false
+        }
+        None => true,
+    });
+    let mut matched = vec![false; want.len()];
+    for g in &got {
+        let Some(i) = want.iter().position(|w| holes_match(g, w)) else {
+            return false;
+        };
+        matched[i] = true;
+    }
+    matched.into_iter().all(|m| m)
+}
+
+/// Whether Rust's output `got` matches Go's `want` value by value: each
+/// cast error in `got` (see [`cast_error_len`]) must line up with the
+/// same error or with one of [`SATURATED`] in `want` (see
+/// [`saturated_len`]), and everything else must be the same, except
+/// that a field holding a cast error may be optional in one and not the
+/// other.
+fn holes_match(got: &str, want: &str) -> bool {
+    let (mut g, mut w) = (got, want);
+    loop {
+        if let Some(n) = cast_error_len(g) {
+            let m = if w.starts_with(&g[..n]) {
+                n
+            } else if let Some(m) = saturated_len(w) {
+                m
+            } else {
+                return false;
+            };
+            (g, w) = (&g[n..], &w[m..]);
+            continue;
+        }
+        // An optional field holding a cast error.
+        if g.starts_with("?:") && w.starts_with(':') && cast_error_len(&g[2..]).is_some() {
+            g = &g[1..];
+            continue;
+        }
+        if g.starts_with(':') && w.starts_with("?:") && cast_error_len(&g[1..]).is_some() {
+            w = &w[1..];
+            continue;
+        }
+        match (g.chars().next(), w.chars().next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {
+                (g, w) = (&g[a.len_utf8()..], &w[b.len_utf8()..]);
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// The start of Rust's cast errors.
+const CAST_ERROR: &str = "error({message:\"cannot cast to ";
+
+/// The length of the cast error at the start of `s`, in any errors,
+/// options and quotes, which in Go's output can be around a saturated
+/// value instead.
+fn cast_error_len(s: &str) -> Option<usize> {
+    if s.starts_with(CAST_ERROR) {
+        return Some("error".len() + group_len(&s["error".len()..]));
+    }
+    wrapped_len(s, cast_error_len)
+}
+
+/// The length of a value at the start of `s` in an error, an option or
+/// quotes, whose inside has the length `inner_len` gives.
+fn wrapped_len(s: &str, inner_len: fn(&str) -> Option<usize>) -> Option<usize> {
+    [("error(", ")"), ("some(", ")"), ("\"", "\"")]
+        .into_iter()
+        .find_map(|(open, close)| {
+            let inner = s.strip_prefix(open)?;
+            let n = inner_len(inner)?;
+            inner[n..]
+                .starts_with(close)
+                .then_some(open.len() + n + close.len())
+        })
+}
+
+/// The length of the value of Go's at the start of `s` that can stand for
+/// a Rust cast error: one of [`SATURATED`] as a whole token, with any type
+/// decorator, in any errors, options and quotes.
+fn saturated_len(s: &str) -> Option<usize> {
+    if let Some(n) = wrapped_len(s, saturated_len) {
+        return Some(n);
+    }
+    // The longest first, as 0 is a prefix of 0s.
+    let mut values = SATURATED.to_vec();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let after = values.iter().find_map(|v| {
+        s.strip_prefix(v)
+            .filter(|a| !a.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.'))
+    })?;
+    // Skip a decorator, which is a primitive or named type, a union in
+    // parentheses or a record.
+    let after = match after.strip_prefix("::") {
+        Some(t) if t.starts_with(['(', '{']) => &t[group_len(t)..],
+        Some(t) => t.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_'),
+        None => after,
+    };
+    Some(s.len() - after.len())
 }
 
 /// `s` with each decorator, `::` and a type, removed outside strings.
@@ -699,38 +855,21 @@ fn without_decorators(s: &str) -> String {
 
 /// The values Go's conversions of out-of-range floats give on amd64 and
 /// arm64: the limits of int64 and uint64 (and 2^63 as a smaller unsigned
-/// integer, which Go formats without truncating it), 0 for NaN on arm64,
-/// and the int64 limits as durations and times.
+/// integer, which Go formats without truncating it), the int64 limits as
+/// durations and times, and on arm64, NaN as 0, 0s and the Unix epoch.
 const SATURATED: &[&str] = &[
     "-9223372036854775808",
     "9223372036854775807",
     "9223372036854775808",
     "18446744073709551615",
     "0",
+    "0s",
+    "1970-01-01T00:00:00Z",
     "-292y171d23h47m16.854775808s",
     "292y171d23h47m16.854775807s",
     "1677-09-21T00:12:43.145224192Z",
     "2262-04-11T23:47:16.854775807Z",
 ];
-
-/// The placeholder for a cast error or a saturated value.
-const HOLE: &str = "\u{a7}";
-
-/// `s` with each cast error, `error({message:"cannot cast to ...",on:...})`,
-/// replaced by [`HOLE`].
-fn without_cast_errors(s: &str) -> String {
-    const PREFIX: &str = "error({message:\"cannot cast to ";
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find(PREFIX) {
-        out.push_str(&rest[..i]);
-        let end = i + "error".len() + group_len(&rest[i + "error".len()..]);
-        out.push_str(HOLE);
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
 
 /// The length of the parenthesized group at the start of `s`, skipping
 /// strings.
@@ -759,56 +898,6 @@ fn group_len(s: &str) -> usize {
         }
     }
     s.len()
-}
-
-/// `s` with each of [`SATURATED`] that's a whole token, with any type
-/// decorator, error around it or `?` on its field, replaced by [`HOLE`].
-fn without_saturated(s: &str) -> String {
-    let is_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':');
-    let mut out = String::new();
-    let mut rest = s;
-    'outer: while !rest.is_empty() {
-        let at_start = out
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_token(c) || c == ':');
-        if at_start {
-            for v in SATURATED {
-                let Some(after) = rest.strip_prefix(v) else {
-                    continue;
-                };
-                if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.') {
-                    continue;
-                }
-                // Skip a decorator, which is a primitive or named type, a
-                // union in parentheses or a record.
-                let after = match after.strip_prefix("::") {
-                    Some(t) if t.starts_with(['(', '{']) => &t[group_len(t)..],
-                    Some(t) => {
-                        t.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                    }
-                    None => after,
-                };
-                out.push_str(HOLE);
-                rest = after;
-                continue 'outer;
-            }
-        }
-        let c = rest.chars().next().unwrap();
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
-    }
-    let mut out = out
-        .replace(&format!("error({HOLE})"), HOLE)
-        .replace(&format!("some({HOLE})"), HOLE)
-        .replace(&format!("\"{HOLE}\""), HOLE)
-        .replace(&format!("?:{HOLE}"), &format!(":{HOLE}"));
-    // A container with a hole may have lost its type's decorator (e.g.,
-    // a named type) to the error that's in Rust's.
-    if out.contains(HOLE) {
-        out = without_final_decorator(&out);
-    }
-    out
 }
 
 /// `field` without a decorator after its value, if its value is a
@@ -927,10 +1016,9 @@ fn bytes_as_go_formats(field: &str) -> String {
 /// 9223372036854775807. ("SUP float formatting at the int64 limits").
 fn as_go_formats(line: &str) -> String {
     let mut s = line.to_string();
-    if cfg!(target_arch = "aarch64") {
-        s = s
-            .replace("9.223372036854776e+18", "9223372036854775807.")
-            .replace("9.223372e+18::float32", "9223372036854775807.::float32");
+    if go_arm64() {
+        s = arm64_formats(&s, "9.223372036854776e+18", "9223372036854775807.");
+        s = arm64_formats(&s, "9.223372e+18::float32", "9223372036854775807.::float32");
     }
     for (from, to) in [
         ("-0.}", "0.}"),
@@ -943,6 +1031,27 @@ fn as_go_formats(line: &str) -> String {
         s = s.replace(from, to);
     }
     s
+}
+
+/// `s` with each `from`, a float as Rust's SUP formats it, replaced by
+/// `to`, as Go's SUP formats it on arm64: outside strings, and in strings
+/// that hold SUP (a container cast to a string), but not where the
+/// float is a whole string.  Go's cast of a float to a string doesn't use
+/// its SUP formatter and gives the same string as Rust's.
+fn arm64_formats(s: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find(from) {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + from.len()..];
+        // The float, with any sign, is the whole string.
+        let whole_string = in_string(&out)
+            && out.trim_end_matches('-').ends_with('"')
+            && rest.starts_with(['"', '\\']);
+        out.push_str(if whole_string { from } else { to });
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Checks each query on `input` against Go.  Each Go failure (e.g., a
@@ -1223,6 +1332,77 @@ fn random_values() {
 
 /// The Go bugs this port fixes that the tests above leave out or can't
 /// tell from the platform's conversions: each query, its input and
+/// [`expected_difference`] lines each Rust cast error up with one of Go's
+/// saturated values and accepts nothing else.
+#[test]
+fn expected_differences() {
+    let e = |on: &str| format!("error({{message:\\\"cannot cast to int64\\\",on:{on}}})");
+    let err = |on: &str| format!("error({{message:\"cannot cast to int64\",on:{on}}})");
+    let ok = [
+        // An error where Go saturates, alone and in containers.
+        (
+            format!("a:{}", err("1e30")),
+            "a:9223372036854775807".to_string(),
+        ),
+        (
+            format!("a:[{},0,{}]", err("1e30"), err("NaN")),
+            "a:[9223372036854775807,0,0]".to_string(),
+        ),
+        (
+            format!("a:\"[{},1]\"", e("-1e30")),
+            "a:\"[-9223372036854775808,1]\"".to_string(),
+        ),
+        (
+            format!("a?:{}", err("1e30")),
+            "a:9223372036854775807".to_string(),
+        ),
+        // An error where Go has the same error.
+        (
+            format!("a:[{},{}]", err("NaN"), err("\"x\"")),
+            format!("a:[-9223372036854775808,{}]", err("\"x\"")),
+        ),
+        // A set in a string, in another order.
+        (
+            format!("a:\"set[{},{}]\"", e("\\\"x\\\""), e("NaN")),
+            format!("a:\"set[-9223372036854775808,{}]\"", e("\\\"x\\\"")),
+        ),
+        // Go's set has one value for two errors.
+        (
+            format!("a:set[1,{},{}]", err("1e30"), err("2e30")),
+            "a:set[1,9223372036854775807]".to_string(),
+        ),
+    ];
+    for (got, want) in ok {
+        assert!(expected_difference(&want, &got), "{got} vs {want}");
+    }
+    let bad = [
+        // Rust's 0 where Go has an error.
+        (
+            format!("a:[{},0]", err("1e30")),
+            format!("a:[9223372036854775807,{}]", err("NaN")),
+        ),
+        // Swapped limits.
+        (
+            format!(
+                "a:[{},-9223372036854775808,9223372036854775807]",
+                err("1e30")
+            ),
+            "a:[0,9223372036854775807,-9223372036854775808]".to_string(),
+        ),
+        // A saturated value of Go's where Rust has no error.
+        (format!("a:[{},1]", err("1e30")), "a:[0,0]".to_string()),
+        // An error of Rust's where Go has a value that isn't saturated.
+        (format!("a:[{}]", err("1e30")), "a:[1]".to_string()),
+        (
+            format!("a:set[1,{}]", err("1e30")),
+            "a:set[2,9223372036854775807]".to_string(),
+        ),
+    ];
+    for (got, want) in bad {
+        assert!(!expected_difference(&want, &got), "{got} vs {want}");
+    }
+}
+
 /// Rust's output, which differs from Go's (see port/DIVERGENCES.md).
 #[test]
 fn go_bugs_fixed() {
@@ -1273,6 +1453,19 @@ fn go_bugs_fixed() {
             "values downcast(this, <{a?:float64}>)",
             "{a?:\"x\"}",
             vec!["error({message:\"downcast: type mismatch to float64\",on:\"x\"})".to_string()],
+        ),
+        // The same entry: with a union in the option, Go panics ("invalid
+        // union tag").
+        (
+            "values downcast(this,<{a?:int64|bytes}>)",
+            "{a?:\"z\"}",
+            vec!["error({message:\"downcast: invalid subtype int64|bytes\",on:\"z\"})".to_string()],
+        ),
+        // "upcast: a union in an array to an array of a super type panics".
+        (
+            "values upcast(this,<[super(all)]>)",
+            "[\"a\"::(int64|string)]",
+            vec!["[\"a\"]".to_string()],
         ),
         // The same entry: a result per element, which panics in a batch
         // with another result.
