@@ -1046,9 +1046,9 @@ impl Translator {
             ast::Op::AggregateOp(o) => {
                 let (keys, mut key_paths) = self.assignments(&o.keys, in_type);
                 self.check_static_assignment(&o.keys, &keys);
-                for (k, path) in key_paths.iter_mut().enumerate() {
+                for (path, key) in key_paths.iter_mut().zip(&o.keys) {
                     let typ = path.typ.clone();
-                    self.ck_group_key(o.keys[k].rhs.loc(), &typ);
+                    self.ck_group_key(key.rhs.loc(), &typ);
                     path.typ = self.ck_unwrap_options(&typ);
                 }
                 if keys.is_empty()

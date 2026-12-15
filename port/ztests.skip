@@ -1,5 +1,7 @@
 # Ztests the Rust port deliberately won't pass, one per line as
 #   <test id> # <reason>
 # The team approves every entry.  See PORT.md, "Testing".
+runtime/ztests/expr/cast/map.yaml # Rust keeps the type of an empty container at the top level (port/DIVERGENCES.md, "SUP: an empty container at the top level loses its type")
+runtime/ztests/expr/cast/record-to-map.yaml/1 # Rust keeps the type of an empty container at the top level (port/DIVERGENCES.md, "SUP: an empty container at the top level loses its type")
 runtime/ztests/op/aggregate/grouped-partials.yaml # Go reorders collect's values by type within a batch when another function rips them, and collect_map keeps the last value Go sees; see port/DIVERGENCES.md, "aggregate: collect out of order within a batch"
 runtime/ztests/op/aggregate/per-group-types.yaml/1 # Go reorders collect's values by type within a batch when another function rips them; see port/DIVERGENCES.md, "aggregate: collect out of order within a batch"

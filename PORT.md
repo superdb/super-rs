@@ -259,9 +259,14 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
   `>=` (#21), function calls: casts, type, value, string, math, regexp
   and grok functions, flatten and fuse (#26, #27), the aggregate
   functions (#23), and subqueries (correlated and materialized), which
-  give the `unnest` expression and `(query)` values.
-* Not yet: arithmetic, `in`, `??`, unary minus, array, set and map
-  expressions, conditionals, indexing, put/drop/rename/cut, distinct,
+  give the `unnest` expression and `(query)` values; arithmetic
+  (`+ - * / %` and unary minus), `??`, and conditionals (`?:` and
+  CASE).
+* Search and pattern matching: `search` terms (strings, globs,
+  regexps, numbers, IPs, nets and other values), grep, `~` and `like`
+  (regexp and string matches), match expressions and type assertions.
+* Not yet: `in`, array, set and map
+  expressions, indexing, put/drop/rename/cut, distinct,
   uniq, fuse/infer, user-defined functions and materialized queries,
   among others; `cargo xtask ztest` lists each failing test's first
   unsupported part.
@@ -313,6 +318,13 @@ exactly:
   drops a stale one (port/DIVERGENCES.md, "joins: hangs on a fork into
   a join (shared with Go, not yet fixed)" and "subquery: done after a
   fork or switch merges hangs (shared with Go, not yet fixed)").
+* **Done handling in the merge.**  The unit test
+  `op::merge::tests::done_then_next_stream` is ignored because it
+  flakes: a parent sometimes gets no done at all, though the query
+  stops reading long before that parent's stream could end.  Find out
+  whether the merge drops a done on its way upstream; fix the merge,
+  or the test if its reasoning is wrong, and turn the test back on.
+  Look at it together with the router's done handling.
 
 ## How a task runs
 
