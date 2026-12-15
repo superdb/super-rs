@@ -2541,3 +2541,34 @@ differences.
   whose reader has gone away, and it keeps pipelines like `| head`
   free of spurious errors.
 - Where: `crates/super/src/main.rs` (`main`).
+
+## super: -h with an unknown command name panics (Go bug, fixed in Rust)
+
+- What: `super -h nosuch` panics in Go with a nil pointer dereference
+  (exit 2).  Rust prints `super`'s help and exits 0, as `super -h`
+  does.
+- Why: Go's charm looks up the command the arguments name for its help
+  and uses the nil result.  Rust's lookup stops at the last command it
+  finds.
+- Where: `crates/super/src/charm.rs`; Go's `pkg/charm`.  Not yet fixed
+  in Go.
+
+## sfmt: compile -C panics on infer, shapes and assert (Go bug, fixed in Rust)
+
+- What: `super compile -C infer`, `compile -C shapes` (or `shapes x`)
+  and `compile -C 'assert a>1'` panic in Go's AST formatter
+  ("panic: (*ast.InferOp) ...", exit 2).  Rust formats them as typed:
+  `infer`, `shapes x`, `assert a>1`.
+- Why: Go's `canon.op` has no case for these operators and panics in
+  its default case.
+- Where: `crates/superdb-compiler/src/semantic/sfmt.rs` (`op`); Go's
+  `compiler/sfmt/ast.go`.  Not yet fixed in Go.
+
+## super: standard input named twice is read once
+
+- What: `super -s - -` reads standard input for the first `-` and gets
+  end of input for the second, so each value appears once.  Go and Rust
+  agree; this records the behavior, which may surprise (a file named
+  twice is read twice).
+- Why: standard input can't be reread.
+- Where: `crates/superdb-runtime/src/exec.rs` (`open_reader`).

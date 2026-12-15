@@ -1,15 +1,11 @@
 //! Terminal queries (Go's `pkg/terminal`).
 
-/// Whether file descriptor `fd` is a terminal (Go's `IsTerminalFile`).
-pub fn is_terminal(fd: i32) -> bool {
-    // SAFETY: isatty only reads the descriptor's state; any fd value is
-    // allowed (an invalid one returns 0).
-    unsafe { libc::isatty(fd) == 1 }
-}
+use std::io::IsTerminal;
 
-/// Whether standard output is a terminal.
+/// Whether standard output is a terminal (Go's `IsTerminalFile` on
+/// `os.Stdout`).
 pub fn stdout_is_terminal() -> bool {
-    is_terminal(1)
+    std::io::stdout().is_terminal()
 }
 
 /// The width in columns of the terminal that is standard input, or 80 if
