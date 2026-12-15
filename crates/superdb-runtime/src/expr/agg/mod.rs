@@ -84,6 +84,16 @@ pub trait AggFunc: Send {
     fn no_rip(&self) -> bool {
         false
     }
+    /// Whether the function's result depends on the order of its values
+    /// (collect, array_agg and collect_map), so the aggregate gives it
+    /// its values in input order.  Go gives every function a batch's
+    /// values grouped by the types of the keys and arguments, which is
+    /// fine for the rest, whose results don't depend on order or whose
+    /// order is undefined (port/DIVERGENCES.md, "aggregate: collect out
+    /// of order within a batch").
+    fn order_sensitive(&self) -> bool {
+        false
+    }
 }
 
 /// A boxed aggregate function.

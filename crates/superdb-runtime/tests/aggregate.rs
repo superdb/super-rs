@@ -153,16 +153,31 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
         r#"{x:"a"} {x:1}"#,
         &["{r:1}"],
     ),
+    // fuse skips the nones a filter makes of the values it drops (Go
+    // fuses them in: <int64|none> and <none>; DIVERGENCES.md,
+    // "aggregate: fuse with a filter fuses in none").
+    (
+        "aggregate f:=fuse(x) filter (x==1)",
+        "{x:1} {x:2}",
+        &["{f:<int64>}"],
+    ),
+    (
+        "aggregate f:=fuse(x) filter (x==1) by k",
+        "{k:1,x:1} {k:1,x:2} {k:2,x:2}",
+        &["{k:1,f:<int64>}", "{k:2,f:null}"],
+    ),
 ];
 
-/// Cases like [`DIVERGENT`] whose results depend on the order of the
-/// values, which Go's aggregate gives each function grouped by type
-/// within a batch, so on the batch boundaries and the other functions of
-/// the aggregate (DIVERGENCES.md, "aggregate: values out of order within
-/// a batch"); the port gives them in order.  They don't run on chunks
-/// combined out of order (see [`values_in_order`]).
+/// Cases like [`DIVERGENT`] for the order-sensitive functions (collect,
+/// array_agg, collect_map), whose values Go's aggregate gives grouped by
+/// type within a batch, so in an order that depends on the batch
+/// boundaries, the keys and the other functions of the aggregate
+/// (DIVERGENCES.md, "aggregate: collect out of order within a batch");
+/// the port gives them in input order.  They don't run on chunks combined
+/// out of order (see [`values_in_order`]).
 const DIVERGENT_ORDER: &[(&str, &str, &[&str])] = &[
-    // sum rips x, so collect sees the ints of the batch before its string.
+    // sum rips x, so collect sees the ints of the batch before its
+    // string (Go: [1,2,"a"]; collect(x) alone gives [1,"a",2]).
     (
         "aggregate c:=collect(x), s:=sum(x)",
         r#"{x:1} {x:"a"} {x:2}"#,
@@ -173,18 +188,6 @@ const DIVERGENT_ORDER: &[(&str, &str, &[&str])] = &[
         "aggregate c:=collect(x) by k",
         "{k:1,x:1} {k:1::(int64|string),x:2} {k:1,x:3}",
         &["{k:1,c:[1,2,3]}"],
-    ),
-    // The first and last records have one type, so Go takes their
-    // values first.
-    (
-        "aggregate a:=any(x) by k",
-        r#"{k:1,x:null::(string|null)} {k:1::(int64|string),x:"b"} {k:1,x:"a"::(string|null)}"#,
-        &[r#"{k:1,a:"b"}"#],
-    ),
-    (
-        "aggregate a:=any(x), s:=sum(x)",
-        r#"{x:null::(string|null)} {x:2} {x:"a"::(string|null)}"#,
-        &[r#"{a:2,s:error("mixture of string and numeric values")}"#],
     ),
     // The key j comes from records of different types, which Go rips
     // apart although the values of j have one type.
@@ -200,33 +203,12 @@ const DIVERGENT_ORDER: &[(&str, &str, &[&str])] = &[
         r#"{x:"b"} {y:1,x:"a"} {x:"c"} {x:"b"}"#,
         &[r#"{c:["b","a","c"]}"#],
     ),
-    // Floats add in order (Go adds the ints first: 1379.89).
+    // The last value of a key wins, so its order matters (Go rips m by
+    // type and keeps "x").
     (
-        "aggregate r:=sum(x)",
-        "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
-        &["{r:1379.8899999999999}"],
-    ),
-    (
-        "aggregate r:=sum(x) by k",
-        "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
-        &["{k:1,r:1379.8899999999999}"],
-    ),
-    (
-        "aggregate r:=avg(x) by k",
-        "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
-        &["{k:1,r:459.9633333333333}"],
-    ),
-    // fuse skips the nones a filter makes of the values it drops (Go
-    // fuses them in: <int64|none> and <none>).
-    (
-        "aggregate f:=fuse(x) filter (x==1)",
-        "{x:1} {x:2}",
-        &["{f:<int64>}"],
-    ),
-    (
-        "aggregate f:=fuse(x) filter (x==1) by k",
-        "{k:1,x:1} {k:1,x:2} {k:2,x:2}",
-        &["{k:1,f:<int64>}", "{k:2,f:null}"],
+        "aggregate m:=collect_map(m)",
+        r#"{m:map{"a":1}} {m:map{"a":"x"}} {m:map{"a":2}}"#,
+        &[r#"{m:map{"a":2}}"#],
     ),
 ];
 
@@ -622,7 +604,7 @@ fn queries_for(funcs: &[&str]) -> Vec<String> {
         qs.push(format!("aggregate r:={f}"));
         qs.push(format!("aggregate r:={f} by k"));
         // Go's fuse fuses in the nones a filter makes, which the port
-        // doesn't (see DIVERGENT_ORDER).
+        // doesn't (see DIVERGENT).
         if !f.starts_with("fuse(") {
             qs.push(format!("aggregate r:={f} filter (x != 2) by k"));
         }
@@ -700,9 +682,9 @@ fn signed_and_unsigned() {
     );
 }
 
-/// Sums of integers and floats, which add in order of arrival as Go's.
-/// They depend on how parallel paths split the input, as float sums do,
-/// so they don't run on chunks of their input.
+/// Sums of integers and floats, which add as Go's do, a batch's values
+/// grouped by type.  They depend on how parallel paths split the input,
+/// as float sums do, so they don't run on chunks of their input.
 #[test]
 fn int_and_float_sums() {
     check_all_with(
@@ -713,6 +695,7 @@ fn int_and_float_sums() {
         ],
         &[
             "{k:1,x:120.89} {k:1,x:341} {k:1,x:918}",
+            "{k:1,x:341} {k:1,x:120.89} {k:1,x:918}",
             "{k:1,x:1e16} {k:1,x:1} {k:1,x:1}",
             "{k:1,x:1} {k:1,x:1e16} {k:1,x:1::uint64} {k:2,x:0.1} {k:2,x:3::uint8}",
         ],

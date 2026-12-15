@@ -10,27 +10,36 @@
 //! two keys, with filters that keep some values and with a filter that
 //! keeps none (so that every group is empty).
 //!
-//! Each query is checked four ways:
+//! Each query is checked these ways:
 //!
 //! * The Rust runtime, on the DAG Go compiles without parallel paths,
-//!   against Go run on one path (`GOMAXPROCS=1`).  On one path, each
-//!   aggregate sees its values in input order in both, so even the
-//!   functions whose results depend on that order (any, collect, fuse,
-//!   float sums) must match.
-//! * Go and the Rust runtime with a varying number of values in front of
-//!   the input that the query filters out, which moves every batch
-//!   boundary.  A result that changes with the boundaries is a bug (see
-//!   DIVERGENCES.md).
+//!   against Go run on one path (`GOMAXPROCS=1`), every function but the
+//!   order-sensitive ones (see [`in_order`]).  Both consume a batch's
+//!   values as Go does, ripped by the types of the keys and all the
+//!   arguments together, so they see the values of a batch grouped by
+//!   type, and even the functions whose results depend on that order
+//!   (any, fuse, float sums and averages) must match.
+//! * The order-sensitive functions (collect, array_agg), which the port
+//!   gives their values in input order, against Go running each alone,
+//!   which does so too where the keys don't reorder them (see
+//!   DIVERGENCES.md, "aggregate: collect out of order within a batch").
+//! * The Rust runtime, and Go for the functions that don't depend on
+//!   order, with a varying number of values in front of the input that
+//!   the query filters out, which moves every batch boundary.  A result
+//!   that changes with the boundaries is a bug, except for the functions
+//!   whose input order is undefined (any, fuse, float sums and averages).
 //! * The Rust runtime with the aggregate split into partial aggregates
 //!   over random chunks of the input, whose partial results combine in a
-//!   random order, as parallel paths split it.
-//! * Go on several parallel paths (`GOMAXPROCS=4`), which split the
-//!   aggregate in the same way.
+//!   random order, as parallel paths split it, and Go on several parallel
+//!   paths (`GOMAXPROCS=4`), which split the aggregate in the same way.
+//!   These compare only the functions whose results don't depend on the
+//!   order of their values (see [`order_independent`]).
 //!
-//! The last two compare only the functions whose results don't depend on
-//! the order of their values (see [`order_independent`]).  Outputs are
-//! compared as sorted lines, since Go returns the groups of different key
-//! types in an order of its own.
+//! Outputs are compared as values, each line read and formatted again,
+//! and sorted, since Go returns the groups of different key types in an
+//! order of its own.  On arm64, Go fuses multiplies and adds, which
+//! changes the last bits of median and quantile, so they aren't compared
+//! with Go there (see [`go_comparable`]).
 //!
 //! These tests need Go's `super`: set SUPER to its path.  Without it,
 //! they pass without checking anything.  Set AGGREGATE_RANDOM_DUMP to a
@@ -161,6 +170,23 @@ const NUMBERS: &[&str] = &[
     "1::n",
     "2::(int64|string)",
     "1::u",
+];
+
+/// Finite integers and floats, whose sums and averages depend on the
+/// order they add in (NUMBERS's NaNs and infinities hide that).
+const FINITE: &[&str] = &[
+    "341",
+    "918",
+    "-7",
+    "120.89",
+    "0.1",
+    "-2.5",
+    "1e16",
+    "1e-300",
+    "1.5::float32",
+    "3::uint8",
+    "null",
+    "-",
 ];
 
 /// Unsigned integers, up to the largest uint64.
@@ -303,30 +329,31 @@ const FUNCS: &[&str] = &[
 
 /// Reports whether `f`'s result doesn't depend on the order of its
 /// values, so whether a split aggregate must give the same result as a
-/// whole one, and Go's result is right although Go reorders values (see
-/// [`go_alone`]).  A sum depends on the order when it adds floats, which
-/// only `ints` (the INTS and UNSIGNED inputs) leave out; an average always
-/// does, since it adds floats (1e18 + 1 is 1e18).
+/// whole one, however the batches fall.  A sum depends on the order when
+/// it adds floats, which only `ints` (the INTS and UNSIGNED inputs) leave
+/// out; an average always does, since it adds floats (1e18 + 1 is 1e18).
+/// any takes the first value and fuse fuses types in order.
 fn order_independent(f: &str, ints: bool) -> bool {
     if f.starts_with("sum(") {
         return ints;
     }
-    !(f.starts_with("avg(") || go_alone(f))
+    !(["avg(", "any(", "fuse("].iter().any(|p| f.starts_with(p)) || in_order(f))
 }
 
-/// Reports whether `f`'s result depends on the order of its values and
-/// Go's aggregate gives it its values in order when it runs alone.  Go
-/// rips the arguments of all of an aggregate's functions together, so it
-/// gives each function the values of a batch grouped by type when any
-/// argument mixes types (port/DIVERGENCES.md, "aggregate: values out of
-/// order within a batch").  These functions ask for their arguments
-/// unripped, so alone, with keys of one type per group, they see their
-/// values in order.  (Sums and averages of floats are compared with Go
-/// nowhere: Go rips their own arguments.)
-fn go_alone(f: &str) -> bool {
-    ["any(", "collect(", "array_agg(", "fuse("]
-        .iter()
-        .any(|p| f.starts_with(p))
+/// Reports whether `f` is order-sensitive: its input order is defined,
+/// and the port gives it its values in input order (port/DIVERGENCES.md,
+/// "aggregate: collect out of order within a batch").  Go does too when
+/// it runs alone and its keys don't reorder its values, since it asks
+/// for its argument unripped.
+fn in_order(f: &str) -> bool {
+    ["collect(", "array_agg("].iter().any(|p| f.starts_with(p))
+}
+
+/// Reports whether `f`'s results compare with Go's on this machine: on
+/// arm64, Go fuses multiplies and adds (FMA) where the port doesn't, so
+/// median and quantile differ in their last bits.
+fn go_comparable(f: &str) -> bool {
+    !(cfg!(target_arch = "aarch64") && (f.starts_with("median(") || f.starts_with("quantile(")))
 }
 
 /// The filters of the queries: none, one that keeps some values, one
@@ -433,13 +460,17 @@ fn compile(sup: &Path, query: &str, input: &str) -> Result<dag::Main, String> {
     dag::Main::from_bsup(&bsup).map_err(|e| e.to_string())
 }
 
-/// `out`'s lines, sorted, with type declarations dropped: a declaration
-/// comes before the first value that uses its type, which depends on the
-/// order of the output.
+/// `out`'s lines as values, each read and formatted again so that Go's
+/// output and the port's compare as values rather than as text, and
+/// sorted.  Type declarations are dropped: a declaration comes before
+/// the first value that uses its type, which depends on the order of the
+/// output.
 fn normalize(out: Vec<String>) -> Vec<String> {
+    let sctx = superdb::Context::new();
     let mut lines: Vec<String> = out
         .into_iter()
         .filter(|l| !l.starts_with("type "))
+        .map(|l| superdb::sup::format_value(&read_line(&sctx, &l)))
         .collect();
     lines.sort();
     lines
@@ -611,7 +642,7 @@ fn check_input(sup: &Path, seed: u64, input: &str, ints: bool) -> Vec<String> {
     let independent: Vec<&str> = FUNCS
         .iter()
         .copied()
-        .filter(|f| order_independent(f, ints))
+        .filter(|f| order_independent(f, ints) && go_comparable(f))
         .collect();
     let go_run = |q: &str, input: &str, procs: usize| {
         run_go(sup, &["-s", "-c", q, "-"], input, procs).map(|o| normalize(go_lines(o)))
@@ -629,37 +660,62 @@ fn check_input(sup: &Path, seed: u64, input: &str, ints: bool) -> Vec<String> {
                     continue;
                 }
             };
-            // Moving the batch boundaries changes nothing.
+            // Every function but the order-sensitive ones gives Go's
+            // result on one path.  Go's any ignores the values a filter
+            // keeps when the filter fails on other values, and Go's fuse
+            // fuses in the nones a filter makes of the values it drops
+            // (port/DIVERGENCES.md, "aggregate: any with a filter that
+            // fails on some values" and "aggregate: fuse with a filter
+            // fuses in none"), so they're compared only without filters.
+            let names = |keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+                FUNCS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| keep(f))
+                    .map(|(i, _)| format!("r{i}"))
+                    .collect()
+            };
+            let like_go = names(&|f| {
+                let filtered_bug = f.starts_with("any(") || f.starts_with("fuse(");
+                !in_order(f) && go_comparable(f) && !(filtered_bug && !filter.is_empty())
+            });
+            match go_run(&q, &full_input, 1) {
+                Ok(go) => {
+                    let (want, got) = (project_all(&go, &like_go), project_all(&all, &like_go));
+                    if got != want {
+                        failures.push(format!("{ctx}\nagainst Go\n{}", diff(&want, &got)));
+                    }
+                }
+                Err(e) => failures.push(format!("{ctx}\nGo fails: {e}")),
+            }
+            // Moving the batch boundaries changes nothing but the results
+            // of the functions whose input order is undefined.
+            let stable = names(&|f| order_independent(f, ints) || in_order(f));
+            let all_stable = project_all(&all, &stable);
             let pq = unpadded_query(&q);
             let pmain = compile(sup, &pq, &full_input).expect("compiling");
             for pad in [1, 37, 99] {
                 let got = run_rust(&pmain, &padded(input, pad)).map(normalize);
-                if got.as_ref() != Ok(&all) {
+                let got = got.map(|g| project_all(&g, &stable));
+                if got.as_ref() != Ok(&all_stable) {
                     failures.push(format!(
                         "{ctx}\nRust after {pad} values filtered out\n{}",
-                        diff(&all, &got.unwrap_or_default())
+                        diff(&all_stable, &got.unwrap_or_default())
                     ));
                 }
             }
-            // The functions whose results depend on order, and which Go
-            // gives their values in order only without keys (see
-            // go_alone), against Go: without keys, Go running each alone;
-            // by j, Go running each alone without keys on the values of
-            // each group (picked by its filter); and by k, the elements
-            // of Go's collections in any order.
+            // The order-sensitive functions against Go running each
+            // alone, which gives them their values in order where the
+            // keys don't reorder them: without keys, Go running each
+            // alone; by j, Go running each alone without keys on the
+            // values of each group (picked by its filter); and by k, the
+            // elements of Go's collections in any order.  Go orders
+            // distinct values of one type by how they fall into tags, so
+            // they're compared in any order.
             for (i, f) in FUNCS.iter().enumerate() {
-                if !go_alone(f) {
+                if !in_order(f) {
                     continue;
                 }
-                // Go's any ignores the values a filter keeps when the
-                // filter fails on other values, and Go's fuse fuses in
-                // the nones a filter makes of the values it drops
-                // (port/DIVERGENCES.md, "aggregate: any with a filter that
-                // fails on some values" and "aggregate: fuse with a filter
-                // fuses in none"), so they're compared without filters.
-                // Go orders distinct values of one type by how they fall
-                // into tags, so they're compared in any order.
-                let filtered_bug = f.starts_with("any(") || f.starts_with("fuse(");
                 let name = format!("r{i}");
                 let got = project(&all, &name);
                 let any_order = |q1: String| {
@@ -668,11 +724,11 @@ fn check_input(sup: &Path, seed: u64, input: &str, ints: bool) -> Vec<String> {
                 };
                 let checks: Vec<(String, String, Vec<String>)> = match *by {
                     _ if f.contains("distinct") => any_order(query_named(&name, f, filter, by)),
-                    "" if !(filtered_bug && !filter.is_empty()) => {
+                    "" => {
                         let q1 = query_named(&name, f, filter, "");
                         vec![(q1, String::new(), got.clone())]
                     }
-                    " by j" if !filtered_bug => got
+                    " by j" => got
                         .iter()
                         .map(|line| {
                             let (j, result) = split_key(line, "j", &name);
@@ -686,10 +742,7 @@ fn check_input(sup: &Path, seed: u64, input: &str, ints: bool) -> Vec<String> {
                             (q1, format!("group j={j}: "), vec![result])
                         })
                         .collect(),
-                    " by k" | " by k, j" if !filtered_bug => {
-                        any_order(query_named(&name, f, filter, by))
-                    }
-                    _ => Vec::new(),
+                    _ => any_order(query_named(&name, f, filter, by)),
                 };
                 for (q1, what, got) in checks {
                     let want = match go_run(&q1, &full_input, 1) {
@@ -774,6 +827,11 @@ fn query_named(name: &str, f: &str, filter: &str, by: &str) -> String {
 /// with only their keys (the fields not named r<N>) and the field `name`,
 /// sorted.
 fn project(lines: &[String], name: &str) -> Vec<String> {
+    project_all(lines, &[name.to_string()])
+}
+
+/// [`project`] for the fields `names`.
+fn project_all(lines: &[String], names: &[String]) -> Vec<String> {
     let sctx = superdb::Context::new();
     let mut out: Vec<String> = lines
         .iter()
@@ -784,7 +842,7 @@ fn project(lines: &[String], name: &str) -> Vec<String> {
             };
             let kept = fields
                 .iter()
-                .filter(|(n, _)| n == name || !is_result_name(n))
+                .filter(|(n, _)| names.contains(n) || !is_result_name(n))
                 .map(|(n, v)| (n.clone(), v.clone()))
                 .collect();
             superdb::sup::format_value(&superdb::Value::Record(kept))
@@ -911,6 +969,11 @@ fn random_unsigned() {
 #[test]
 fn random_numbers() {
     check(NUMBERS, &[4, 5], 3000, false);
+}
+
+#[test]
+fn random_finite() {
+    check(FINITE, &[9], 3000, false);
 }
 
 #[test]

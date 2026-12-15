@@ -8,7 +8,7 @@ use superdb_vector::scode::Builder;
 use superdb_vector::types::Type;
 use superdb_vector::{Any, Kind, Uint, deunion, pick, under_option};
 
-use super::{AggFunc, BoxAgg, TypedBytes, build_arrays, expand_container};
+use super::{AggFunc, BoxAgg, TypedBytes, build_arrays, expand_container, pick_slice};
 use crate::context::Context;
 use crate::error::Result;
 use crate::vhash::Table;
@@ -52,36 +52,47 @@ impl Distinct {
             vec = Any::Dynamic(u.dynamic().clone());
         }
         if let Any::Dynamic(d) = &vec {
-            // Go consumes the values of each tag in turn, so the order in
-            // which distinct values of one type are first seen (which
-            // orders collect(distinct x)) depends on how the values of
-            // the type fall into tags and batches (port/DIVERGENCES.md,
-            // "aggregate: values out of order within a batch").  This
-            // consumes runs of consecutive slots of one tag in order.
-            let mut next = vec![0u32; d.values.len()];
-            let mut start = 0;
-            while start < d.tags.len() {
-                let tag = d.tags[start];
-                let mut end = start + 1;
-                while end < d.tags.len() && d.tags[end] == tag {
-                    end += 1;
+            if self.fun.order_sensitive() {
+                self.consume_runs(groups, d);
+                return;
+            }
+            for (tag, slots) in d.reverse_tag_map().iter().enumerate() {
+                if !slots.is_empty() {
+                    self.consume(&pick_slice(groups, slots), &d.values[tag]);
                 }
-                let t = tag as usize;
-                let first = next[t];
-                let n = (end - start) as u32;
-                next[t] += n;
-                let values = &d.values[t];
-                if n == values.len() {
-                    self.consume(&groups[start..end], values);
-                } else {
-                    let index: Vec<u32> = (first..first + n).collect();
-                    self.consume(&groups[start..end], &pick(values, &index));
-                }
-                start = end;
             }
             return;
         }
         self.insert(groups, &vec);
+    }
+
+    /// Consumes `d` in runs of consecutive slots of one tag, in order.  Go
+    /// consumes the values of each tag in turn, as above, so the order in
+    /// which collect(distinct x) lists the distinct values of one type
+    /// depends on how they fall into tags and batches (port/DIVERGENCES.md,
+    /// "aggregate: collect out of order within a batch").
+    fn consume_runs(&mut self, groups: &[u32], d: &superdb_vector::Dynamic) {
+        let mut next = vec![0u32; d.values.len()];
+        let mut start = 0;
+        while start < d.tags.len() {
+            let tag = d.tags[start];
+            let mut end = start + 1;
+            while end < d.tags.len() && d.tags[end] == tag {
+                end += 1;
+            }
+            let t = tag as usize;
+            let first = next[t];
+            let n = (end - start) as u32;
+            next[t] += n;
+            let values = &d.values[t];
+            if n == values.len() {
+                self.consume(&groups[start..end], values);
+            } else {
+                let index: Vec<u32> = (first..first + n).collect();
+                self.consume(&groups[start..end], &pick(values, &index));
+            }
+            start = end;
+        }
     }
 
     fn insert(&mut self, groups: &[u32], vec: &Any) {
@@ -129,6 +140,10 @@ impl AggFunc for Distinct {
     /// Whether the wrapped function wants union values intact.
     fn no_rip(&self) -> bool {
         self.fun.no_rip()
+    }
+
+    fn order_sensitive(&self) -> bool {
+        self.fun.order_sensitive()
     }
 
     fn resize(&mut self, n: u32) {

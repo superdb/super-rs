@@ -52,6 +52,8 @@ pub struct Aggregate {
 struct State {
     shared: Shared,
     patterns: Vec<crate::expr::agg::Pattern>,
+    /// Whether each aggregation's function is order-sensitive.
+    order_sensitive: Vec<bool>,
     index: HashMap<Vec<Type>, usize>,
     tables: Vec<SuperTable>,
     /// The first error from consuming, which ends the query.
@@ -83,6 +85,7 @@ impl Aggregate {
             builder.none_drops = nkeys;
         }
         let patterns = aggs.iter().map(|a| a.pattern.clone()).collect();
+        let order_sensitive = aggs.iter().map(|a| a.order_sensitive).collect();
         Ok(Aggregate {
             parent,
             defuse: SuperDefuse::new(rctx),
@@ -97,6 +100,7 @@ impl Aggregate {
                     partials_out,
                 },
                 patterns,
+                order_sensitive,
                 index: HashMap::new(),
                 tables: Vec::new(),
                 err: None,
@@ -159,8 +163,8 @@ impl Puller for Aggregate {
                 }
             }
             let nkeys = self.key_exprs.len();
-            let (keys, vals) = (args[..nkeys].to_vec(), &args[nkeys..]);
-            self.state.consume_batch(keys, vals);
+            let vals = args.split_off(nkeys);
+            self.state.consume_batch(args, vals);
             if let Some(err) = self.state.err.take() {
                 return Err(err);
             }
@@ -170,21 +174,61 @@ impl Puller for Aggregate {
 
 impl State {
     /// Consumes a batch: its key vectors and the arguments of the
-    /// aggregate functions (Go's `consume`, applied to the keys and
-    /// arguments together).
+    /// aggregate functions (one per function, in order).
     ///
-    /// Go applies `consume` to the keys and arguments together, ripping
-    /// every one that mixes types, so each function sees the values of a
-    /// batch grouped by the types of all the keys and arguments rather
-    /// than in input order.  Functions whose results depend on that order
-    /// (collect, any, fuse, sums of floats, ...) then give results that
-    /// depend on the batch boundaries and on the other aggregates in the
-    /// operator (port/DIVERGENCES.md, "aggregate: values out of order
-    /// within a batch").  Here only the keys are ripped, to find each
-    /// value's table and group, and each table's functions see the values
-    /// of its slots in input order, each argument ripped into runs of
-    /// consecutive slots of one type ([`consume_in_order`]).
-    fn consume_batch(&mut self, keys: Vec<Any>, vals: &[Any]) {
+    /// As Go does, this applies [`State::consume`] to the keys and the
+    /// arguments together, ripping every one that mixes types, so each
+    /// function sees the values of a batch grouped by the types of all the
+    /// keys and arguments.  That's fine except for the functions whose
+    /// results depend on the order of their values (collect, array_agg,
+    /// collect_map), whose order would then depend on the batch
+    /// boundaries and the other functions of the aggregate
+    /// (port/DIVERGENCES.md, "aggregate: collect out of order within a
+    /// batch").  They're left out of the apply and get their values in
+    /// input order from [`State::consume_in_order`].
+    fn consume_batch(&mut self, keys: Vec<Any>, vals: Vec<Any>) {
+        let nkeys = keys.len();
+        let (sensitive, rest): (Vec<_>, Vec<_>) = vals
+            .into_iter()
+            .enumerate()
+            .partition(|(i, _)| self.order_sensitive[*i]);
+        let (rest_funcs, mut args): (Vec<usize>, Vec<Any>) = rest.into_iter().unzip();
+        let ordered_keys = (!sensitive.is_empty()).then(|| keys.clone());
+        args.splice(0..0, keys);
+        apply(
+            APPLY_RIP_UNIONS | APPLY_RIP_SUPERS,
+            &mut |args: &[Any]| {
+                self.consume(&args[..nkeys], &rest_funcs, &args[nkeys..]);
+                Some(Null::new(args[0].len()).into())
+            },
+            args,
+        );
+        if let Some(keys) = ordered_keys {
+            let (funcs, vals): (Vec<usize>, Vec<Any>) = sensitive.into_iter().unzip();
+            self.consume_in_order(keys, &funcs, &vals);
+        }
+    }
+
+    /// Go's `consume`, for the functions `funcs` (indexes of the
+    /// aggregations) and their arguments `vals`.  It makes the groups of
+    /// keys it hasn't seen.
+    fn consume(&mut self, keys: &[Any], funcs: &[usize], vals: &[Any]) {
+        if self.err.is_some() || keys.is_empty() || keys[0].is_empty() {
+            return;
+        }
+        let Some(k) = self.table_for(keys) else {
+            return;
+        };
+        if let Err(err) = self.tables[k].update(self.shared.partials_in, keys, funcs, vals) {
+            self.err = Some(err);
+        }
+    }
+
+    /// Consumes the arguments `vals` of the order-sensitive functions
+    /// `funcs` in input order: rips only the keys, to find each value's
+    /// table and group (made by [`State::consume`] already), and gives
+    /// each function the values of a table's slots in order.
+    fn consume_in_order(&mut self, keys: Vec<Any>, funcs: &[usize], vals: &[Any]) {
         if self.err.is_some() || keys.is_empty() || keys[0].is_empty() {
             return;
         }
@@ -198,15 +242,16 @@ impl State {
             let Some(k) = self.table_for(&keys) else {
                 return;
             };
-            let (key_ids, created) = match self.tables[k].table.find_or_insert(&keys) {
+            let t = &mut self.tables[k];
+            let (key_ids, created) = match t.table.find_or_insert(&keys) {
                 Ok(found) => found,
                 Err(err) => {
                     self.err = Some(err);
                     return;
                 }
             };
-            let t = &mut self.tables[k];
             if created > 0 {
+                // consume made every group, unless it stopped at an error.
                 for f in &mut t.funcs {
                     f.resize(t.table.len());
                 }
@@ -222,11 +267,13 @@ impl State {
         let n = vals.first().map_or(0, |v| v.len()) as usize;
         for (k, slots, groups) in touched {
             // The slots of a table touched by more than one piece of the
-            // keys (e.g., 1 and 1::(int64|string)) are back in order.
+            // keys (e.g., 1 and 1::(int64|string), or keys from records of
+            // different types) are back in order.
             let (slots, groups) = sort_slots(slots, groups);
             let all = slots.len() == n;
             let t = &mut self.tables[k];
-            for (f, arg) in t.funcs.iter_mut().zip(vals) {
+            for (&i, arg) in funcs.iter().zip(vals) {
+                let f = &mut t.funcs[i];
                 let res = consume_in_order(arg, (!all).then_some(&slots[..]), |range, vec| {
                     if self.shared.partials_in {
                         f.consume_as_partial(&groups[range], vec)
@@ -281,6 +328,8 @@ fn sort_slots(slots: Vec<u32>, groups: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
 /// ripped vectors of one combination of types) with the slots of `vecs`
 /// it holds, in increasing order.
 fn rip_with_slots(opt: superdb_vector::ApplyOpt, mut vecs: Vec<Any>) -> Vec<(Vec<Any>, Vec<u32>)> {
+    #[cfg(test)]
+    tests::IN_ORDER_RIPS.with(|c| c.set(c.get() + 1));
     let n = vecs.first().map_or(0, |v| v.len());
     // The slot numbers go along as a vector that apply picks from but
     // doesn't rip.
@@ -322,6 +371,8 @@ fn consume_in_order(
     slots: Option<&[u32]>,
     mut consume: impl FnMut(std::ops::Range<usize>, &Any) -> Result<()>,
 ) -> Result<()> {
+    #[cfg(test)]
+    tests::IN_ORDER_RIPS.with(|c| c.set(c.get() + 1));
     let (vec, no_rip) = match arg {
         Any::NoRip(r) => (&r.any, true),
         vec => (vec, false),
@@ -374,6 +425,32 @@ struct SuperTable {
 }
 
 impl SuperTable {
+    /// Finds or makes the groups of `keys` and gives the functions `funcs`
+    /// their arguments `args`.
+    fn update(
+        &mut self,
+        partials_in: bool,
+        keys: &[Any],
+        funcs: &[usize],
+        args: &[Any],
+    ) -> Result<()> {
+        let (key_ids, created) = self.table.find_or_insert(keys)?;
+        if created > 0 {
+            for f in &mut self.funcs {
+                f.resize(self.table.len());
+            }
+        }
+        for (&i, arg) in funcs.iter().zip(args) {
+            let f = &mut self.funcs[i];
+            if partials_in {
+                f.consume_as_partial(&key_ids, arg)?;
+            } else {
+                f.consume(&key_ids, arg);
+            }
+        }
+        Ok(())
+    }
+
     fn materialize(mut self, shared: &Shared) -> Any {
         if self.table.is_empty() {
             return Null::new(0).into();
@@ -520,13 +597,50 @@ impl Puller for ScalarAggregate {
             if vals.is_empty() {
                 continue;
             }
-            // Each function sees its argument's values in input order (see
-            // State::consume_batch).
+            // As in State::consume_batch, Go's apply rips all the arguments
+            // together except those of the order-sensitive functions, which
+            // see their values in input order.
             let partials_in = self.partials_in;
             let funcs = self.funcs.as_mut().expect("funcs while pulling");
+            let (sensitive, rest): (Vec<_>, Vec<_>) = vals
+                .into_iter()
+                .enumerate()
+                .partition(|(i, _)| self.aggs[*i].order_sensitive);
+            let (rest_funcs, rest_vals): (Vec<usize>, Vec<Any>) = rest.into_iter().unzip();
             let mut err = None;
-            let zeros: Vec<u32> = vec![0; vals[0].len() as usize];
-            for (f, vec) in funcs.iter_mut().zip(&vals) {
+            let mut zeros: Vec<u32> = Vec::new();
+            if !rest_vals.is_empty() {
+                apply(
+                    APPLY_RIP_UNIONS | APPLY_RIP_SUPERS,
+                    &mut |vecs: &[Any]| {
+                        let n = vecs[0].len();
+                        zeros.clear();
+                        zeros.resize(n as usize, 0);
+                        for (&i, vec) in rest_funcs.iter().zip(vecs) {
+                            let f = &mut funcs[i];
+                            if partials_in {
+                                if let Err(e) = f.consume_as_partial(&zeros, vec) {
+                                    err.get_or_insert(e);
+                                }
+                                continue;
+                            }
+                            if n > 0 && f.consume_all(vec) {
+                                continue;
+                            }
+                            f.consume(&zeros, vec);
+                        }
+                        Some(Null::new(n).into())
+                    },
+                    rest_vals,
+                );
+            }
+            for (i, vec) in &sensitive {
+                if err.is_some() {
+                    break;
+                }
+                let f = &mut funcs[*i];
+                zeros.clear();
+                zeros.resize(vec.len() as usize, 0);
                 let res = consume_in_order(vec, None, |range, vec| {
                     if partials_in {
                         return f.consume_as_partial(&zeros[range], vec);
@@ -539,7 +653,6 @@ impl Puller for ScalarAggregate {
                 });
                 if let Err(e) = res {
                     err = Some(e);
-                    break;
                 }
             }
             if let Some(err) = err {
@@ -558,6 +671,86 @@ mod tests {
     use super::*;
     use crate::expr::This;
     use crate::expr::agg::new_pattern;
+
+    thread_local! {
+        /// How many times the in-order path ripped a vector
+        /// ([`rip_with_slots`] and [`consume_in_order`]): the cost Go's
+        /// one apply over all the arguments avoids, which only the
+        /// order-sensitive functions should pay.
+        pub(super) static IN_ORDER_RIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A batch of the SUP values `vals`, of mixed types.
+    fn mixed(rctx: &Arc<Context>, vals: &[&str]) -> Option<Any> {
+        let mut b = superdb_vector::DynamicValueBuilder::new();
+        for v in vals {
+            b.write_value(
+                &rctx.sctx,
+                &superdb::sup::parse_value(&rctx.sctx, v).unwrap(),
+            );
+        }
+        Some(b.build(&rctx.sctx))
+    }
+
+    /// An aggregation of `name(this)`.
+    fn agg(rctx: &Arc<Context>, name: &str) -> Aggregator {
+        let pattern = new_pattern(rctx, name, false, true, &[]).unwrap();
+        Aggregator::new(rctx, name, false, Some(Box::new(This)), None, pattern)
+    }
+
+    /// Runs `funcs` over a mixed-type batch, grouped by `this` and as a
+    /// scalar, and returns how many in-order rips that took.
+    fn in_order_rips(funcs: &[&str]) -> usize {
+        let vals = [
+            "1",
+            "\"a\"",
+            "2",
+            "1::(int64|string)",
+            "{x:1}",
+            "null",
+            "2.5",
+            "true",
+        ];
+        IN_ORDER_RIPS.with(|c| c.set(0));
+        let rctx = Context::new(superdb::Context::new());
+        let (parent, _) = script(vec![mixed(&rctx, &vals), mixed(&rctx, &vals), None]);
+        let names: Vec<_> = (0..funcs.len()).map(|i| vec![format!("f{i}")]).collect();
+        let aggs = funcs.iter().map(|f| agg(&rctx, f)).collect();
+        let mut g = Aggregate::new(
+            &rctx,
+            parent,
+            names.clone(),
+            Vec::new(),
+            aggs,
+            vec![vec!["k".into()]],
+            vec![Box::new(This)],
+            false,
+            false,
+        )
+        .unwrap();
+        while g.pull(false).unwrap().is_some() {}
+        let (parent, _) = script(vec![mixed(&rctx, &vals), mixed(&rctx, &vals), None]);
+        let aggs = funcs.iter().map(|f| agg(&rctx, f)).collect();
+        let mut s =
+            ScalarAggregate::new(&rctx, parent, aggs, names, Vec::new(), false, false).unwrap();
+        assert!(s.pull(false).unwrap().is_some());
+        IN_ORDER_RIPS.with(|c| c.get())
+    }
+
+    #[test]
+    fn only_order_sensitive_functions_rip_in_order() {
+        // The order-insensitive functions are consumed as Go consumes
+        // them, by one apply over the keys and all their arguments: the
+        // per-function ripping of the in-order path costs about 30% on
+        // batches of mixed types, so it must not come back for them.
+        let insensitive = [
+            "any", "avg", "count", "dcount", "fuse", "max", "min", "sum", "and", "or",
+        ];
+        assert_eq!(in_order_rips(&insensitive), 0);
+        // The order-sensitive ones do take the in-order path.
+        assert!(in_order_rips(&["collect", "sum"]) > 0);
+        assert!(in_order_rips(&["collect_map"]) > 0);
+    }
 
     /// A parent that returns its script in order (`None` is EOS) and
     /// records each pull's done flag.

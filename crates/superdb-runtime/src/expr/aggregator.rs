@@ -23,6 +23,9 @@ pub struct Aggregator {
     filter: Option<BoxEval>,
     /// Whether the function wants union and super vectors intact.
     pub no_rip: bool,
+    /// Whether the function's result depends on the order of its values
+    /// (see [`AggFunc::order_sensitive`](super::agg::AggFunc::order_sensitive)).
+    pub order_sensitive: bool,
 }
 
 impl Aggregator {
@@ -36,7 +39,8 @@ impl Aggregator {
         filter: Option<BoxEval>,
         pattern: Pattern,
     ) -> Aggregator {
-        let no_rip = pattern().no_rip();
+        let f = pattern();
+        let (no_rip, order_sensitive) = (f.no_rip(), f.order_sensitive());
         let expr =
             expr.unwrap_or_else(|| Box::new(Literal::new(&rctx.sctx, superdb::Value::Bool(true))));
         Aggregator {
@@ -46,6 +50,7 @@ impl Aggregator {
             expr,
             filter,
             no_rip,
+            order_sensitive,
         }
     }
 
