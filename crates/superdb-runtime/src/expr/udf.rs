@@ -20,28 +20,44 @@ pub const MAX_STACK_DEPTH: usize = 10_000;
 pub type CompileBody = Box<dyn FnMut() -> Result<BoxEval> + Send>;
 
 /// The compiled bodies of a query's recursive calls that aren't running,
-/// by key (see [`Udf::pooled`]).
+/// by key (see [`Udf::pooled`]).  The query owns it; the functions hold
+/// it weakly, since the bodies in it hold functions.
 #[derive(Default)]
 pub struct BodyPool {
-    idle: Mutex<HashMap<String, Vec<BoxEval>>>,
+    /// The index of each key in `idle`.
+    keys: Mutex<HashMap<String, usize>>,
+    /// The idle bodies of each key.
+    idle: Mutex<Vec<Vec<BoxEval>>>,
 }
 
 impl BodyPool {
-    /// Takes an idle body for `key`, if there is one.
-    fn checkout(&self, key: &str) -> Option<BoxEval> {
-        self.lock().get_mut(key).and_then(Vec::pop)
+    /// The index of `key`, which names copies of a body that are the
+    /// same, for [`Udf::pooled`].
+    pub fn key(&self, key: String) -> usize {
+        let mut keys = lock(&self.keys);
+        let n = keys.len();
+        *keys.entry(key).or_insert(n)
     }
 
-    /// Returns `body`, a body for `key`, to the pool.
-    fn checkin(&self, key: &str, body: BoxEval) {
-        self.lock().entry(key.to_string()).or_default().push(body);
+    /// Takes an idle body for the key `k`, if there is one.
+    fn checkout(&self, k: usize) -> Option<BoxEval> {
+        lock(&self.idle).get_mut(k).and_then(Vec::pop)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<BoxEval>>> {
-        // A panic while the lock is held is a bug that has already ended
-        // the query, so a poisoned lock is taken as is.
-        self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    /// Returns `body`, a body for the key `k`, to the pool.
+    fn checkin(&self, k: usize, body: BoxEval) {
+        let mut idle = lock(&self.idle);
+        if idle.len() <= k {
+            idle.resize_with(k + 1, Vec::new);
+        }
+        idle[k].push(body);
     }
+}
+
+/// Locks `m`.  A panic while the lock is held is a bug that has already
+/// ended the query, so a poisoned lock is taken as is.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A user-defined function, as the [`Function`] of a
@@ -64,8 +80,6 @@ pub struct Udf {
     params: Vec<String>,
     depth: usize,
     body: Body,
-    /// Keeps the query's pool alive (see [`Udf::new`]).
-    _pool: Option<Arc<BodyPool>>,
 }
 
 /// A function's body: compiled, or a copy from a pool.
@@ -73,7 +87,7 @@ enum Body {
     Compiled(BoxEval),
     Pooled {
         pool: Weak<BodyPool>,
-        key: String,
+        key: usize,
         compile: CompileBody,
     },
 }
@@ -81,37 +95,31 @@ enum Body {
 impl Udf {
     /// A function with a compiled body (Go's `NewUDF` and setting its
     /// `Body`).  `depth` is 1 plus the number of calls of the function
-    /// that are open whenever this one runs.  The functions rungen builds
-    /// before the query runs hold the query's `pool`, which the bodies in
-    /// the pool refer to only weakly, so the pool and its bodies are
-    /// freed with the query.
+    /// that are open whenever this one runs.
     pub fn new(
         rctx: &Arc<Context>,
         name: &str,
         params: &[String],
         depth: usize,
         body: BoxEval,
-        pool: Option<Arc<BodyPool>>,
     ) -> Udf {
-        Udf::with_body(rctx, name, params, depth, Body::Compiled(body), pool)
+        Udf::with_body(rctx, name, params, depth, Body::Compiled(body))
     }
 
-    /// A recursive call, whose body is a copy from `pool` under `key`, or
-    /// a new copy from `compile` if no copy is idle.  `key` names the
-    /// function and the depth of each function whose calls are open when
-    /// this one runs, so copies with the same key are the same.  A call
-    /// deeper than [`MAX_STACK_DEPTH`] never compiles one.
+    /// A recursive call, whose body is a copy from `pool` under `key` (see
+    /// [`BodyPool::key`]), or a new copy from `compile` if no copy is idle.
+    /// A call deeper than [`MAX_STACK_DEPTH`] never compiles one.
     pub fn pooled(
         rctx: &Arc<Context>,
         name: &str,
         params: &[String],
         depth: usize,
         pool: Weak<BodyPool>,
-        key: String,
+        key: usize,
         compile: CompileBody,
     ) -> Udf {
         let body = Body::Pooled { pool, key, compile };
-        Udf::with_body(rctx, name, params, depth, body, None)
+        Udf::with_body(rctx, name, params, depth, body)
     }
 
     fn with_body(
@@ -120,7 +128,6 @@ impl Udf {
         params: &[String],
         depth: usize,
         body: Body,
-        pool: Option<Arc<BodyPool>>,
     ) -> Udf {
         Udf {
             rctx: rctx.clone(),
@@ -128,7 +135,6 @@ impl Udf {
             params: params.to_vec(),
             depth,
             body,
-            _pool: pool,
         }
     }
 
@@ -138,7 +144,7 @@ impl Udf {
             Body::Compiled(e) => e.eval(this),
             Body::Pooled { pool, key, compile } => {
                 let pool = pool.upgrade();
-                let mut body = match pool.as_ref().and_then(|p| p.checkout(key)) {
+                let mut body = match pool.as_ref().and_then(|p| p.checkout(*key)) {
                     Some(body) => body,
                     None => match compile() {
                         Ok(body) => {
@@ -159,7 +165,7 @@ impl Udf {
                 };
                 let out = body.eval(this);
                 if let Some(pool) = pool {
-                    pool.checkin(key, body);
+                    pool.checkin(*key, body);
                 }
                 out
             }

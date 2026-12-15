@@ -19,6 +19,20 @@ use crate::expr::udf::{BodyPool, Udf};
 use crate::op::materialized::Materialized;
 use crate::vio::BoxPuller;
 
+/// The materialized queries built so far, indexed by
+/// [`dag::MaterializedScan::tag`] (Go's `materialized`).
+type MaterializedTable = Mutex<Vec<Option<Arc<Materialized>>>>;
+
+/// What a query's functions and materialized queries build, which the
+/// query owns (see [`Builder::take_state`]).  Everything else refers to
+/// it weakly: the bodies of recursive calls are compiled by builders
+/// that the functions in the pool and in the materialized queries hold,
+/// so a strong reference would make a cycle and leak the query.
+pub struct QueryState {
+    pool: Arc<BodyPool>,
+    materialized: Arc<MaterializedTable>,
+}
+
 /// What a query's functions and materialized queries need at build time,
 /// shared by the [`Builder`] and the builders that compile the bodies of
 /// recursive calls when they run.
@@ -29,34 +43,42 @@ pub(super) struct Defs {
     /// The materialized queries' bodies, indexed by
     /// [`dag::MaterializedScan::tag`] (Go's `materializedDefs`).
     materialized_defs: Arc<Vec<dag::MaterializedDef>>,
-    /// The materialized queries built so far, indexed alike (Go's
-    /// `materialized`).
-    materialized: Arc<Mutex<Vec<Option<Arc<Materialized>>>>>,
-    /// The bodies of recursive calls not running (see [`Udf`]).  The
-    /// functions built before the query runs hold it (see
-    /// `Builder::pool_owner`).
+    /// The query's [`QueryState`]'s materialized queries.
+    materialized: Weak<MaterializedTable>,
+    /// The query's [`QueryState`]'s pool of the bodies of recursive calls
+    /// not running (see [`Udf`]).
     pool: Weak<BodyPool>,
 }
 
 impl Defs {
-    /// Go's `init`, for the functions and materialized queries.
+    /// Go's `init`, for the functions and materialized queries, with the
+    /// state the query will own.
     pub(super) fn new(
         funcs: &[dag::FuncDef],
         materialized_defs: &[dag::MaterializedDef],
-        pool: &Arc<BodyPool>,
-    ) -> Defs {
-        Defs {
-            pool: Arc::downgrade(pool),
+    ) -> (Defs, QueryState) {
+        let state = QueryState {
+            pool: Arc::new(BodyPool::default()),
+            materialized: Arc::new(Mutex::new(vec![None; materialized_defs.len()])),
+        };
+        let defs = Defs {
             funcs: Arc::new(funcs.iter().map(|f| (f.tag.clone(), f.clone())).collect()),
             materialized_defs: Arc::new(materialized_defs.to_vec()),
-            materialized: Arc::new(Mutex::new(vec![None; materialized_defs.len()])),
-        }
+            materialized: Arc::downgrade(&state.materialized),
+            pool: Arc::downgrade(&state.pool),
+        };
+        (defs, state)
     }
 
     /// Whether `tag` names a user-defined function.
     pub(super) fn is_func(&self, tag: &str) -> bool {
         self.funcs.contains_key(tag)
     }
+}
+
+/// The error for building part of a query that has ended.
+fn ended() -> Error {
+    Error::new("internal error: query ended")
 }
 
 impl Builder {
@@ -85,11 +107,12 @@ impl Builder {
             // the same, so they share a key.
             let mut open: Vec<_> = b.udf_depths.iter().collect();
             open.sort();
-            let key = format!("{tag}:{open:?}");
+            let pool = self.defs.pool.upgrade().ok_or_else(ended)?;
+            let key = pool.key(format!("{tag}:{open:?}"));
             // A call past MAX_STACK_DEPTH returns an error without
             // compiling the body.
             let compile = Box::new(move || b.compile_expr_opt(&f.expr));
-            let pool = self.defs.pool.clone();
+            let pool = Arc::downgrade(&pool);
             return Ok(Udf::pooled(
                 &self.rctx, &f.name, &f.params, depth, pool, key, compile,
             ));
@@ -97,8 +120,7 @@ impl Builder {
         self.udf_depths.insert(tag.to_string(), depth);
         let body = self.compile_expr_opt(&f.expr);
         self.udf_depths.remove(tag);
-        let pool = self.pool_owner.clone();
-        Ok(Udf::new(&self.rctx, &f.name, &f.params, depth, body?, pool))
+        Ok(Udf::new(&self.rctx, &f.name, &f.params, depth, body?))
     }
 
     /// A builder for compiling the body of a recursive call when it runs:
@@ -116,7 +138,7 @@ impl Builder {
             mapper,
             defs: self.defs.clone(),
             udf_depths: self.udf_depths.clone(),
-            pool_owner: None,
+            state: None,
         }
     }
 
@@ -141,7 +163,8 @@ impl Builder {
                     "internal error: no materialized query with tag {tag}"
                 ))
             })?;
-        if let Some(m) = &self.materialized()[i] {
+        let table = self.defs.materialized.upgrade().ok_or_else(ended)?;
+        if let Some(m) = &lock(&table)[i] {
             return Ok(Box::new(m.new_puller()));
         }
         // The lock isn't held while the body compiles, since the body may
@@ -149,17 +172,21 @@ impl Builder {
         let defs = self.defs.materialized_defs.clone();
         let exits = self.compile_seq(&defs[i].body, Vec::new())?;
         let body = super::need(self.combine(exits))?;
-        let m = self.materialized()[i]
+        let m = lock(&table)[i]
             .get_or_insert_with(|| Materialized::new(body))
             .clone();
         Ok(Box::new(m.new_puller()))
     }
 
-    fn materialized(&self) -> std::sync::MutexGuard<'_, Vec<Option<Arc<Materialized>>>> {
-        // Building panics only on a bug, which has already ended the query.
-        self.defs
-            .materialized
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    /// The state the query owns (see [`QueryState`]), which the builder
+    /// holds until the query takes it.
+    pub fn take_state(&mut self) -> Option<QueryState> {
+        self.state.take()
     }
+}
+
+/// Locks `m`.  Building panics only on a bug, which has already ended
+/// the query, so a poisoned lock is taken as is.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }

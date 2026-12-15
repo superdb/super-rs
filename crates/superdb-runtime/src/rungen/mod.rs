@@ -11,6 +11,8 @@ mod recordops;
 mod search;
 mod udf;
 
+pub use udf::QueryState;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,11 +58,10 @@ pub struct Builder {
     /// The functions whose bodies are being compiled, with the depth of
     /// each (see [`Builder::compile_udf`]).
     udf_depths: HashMap<String, usize>,
-    /// The query's pool of bodies of recursive calls, held by the
-    /// functions built before the query runs.  A builder that compiles a
-    /// body while the query runs doesn't hold it, so a body in the pool
-    /// doesn't keep the pool alive.
-    pool_owner: Option<Arc<crate::expr::udf::BodyPool>>,
+    /// The state the query will own, until it takes it (see
+    /// [`Builder::take_state`]).  Builders that compile the bodies of
+    /// recursive calls while the query runs have none.
+    state: Option<udf::QueryState>,
 }
 
 impl Builder {
@@ -74,7 +75,7 @@ impl Builder {
             mapper: None,
             defs: udf::Defs::default(),
             udf_depths: HashMap::new(),
-            pool_owner: None,
+            state: None,
         }
     }
 
@@ -100,9 +101,9 @@ impl Builder {
             self.mapper = Some(superdb::TypeDefsMapper::new(self.sctx(), defs.clone()));
             self.typedefs = Some(defs);
         }
-        let pool = Arc::new(crate::expr::udf::BodyPool::default());
-        self.defs = udf::Defs::new(&main.funcs, &main.materialized_defs, &pool);
-        self.pool_owner = Some(pool);
+        let (defs, state) = udf::Defs::new(&main.funcs, &main.materialized_defs);
+        self.defs = defs;
+        self.state = Some(state);
         // A leaf is missing when an output operator has no parent.
         self.compile_seq(&main.body, Vec::new())
     }
