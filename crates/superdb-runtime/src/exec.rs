@@ -82,6 +82,10 @@ impl Environment {
             None if self.stream_stdin && path == "stdio:stdin" => {
                 Input::from_reader(std::io::stdin())
             }
+            None if remote_scheme(path).is_some() => {
+                let scheme = remote_scheme(path).expect("remote");
+                return Err(unsupported_error(&format!("{scheme} input")));
+            }
             None => {
                 let file = local_path(path);
                 let f = std::fs::File::open(file).map_err(|e| open_error(file, &e))?;
@@ -100,6 +104,17 @@ impl Environment {
         let reader = anyio::new_reader(&rctx.sctx, input, &opts).map_err(sio_error)?;
         Ok(Box::new(ValuesReader::new(rctx, reader)))
     }
+}
+
+/// The scheme of a path that names a remote object, which Go's storage
+/// engine reads over HTTP or from S3 ("http", "https", or "s3"), or
+/// `None` for a local path.
+pub fn remote_scheme(path: &str) -> Option<&'static str> {
+    ["http", "https", "s3"].into_iter().find(|scheme| {
+        path.len() > scheme.len() + 3
+            && path[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && path[scheme.len()..].starts_with("://")
+    })
 }
 
 /// The local file a path names: the path itself, or the path of a

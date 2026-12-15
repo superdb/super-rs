@@ -81,6 +81,10 @@ impl Sources {
         delim: &str,
     ) -> Result<Option<Type>, String> {
         let path = if path == "-" { "stdio:stdin" } else { path };
+        if superdb_runtime::exec::remote_scheme(path).is_some() {
+            // Remote inputs aren't supported yet: the runtime says so.
+            return Ok(None);
+        }
         let path = superdb_runtime::exec::local_path(path);
         let seekable = is_seekable(path);
         if !seekable {

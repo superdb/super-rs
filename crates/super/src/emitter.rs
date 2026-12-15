@@ -99,6 +99,9 @@ fn open_stream(path: &str) -> Result<(Box<dyn Write + Send>, bool), String> {
         let is_tty = crate::terminal::stdout_is_terminal();
         return Ok((Box::new(std::fs::File::from(fd)), is_tty));
     }
+    if let Some(scheme) = superdb_runtime::exec::remote_scheme(path) {
+        return Err(crate::unsupported(&format!("{scheme} output")));
+    }
     let path = superdb_runtime::exec::local_path(path);
     // Go's checkPath: make the file's directory.
     let dir = goerr::dir(path);
