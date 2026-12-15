@@ -21,4 +21,5 @@ superdb-sio = { path = "../superdb-sio" }
 superdb-vector = { path = "../superdb-vector" }
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3"

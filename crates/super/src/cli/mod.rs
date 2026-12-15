@@ -53,6 +53,9 @@ impl Flags {
                 err = r;
             }
         }
+        if err.is_ok() {
+            crate::signals::install();
+        }
         err
     }
 }

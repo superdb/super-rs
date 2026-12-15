@@ -66,3 +66,42 @@ fn crafted_bsup_footer_sizes() {
         assert_eq!(stderr(&out), format!("bad.bsup: {msg}\n"));
     }
 }
+
+/// SIGINT cancels the query, which fails with "context canceled", and
+/// super exits 1, as Go's does, also when it started with SIGINT
+/// ignored (as a background job of a non-interactive shell does).
+#[test]
+fn sigint_cancels_the_query() {
+    let bin = env!("CARGO_BIN_EXE_super");
+    for ignore in ["", "trap '' INT; "] {
+        // super reads a standard input that never ends.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{ignore}exec '{bin}' -s -"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run super");
+        // A SIGINT before super installs its handler would kill it (as it
+        // would Go's) or, with SIGINT ignored, be dropped.  So wait for it
+        // to start, then signal until it exits: super takes the first
+        // signal and drops the rest.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let pid = child.id() as libc::pid_t;
+        let stdin = child.stdin.take();
+        let waiter = std::thread::spawn(move || child.wait_with_output().expect("wait"));
+        while !waiter.is_finished() {
+            // SAFETY: kill(2) on the child this test started, which
+            // hasn't been reaped (the waiter hasn't returned).
+            unsafe {
+                libc::kill(pid, libc::SIGINT);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let out = waiter.join().unwrap();
+        drop(stdin);
+        assert_eq!(out.status.code(), Some(1), "ignore={ignore:?} {out:?}");
+        assert_eq!(stderr(&out), "context canceled\n", "ignore={ignore:?}");
+    }
+}

@@ -18,6 +18,7 @@ mod goerr;
 mod goflag;
 mod query;
 mod root;
+mod signals;
 mod terminal;
 mod typer;
 

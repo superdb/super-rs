@@ -74,6 +74,7 @@ pub fn run(
     out: &mut dyn Output,
 ) -> Result<(), String> {
     let rctx = superdb_runtime::Context::new(superdb::Context::new());
+    crate::signals::watch(&rctx);
     let mut env = Environment::new();
     // Inputs that typing read into memory are read from memory.
     for (path, bytes) in sources.buffered() {
@@ -86,8 +87,17 @@ pub fn run(
         Err(e) => Some(e.to_string()),
         Ok(mut q) => {
             let res = copy_mux(&rctx.sctx, &mut q, out);
-            // Go's deferred query.Pull(true).
-            let _ = q.pull(true);
+            if crate::signals::signaled() {
+                // A signal canceled the query.  Stopping it would wait for
+                // its threads, one of which may be blocked reading an
+                // input (e.g., a terminal), so leave them: super exits
+                // once it reports the error, as Go's does without waiting
+                // for its goroutines.
+                std::mem::forget(q);
+            } else {
+                // Go's deferred query.Pull(true).
+                let _ = q.pull(true);
+            }
             res.err()
         }
     };
