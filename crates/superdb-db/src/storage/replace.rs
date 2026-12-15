@@ -84,7 +84,8 @@ impl FileReplacer {
 
     /// Gives the temporary file the permission bits (setuid, setgid and
     /// sticky included), owner and group of `old`, the file it replaces,
-    /// as Go's write in place keeps them.  Returns false if it can't,
+    /// as Go's write in place keeps them, and truncates it as Go's open
+    /// does.  Returns false if it can't,
     /// e.g., when `old` belongs to another user, which only root can give
     /// a file; the caller should then write in place instead.
     #[cfg(unix)]
@@ -98,10 +99,15 @@ impl FileReplacer {
         {
             return false;
         }
-        // After the chown, which can clear setuid and setgid.
+        // After the chown, which can clear setuid and setgid.  Then a
+        // truncate, as Go's open with O_TRUNC does, which on some systems
+        // (Linux) clears them too; writes then clear them as the kernel
+        // clears them for Go's writes, so the file ends with the mode
+        // Go's write in place leaves, whatever the system's rules.
         self.file
             .set_permissions(permissions(old.mode() & 0o7777))
             .is_ok()
+            && self.file.set_len(0).is_ok()
     }
 
     #[cfg(not(unix))]

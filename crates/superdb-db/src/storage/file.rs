@@ -767,37 +767,41 @@ mod tests {
         );
     }
 
-    /// Whether the tests run as root, which writes don't clear setuid
-    /// and setgid for.
-    #[cfg(unix)]
-    fn is_root() -> bool {
-        use std::os::unix::fs::MetadataExt;
-        let tmp = tempfile::tempfile().unwrap();
-        tmp.metadata().unwrap().uid() == 0
-    }
-
-    /// A replaced file keeps the old one's permission bits, as Go's write
-    /// in place (O_TRUNC) keeps them, whatever the umask.  As in Go, the
-    /// write clears setuid and setgid (the kernel does, for a write by
-    /// anyone but root) and keeps the sticky bit.
+    /// A replaced file ends with the mode Go's write in place (O_TRUNC)
+    /// leaves, whatever the umask: the old permission bits, less any
+    /// setuid or setgid bits the kernel clears on a write (its rules for
+    /// that differ between systems, so a control file written as Go
+    /// writes gives the mode wanted).
     #[cfg(unix)]
     #[test]
     fn put_keeps_mode() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let fs = FileSystem::new();
-        for mode in [0o600, 0o640, 0o664, 0o2640, 0o4755, 0o1644] {
-            let f = tmp.path().join(format!("f{mode:o}"));
+        let modes = [0o600, 0o640, 0o664, 0o2640, 0o2650, 0o4755, 0o1644];
+        // An empty put writes nothing, so only the truncate can clear bits.
+        for (mode, data) in modes
+            .iter()
+            .flat_map(|&m| [(m, &b"new"[..]), (m, &b""[..])])
+        {
+            let f = tmp.path().join(format!("f{mode:o}-{}", data.len()));
             std::fs::write(&f, "old").unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
-            let mut want = std::fs::metadata(&f).unwrap().permissions().mode();
-            if !is_root() {
-                want &= !0o6000;
-            }
-            put(&fs, &uri(&f), b"new").unwrap();
-            assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+            let control = tmp.path().join(format!("c{mode:o}-{}", data.len()));
+            std::fs::write(&control, "old").unwrap();
+            std::fs::set_permissions(&control, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut w = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&control)
+                .unwrap();
+            w.write_all(data).unwrap();
+            drop(w);
+            let want = std::fs::metadata(&control).unwrap().permissions().mode();
+            put(&fs, &uri(&f), data).unwrap();
+            assert_eq!(std::fs::read(&f).unwrap(), data);
             let got = std::fs::metadata(&f).unwrap().permissions().mode();
-            assert_eq!(got, want, "{mode:o}");
+            assert_eq!(got, want, "{mode:o} {data:?}");
         }
     }
 }

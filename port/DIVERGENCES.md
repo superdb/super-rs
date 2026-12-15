@@ -3046,7 +3046,10 @@ differences.
   Go's does ("open <path>: permission denied") rather than being
   replaced.  A replaced file keeps the old one's permission bits, owner
   and group, as Go's truncate keeps them (so a 0640 or 0664 file stays
-  so; the write clears setuid and setgid in both, as the kernel does).
+  so).  The new file is truncated and written as Go's is, so the kernel
+  clears setuid and setgid on it just as on Go's file, by its own
+  system's rules (macOS on any write; Linux on truncate, and on a write
+  when group-execute is set).
   Where the new file can't be given the old one's owner or group
   (another user's file, which only root could give it) or the rename is
   refused with EPERM or EACCES (another user's file in a sticky
