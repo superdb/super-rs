@@ -1,0 +1,260 @@
+//! Typing inputs at compile time (Go's `anyio.Sources` and
+//! `Source.Type`), which the compiler asks for through its
+//! [`FileTyper`] hook.
+//!
+//! Without `-static`, an input has a type only if it's a regular local
+//! file in a format that knows its type: BSUP, from the fused types in
+//! its super footers, and SUP, by reading its values.  (Go also types
+//! Parquet and Arrow files, which the port can't read yet.)  Other inputs
+//! are dynamically typed.  With `-static`, every input is typed, if
+//! necessary by reading all of its values, and an input that can be read
+//! only once (standard input, a pipe) is first read into memory, which
+//! the runtime then reads instead (see [`Sources::buffered`]).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::rc::Rc;
+
+use superdb::{Context, Fuser, Type};
+use superdb_compiler::compiler::FileTyper;
+use superdb_sio::anyio::{self, Input, ReaderOpts};
+
+/// The inputs of a query, shared by the compiler, which types them, and
+/// the runtime, which reads what typing read into memory.
+pub struct Sources {
+    reader_opts: ReaderOpts,
+    static_: bool,
+    /// Inputs read into memory to type them, by path.
+    buffers: RefCell<HashMap<String, Vec<u8>>>,
+}
+
+impl Sources {
+    /// Returns the sources of a query read with `reader_opts`, typed
+    /// statically if `static_`.
+    pub fn new(reader_opts: ReaderOpts, static_: bool) -> Rc<Sources> {
+        Rc::new(Sources {
+            reader_opts,
+            static_,
+            buffers: RefCell::new(HashMap::new()),
+        })
+    }
+
+    /// The inputs read into memory, which the runtime must read from
+    /// memory rather than from their source.
+    pub fn buffered(&self) -> Vec<(String, Vec<u8>)> {
+        self.buffers
+            .borrow()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+/// Go's `isSeekable`: whether `path` is a regular local file (or doesn't
+/// exist, so that the error comes when it's opened).
+fn is_seekable(path: &str) -> bool {
+    if path.contains("://") || path.starts_with("stdio:") {
+        return false;
+    }
+    if matches!(path, "/dev/stdin" | "/dev/fd/0") {
+        return false;
+    }
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_file(),
+        Err(_) => true,
+    }
+}
+
+/// The error of a reader or of the runtime, as Go reports it.
+fn sio_err(e: superdb_sio::Error) -> String {
+    superdb_runtime::exec::sio_error(e).to_string()
+}
+
+impl Sources {
+    /// Go's `Source.Type`.
+    fn source_type(
+        &self,
+        sctx: &Context,
+        path: &str,
+        format: &str,
+        delim: &str,
+    ) -> Result<Option<Type>, String> {
+        let path = if path == "-" { "stdio:stdin" } else { path };
+        let path = superdb_runtime::exec::local_path(path);
+        let seekable = is_seekable(path);
+        if !seekable {
+            if !self.static_ {
+                return Ok(None);
+            }
+            self.buffer(path)?;
+        }
+        let mut opts = self.reader_opts.clone();
+        opts.format = format.to_string();
+        if let Some(&c) = delim.as_bytes().first() {
+            opts.csv.delim = char::from(c);
+        }
+        let (input, gzipped) = self.open(path)?;
+        let rctx = Context::new();
+        let (mut reader, read_format) =
+            anyio::new_reader_with_format(&rctx, input, &opts).map_err(sio_err)?;
+        // Go's sio.Typer: BSUP from a seekable, uncompressed file knows
+        // its type from its super footers, and SUP reads its values.
+        match read_format.as_str() {
+            "bsup" if seekable && !gzipped => {
+                let typ = bsup_fused_type(sctx, path)?;
+                if typ.is_some() || !self.static_ {
+                    return Ok(typ);
+                }
+            }
+            "sup" => return fuse_values(sctx, &rctx, &mut reader),
+            _ => {}
+        }
+        if !self.static_ {
+            return Ok(None);
+        }
+        fuse_values(sctx, &rctx, &mut reader)
+    }
+
+    /// Opens `path`, from memory if it was read into memory.  Also
+    /// returns whether it's gzipped (so not seekable as BSUP).
+    fn open(&self, path: &str) -> Result<(Input, bool), String> {
+        if let Some(b) = self.buffers.borrow().get(path) {
+            let gz = b.starts_with(&[0x1f, 0x8b]);
+            let input = anyio::gunzip(Input::from_bytes(b.clone())).map_err(sio_err)?;
+            return Ok((input, gz));
+        }
+        let mut f =
+            std::fs::File::open(path).map_err(|e| crate::goerr::file_error("open", path, &e))?;
+        let mut magic = [0u8; 2];
+        let gz = f.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+        f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let input = anyio::gunzip(Input::from_seekable(f)).map_err(sio_err)?;
+        Ok((input, gz))
+    }
+
+    /// Go's `Source.buffer`: reads a source that can be read only once
+    /// into memory.
+    fn buffer(&self, path: &str) -> Result<(), String> {
+        if self.buffers.borrow().contains_key(path) {
+            return Ok(());
+        }
+        let mut b = Vec::new();
+        if path == "stdio:stdin" {
+            std::io::stdin()
+                .read_to_end(&mut b)
+                .map_err(|e| e.to_string())?;
+        } else {
+            std::fs::File::open(path)
+                .and_then(|mut f| f.read_to_end(&mut b))
+                .map_err(|e| crate::goerr::file_error("open", path, &e))?;
+        }
+        self.buffers.borrow_mut().insert(path.to_string(), b);
+        Ok(())
+    }
+}
+
+/// Fuses the types of the values of `reader` (created in `rctx`) into a
+/// type of `sctx`.
+fn fuse_values(
+    sctx: &Context,
+    rctx: &Context,
+    reader: &mut anyio::BoxReader,
+) -> Result<Option<Type>, String> {
+    let mut fuser = Fuser::new(sctx);
+    loop {
+        match reader.read() {
+            Ok(Some(v)) => {
+                let t = v.try_typ(rctx).map_err(|e| e.to_string())?;
+                fuser.fuse(&t).map_err(|e| e.to_string())?;
+            }
+            Ok(None) => return Ok(fuser.fused_type()),
+            Err(e) => return Err(sio_err(e)),
+        }
+    }
+}
+
+/// The most bytes of BSUP metadata (Go's `bsup.MaxMetaSize`).
+const MAX_META_SIZE: u64 = 100 * 1024 * 1024;
+/// The size of a super footer's fixed part (Go's `SuperFooterSize`).
+const SUPER_FOOTER_SIZE: usize = 38;
+
+/// Go's `bsup.Seekable.FusedType`: fuses the fused types of a BSUP
+/// file's super footers, read backward from the end of the file.
+fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
+    let mut f =
+        std::fs::File::open(path).map_err(|e| crate::goerr::file_error("open", path, &e))?;
+    let mut off = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut fuser = Fuser::new(sctx);
+    let read_at = |f: &mut std::fs::File, at: u64, buf: &mut [u8], what: &str| {
+        f.seek(SeekFrom::Start(at))
+            .and_then(|_| f.read_exact(buf))
+            .map_err(|_| format!("{what}: short read"))
+    };
+    while off > 0 {
+        if off < 8 {
+            return Err(format!("short super footer: {off} bytes"));
+        }
+        let mut size = [0u8; 8];
+        read_at(&mut f, off - 8, &mut size, "super footer")?;
+        let footer_size = u64::from_le_bytes(size);
+        if footer_size > MAX_META_SIZE {
+            return Err(format!(
+                "super footer too big: {footer_size} bytes (max {MAX_META_SIZE})"
+            ));
+        }
+        if footer_size == 0 {
+            return Err("super footer illegal size 0".into());
+        }
+        if footer_size > off {
+            return Err(format!(
+                "super footer size {footer_size} bytes, larger than buffer {off} bytes"
+            ));
+        }
+        let footer_off = off - footer_size;
+        let mut h = [0u8; SUPER_FOOTER_SIZE];
+        read_at(&mut f, footer_off, &mut h, "super footer")?;
+        if &h[..4] != b"SUPS" {
+            return Err(format!("invalid super footer ending at offset {off} bytes"));
+        }
+        let le = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        let (fsize, fused_size, super_frame_size) = (le(&h[6..14]), le(&h[14..22]), le(&h[30..38]));
+        if fsize != footer_size {
+            return Err(format!(
+                "super footer size mismatch: {footer_size} vs {fsize} (ending at offset {off})"
+            ));
+        }
+        if fused_size != 0 {
+            let mut tv = vec![0u8; fused_size as usize];
+            read_at(
+                &mut f,
+                footer_off + SUPER_FOOTER_SIZE as u64,
+                &mut tv,
+                "super footer fused type",
+            )?;
+            let typ = sctx
+                .lookup_by_value(&tv)
+                .map_err(|e| format!("super footer fused type: {e}"))?;
+            fuser.fuse(&typ).map_err(|e| e.to_string())?;
+        }
+        off = footer_off
+            .checked_sub(super_frame_size)
+            .ok_or("super footer back pointer overflow")?;
+    }
+    Ok(fuser.fused_type())
+}
+
+/// The compiler's file typer over a query's [`Sources`].
+pub struct Typer(pub Rc<Sources>);
+
+impl FileTyper for Typer {
+    fn file_type(
+        &self,
+        sctx: &Context,
+        path: &str,
+        format: &str,
+        delim: &str,
+    ) -> Result<Option<Type>, String> {
+        self.0.source_type(sctx, path, format, delim)
+    }
+}
