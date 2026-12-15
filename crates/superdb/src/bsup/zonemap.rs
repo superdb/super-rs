@@ -271,7 +271,7 @@ fn number(v: &Value) -> Option<Number> {
 
 /// Compares bounds in SuperDB's order of values: numbers by value
 /// whatever their types, other values of different types by type, and
-/// values of the same type by value.  (The bounds are never null or NaN.)
+/// values of the same type by value.  (The bounds are never null.)
 fn compare_values(sctx: &Context, a: &Value, b: &Value) -> Ordering {
     use Number::{Float, Int, Uint};
     if let (Some(x), Some(y)) = (number(a), number(b)) {
@@ -281,9 +281,9 @@ fn compare_values(sctx: &Context, a: &Value, b: &Value) -> Ordering {
             Float(v) => v,
         };
         return match (&x, &y) {
-            (Float(_), _) | (_, Float(_)) => {
-                float(&x).partial_cmp(&float(&y)).unwrap_or(Ordering::Equal)
-            }
+            // As super's compareNumbers: NaN is greater than every other
+            // number and equal to NaN.
+            (Float(_), _) | (_, Float(_)) => compare_floats(float(&x), float(&y)),
             (Int(x), Int(y)) => x.cmp(y),
             (Uint(x), Uint(y)) => x.cmp(y),
             (Int(x), Uint(y)) => u64::try_from(*x).map_or(Ordering::Less, |x| x.cmp(y)),
@@ -306,6 +306,16 @@ fn compare_values(sctx: &Context, a: &Value, b: &Value) -> Ordering {
             let _ = (a.encode_body(&mut x), b.encode_body(&mut y));
             x.cmp(&y)
         }
+    }
+}
+
+/// Compares floats as super's coerce.CompareFloats does: NaN is greater
+/// than every other value and equal to NaN, and otherwise the usual order,
+/// in which -0 equals 0.
+pub(crate) fn compare_floats(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+        (a_nan, b_nan) => a_nan.cmp(&b_nan),
     }
 }
 

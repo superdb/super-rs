@@ -28,7 +28,9 @@ that the crate writes for the same values.
 
 `nans.cols.bsup` has float fields with NaN, -0 and 0 in orders that
 distinguish how a writer bounds them: super orders NaN after every other
-value and, of equal values such as -0 and 0, keeps the first.
+value and, of equal values such as -0 and 0, keeps the first.  Its
+last records put columns of different numeric types, with NaN, at one
+path, so the zone map merges their bounds, also with NaN last.
 
 `nets.cols.bsup` has networks, IPv4 in one record type and IPv6 in
 another, so the zone map merges the bounds of two columns at a path.

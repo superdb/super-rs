@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::zonemap::compare_nets;
+use super::zonemap::{compare_floats, compare_nets};
 use super::{intcomp, lz4};
 use crate::error::{Error, Result};
 use crate::typedefs::TypeDefsEncoder;
@@ -1070,16 +1070,6 @@ fn runs(tags: &[u32]) -> Vec<u32> {
     }
     runs.push(run);
     runs
-}
-
-/// Compares floats as super's coerce.CompareFloats does: NaN is greater
-/// than every other value and equal to NaN, and otherwise the usual order,
-/// in which -0 equals 0.
-fn compare_floats(a: f64, b: f64) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
-        (a_nan, b_nan) => a_nan.cmp(&b_nan),
-    }
 }
 
 #[cfg(test)]

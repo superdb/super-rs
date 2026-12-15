@@ -1583,6 +1583,22 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/cast/number.rs`,
   `cast/string.rs`; Go's `runtime/expr/cast`.  Not yet fixed in Go.
 
+## cast: a string cast to net keeps its unmasked address (Go bug)
+
+- What: Go's cast of a string to net (`netip.ParsePrefix`) keeps the
+  address unmasked in the vector, and comparisons use Go's
+  `netip.Prefix.Compare`, which breaks ties on the unmasked address.  The
+  value prints masked, so `{s:"10.1.2.3/8"}` with `values s::net,
+  s::net == 10.0.0.0/8, s::net > 10.0.0.0/8` gives `10.0.0.0/8`, false
+  and true.  (`compare()` decodes the masked body and gives 0.)  Rust
+  masks the address in the cast, as Go's encoding does, so the
+  comparisons give true and false.
+- Why: a value that equals 10.0.0.0/8 when written out must compare
+  equal to it.
+- Where: `parse_prefix` in `crates/superdb-runtime/src/expr/cast/strconv.rs`;
+  Go's `runtime/expr/cast/ip.go`.  Pinned by `string_to_net_masks` in
+  `crates/superdb-runtime/tests/compare.rs`.  Not yet fixed in Go.
+
 ## math: results match Go on arm64
 
 - What: Go's math results depend on the platform (amd64 uses assembly

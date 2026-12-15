@@ -35,11 +35,17 @@ rm -f zones.sup
 # Floats whose zone-map bounds depend on where NaN and the zeros sort:
 # one field per case, each with values in an order that tells a writer
 # that orders NaN first, or prefers -0 or 0, from one that keeps the
-# first of equal values as super does.
+# first of equal values as super does.  The last three records have
+# other types, so each of their fields has columns of more than one
+# numeric type (float32 and float64, or int64 and float64), with NaN,
+# whose bounds the zone map merges.
 cat > nans.sup <<'END'
 {nan_mid:1.,all_nan:NaN,zeros:0.,neg_first:-0.,nan_first:NaN,f32:1.::float32}
 {nan_mid:NaN,all_nan:NaN,zeros:-0.,neg_first:0.,nan_first:3.,f32:NaN::float32}
 {nan_mid:-2.,all_nan:NaN,zeros:2.,neg_first:-1.,nan_first:-Inf,f32:-0.::float32}
+{mix_a:1.::float32,mix_b:NaN,int_nan:5}
+{mix_a:NaN,mix_b:1.::float32,int_nan:NaN}
+{mix_a:2.,mix_b:2.::float32,int_nan:-1}
 END
 run "$SUPER" -f bsup -o nans.cols.bsup nans.sup
 rm -f nans.sup
