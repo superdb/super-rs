@@ -554,6 +554,14 @@ fn go_bugs_fixed() {
             "{k:10000}\n{k:9999,s:1}",
             &["true", "false"],
         ),
+        // Go's recursive call overwrites the arguments of the call it's
+        // in ("UDFs: a recursive call changes the arguments of the call it
+        // re-enters"): Go gives 4, 2, 2, though f(10) alone is 4.
+        (
+            "fn f(n): n<=0 ? 0 : g(f(n-1)%3)+1 fn g(n): n<=0 ? 1 : f(n-1)+g(n-1) values f(this)",
+            "8\n9\n10",
+            &["4", "2", "4"],
+        ),
         // Go crashes ("UDFs: recursion through a subquery has no depth
         // limit").
         (

@@ -3077,3 +3077,29 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/udf.rs` (`Udf::call`); Go's
   `runtime/expr/udf.go` (`UDF.Call`).  Checked by `go_bugs_fixed` in
   `crates/superdb-runtime/tests/udf.rs`.  Not yet fixed in Go.
+
+## UDFs: a recursive call changes the arguments of the call it re-enters (Go bug, fixed in Rust)
+
+- What: a recursive function's result can depend on the other values
+  in its batch, e.g.
+
+      echo "8 9 10" | super -s -c 'fn f(n): n<=0 ? 0 : g(f(n-1)%3)+1 fn g(n): n<=0 ? 1 : f(n-1)+g(n-1) values f(this)' -
+
+  gives `4 2 2`, though `f(10)` alone (and by hand) is `4`.  Go's
+  `Call.Eval` keeps its argument vectors in one slice per call (its
+  `args` field) and passes that slice to `vector.Apply`.  When an
+  argument is a Dynamic (as a conditional's result is when its
+  branches give separate vectors), `Apply` rips the arguments with
+  `rip`, an iterator that reads the slice anew for each of the
+  Dynamic's vectors.  A recursive call evaluated for the first vector
+  re-enters the same `Call` and overwrites the slice, so the later
+  vectors are cut from another call's arguments.  (Passing a copy of
+  the slice to `Apply` gives `4 2 4`.)  Rust's `Call` builds its
+  arguments for each evaluation, and each level of a recursion runs its
+  own copy of the function's body, so it gives `4 2 4`.
+- Why: a value's result must not depend on its neighbors.
+- Where: `crates/superdb-runtime/src/expr/call.rs` and
+  `crates/superdb-runtime/src/expr/udf.rs`; Go's `runtime/expr/eval.go`
+  (`Call.Eval`) and `vector/apply.go` (`rip`).  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/udf.rs`.  Not yet
+  fixed in Go.
