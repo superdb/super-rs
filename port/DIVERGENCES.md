@@ -2590,9 +2590,11 @@ differences.
 - Why: Go's `checkSize` takes the unsigned size converted to `int`,
   which wraps.  The check itself still fails, as it should; only the
   number printed is wrong.
-- Where: `crates/super/src/typer.rs` (`check_size`); Go's
+- Where: `crates/super/src/typer.rs` (`check_size`, for files) and
+  `crates/superdb/src/bsup/reader.rs` (`check_size`, for streams); Go's
   `bsup/header.go` (`checkSize`).  Checked by `crafted_bsup_footer_sizes`
-  in `crates/super/tests/cli.rs`.  Not yet fixed in Go.
+  and `crafted_bsup_footer_sizes_on_stdin` in
+  `crates/super/tests/cli.rs`.  Not yet fixed in Go.
 
 ## BSUP int64 columns don't trim trailing zeros
 

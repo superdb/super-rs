@@ -1,6 +1,7 @@
 //! Tests of the Rust `super` command that don't need Go's.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -77,6 +78,50 @@ fn crafted_bsup_footer_sizes() {
             .expect("run super");
         assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
         assert_eq!(stderr(&out), format!("bad.bsup: {msg}\n"));
+    }
+}
+
+/// Read from standard input (with no file to type), a super footer with
+/// a size beyond Go's limits fails with Go's message, as Go's sequential
+/// reader checks the footer.
+#[test]
+fn crafted_bsup_footer_sizes_on_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = write_bsup(dir.path(), "good.bsup");
+    let footer_size = u64::from_le_bytes(good[good.len() - 8..].try_into().unwrap()) as usize;
+    let footer = good.len() - footer_size;
+    for (at, v, msg) in [
+        (
+            14,
+            1 << 40,
+            "footer fused types: found 1099511627776, max 104857600",
+        ),
+        (
+            22,
+            1 << 40,
+            "footer zone maps: found 1099511627776, max 104857600",
+        ),
+        (
+            30,
+            1 << 62,
+            "super frame: found 4611686018427387904, max 549755813888",
+        ),
+    ] {
+        let mut b = good.clone();
+        b[footer + at..footer + at + 8].copy_from_slice(&u64::to_le_bytes(v));
+        let mut child = super_cmd(dir.path())
+            .args(["-s", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run super");
+        child.stdin.take().unwrap().write_all(&b).unwrap();
+        let out = child.wait_with_output().expect("wait");
+        assert_eq!(
+            stderr(&out),
+            format!("stdio:stdin: out-of-range value: {msg}\n")
+        );
     }
 }
 
