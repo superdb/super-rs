@@ -1137,22 +1137,6 @@ differences.
   `crates/superdb-compiler/src/optimizer/mod.rs`;
   `tests/data/dag_edges.spq`.
 
-## optimizer: `sort | head` after a fork overwrites the next operator (Go bug)
-
-- What: when Go's `liftIntoParPaths` lifts a `top` (from `sort | head`
-  or `sort | tail`) into the paths of a fork, it puts the merge in the
-  top's place and a `head` in the place of the operator after the top,
-  which is lost: `values 1 | fork (values 2) (values 3) | sort this |
-  head 1 | values 5` drops `values 5`, and the main output drops its
-  `output` operator.  (With no operator after the top, Go would index
-  past the end of the sequence and panic.)  Rust inserts the `head`
-  after the merge.
-- Why: the query loses an operator.
-- Where: `Optimizer::lift_into_par_paths` and
-  `Optimizer::optimize_parallels` in
-  `crates/superdb-compiler/src/optimizer/parallelize.rs`;
-  `tests/data/dag_edges.spq`.
-
 ## optimizer: a filter on a join input of one operator panics (Go bug)
 
 - What: Go's `liftFilterIntoJoin` moves a filter that refers to one
