@@ -915,7 +915,6 @@ runtime/ztests/op/aggregate/duplicate.yaml/1  926847c8
 runtime/ztests/op/aggregate/duplicate.yaml/2  7c33b1f9
 runtime/ztests/op/aggregate/duplicate.yaml/3  c4234580
 runtime/ztests/op/aggregate/fuse.yaml  8399fdd6
-runtime/ztests/op/aggregate/grouped-partials.yaml  b8b38ab5
 runtime/ztests/op/aggregate/key-in-record-assign.yaml  9cc41ec7
 runtime/ztests/op/aggregate/key-in-record.yaml  659a99cb
 runtime/ztests/op/aggregate/keys.yaml  9d71a70d

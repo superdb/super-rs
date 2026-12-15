@@ -1862,9 +1862,11 @@ differences.
   Values of different batches are never reordered, so the results change
   as values move across batch boundaries (100 values in a batch read from
   SUP): putting values in front of the input that a `where` drops changes
-  them.  The ztest runtime/ztests/op/aggregate/per-group-types.yaml (its
-  first test) expects Go's order, `collect:["y",[1,2]]` for the input
-  `{k:8,v:[1,2]} {k:8,v:"y"}` (which also has a sum).
+  them.  The ztests runtime/ztests/op/aggregate/per-group-types.yaml (its
+  first test) and runtime/ztests/op/aggregate/grouped-partials.yaml
+  expect Go's order, `collect:["y",[1,2]]` for the input
+  `{k:8,v:[1,2]} {k:8,v:"y"}` (which also has a sum), and
+  grouped-partials.yaml expects `collect_map:map{8:[1,2]}`.
 - The port consumes the other functions as Go does, by one apply over
   the keys and their arguments.  Only the order-sensitive functions
   (`AggFunc::order_sensitive`) are left out of it: for them it rips only
