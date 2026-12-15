@@ -31,8 +31,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::util::go_quote;
 pub use url::Url;
-use url::go_quote;
 
 /// A path, resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,6 +497,12 @@ mod tests {
             let want = format!("parse {}: {err}", go_quote(uri.as_bytes()));
             assert_eq!(Uri::parse(uri), Err(want), "{uri:?}");
         }
+        // Go's strconv.Quote escapes unprintable characters beyond the
+        // control characters, here a no-break space.
+        assert_eq!(
+            Uri::parse("s3://b:x\u{a0}/k"),
+            Err("parse \"s3://b:x\\u00a0/k\": invalid port \":x\\u00a0\" after host".into())
+        );
     }
 
     /// Go's TestURIStdio, TestURIFileString, TestURIParseEmpty and

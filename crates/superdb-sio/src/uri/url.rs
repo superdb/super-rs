@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use crate::util::go_quote;
+
 /// Go's URL encoding modes (its `encoding`), which say which bytes a part
 /// of a URL may hold unescaped.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,38 +160,6 @@ fn valid_encoded(s: &str, mode: Mode) -> bool {
                 | b'%'
         ) || !should_escape(c, mode)
     })
-}
-
-/// Go's `strconv.Quote` of bytes: printable characters as they are, the
-/// usual backslash escapes, `\xNN` for bytes that aren't UTF-8 and for
-/// ASCII control characters, and `\uNNNN` for other unprintable ones.
-pub(crate) fn go_quote(b: &[u8]) -> String {
-    let mut out = String::from("\"");
-    for chunk in b.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\x07' => out.push_str("\\a"),
-                '\x08' => out.push_str("\\b"),
-                '\x0c' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\x0b' => out.push_str("\\v"),
-                c if (c as u32) < 0x20 || c == '\x7f' => {
-                    out.push_str(&format!("\\x{:02x}", c as u32))
-                }
-                c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        for byte in chunk.invalid() {
-            out.push_str(&format!("\\x{byte:02x}"));
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// A URL's user information (Go's `Userinfo`), decoded.
