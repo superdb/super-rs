@@ -32,7 +32,9 @@ use super::{SpqResult, SpqRunner, ZTest, is_dynamic, shell};
 /// -pretty=0`).
 ///
 /// A compile error is the query's error.  The only flags taken are
-/// `-dynamic` and `-i`; any other flag fails the test as unsupported.
+/// `-dynamic`, `-i` and `-superfused` (which writes super values as they
+/// are rather than defused); any other flag fails the test as
+/// unsupported.
 /// A panic in the runtime fails the test.
 pub struct RustRuntime {
     /// The Go `super` binary that compiles queries.
@@ -56,6 +58,8 @@ impl RustRuntime {
             match name.split_once('=') {
                 _ if name == "dynamic" => {}
                 Some(("dynamic", _)) => {}
+                // An output flag, which run_query reads.
+                _ if name == "superfused" => {}
                 None if name == "i" => {
                     let Some(&format) = it.next() else {
                         return Err(format!("flag needs an argument: {f}"));
@@ -138,6 +142,10 @@ impl SpqRunner for RustRuntime {
         let rctx = superdb_runtime::Context::new(superdb::Context::new());
         let (tx, rx) = crossbeam_channel::bounded(1);
         let thread_rctx = rctx.clone();
+        let superfused = z
+            .flags
+            .split_whitespace()
+            .any(|f| f.trim_start_matches('-') == "superfused");
         // superdb-dag reads, builds and drops a DAG recursively without
         // growing the stack, so a deeply nested query (the parser allows
         // 10,000 levels) needs a large one.  Remove this when superdb-dag
@@ -148,7 +156,7 @@ impl SpqRunner for RustRuntime {
             .spawn(move || {
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     match superdb_dag::Main::from_bsup(&dag) {
-                        Ok(main) => run_query(&thread_rctx, Arc::new(env), &main),
+                        Ok(main) => run_query(&thread_rctx, Arc::new(env), &main, superfused),
                         Err(e) => (
                             Vec::new(),
                             Some(format!("reading the DAG from super compile: {e}")),
@@ -185,13 +193,16 @@ impl SpqRunner for RustRuntime {
 const DAG_STACK_SIZE: usize = 512 << 20;
 
 /// Runs `main` and returns its output as SUP and its error, if any, as
-/// Go's `runInternal` does.
+/// Go's `runInternal` does.  With `superfused`, values of super types are
+/// written as they are rather than defused.
 fn run_query(
     rctx: &Arc<superdb_runtime::Context>,
     env: Arc<Environment>,
     main: &superdb_dag::Main,
+    superfused: bool,
 ) -> (Vec<u8>, Option<String>) {
     let mut w = SupWriter::default();
+    w.f.set_superfused(superfused);
     let err = match Query::new(rctx, env, main) {
         Err(e) => Some(e),
         Ok(mut q) => {

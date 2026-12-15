@@ -135,6 +135,7 @@ pub fn format_type(t: &Type) -> String {
 pub struct Formatter {
     pretty: usize,
     decls: HashSet<String>,
+    superfused: bool,
 }
 
 impl Default for Formatter {
@@ -156,7 +157,14 @@ impl Formatter {
         Formatter {
             pretty,
             decls: HashSet::new(),
+            superfused: false,
         }
+    }
+
+    /// Sets whether values of super types are shown as they are, as
+    /// super values (Go's `-superfused` flag), rather than defused.
+    pub fn set_superfused(&mut self, superfused: bool) {
+        self.superfused = superfused;
     }
 
     /// Returns the SUP text of `v`, preceded by declarations of the named
@@ -164,13 +172,14 @@ impl Formatter {
     /// line of its own.
     pub fn format(&mut self, v: &Value) -> String {
         let defused;
-        let v = if v.contains_super() {
+        let v = if !self.superfused && v.contains_super() {
             defused = v.defuse_for_display();
             &defused
         } else {
             v
         };
         let mut f = formatter::Fmt::new(self.pretty);
+        f.defused = !self.superfused;
         if formatter::value_type_decls(&mut f, &mut self.decls, v) {
             formatter::type_value_decls(&mut f, &mut self.decls, v);
         }
