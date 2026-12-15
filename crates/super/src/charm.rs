@@ -494,7 +494,8 @@ mod tests {
     #[test]
     fn wraps_as_kr_text() {
         assert_eq!(wrap("a b c", 10), "a b c");
-        assert_eq!(wrap("aaaa bbbb cccc", 9), "aaaa\nbbbb cccc");
+        // The last line costs nothing, so kr/text fills the first one.
+        assert_eq!(wrap("aaaa bbbb cccc", 9), "aaaa bbbb\ncccc");
         assert_eq!(wrap("toolongword x", 4), "toolongword\nx");
     }
 
