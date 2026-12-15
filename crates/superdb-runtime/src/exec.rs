@@ -84,7 +84,8 @@ impl Environment {
             }
             None => {
                 let file = local_path(path);
-                Input::from_seekable(std::fs::File::open(file).map_err(|e| open_error(file, &e))?)
+                let f = std::fs::File::open(file).map_err(|e| open_error(file, &e))?;
+                Input::from_seekable(GoFile::new(f, file))
             }
         };
         let mut opts = self.reader_opts.clone();
@@ -125,18 +126,102 @@ fn open_error(path: &str, e: &std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         return Error::new("file does not exist");
     }
+    Error::new(format!("open {path}: {}", go_reason(e)))
+}
+
+/// The system's reason for `e` in Go's wording: the C library's message
+/// with its first letter in lower case, without the " (os error N)" Rust
+/// appends.
+fn go_reason(e: &std::io::Error) -> String {
     let reason = e.to_string();
-    // Rust's message is the C library's with " (os error N)" appended.
     let reason = match reason.rfind(" (os error ") {
         Some(i) => &reason[..i],
         None => &reason,
     };
     let mut c = reason.chars();
-    let reason = match c.next() {
+    match c.next() {
         Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
         None => String::new(),
+    }
+}
+
+/// A local file whose read and seek errors read as Go's `*fs.PathError`
+/// for the file's absolute path (e.g., "read /a/b: is a directory"), as
+/// Go's local storage engine, which opens files by absolute path,
+/// reports them.
+struct GoFile {
+    file: std::fs::File,
+    name: String,
+}
+
+impl GoFile {
+    fn new(file: std::fs::File, path: &str) -> GoFile {
+        GoFile {
+            file,
+            name: go_abs(path),
+        }
+    }
+
+    fn error(&self, op: &str, e: std::io::Error) -> std::io::Error {
+        std::io::Error::new(e.kind(), format!("{op} {}: {}", self.name, go_reason(&e)))
+    }
+}
+
+impl std::io::Read for GoFile {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(b).map_err(|e| self.error("read", e))
+    }
+}
+
+impl std::io::Seek for GoFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos).map_err(|e| self.error("seek", e))
+    }
+}
+
+/// Go's `os.Getwd`: `$PWD` if it's absolute and names the working
+/// directory (so a path through a symbolic link stays as the shell has
+/// it), else the working directory's path.
+fn go_getwd() -> Option<String> {
+    #[cfg(unix)]
+    if let Some(pwd) = pwd_if_cwd() {
+        return Some(pwd);
+    }
+    Some(std::env::current_dir().ok()?.display().to_string())
+}
+
+/// `$PWD`, if it's absolute and names the working directory.
+#[cfg(unix)]
+fn pwd_if_cwd() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let dot = std::fs::metadata(".").ok()?;
+    let pwd = std::env::var("PWD").ok()?;
+    let m = std::fs::metadata(&pwd).ok()?;
+    (pwd.starts_with('/') && m.dev() == dot.dev() && m.ino() == dot.ino()).then_some(pwd)
+}
+
+/// Go's `filepath.Abs`: `path` joined to the working directory if it's
+/// relative, then cleaned (Go's `filepath.Clean`).
+fn go_abs(path: &str) -> String {
+    let joined = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        match go_getwd() {
+            Some(dir) => format!("{dir}/{path}"),
+            None => return path.to_string(),
+        }
     };
-    Error::new(format!("open {path}: {reason}"))
+    let mut parts: Vec<&str> = Vec::new();
+    for p in joined.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 /// The runtime's error for an error of `superdb_sio`.
