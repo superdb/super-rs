@@ -3104,19 +3104,22 @@ differences.
   `go_bugs_fixed` in `crates/superdb-runtime/tests/udf.rs`.  Not yet
   fixed in Go.
 
-## uniq: done returns the pending run, and `uniq | head` in a subquery hangs (Go bug, fixed in Rust)
+## uniq: done returns the pending run, and `uniq | head` in a subquery loses later rows, or hangs (Go bug, fixed in Rust)
 
 - What: Go's `Uniq` holds the last run of a stream until the stream
   ends.  When it's pulled with done, it passes done upstream and then
   returns that pending run instead of EOS, and sets a flag that makes
   its next pull return EOS without pulling.  A subquery whose body is
-  `uniq | head` (head passes done once it has its values) then hangs:
+  `uniq | head` (head passes done once it has its values) then gets
+  the wrong result for the next row, and hangs on the row after that:
 
       super -s -c 'values [1,1,2],[3,4] | values [(unnest this | uniq | head 1)]'
+      super -s -c 'values [1,1,2],[3,4],[5,6] | values [(unnest this | uniq | head 1)]'
 
-  Rust's uniq answers done as the other operators do: it discards the
-  pending run, passes done upstream and returns EOS, giving `[1]` and
-  `[3]`.
+  The first gives `[1]` and `[]` in Go, and the second hangs.  Rust's
+  uniq answers done as the other operators do: it discards the pending
+  run, passes done upstream and returns EOS, giving `[1]` and `[3]`,
+  and `[1]`, `[3]` and `[5]`.
 - Where: `crates/superdb-runtime/src/op/uniq.rs`; Go's
   `runtime/op/uniq.go`.  Checked by `go_bugs` in
   `crates/superdb-runtime/tests/streamops.rs`.
