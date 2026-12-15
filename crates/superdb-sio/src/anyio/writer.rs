@@ -130,27 +130,52 @@ impl Writer for NullWriter {
 /// A BSUP writer, which buffers values into frames until it's closed.
 struct BsupWriter<W: Write> {
     writer: Option<superdb::bsup::Writer<W>>,
+    /// For column frames, the number of values after which a frame ends,
+    /// checked after each batch (Go's `-framecap`), else `None`.
+    batch_cap: Option<usize>,
 }
 
 impl<W: Write> BsupWriter<W> {
     fn new(w: W, opts: &WriterOpts) -> BsupWriter<W> {
+        // Go's column writer ends a frame after the vector that brings it
+        // to the frame cap (so every vector ends a frame with a cap of 0),
+        // and its row writer after the value that does.
+        let column_frames = !opts.bsup_rows;
         let bopts = superdb::bsup::WriterOptions {
-            frame_values: opts.bsup_frame_cap.max(1),
-            column_frames: !opts.bsup_rows,
+            frame_values: if column_frames {
+                usize::MAX
+            } else {
+                opts.bsup_frame_cap.max(1)
+            },
+            column_frames,
             ..Default::default()
         };
         BsupWriter {
             writer: Some(superdb::bsup::Writer::with_options(w, bopts)),
+            batch_cap: column_frames.then_some(opts.bsup_frame_cap),
         }
     }
 }
 
 impl<W: Write> Writer for BsupWriter<W> {
     fn write(&mut self, val: &Value) -> Result<(), Error> {
-        match &mut self.writer {
-            Some(w) => Ok(w.write_value(val)?),
-            None => Err(Error::new("write after close")),
+        self.write_batch(std::slice::from_ref(val))
+    }
+
+    fn write_batch(&mut self, vals: &[Value]) -> Result<(), Error> {
+        let Some(w) = &mut self.writer else {
+            return Err(Error::new("write after close"));
+        };
+        if vals.is_empty() {
+            return Ok(());
         }
+        for v in vals {
+            w.write_value(v)?;
+        }
+        if self.batch_cap.is_some_and(|cap| w.frame_len() >= cap) {
+            w.end_frame()?;
+        }
+        Ok(())
     }
 
     fn close(&mut self) -> Result<(), Error> {

@@ -2511,19 +2511,21 @@ differences.
 
 ## BSUP of constant vectors differs in bytes
 
-- What: `super -c 'values 1'` (BSUP, the default output) writes a
-  column frame whose bytes differ from Go's, though both hold the same
-  values (`super -s` reads both as `1`).  The same value read from a
-  file, `echo 1 | super -`, gives identical bytes, as do record values
-  (`values {a:1}`).
-- Why: open question for the vector and BSUP writer owners.  Go's
-  runtime hands its BSUP writer a constant vector for a literal, which
-  Go's writer encodes as such; Rust's writer encodes the values it is
-  given.  Values matter, not bytes (cf. "BSUP root vector order"), but
-  this should be confirmed before the writer is considered done.
-- Where: the seam between `crates/superdb-runtime` and the BSUP writer
+- What: BSUP output (the default) of values that the runtime makes
+  from literals, like `super -c 'values 1'`, `values "a"`, `values 1,2`
+  and `values 1,"a"`, has bytes that differ from Go's, though both
+  hold the same values (`super -s` reads them the same way).  The same
+  values read from a file, `echo 1 | super -`, give identical bytes, as
+  do record values (`values {a:1}`), at any `-framecap`.
+- Why: vector shape at the seam between the runtime and the output,
+  not a writer bug.  Go's runtime hands its BSUP writer constant (and
+  for mixed types, dynamic) vectors, which Go's column writer encodes
+  as such.  Rust's `super` turns each vector it pulls into values and
+  writes them, so the writer sees one batch of values.  Matching Go's
+  bytes needs a vector path from the runtime to the BSUP writer.
+- Where: `crates/super/src/query.rs` (`copy_mux`) and the BSUP writer
   in `crates/superdb/src/bsup`.  The differential test compares BSUP
-  output as decoded values.
+  output of literals as decoded values.
 
 ## super: a closed output pipe ends super quietly
 

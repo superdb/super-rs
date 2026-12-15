@@ -41,6 +41,10 @@ impl Output for WriterOutput {
         self.writer.write(val).map_err(sio_err)
     }
 
+    fn write_batch(&mut self, vals: &[Value]) -> Result<(), String> {
+        self.writer.write_batch(vals).map_err(sio_err)
+    }
+
     fn close(&mut self) -> Result<(), String> {
         self.writer.close().map_err(sio_err)
     }
@@ -70,6 +74,10 @@ struct FlushingOutput {
 impl Output for FlushingOutput {
     fn write(&mut self, val: &Value) -> Result<(), String> {
         self.inner.write(val)
+    }
+
+    fn write_batch(&mut self, vals: &[Value]) -> Result<(), String> {
+        self.inner.write_batch(vals)
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -206,19 +214,38 @@ impl Split {
 
 impl Output for Split {
     fn write(&mut self, val: &Value) -> Result<(), String> {
-        let typ = val.try_typ(&self.sctx).map_err(|e| e.to_string())?;
-        let key = superdb::sup::format_type(&typ);
-        if !self.writers.contains_key(&key) {
-            let name = format!("{}{}{}", self.prefix, self.writers.len(), self.ext);
-            let w = open_file(
-                &self.sctx,
-                &join(&self.dir, &name),
-                self.unbuffered,
-                &self.opts,
-            )?;
-            self.writers.insert(key.clone(), w);
+        self.write_batch(std::slice::from_ref(val))
+    }
+
+    /// Go pushes each type's values in a vector to that type's file, the
+    /// types in the order they first appear (a dynamic vector's order).
+    fn write_batch(&mut self, vals: &[Value]) -> Result<(), String> {
+        let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+        for val in vals {
+            let typ = val.try_typ(&self.sctx).map_err(|e| e.to_string())?;
+            let key = superdb::sup::format_type(&typ);
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, g)) => g.push(val.clone()),
+                None => groups.push((key, vec![val.clone()])),
+            }
         }
-        self.writers.get_mut(&key).expect("writer made").write(val)
+        for (key, group) in groups {
+            if !self.writers.contains_key(&key) {
+                let name = format!("{}{}{}", self.prefix, self.writers.len(), self.ext);
+                let w = open_file(
+                    &self.sctx,
+                    &join(&self.dir, &name),
+                    self.unbuffered,
+                    &self.opts,
+                )?;
+                self.writers.insert(key.clone(), w);
+            }
+            self.writers
+                .get_mut(&key)
+                .expect("writer made")
+                .write_batch(&group)?;
+        }
+        Ok(())
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -325,9 +352,7 @@ impl Output for SizeSplitter {
             self.next_file()?;
         }
         let (w, n) = self.current.as_mut().expect("file open");
-        for v in vals {
-            w.write(v)?;
-        }
+        w.write_batch(vals)?;
         if *n.lock().unwrap() >= self.size {
             w.close()?;
             self.current = None;

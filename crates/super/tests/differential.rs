@@ -304,6 +304,16 @@ const CASES: &[Case] = &[
         &["-s", "-splitsize", "1B", "a.sup"],
     ),
     case("o-dash", &["-s", "-o", "-", "a.sup"]),
+    case("framecap-0", &["-framecap", "0", "many.sup"]),
+    case("framecap-1", &["-framecap", "1", "many.sup"]),
+    case("framecap-150", &["-framecap", "150", "many.sup"]),
+    case("framecap-default", &["many.sup"]),
+    case("framecap-rows", &["-B", "-framecap", "150", "many.sup"]),
+    writes(
+        "split-framecap",
+        &["-split", "out", "-framecap", "100", "many.sup", "mixed.sup"],
+        &["out/0.bsup", "out/1.bsup", "out/2.bsup"],
+    ),
     case("o-existing-dir", &["-s", "-o", ".", "a.sup"]),
     case("o-under-file", &["-s", "-o", "a.sup/x", "b.sup"]),
     case("split-onto-file", &["-s", "-split", "a.sup", "b.sup"]),
@@ -338,7 +348,12 @@ fn super_matches_go() {
             r.stdout = decode_bsup(Path::new(&go), &r.stdout_bytes);
         }
         let mut diffs = Vec::new();
-        if g.stdout != r.stdout && c.expected_stdout_diff.is_none() {
+        let stdout_differs = if c.bsup_stdout {
+            g.stdout != r.stdout
+        } else {
+            g.stdout_bytes != r.stdout_bytes
+        };
+        if stdout_differs && c.expected_stdout_diff.is_none() {
             diffs.push(format!(
                 "stdout:\n  go:   {:?}\n  rust: {:?}",
                 g.stdout, r.stdout
@@ -359,7 +374,8 @@ fn super_matches_go() {
         if g.files != r.files {
             diffs.push(format!(
                 "output files:\n  go:   {:?}\n  rust: {:?}",
-                g.files, r.files
+                show_files(&g.files),
+                show_files(&r.files)
             ));
         }
         if !diffs.is_empty() {
@@ -382,7 +398,7 @@ struct Outcome {
     stderr: String,
     status: Option<i32>,
     /// The case's output files, `None` for one that doesn't exist.
-    files: Vec<(&'static str, Option<String>)>,
+    files: Vec<(&'static str, Option<Vec<u8>>)>,
 }
 
 /// Runs `bin` for case `c` in a fresh copy of the input files.
@@ -391,6 +407,9 @@ fn run(bin: &Path, c: &Case) -> Outcome {
     for (name, data) in FILES {
         fs::write(dir.path().join(name), data).expect("write input file");
     }
+    // Enough values for several frames, read in several batches.
+    let many: String = (1..=25_050).map(|i| format!("{{a:{i}}}\n")).collect();
+    fs::write(dir.path().join("many.sup"), many).expect("write input file");
     let mut child = Command::new(bin)
         .args(c.args)
         .current_dir(dir.path())
@@ -411,14 +430,7 @@ fn run(bin: &Path, c: &Case) -> Outcome {
     let files = c
         .outputs
         .iter()
-        .map(|f| {
-            (
-                *f,
-                fs::read(dir.path().join(f))
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
-            )
-        })
+        .map(|f| (*f, fs::read(dir.path().join(f)).ok()))
         .collect();
     // Error messages hold absolute paths, which differ by directory.
     let canon = dir.path().canonicalize().expect("canonical temp dir");
@@ -457,4 +469,17 @@ fn decode_bsup(go: &Path, bsup: &[u8]) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// Output files for a failure message.
+fn show_files(files: &[(&'static str, Option<Vec<u8>>)]) -> Vec<(&'static str, Option<String>)> {
+    files
+        .iter()
+        .map(|(f, b)| {
+            (
+                *f,
+                b.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()),
+            )
+        })
+        .collect()
 }
