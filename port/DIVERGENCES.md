@@ -2224,3 +2224,35 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/index.rs` (`lookup_map`);
   Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
+
+## uniq: done returns the pending run, and `uniq | head` in a subquery hangs (Go bug, fixed in Rust)
+
+- What: Go's `Uniq` holds the last run of a stream until the stream
+  ends.  When it's pulled with done, it passes done upstream and then
+  returns that pending run instead of EOS, and sets a flag that makes
+  its next pull return EOS without pulling.  A subquery whose body is
+  `uniq | head` (head passes done once it has its values) then hangs:
+
+      super -s -c 'values [1,1,2],[3,4] | values [(unnest this | uniq | head 1)]'
+
+  Rust's uniq answers done as the other operators do: it discards the
+  pending run, passes done upstream and returns EOS, giving `[1]` and
+  `[3]`.
+- Where: `crates/superdb-runtime/src/op/uniq.rs`; Go's
+  `runtime/op/uniq.go`.  Checked by `go_bugs` in
+  `crates/superdb-runtime/tests/streamops.rs`.
+
+## debug: a filter that's false for a whole vector panics (Go bug, fixed in Rust)
+
+- What: when `debug <expr> filter (<cond>)` gets a vector in which
+  `<cond>` is true for no value, Go evaluates `<expr>` on a nil vector,
+  which panics for any expression but `this`.  Whether it panics thus
+  depends on how the input is split into vectors:
+
+      super -s -c 'values 1,2 | debug {x:this} filter (this>5)'
+
+  Rust sends no debug values for such a vector and passes the input
+  through, giving `1` and `2`.
+- Where: `crates/superdb-runtime/src/op/debug.rs`; Go's
+  `runtime/op/debug.go`.  Checked by `go_bugs` in
+  `crates/superdb-runtime/tests/streamops.rs`.

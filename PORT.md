@@ -253,7 +253,8 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
 * Operators: aggregate (#23), combine, fork, merge, switch (both forms)
   (#29), count, file scan, filter, head, null scan, output, pass, tail,
   values (#21), sort, top (#30), hash and nested loop joins (#31),
-  unnest, including `unnest ... into (...)`.
+  unnest, including `unnest ... into (...)`, uniq, skip, distinct,
+  debug.
 * Expressions: `this` and dotted paths, primitive, record and type
   literals, `and`, `or`, `!`, the comparisons `==` `!=` `<` `<=` `>`
   `>=` (#21), function calls: casts, type, value, string, math, regexp
@@ -261,8 +262,8 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
   functions (#23), and subqueries (correlated and materialized), which
   give the `unnest` expression and `(query)` values.
 * Not yet: arithmetic, `in`, `??`, unary minus, array, set and map
-  expressions, conditionals, indexing, put/drop/rename/cut, distinct,
-  uniq, fuse/infer, user-defined functions and materialized queries,
+  expressions, conditionals, indexing, put/drop/rename/cut,
+  fuse/infer, user-defined functions and materialized queries,
   among others; `cargo xtask ztest` lists each failing test's first
   unsupported part.
 
