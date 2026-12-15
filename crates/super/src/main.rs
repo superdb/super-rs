@@ -34,10 +34,13 @@ pub fn unsupported(what: &str) -> String {
 const STACK_SIZE: usize = 512 << 20;
 
 fn main() {
-    // Go ignores SIGPIPE's default action and exits quietly when a write
-    // to a closed pipe fails; Rust ignores SIGPIPE, so a failed write
-    // returns an error, which super reports.  Restore the default so
-    // `super ... | head` ends as Go's does, killed by SIGPIPE.
+    // Rust starts with SIGPIPE ignored, so a write to a closed pipe fails
+    // with an error, which super would report.  Go catches SIGPIPE
+    // instead and reports that error ("write /dev/stdout: broken pipe")
+    // and exits 1.  super restores the default action, so `super ... |
+    // head` ends quietly, killed by SIGPIPE, as most Unix commands do
+    // (see "super: a closed output pipe ends super quietly" in
+    // port/DIVERGENCES.md).
     // SAFETY: setting a signal's disposition to its default is
     // async-signal-safe and done before any other thread starts.
     unsafe {

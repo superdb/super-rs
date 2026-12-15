@@ -2524,3 +2524,16 @@ differences.
 - Where: the seam between `crates/superdb-runtime` and the BSUP writer
   in `crates/superdb/src/bsup`.  The differential test compares BSUP
   output as decoded values.
+
+## super: a closed output pipe ends super quietly
+
+- What: when super's standard output is a pipe whose reader exits
+  (`super -i line big.txt | head -1`), Rust's super is killed by
+  SIGPIPE (exit 141 in a shell) with no message.  Go's catches SIGPIPE,
+  reports the failed write ("write /dev/stdout: broken pipe", or for
+  BSUP "system error: could not write BSUP data section: write
+  /dev/stdout: broken pipe"), and exits 1.
+- Why: dying by SIGPIPE is the conventional Unix behavior for a filter
+  whose reader has gone away, and it keeps pipelines like `| head`
+  free of spurious errors.
+- Where: `crates/super/src/main.rs` (`main`).
