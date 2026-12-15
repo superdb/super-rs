@@ -30,6 +30,11 @@ that the crate writes for the same values.
 distinguish how a writer bounds them: super orders NaN after every other
 value and, of equal values such as -0 and 0, keeps the first.
 
+`nets.cols.bsup` has networks, IPv4 in one record type and IPv6 in
+another, so the zone map merges the bounds of two columns at a path.
+super orders networks by masked address (so IPv4 first), then prefix
+length (superdb/super#7828).
+
 `bools.cols.bsup` has a column of bools long enough that SuperDB
 compresses its bits.
 

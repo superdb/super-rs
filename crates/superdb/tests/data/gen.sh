@@ -44,6 +44,21 @@ END
 run "$SUPER" -f bsup -o nans.cols.bsup nans.sup
 rm -f nans.sup
 
+# Networks, IPv4 and IPv6, in two record types, so a path has two columns
+# whose bounds the zone map merges: super orders networks by address
+# family (IPv4 first), then prefix length, then address.
+cat > nets.sup <<'END'
+{id:1,n:10.0.0.0/8}
+{id:2,n:::/0,x:1}
+{id:3,n:2001:db8::/32,x:1}
+{id:4,n:255.0.0.0/8}
+{id:5,n:::1/128,x:1}
+{id:6,n:192.168.0.0/16}
+{id:7,n:10.0.0.0/16}
+END
+run "$SUPER" -f bsup -o nets.cols.bsup nets.sup
+rm -f nets.sup
+
 python3 -c 'for i in range(5000): print("{b:%s,n:%d}" % ("true" if i % 3 == 0 else "false", i % 5))' > bools.sup
 run "$SUPER" -f bsup -o bools.cols.bsup bools.sup
 rm -f bools.sup

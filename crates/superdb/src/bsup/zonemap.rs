@@ -30,6 +30,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use crate::context::Context;
 use crate::types::{compare_types, Type};
@@ -299,11 +300,41 @@ fn compare_values(sctx: &Context, a: &Value, b: &Value) -> Ordering {
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         // IPv4 addresses are before IPv6 addresses.
         (Value::Ip(x), Value::Ip(y)) => x.is_ipv6().cmp(&y.is_ipv6()).then_with(|| x.cmp(y)),
+        (Value::Net(xa, xp), Value::Net(ya, yp)) => compare_nets((xa, *xp), (ya, *yp)),
         _ => {
             let (mut x, mut y) = (Vec::new(), Vec::new());
             let _ = (a.encode_body(&mut x), b.encode_body(&mut y));
             x.cmp(&y)
         }
+    }
+}
+
+/// Compares networks, each an address and the length of its prefix, as
+/// SuperDB does (Go 1.27's `netip.Prefix.Compare`): by the address masked
+/// by the prefix (so by address family first, IPv4 before IPv6), then by
+/// the length of the prefix, then by the address itself.
+pub(crate) fn compare_nets(a: (&IpAddr, u8), b: (&IpAddr, u8)) -> Ordering {
+    masked(a.0, a.1)
+        .cmp(&masked(b.0, b.1))
+        .then(a.1.cmp(&b.1))
+        .then_with(|| a.0.cmp(b.0))
+}
+
+/// Returns `addr` with all but its first `bits` bits cleared.
+fn masked(addr: &IpAddr, bits: u8) -> IpAddr {
+    // The mask of the first `bits` of `len` bits, in the low bits of a u128.
+    let mask = |len: u32| {
+        let bits = u32::from(bits).min(len);
+        let host = if bits == len {
+            0
+        } else {
+            (u128::MAX >> (128 - len)) >> bits
+        };
+        !host
+    };
+    match addr {
+        IpAddr::V4(a) => IpAddr::V4((u32::from(*a) & mask(32) as u32).into()),
+        IpAddr::V6(a) => IpAddr::V6((u128::from(*a) & mask(128)).into()),
     }
 }
 
