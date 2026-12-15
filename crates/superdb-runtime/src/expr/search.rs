@@ -1,7 +1,8 @@
 //! Searching values for strings and search terms (Go's
 //! `runtime/expr/search.go`), matching strings (Go's `stringMatch` in
-//! `matcher.go`), and the string matchers of `matcher.go` with the
-//! helpers they use from `runtime/sam/expr/filter.go`.
+//! `matcher.go`), and the string matchers of `matcher.go`.  Keyword
+//! search ignores case as a regexp search does, which Go's doesn't quite
+//! (see [`ContainsFoldMatcher`]).
 //!
 //! Go's `NewRegexpMatcher` avoids the regexp engine for a pattern that is
 //! a literal, or a literal ignoring case, with substring searches that
@@ -38,7 +39,7 @@ pub trait StringMatcher: Send {
 
 /// Applies `pred` to the bytes of each string a [`StringMatcher`] tests
 /// (Go's loops over `matchLen` and `matchSlot`).
-fn match_each(vec: &StringVec, index: Option<&[u32]>, pred: impl Fn(&[u8]) -> bool) -> Bool {
+fn match_each(vec: &StringVec, index: Option<&[u32]>, mut pred: impl FnMut(&[u8]) -> bool) -> Bool {
     let n = index.map_or(vec.len(), |index| index.len() as u32);
     let mut out = Bool::new_false(n);
     let table = vec.table();
@@ -113,94 +114,154 @@ impl StringMatcher for LiteralMatcher {
 
 /// Go's `bytes.Contains`.
 fn contains_bytes(s: &[u8], lit: &[u8]) -> bool {
-    lit.is_empty() || s.windows(lit.len()).any(|w| w == lit)
+    memchr::memmem::find(s, lit).is_some()
 }
 
-/// Matches strings containing a literal, ignoring case as Go's
-/// `StringContainsFold` does (Go's `NewContainsFoldMatcher`).
-pub struct ContainsFoldMatcher {
-    lit: Vec<u8>,
+/// Matches strings containing a literal, ignoring case (Go's
+/// `NewContainsFoldMatcher`, for keyword search).
+///
+/// A string matches if the regular expression `(?i)` followed by the
+/// literal, quoted, matches it, i.e., if some run of its characters
+/// equals the literal's under Unicode simple case folding.  So a keyword
+/// search matches the same strings as a regexp search for the literal
+/// ignoring case.  Go's matcher (`StringContainsFold`) compares runs of
+/// the literal's length in bytes, so it misses case variants whose UTF-8
+/// encodings have another length: `search k` misses the Kelvin sign and
+/// `search s` the long s (a Go bug; see port/DIVERGENCES.md).
+pub struct ContainsFoldMatcher(Fold);
+
+/// How a [`ContainsFoldMatcher`] finds its literal.
+enum Fold {
+    /// A literal whose characters have no case variants outside ASCII
+    /// (e.g., no `k` or `s`): an ASCII case-insensitive search.
+    Ascii(Vec<u8>),
+    /// The regexp engine, on `(?i)` and the quoted literal.
+    Regexp(RegexpMatcher),
+    /// The literal's characters, compared one at a time, for a literal
+    /// too long for the regexp engine.
+    Scan(Vec<u32>),
 }
 
 impl ContainsFoldMatcher {
     /// A matcher for strings containing `lit`, ignoring case.
     pub fn new(lit: &str) -> ContainsFoldMatcher {
-        ContainsFoldMatcher {
-            lit: lit.as_bytes().to_vec(),
-        }
+        let fold = if lit.bytes().all(|b| b.is_ascii() && !b"kKsS".contains(&b)) {
+            Fold::Ascii(lit.to_ascii_lowercase().into_bytes())
+        } else {
+            match Regexp::compile(&format!("(?i){}", quote_meta(lit))) {
+                Ok(re) => Fold::Regexp(RegexpMatcher(re)),
+                Err(_) => Fold::Scan(lit.chars().map(u32::from).collect()),
+            }
+        };
+        ContainsFoldMatcher(fold)
     }
 }
 
 impl StringMatcher for ContainsFoldMatcher {
     fn match_strings(&self, vec: &StringVec, index: Option<&[u32]>) -> Bool {
-        match_each(vec, index, |s| string_contains_fold(s, &self.lit))
+        match &self.0 {
+            Fold::Ascii(lit) => {
+                let finder = memchr::memmem::Finder::new(lit);
+                let mut lower = Vec::new();
+                match_each(vec, index, |s| {
+                    lower.clear();
+                    lower.extend(s.iter().map(u8::to_ascii_lowercase));
+                    finder.find(&lower).is_some()
+                })
+            }
+            Fold::Regexp(m) => m.match_strings(vec, index),
+            Fold::Scan(lit) => match_each(vec, index, |s| contains_fold_scan(s, lit)),
+        }
     }
 }
 
-/// Go's `StringContainsFold` (in `runtime/sam/expr/filter.go`): whether
-/// some run of `b.len()` bytes of `a`, starting at any byte, equals `b`
-/// ignoring case as Go's `strings.EqualFold` does.  Since the runs have
-/// `b`'s length in bytes, a case variant whose UTF-8 encoding has another
-/// length (e.g., the Kelvin sign for "k") never matches.
-pub fn string_contains_fold(a: &[u8], b: &[u8]) -> bool {
-    if b.len() > a.len() {
-        return false;
+/// Go's `regexp.QuoteMeta`: `s` with its regexp metacharacters escaped.
+fn quote_meta(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
     }
-    (0..=a.len() - b.len()).any(|i| equal_fold(&a[i..i + b.len()], b))
+    out
+}
+
+/// Whether some run of the characters of `s` (each invalid byte read as
+/// U+FFFD, as Go's regexps read it) equals `lit` under simple case
+/// folding.
+fn contains_fold_scan(s: &[u8], lit: &[u32]) -> bool {
+    let mut start = 0;
+    loop {
+        let mut pos = start;
+        let mut matched = true;
+        for &r in lit {
+            if pos == s.len() {
+                return false;
+            }
+            let (c, n) = decode_rune(&s[pos..]);
+            if !fold_eq(c, r) {
+                matched = false;
+                break;
+            }
+            pos += n;
+        }
+        if matched {
+            return true;
+        }
+        if start == s.len() {
+            return false;
+        }
+        start += decode_rune(&s[start..]).1;
+    }
+}
+
+/// Whether runes `a` and `b` are equal under simple case folding (i.e.,
+/// one is in the other's `SimpleFold` orbit).
+fn fold_eq(a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    if a < 0x80 && b < 0x80 && !b"kKsS".contains(&(a as u8)) {
+        return (a as u8).eq_ignore_ascii_case(&(b as u8));
+    }
+    let mut f = superdb_regexp::unicode::simple_fold(a);
+    while f != a {
+        if f == b {
+            return true;
+        }
+        f = superdb_regexp::unicode::simple_fold(f);
+    }
+    false
 }
 
 /// Go's `utf8.DecodeRune`: the rune at the start of `b` and its length in
 /// bytes, or U+FFFD and 1 for an invalid encoding (`b` must not be empty).
 fn decode_rune(b: &[u8]) -> (u32, usize) {
-    let n = match b[0] {
-        0..=0x7f => return (u32::from(b[0]), 1),
-        0xc2..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf4 => 4,
+    let b0 = b[0];
+    if b0 < 0x80 {
+        return (u32::from(b0), 1);
+    }
+    // The length, the bits of the first byte, and the range of the
+    // second byte, which excludes overlong encodings, surrogates and
+    // runes past U+10FFFF.
+    let (n, bits, lo, hi) = match b0 {
+        0xc2..=0xdf => (2, b0 & 0x1f, 0x80, 0xbf),
+        0xe0 => (3, b0 & 0x0f, 0xa0, 0xbf),
+        0xe1..=0xec | 0xee..=0xef => (3, b0 & 0x0f, 0x80, 0xbf),
+        0xed => (3, b0 & 0x0f, 0x80, 0x9f),
+        0xf0 => (4, b0 & 0x07, 0x90, 0xbf),
+        0xf1..=0xf3 => (4, b0 & 0x07, 0x80, 0xbf),
+        0xf4 => (4, b0 & 0x07, 0x80, 0x8f),
         _ => return (0xfffd, 1),
     };
-    match b.get(..n).map(std::str::from_utf8) {
-        Some(Ok(s)) => (s.chars().next().map_or(0xfffd, u32::from), n),
-        _ => (0xfffd, 1),
+    if b.len() < n || !(lo..=hi).contains(&b[1]) || b[2..n].iter().any(|&c| c & 0xc0 != 0x80) {
+        return (0xfffd, 1);
     }
-}
-
-/// Go's `strings.EqualFold`: whether `s` and `t`, read as UTF-8 (each
-/// invalid byte as U+FFFD), are equal under simple Unicode case folding.
-pub fn equal_fold(s: &[u8], t: &[u8]) -> bool {
-    let (mut s, mut t) = (s, t);
-    while !s.is_empty() && !t.is_empty() {
-        let (mut sr, ss) = decode_rune(s);
-        let (mut tr, ts) = decode_rune(t);
-        s = &s[ss..];
-        t = &t[ts..];
-        if tr == sr {
-            continue;
-        }
-        // Make sr < tr to simplify what follows.
-        if tr < sr {
-            std::mem::swap(&mut tr, &mut sr);
-        }
-        // Fast check for ASCII.
-        if tr < 0x80 {
-            // ASCII only, sr/tr must be upper/lower case.
-            if (u32::from(b'A')..=u32::from(b'Z')).contains(&sr) && tr == sr + 32 {
-                continue;
-            }
-            return false;
-        }
-        // General case.  SimpleFold(x) returns the next equivalent rune
-        // > x or wraps around to smaller values.
-        let mut r = superdb_regexp::unicode::simple_fold(sr);
-        while r != sr && r < tr {
-            r = superdb_regexp::unicode::simple_fold(r);
-        }
-        if r == tr {
-            continue;
-        }
-        return false;
-    }
-    s.is_empty() && t.is_empty()
+    let r = b[1..n]
+        .iter()
+        .fold(u32::from(bits), |r, &c| (r << 6) | u32::from(c & 0x3f));
+    (r, n)
 }
 
 /// Go's `matchStrings`: applies `m` to `vec`, which must be a vector of
@@ -479,32 +540,112 @@ impl super::Evaluator for StringMatch {
 mod tests {
     use super::*;
 
-    #[test]
-    fn equal_fold_matches_go() {
-        // Results of Go's strings.EqualFold.
-        assert!(equal_fold(b"Go", b"GO"));
-        assert!(equal_fold("σας".as_bytes(), "ΣΑΣ".as_bytes()));
-        assert!(equal_fold("ς".as_bytes(), "Σ".as_bytes()));
-        // The Kelvin sign folds to k, though its encoding is longer.
-        assert!(equal_fold("\u{212a}".as_bytes(), b"k"));
-        assert!(equal_fold("ſ".as_bytes(), b"S"));
-        // Dotted capital I has no simple fold.
-        assert!(!equal_fold("İ".as_bytes(), b"i"));
-        assert!(!equal_fold(b"ab", b"a"));
-        assert!(!equal_fold(b"a", b"b"));
-        // An invalid byte reads as U+FFFD.
-        assert!(equal_fold(b"\xff", "\u{fffd}".as_bytes()));
-        assert!(!equal_fold(b"\xff\xff", "\u{fffd}".as_bytes()));
+    /// The strings of `strs` that `m` matches.
+    fn matches(m: &dyn StringMatcher, strs: &[&[u8]]) -> Vec<bool> {
+        let mut table = superdb_vector::BytesTable::default();
+        for s in strs {
+            table.append(s);
+        }
+        let v = StringVec::new(table);
+        let out = m.match_strings(&v, None);
+        (0..v.len()).map(|i| out.is_set(i)).collect()
     }
 
+    /// Keyword search matches case variants of any length (unlike Go's,
+    /// which misses the ones whose encodings have another length).
     #[test]
-    fn contains_fold_compares_runs_of_the_literal_length() {
-        assert!(string_contains_fold(b"xKy", b"k"));
-        assert!(string_contains_fold("xky".as_bytes(), "K".as_bytes()));
-        // Go's StringContainsFold misses a case variant of another length.
-        assert!(!string_contains_fold("x\u{212a}y".as_bytes(), b"k"));
-        assert!(string_contains_fold(b"abc", b""));
-        assert!(!string_contains_fold(b"", b"a"));
+    fn contains_fold_matches_case_variants() {
+        let strs: &[&[u8]] = &[
+            b"xky",
+            b"XKY",
+            "x\u{212a}y".as_bytes(),
+            "\u{17f}".as_bytes(),
+            b"S",
+            "\u{1e9e}".as_bytes(),
+            "\u{df}".as_bytes(),
+            "\u{3c3}\u{3c2}".as_bytes(),
+            b"\xffk",
+            b"",
+        ];
+        let m = |lit: &str| matches(&ContainsFoldMatcher::new(lit), strs);
+        let t = true;
+        let f = false;
+        assert_eq!(m("k"), [t, t, t, f, f, f, f, f, t, f]);
+        assert_eq!(m("xKy"), [t, t, t, f, f, f, f, f, f, f]);
+        assert_eq!(m("s"), [f, f, f, t, t, f, f, f, f, f]);
+        assert_eq!(m("ß"), [f, f, f, f, f, t, t, f, f, f]);
+        assert_eq!(m("ΣΣ"), [f, f, f, f, f, f, f, t, f, f]);
+        assert_eq!(m("y"), [t, t, t, f, f, f, f, f, f, f]);
+        assert_eq!(m(""), [t; 10]);
+        // An invalid byte reads as U+FFFD.
+        assert_eq!(m("\u{fffd}k"), [f, f, f, f, f, f, f, f, t, f]);
+    }
+
+    /// The three ways of matching agree.
+    #[test]
+    fn contains_fold_paths_agree() {
+        let alphabet = [
+            "a", "A", "k", "K", "\u{212a}", "s", "S", "\u{17f}", "\u{df}", "\u{1e9e}", "\u{3a3}",
+            "\u{3c3}", "\u{3c2}", "\u{130}", "i", "\u{fffd}", ".",
+        ];
+        let mut seed = 0x9e3779b97f4a7c15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..300 {
+            let lit: String = (0..1 + next(3))
+                .map(|_| alphabet[next(alphabet.len())])
+                .collect();
+            let mut strs: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..20 {
+                let mut s: Vec<u8> = (0..next(6))
+                    .flat_map(|_| alphabet[next(alphabet.len())].bytes())
+                    .collect();
+                if next(4) == 0 {
+                    s.insert(next(s.len() + 1), 0xff);
+                }
+                strs.push(s);
+            }
+            let strs: Vec<&[u8]> = strs.iter().map(|s| &s[..]).collect();
+            let regexp = Regexp::compile(&format!("(?i){}", quote_meta(&lit))).unwrap();
+            let want = matches(&RegexpMatcher(regexp), &strs);
+            let scan = ContainsFoldMatcher(Fold::Scan(lit.chars().map(u32::from).collect()));
+            assert_eq!(matches(&scan, &strs), want, "{lit:?} on {strs:?}");
+            assert_eq!(
+                matches(&ContainsFoldMatcher::new(&lit), &strs),
+                want,
+                "{lit:?}"
+            );
+        }
+    }
+
+    /// decode_rune reads runes as Go's utf8.DecodeRune does.
+    #[test]
+    fn decode_rune_matches_go() {
+        for r in (0..0x11_0000).filter_map(char::from_u32) {
+            let mut buf = [0; 4];
+            let s = r.encode_utf8(&mut buf);
+            assert_eq!(decode_rune(s.as_bytes()), (u32::from(r), s.len()));
+        }
+        let invalid: &[&[u8]] = &[
+            b"\x80",
+            b"\xc0\x80",
+            b"\xc1\xbf",
+            b"\xe0\x80\x80",
+            b"\xed\xa0\x80",
+            b"\xf0\x80\x80\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xf5\x80\x80\x80",
+            b"\xe2\x84",
+            b"\xe2\x28\xaa",
+            b"\xff",
+        ];
+        for b in invalid {
+            assert_eq!(decode_rune(b), (0xfffd, 1), "{b:?}");
+        }
     }
 
     #[test]

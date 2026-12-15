@@ -25,7 +25,7 @@
 //! | [`predicatewalk`] | `PredicateWalk` in `logic.go`                 |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`sortcmp`]    | `sortcmp.go`                                     |
-//! | [`search`]     | `search.go`, `matcher.go`, and `StringContainsFold` in `runtime/sam/expr/filter.go` |
+//! | [`search`]     | `search.go`, `matcher.go`                        |
 //! | [`slice`]      | `slice.go`                                       |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
 //! | [`typeassert`] | `typeassert.go`                                  |

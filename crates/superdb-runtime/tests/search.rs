@@ -4,12 +4,20 @@
 //! `like`, which compile to regexp and string matches; and match
 //! expressions with the type assertions of their cases.
 //!
-//! The values mix strings with Unicode case variants (the Kelvin sign,
-//! the long s, dotted and dotless i, sigmas), strings that look like
-//! numbers, IPs and times, strings with regexp metacharacters, and every
-//! primitive type, nested in records, arrays, sets, maps, unions,
-//! options, errors and named types.  Inputs are hundreds of rows, so they
-//! run in several batches, and a batch's vectors mix types.
+//! The values mix strings with Unicode case variants (the long s, ß and
+//! ẞ, dotted and dotless i, sigmas), strings that look like numbers, IPs
+//! and times, strings with regexp metacharacters, and every primitive
+//! type, nested in records, arrays, sets, maps, unions, options, errors
+//! and named types.  Inputs are hundreds of rows, so they run in several
+//! batches, and a batch's vectors mix types.  The Kelvin sign, which the
+//! SUP reader normalizes to K, has a test of its own ([`kelvin_sign`]),
+//! which builds its strings from bytes.
+//!
+//! Rust's keyword search matches case variants whose UTF-8 encodings
+//! have another length (`search s` matches "ſ"), as Go's regexp search
+//! does but Go's keyword search doesn't (port/DIVERGENCES.md).  For
+//! those terms, Go runs the regexp search `/(?i)term/` instead (see
+//! [`go_term`]).
 //!
 //! Every query is compiled by Go (`super compile`, as the ztest runner
 //! does), run by Go on the same input, and run on the Rust runtime.
@@ -99,9 +107,9 @@ fn run(main: &dag::Main, input: &str) -> Result<Vec<String>, String> {
 
 /// Primitive values and small containers.
 const ATOMS: &[&str] = &[
-    // Strings with case variants of different UTF-8 lengths (the Kelvin
-    // sign K, the long s ſ, dotted İ and dotless ı), sigmas, ß, and
-    // combining characters.
+    // Strings with case variants (the long s ſ, whose UTF-8 is longer
+    // than s's, dotted İ and dotless ı, ß and ẞ), sigmas, and combining
+    // characters.
     r#""foo""#,
     r#""FOO bar""#,
     r#""Foo""#,
@@ -109,6 +117,8 @@ const ATOMS: &[&str] = &[
     r#""xky""#,
     r#""XKY""#,
     r#""ſ""#,
+    r#""xſy""#,
+    r#""STRAẞE""#,
     r#""S""#,
     r#""mass""#,
     r#""maß""#,
@@ -390,12 +400,61 @@ const LIKES: &[&str] = &[
     "a%b%",
 ];
 
-/// The queries for one seed: a few of each kind.
-fn queries(r: &mut Rng) -> Vec<String> {
+/// A query run as is by both Rust and Go.
+fn same(q: String) -> (String, String) {
+    (q.clone(), q)
+}
+
+/// A search term as Go's query gives it: a keyword with a letter whose
+/// case variants include one of another UTF-8 length (e.g., `s`, whose
+/// variants include ſ) becomes the regexp search `/(?i)term/`, which
+/// matches what Rust's keyword search matches; Go's keyword search misses
+/// those variants (port/DIVERGENCES.md, "search: keywords miss case
+/// variants of another length").
+fn go_term(term: &str) -> String {
+    let odd = |c: char| {
+        let r = u32::from(c);
+        let mut f = superdb_regexp::unicode::simple_fold(r);
+        while f != r {
+            if char::from_u32(f).is_some_and(|f| f.len_utf8() != c.len_utf8()) {
+                return true;
+            }
+            f = superdb_regexp::unicode::simple_fold(f);
+        }
+        false
+    };
+    if term.chars().all(char::is_alphabetic) && term.chars().any(odd) {
+        format!("/(?i){term}/")
+    } else {
+        term.to_string()
+    }
+}
+
+/// A search for `terms` joined by `op` in Rust's query and Go's (see
+/// [`go_term`]), after `prefix`, which is an operator before the search
+/// or `not ` after it.
+fn search(prefix: &str, terms: &[&str], op: &str) -> (String, String) {
+    let rust: Vec<String> = terms.iter().map(|t| t.to_string()).collect();
+    let go: Vec<String> = terms.iter().map(|t| go_term(t)).collect();
+    // A regexp can't follow another term without an operator.
+    let go_op = if op == " " { " and " } else { op };
+    let (before, not) = match prefix.strip_suffix("not ") {
+        Some(before) => (before, "not "),
+        None => (prefix, ""),
+    };
+    (
+        format!("{before}search {not}{}", rust.join(op)),
+        format!("{before}search {not}{}", go.join(go_op)),
+    )
+}
+
+/// The queries for one seed, each in Rust's form and Go's: a few of each
+/// kind.
+fn queries(r: &mut Rng) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for _ in 0..6 {
         let t = TERMS[r.below(TERMS.len())];
-        out.push(format!("search {t}"));
+        out.push(search("", &[t], ""));
     }
     // Several terms, and a term searching one field.
     let (t1, t2) = (TERMS[r.below(TERMS.len())], TERMS[r.below(TERMS.len())]);
@@ -406,25 +465,25 @@ fn queries(r: &mut Rng) -> Vec<String> {
     } else {
         t2
     };
-    out.push(format!("search {t1} or {t2}"));
-    out.push(format!("search {t1} {t2}"));
-    out.push(format!("search not {t1}"));
+    out.push(search("", &[t1, t2], " or "));
+    out.push(search("", &[t1, t2], " "));
+    out.push(search("not ", &[t1], ""));
     // A search after a filter, whose output selects some of the values of
     // its input.
     let t3 = TERMS[r.below(TERMS.len())];
-    out.push(format!("where grep(\"o\", this) | search {t3}"));
-    out.push(format!("where not grep(\"(?i)k\", this) | search {t3}"));
+    out.push(search("where grep(\"o\", this) | ", &[t3], ""));
+    out.push(search("where not grep(\"(?i)k\", this) | ", &[t3], ""));
     for _ in 0..3 {
         let p = PATTERNS[r.below(PATTERNS.len())];
-        out.push(format!(
+        out.push(same(format!(
             "values {{g:grep(\"{p}\", this),ga:grep(\"{p}\", a),m:a ~ \"{p}\",t:this ~ \"{p}\"}}"
-        ));
+        )));
     }
     for _ in 0..2 {
         let p = LIKES[r.below(LIKES.len())];
-        out.push(format!(
+        out.push(same(format!(
             "values {{l:a like \"{p}\",n:a not like \"{p}\",t:this like \"{p}\"}}"
-        ));
+        )));
     }
     out
 }
@@ -451,13 +510,14 @@ fn expected_difference(query: &str, want: &str, got: &str) -> bool {
     query.contains("x{D800}") && want.replace(":true", ":false") == got.replace(":true", ":false")
 }
 
-/// Checks each of `queries` on `input` against Go.  Each Go failure
-/// (e.g., a panic) is a difference to explain, as are differences in
-/// the output.
-fn check(sup: &Path, input: &[String], queries: &[String]) -> Vec<String> {
+/// Checks each of `queries` on `input` against Go: the Rust runtime runs
+/// the first query of each pair, compiled by Go, and Go runs the second.
+/// Each Go failure (e.g., a panic) is a difference to explain, as are
+/// differences in the output.
+fn check(sup: &Path, input: &[String], queries: &[(String, String)]) -> Vec<String> {
     let text = format!("{PRELUDE}{}", input.join("\n"));
     let mut failures = Vec::new();
-    for query in queries {
+    for (query, go_query) in queries {
         let main = match compile(sup, query) {
             Ok(m) => m,
             Err(e) => {
@@ -472,7 +532,7 @@ fn check(sup: &Path, input: &[String], queries: &[String]) -> Vec<String> {
                 continue;
             }
         };
-        let want = match run_go(sup, &["-s", "-c", query, "-"], &text) {
+        let want = match run_go(sup, &["-s", "-c", go_query, "-"], &text) {
             Ok(out) => out.lines().map(String::from).collect::<Vec<_>>(),
             Err(e) => {
                 failures.push(format!(
@@ -497,7 +557,7 @@ fn check(sup: &Path, input: &[String], queries: &[String]) -> Vec<String> {
                     .position(|(g, w)| g != w)
                     .unwrap_or(got.len().min(want.len()));
                 failures.push(format!(
-                    "{query}: {} rows, want {}; first difference at {i}:\nwant: {:?}\ngot:  {:?}",
+                    "{query} (Go: {go_query}): {} rows, want {}; first difference at {i}:\nwant: {:?}\ngot:  {:?}",
                     got.len(),
                     want.len(),
                     want.get(i),
@@ -534,7 +594,7 @@ fn check_seeds(seeds: std::ops::Range<u64>, n: usize) {
             std::thread::spawn(move || {
                 let mut r = Rng(seed * 7919 + 1);
                 let mut qs = queries(&mut r);
-                qs.extend(FIXED_QUERIES.iter().map(|q| q.to_string()));
+                qs.extend(FIXED_QUERIES.iter().map(|q| same(q.to_string())));
                 check(&sup, &rows(seed, n), &qs)
             })
         })
@@ -568,14 +628,18 @@ fn every_term_on_every_atom() {
     let input: Vec<String> = ATOMS.iter().map(|a| format!("{{a:{a}}}")).collect();
     // A search is a filter, so each term's matches are compared as the
     // rows it keeps.
-    let mut queries: Vec<String> = TERMS.iter().map(|t| format!("search {t}")).collect();
+    let mut queries: Vec<(String, String)> = TERMS.iter().map(|t| search("", &[t], "")).collect();
     queries.extend(
         PATTERNS
             .iter()
-            .map(|p| format!("values {{g:grep(\"{p}\", this),m:a ~ \"{p}\"}}")),
+            .map(|p| same(format!("values {{g:grep(\"{p}\", this),m:a ~ \"{p}\"}}"))),
     );
-    queries.extend(LIKES.iter().map(|p| format!("values {{l:a like \"{p}\"}}")));
-    queries.extend(FIXED_QUERIES.iter().map(|q| q.to_string()));
+    queries.extend(
+        LIKES
+            .iter()
+            .map(|p| same(format!("values {{l:a like \"{p}\"}}"))),
+    );
+    queries.extend(FIXED_QUERIES.iter().map(|q| same(q.to_string())));
     let failures = check(&sup, &input, &queries);
     assert!(
         failures.is_empty(),
@@ -583,4 +647,114 @@ fn every_term_on_every_atom() {
         failures.len(),
         failures[..failures.len().min(40)].join("\n\n")
     );
+}
+
+/// The Kelvin sign (U+212A), a case variant of k whose UTF-8 is longer.
+/// The SUP reader normalizes it to K, so the strings are cast from bytes:
+/// "xKy" with the Kelvin sign, the sign alone, "xſy", "STRAẞE", "maß" and
+/// ASCII "xky" and "XKY".
+const KELVIN_INPUT: &str = "{b:0x78e284aa79}\n{b:0xe284aa}\n{b:0x78c5bf79}\n\
+     {b:0x53545241e1ba9e45}\n{b:0x6d61c39f}\n{b:0x786b79}\n{b:0x584b59}";
+
+/// Searches, grep, `~` and `like` on strings with the Kelvin sign, against
+/// Go, and Rust's keyword search pinned to match case variants of any
+/// length.
+#[test]
+fn kelvin_sign() {
+    let Some(sup) = go_super() else {
+        eprintln!("SUPER not set; skipping");
+        return;
+    };
+    let cast = "values {a:b::string} | ";
+    let input: Vec<String> = KELVIN_INPUT.lines().map(String::from).collect();
+    let mut queries: Vec<(String, String)> = ["k", "K", "xky", "s", "S", "ß", "kx", "y"]
+        .iter()
+        .map(|t| search(cast, &[t], ""))
+        .collect();
+    for q in [
+        "search /(?i)k/",
+        "search /(?i)xky/",
+        "search /k/",
+        "search *K*",
+        "search /(?i)s/",
+        "values {g:grep(\"k\", a),gi:grep(\"(?i)k\", this),m:a ~ \"(?i)xky\",n:a ~ \"k\",l:a like \"%k%\",u:upper(a),w:lower(a)}",
+    ] {
+        queries.push(same(format!("{cast}{q}")));
+    }
+    let failures = check(&sup, &input, &queries);
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    // Rust's keyword search, pinned.
+    let text = format!("{PRELUDE}{KELVIN_INPUT}");
+    let pinned: [(&str, &[&str]); 3] = [
+        (
+            "k",
+            &["\"x\u{212a}y\"", "\"\u{212a}\"", "\"xky\"", "\"XKY\""],
+        ),
+        ("s", &["\"x\u{17f}y\"", "\"STRA\u{1e9e}E\""]),
+        ("\u{df}", &["\"STRA\u{1e9e}E\"", "\"ma\u{df}\""]),
+    ];
+    for (term, want) in pinned {
+        let query = format!("{cast}search {term} | values a");
+        let got = run(&compile(&sup, &query).unwrap(), &text).unwrap();
+        assert_eq!(got, want, "{query}");
+    }
+}
+
+/// Compiles `query` with the Rust compiler, runs it on the Rust runtime
+/// with `input` on standard input, and returns its output as SUP lines.
+fn run_rust_compiled(query: &str, input: &str) -> Vec<String> {
+    use superdb_compiler::{compiler, parser};
+    let ast = parser::parse_text(query).expect("parsing");
+    let env = compiler::Environment {
+        dynamic: true,
+        ..Default::default()
+    };
+    let mut main = compiler::analyze(&ast, &env, false).expect("analyzing");
+    compiler::optimize(&mut main, &env, 1).expect("optimizing");
+    run(&main, input).expect("running")
+}
+
+/// Go bugs that Rust fixes, which the queries above avoid: Go fails or
+/// gives a wrong result, and Rust gives the right one.
+#[test]
+fn go_bugs_fixed() {
+    let Some(sup) = go_super() else {
+        eprintln!("SUPER not set; skipping");
+        return;
+    };
+    // grep panics on a pattern of a named string type
+    // (port/DIVERGENCES.md, "grep: a pattern of a named string type
+    // panics").
+    let query = "values grep(a, \"x\")";
+    let input = "type mystr=string\n{a:\"x\"::mystr}\n{a:\"y\"::mystr}";
+    assert!(
+        run_go(&sup, &["-s", "-c", query, "-"], input).is_err(),
+        "Go no longer fails on {query}; check port/DIVERGENCES.md"
+    );
+    let got = run(&compile(&sup, query).unwrap(), input).unwrap();
+    assert_eq!(got, ["true", "false"], "{query}");
+
+    // Go's glob turns each byte of a non-ASCII character into a character
+    // (port/DIVERGENCES.md, "compiler: globs with non-ASCII characters
+    // match nothing"), so these queries run through the Rust compiler.
+    let input = "{s:\"ſ\"}\n{s:\"aſb\"}\n{s:\"x\"}";
+    let go = run_go(&sup, &["-s", "-c", "search *ſ*", "-"], input).unwrap();
+    assert_eq!(
+        go, "",
+        "Go now matches search *ſ*; check port/DIVERGENCES.md"
+    );
+    let got = run_rust_compiled("from 'stdio:stdin' | search *ſ*", input);
+    assert_eq!(got, ["{s:\"ſ\"}", "{s:\"aſb\"}"]);
+    let got = run_rust_compiled("from 'stdio:stdin' | search a*b", input);
+    assert_eq!(got, ["{s:\"aſb\"}"]);
+
+    // Go's optimizer makes a regexp match of a surrogate escape a match of
+    // U+FFFD (port/DIVERGENCES.md, "optimizer: a regexp match of a
+    // surrogate escape becomes a match of U+FFFD").
+    let query = "values this ~ \"\\\\x{D800}\"";
+    let input = "\"\\ufffd\"";
+    let go = run_go(&sup, &["-s", "-c", query, "-"], input).unwrap();
+    assert_eq!(go.trim_end(), "true", "Go now gives false for {query}");
+    let got = run_rust_compiled(&format!("from 'stdio:stdin' | {query}"), input);
+    assert_eq!(got, ["false"], "{query}");
 }
