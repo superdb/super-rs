@@ -45,7 +45,7 @@ fn crafted_bsup_footer_sizes() {
         ),
         (
             patch(footer + 22, 1 << 63),
-            "out-of-range value: footer zone maps: found -9223372036854775808, max 104857600",
+            "out-of-range value: footer zone maps: found 9223372036854775808, max 104857600",
         ),
         (
             patch(footer + 30, 1 << 62),

@@ -2572,3 +2572,20 @@ differences.
   twice is read twice).
 - Why: standard input can't be reread.
 - Where: `crates/superdb-runtime/src/exec.rs` (`open_reader`).
+
+## bsup: an out-of-range size of 2^63 or more prints as negative (Go bug, fixed in Rust)
+
+- What: a BSUP size field of 2^63 or more is reported as a negative
+  number.  Setting the super footer's zone-map size (the u64 at offset
+  22 of the footer) to 2^63 in a BSUP file and running `super -s
+  bad.bsup` gives in Go:
+
+      bad.bsup: out-of-range value: footer zone maps: found -9223372036854775808, max 104857600
+
+  Rust reports the size read, "found 9223372036854775808".
+- Why: Go's `checkSize` takes the unsigned size converted to `int`,
+  which wraps.  The check itself still fails, as it should; only the
+  number printed is wrong.
+- Where: `crates/super/src/typer.rs` (`check_size`); Go's
+  `bsup/header.go` (`checkSize`).  Checked by `crafted_bsup_footer_sizes`
+  in `crates/super/tests/cli.rs`.  Not yet fixed in Go.

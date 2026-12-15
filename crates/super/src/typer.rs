@@ -186,13 +186,13 @@ const MAX_SUPER_FRAME_SIZE: u64 = 256 * 2 * 1024 * 1024 * 1024;
 const SUPER_FOOTER_SIZE: usize = 38;
 
 /// Go's `bsup.checkSize`: an error for a size read from a file that's
-/// larger than `max`.  Go converts the unsigned size to an int, so a size
-/// of 2^63 or more reads as negative.
+/// larger than `max`.  Go converts the unsigned size to an int, so it
+/// prints a size of 2^63 or more as negative; this prints the size read
+/// (see port/DIVERGENCES.md).
 fn check_size(what: &str, size: u64, max: u64) -> Result<(), String> {
     if size > max {
         return Err(format!(
-            "out-of-range value: {what}: found {}, max {max}",
-            size as i64
+            "out-of-range value: {what}: found {size}, max {max}"
         ));
     }
     Ok(())
