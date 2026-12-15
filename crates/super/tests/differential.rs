@@ -1,0 +1,448 @@
+//! The Rust `super` command against Go's on a corpus of command lines.
+//!
+//! Each case runs both binaries with the same arguments and standard
+//! input, each in its own copy of a directory of input files, and
+//! compares their standard output, standard error, exit status, and any
+//! files the case names as outputs.  The cases cover input and output
+//! formats, flag combinations, flag and usage errors, standard input
+//! versus files, several inputs, and `-c` versus `-I`.
+//!
+//! The Go binary is `$SUPER`.  Without `SUPER` the test reports that it
+//! skipped and passes.  `DIFF_FILTER`, if set, keeps only the cases whose
+//! name contains it.
+//!
+//! Queries here use only what the Rust runtime supports: a case that
+//! fails because the runtime lacks an operator or function belongs in
+//! the ztests, not here.  Queries that fork (fork, switch, multiple
+//! outputs) are left out because of the known hang in Go's and Rust's
+//! done handling through routers.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// One command line.
+struct Case {
+    name: &'static str,
+    args: &'static [&'static str],
+    /// Standard input, or `None` for an empty one.
+    stdin: Option<&'static str>,
+    /// Files the command writes, compared after it exits.
+    outputs: &'static [&'static str],
+    /// Why the outputs differ, for a difference port/DIVERGENCES.md
+    /// lists.  The case passes if they differ only in standard output.
+    expected_stdout_diff: Option<&'static str>,
+    /// Standard output is BSUP, compared as the values it holds (decoded
+    /// by Go's `super -s`) rather than byte for byte (see "BSUP of
+    /// constant vectors" in port/DIVERGENCES.md).
+    bsup_stdout: bool,
+}
+
+const fn case(name: &'static str, args: &'static [&'static str]) -> Case {
+    Case {
+        name,
+        args,
+        stdin: None,
+        outputs: &[],
+        expected_stdout_diff: None,
+        bsup_stdout: false,
+    }
+}
+
+const fn stdin(name: &'static str, args: &'static [&'static str], input: &'static str) -> Case {
+    Case {
+        name,
+        args,
+        stdin: Some(input),
+        outputs: &[],
+        expected_stdout_diff: None,
+        bsup_stdout: false,
+    }
+}
+
+const fn writes(
+    name: &'static str,
+    args: &'static [&'static str],
+    outputs: &'static [&'static str],
+) -> Case {
+    Case {
+        name,
+        args,
+        stdin: None,
+        outputs,
+        expected_stdout_diff: None,
+        bsup_stdout: false,
+    }
+}
+
+/// The input files every case can read, by name.
+const FILES: &[(&str, &str)] = &[
+    (
+        "a.sup",
+        "{a:1,s:\"one\"}\n{a:2,s:\"two\"}\n{a:3,s:\"three\"}\n",
+    ),
+    ("b.sup", "{b:\"x\"}\n{b:\"y\"}\n"),
+    ("mixed.sup", "1\n\"foo\"\n{x:1}\n[1,2]\nnull\n"),
+    ("c.json", "{\"a\":1,\"b\":[1,2]}\n{\"a\":2,\"b\":null}\n"),
+    ("d.csv", "a,b\n1,foo\n2,bar\n"),
+    ("e.tsv", "a\tb\n1\tfoo\n2\tbar\n"),
+    ("f.jsonl", "{\"x\":1}\n{\"x\":2}\n"),
+    ("g.txt", "hello\nworld\n"),
+    ("bad.sup", "{a:1}\n{a:\n"),
+    ("q.spq", "where a >= 2\n"),
+    ("q2.spq", "| sort -r a\n"),
+    ("empty.sup", ""),
+];
+
+const CASES: &[Case] = &[
+    // Help, usage, and version.
+    case("help", &["-h"]),
+    case("help-long", &["-help"]),
+    case("no-args", &[]),
+    case("hidden-help", &["-hidden", "-h"]),
+    case("compile-help", &["compile", "-h"]),
+    case("dev", &["dev"]),
+    case("dev-help", &["dev", "-h"]),
+    case("dev-bad", &["dev", "foo"]),
+    case("dev-vector", &["dev", "vector"]),
+    case("dev-vector-copy-help", &["dev", "vector", "copy", "-h"]),
+    case("dev-vector-copy-args", &["dev", "vector", "copy"]),
+    case(
+        "dev-vector-project-args",
+        &["dev", "vector", "project", "x"],
+    ),
+    case("help-subcommand", &["help"]),
+    case("help-compile", &["help", "compile"]),
+    // Flag errors.
+    case("undefined-flag", &["-x"]),
+    case("undefined-flag-dashdash", &["--nosuch"]),
+    case("flag-needs-arg", &["-f"]),
+    case("bad-format", &["-f", "nosuch", "-c", "values 1"]),
+    case("bad-pretty", &["-pretty", "z"]),
+    case("bad-bool", &["-s=maybe"]),
+    case("bad-sortmem", &["-sortmem", "0", "-c", "values 1"]),
+    case("bad-aggmem", &["-aggmem", "0", "-c", "values 1"]),
+    case("bad-aggmem-units", &["-aggmem", "1XB", "-c", "values 1"]),
+    case("bad-csv-delim", &["-csv.delim", "ab", "-c", "values 1"]),
+    case("j-and-s", &["-j", "-s", "-c", "values 1"]),
+    case("J-and-S", &["-J", "-S", "-c", "values 1"]),
+    case("static-dynamic", &["-static", "-dynamic", "-c", "values 1"]),
+    case("bad-input-format", &["-i", "nosuch", "a.sup"]),
+    case("C-without-query", &["-C", "a.sup"]),
+    case(
+        "subcommand-after-flags",
+        &["-s", "-c", "values 1", "compile"],
+    ),
+    case("bad-flag-syntax", &["---x"]),
+    // Queries and output formats.
+    Case {
+        name: "values-bsup-default",
+        args: &["-c", "values 1,{a:2}"],
+        stdin: None,
+        outputs: &[],
+        expected_stdout_diff: None,
+        bsup_stdout: true,
+    },
+    case("values-s", &["-s", "-c", "values 1,\"a\",{x:[1,2]}"]),
+    case("values-S", &["-S", "-c", "values {x:{y:1}}"]),
+    case("values-j", &["-j", "-c", "values {x:1,y:\"a\"}"]),
+    case("values-J", &["-J", "-c", "values {x:1,y:[1,2]}"]),
+    case("values-f-sup", &["-f", "sup", "-c", "values 1"]),
+    case("values-f-json", &["-f", "json", "-c", "values {a:1}"]),
+    case("values-f-jsup", &["-f", "jsup", "-c", "values {a:1}"]),
+    case("values-f-csv", &["-f", "csv", "-c", "values {a:1,b:\"x\"}"]),
+    case("values-f-tsv", &["-f", "tsv", "-c", "values {a:1,b:\"x\"}"]),
+    case("values-f-text", &["-f", "text", "-c", "values \"hi\", 1"]),
+    case(
+        "values-f-table",
+        &["-f", "table", "-c", "values {a:1,b:\"x\"}"],
+    ),
+    case("values-f-line", &["-f", "line", "-c", "values \"a\", 1"]),
+    case(
+        "values-f-zeek",
+        &["-f", "zeek", "-c", "values {a:1,b:\"x\"}"],
+    ),
+    case(
+        "values-pretty-0",
+        &["-s", "-pretty", "0", "-c", "values {a:{b:1}}"],
+    ),
+    case(
+        "values-pretty-2",
+        &["-s", "-pretty", "2", "-c", "values {a:{b:1}}"],
+    ),
+    case(
+        "values-noheader",
+        &["-f", "csv", "-noheader", "-c", "values {a:1}"],
+    ),
+    case(
+        "values-color-false",
+        &["-j", "-color=false", "-c", "values {a:1}"],
+    ),
+    // Inputs.
+    case("file-sup", &["-s", "a.sup"]),
+    case("file-two", &["-s", "a.sup", "b.sup"]),
+    case("file-json", &["-s", "c.json"]),
+    case("file-csv", &["-s", "d.csv"]),
+    case("file-tsv", &["-s", "e.tsv"]),
+    case("file-jsonl", &["-s", "f.jsonl"]),
+    case("file-mixed", &["-s", "mixed.sup"]),
+    case("file-empty", &["-s", "empty.sup"]),
+    case("file-i-line", &["-s", "-i", "line", "g.txt"]),
+    case(
+        "file-i-csv-delim",
+        &["-s", "-i", "csv", "-csv.delim", "\t", "e.tsv"],
+    ),
+    case("file-query", &["-s", "-c", "where a >= 2", "a.sup"]),
+    case("file-query-sort", &["-s", "-c", "sort -r a", "a.sup"]),
+    case("file-query-head", &["-s", "-c", "head 1", "a.sup", "b.sup"]),
+    case("file-query-count", &["-s", "-c", "count()", "a.sup"]),
+    case(
+        "file-query-from",
+        &["-s", "-c", "from a.sup | where a == 1"],
+    ),
+    case("file-missing", &["-s", "nosuch.sup"]),
+    case("file-missing-from", &["-s", "-c", "from nosuch.sup"]),
+    case(
+        "file-missing-e-false",
+        &["-s", "-e=false", "nosuch.sup", "a.sup"],
+    ),
+    case("file-bad", &["-s", "bad.sup"]),
+    case("file-dir", &["-s", "."]),
+    case("file-uri", &["-s", "file:a.sup"]),
+    case("file-dash-empty-stdin", &["-s", "-"]),
+    case("file-dynamic", &["-s", "-dynamic", "a.sup", "b.sup"]),
+    case("file-static", &["-s", "-static", "a.sup", "b.sup"]),
+    // Query files.
+    case("I-file", &["-s", "-I", "q.spq", "a.sup"]),
+    case("I-twice", &["-s", "-I", "q.spq", "-I", "q2.spq", "a.sup"]),
+    case(
+        "I-and-c",
+        &["-s", "-I", "q.spq", "-c", "| sort -r a", "a.sup"],
+    ),
+    case("I-missing", &["-s", "-I", "nosuch.spq", "a.sup"]),
+    case("parse-error", &["-s", "-c", "where (", "a.sup"]),
+    case("semantic-error", &["-s", "-c", "from nosuch_table"]),
+    case("query-as-arg-ambiguous", &["-s", "values 1"]),
+    // Standard input.
+    stdin("stdin-sup", &["-s", "-"], "{a:1}\n{a:2}\n"),
+    stdin("stdin-json", &["-s", "-"], "{\"a\":1}\n"),
+    stdin("stdin-csv", &["-s", "-i", "csv", "-"], "a,b\n1,2\n"),
+    stdin("stdin-and-file", &["-s", "a.sup", "-"], "{z:1}\n"),
+    stdin(
+        "stdin-query",
+        &["-s", "-c", "where a==2", "-"],
+        "{a:1}\n{a:2}\n",
+    ),
+    stdin("stdin-bad", &["-s", "-"], "{a:\n"),
+    stdin(
+        "stdin-undetectable",
+        &["-s", "-"],
+        "\x01\x02\x03 this is not data\n",
+    ),
+    // -C.
+    case(
+        "C-query",
+        &["-C", "-c", "from a.sup | where a > 1 | sort a"],
+    ),
+    case("compile-C", &["compile", "-C", "where a > 1 | sort a"]),
+    case(
+        "compile-C-dag",
+        &["compile", "-C", "-dag", "where a > 1 | sort a"],
+    ),
+    case(
+        "compile-C-dag-files",
+        &["compile", "-C", "-dag", "pass", "a.sup", "b.sup"],
+    ),
+    case(
+        "compile-C-O",
+        &["compile", "-C", "-O", "from a.sup | where a > 1 | sort a"],
+    ),
+    case(
+        "compile-C-P",
+        &["compile", "-C", "-P", "2", "from a.sup | sort a"],
+    ),
+    case("compile-ast-sup", &["compile", "-s", "values 1"]),
+    case("compile-dag-sup", &["compile", "-dag", "-s", "values 1"]),
+    case("compile-no-query", &["compile"]),
+    case("compile-parse-error", &["compile", "where ("]),
+    // Output files.
+    writes("o-file", &["-s", "-o", "out.sup", "a.sup"], &["out.sup"]),
+    writes(
+        "o-dir",
+        &["-s", "-o", "sub/dir/out.sup", "a.sup"],
+        &["sub/dir/out.sup"],
+    ),
+    writes("o-ext-json", &["-o", "out.json", "a.sup"], &["out.json"]),
+    writes("o-ext-jsonl", &["-o", "out.jsonl", "a.sup"], &["out.jsonl"]),
+    writes("o-ext-csv", &["-o", "out.csv", "a.sup"], &["out.csv"]),
+    writes(
+        "split",
+        &["-s", "-split", "out", "a.sup", "b.sup", "mixed.sup"],
+        &[
+            "out/0.sup",
+            "out/1.sup",
+            "out/2.sup",
+            "out/3.sup",
+            "out/4.sup",
+            "out/5.sup",
+            "out/6.sup",
+        ],
+    ),
+    writes(
+        "split-o",
+        &["-s", "-split", "out", "-o", "p", "a.sup", "b.sup"],
+        &["out/p-0.sup", "out/p-1.sup"],
+    ),
+    writes(
+        "splitsize",
+        &["-s", "-split", "out", "-splitsize", "1B", "a.sup"],
+        &["out/0.sup", "out/1.sup", "out/2.sup", "out/3.sup"],
+    ),
+    case(
+        "splitsize-without-split",
+        &["-s", "-splitsize", "1B", "a.sup"],
+    ),
+    case("o-dash", &["-s", "-o", "-", "a.sup"]),
+    Case {
+        name: "version",
+        args: &["-version"],
+        stdin: None,
+        outputs: &[],
+        expected_stdout_diff: Some("the version string (port/DIVERGENCES.md)"),
+        bsup_stdout: false,
+    },
+];
+
+#[test]
+fn super_matches_go() {
+    let Ok(go) = std::env::var("SUPER") else {
+        eprintln!("SUPER not set: skipping the differential test");
+        return;
+    };
+    let rust = PathBuf::from(env!("CARGO_BIN_EXE_super"));
+    let filter = std::env::var("DIFF_FILTER").unwrap_or_default();
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    for c in CASES.iter().filter(|c| c.name.contains(&filter)) {
+        ran += 1;
+        let mut g = run(Path::new(&go), c);
+        let mut r = run(&rust, c);
+        if c.bsup_stdout {
+            g.stdout = decode_bsup(Path::new(&go), &g.stdout_bytes);
+            r.stdout = decode_bsup(Path::new(&go), &r.stdout_bytes);
+        }
+        let mut diffs = Vec::new();
+        if g.stdout != r.stdout && c.expected_stdout_diff.is_none() {
+            diffs.push(format!(
+                "stdout:\n  go:   {:?}\n  rust: {:?}",
+                g.stdout, r.stdout
+            ));
+        }
+        if g.stderr != r.stderr {
+            diffs.push(format!(
+                "stderr:\n  go:   {:?}\n  rust: {:?}",
+                g.stderr, r.stderr
+            ));
+        }
+        if g.status != r.status {
+            diffs.push(format!(
+                "exit status: go {:?}, rust {:?}",
+                g.status, r.status
+            ));
+        }
+        if g.files != r.files {
+            diffs.push(format!(
+                "output files:\n  go:   {:?}\n  rust: {:?}",
+                g.files, r.files
+            ));
+        }
+        if !diffs.is_empty() {
+            failures.push(format!("{} {:?}\n{}", c.name, c.args, diffs.join("\n")));
+        }
+    }
+    assert!(ran > 0, "no case matches DIFF_FILTER={filter:?}");
+    assert!(
+        failures.is_empty(),
+        "{} of {ran} cases differ from Go:\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// What a command did.
+struct Outcome {
+    stdout: String,
+    stdout_bytes: Vec<u8>,
+    stderr: String,
+    status: Option<i32>,
+    /// The case's output files, `None` for one that doesn't exist.
+    files: Vec<(&'static str, Option<String>)>,
+}
+
+/// Runs `bin` for case `c` in a fresh copy of the input files.
+fn run(bin: &Path, c: &Case) -> Outcome {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, data) in FILES {
+        fs::write(dir.path().join(name), data).expect("write input file");
+    }
+    let mut child = Command::new(bin)
+        .args(c.args)
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("run {}: {e}", bin.display()));
+    let mut input = child.stdin.take().expect("stdin");
+    let data = c.stdin.unwrap_or("").to_string();
+    // Write standard input on its own thread so a command that doesn't
+    // read it (or reads it after writing a lot) can't deadlock the test.
+    let writer = std::thread::spawn(move || {
+        let _ = input.write_all(data.as_bytes());
+    });
+    let out = child.wait_with_output().expect("wait");
+    let _ = writer.join();
+    let files = c
+        .outputs
+        .iter()
+        .map(|f| {
+            (
+                *f,
+                fs::read(dir.path().join(f))
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            )
+        })
+        .collect();
+    Outcome {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stdout_bytes: out.stdout.clone(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        status: out.status.code(),
+        files,
+    }
+}
+
+/// The values in the BSUP `bsup`, as Go's `super -s` writes them.
+fn decode_bsup(go: &Path, bsup: &[u8]) -> String {
+    let mut child = Command::new(go)
+        .args(["-s", "-i", "bsup", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run Go super");
+    let mut input = child.stdin.take().expect("stdin");
+    let data = bsup.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = input.write_all(&data);
+    });
+    let out = child.wait_with_output().expect("wait");
+    let _ = writer.join();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
