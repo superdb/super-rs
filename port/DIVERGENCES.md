@@ -2129,3 +2129,280 @@ differences.
 - Where: `crates/superdb/src/sup/lexer.rs` (`peek`); Go's
   `sup/lexer.go`.  The format harness checks every format read a byte
   at a time (`reads_dont_depend_on_read_sizes`).  Not yet fixed in Go.
+
+## rename: computed field names crash Go (Go bug, fixed in Rust)
+
+- What: a rename whose path has a computed field name (`this[expr]`)
+  crashes Go's vector runtime with "panic: bad uvarint: 0":
+  `echo '{t:"foo",src:"bar"}' | super -s -c 'rename this[t]:=src' -`.
+  Go's `Renamer` evaluates the paths on a value of the record's type
+  with no bytes (`super.NewValue(vec.Type(), nil)`), so a `this[t]`
+  reads nothing.  The Rust runtime computes each value's paths and
+  renames the values with the same paths together, which gives the
+  outputs of Go's own `runtime/sam/op/ztests/rename-dynamic-field.yaml`
+  (skipped in Go: "dynamic fields are unimplemented in vam").  A name
+  that's an error gives `rename: <message>`, one that isn't a string is
+  cast to one, and a missing field gives the vector runtime's
+  `no such field` error.  Where a name can't be computed because the
+  path before it doesn't lead to a record (or a map with string keys),
+  as for `rename x[x.k]:=x.a` on `{x:1}` or `{y:1}`, the value is
+  unchanged, as it is when a static path is absent.  So in a union,
+  values that aren't records (or maps) are unchanged, keeping the
+  union's type and its name, and a renamed value is renamed in every
+  member of its union that has the field, as by a static rename, at
+  the top level as nested: `rename this[k]:=a` on
+  `{a:1,k:"b"}::({a:int64}|{a:int64,k:string})` gives
+  `{b:1,k:"b"}::({b:int64}|{b:int64,k:string})`.  Values with
+  different renames get different union types, so a value's type never
+  depends on its neighbors'.  An error wraps the value with its union
+  type.  On a map with string keys, Rust renames the key,
+  as it does for a static path: `rename this[n]:=a` on
+  `map{"n":"c","a":"v"}` gives `map{"c":"v","n":"c"}`, where Go (which
+  doesn't crash here) leaves the map unchanged.  Likewise a computed
+  name that's missing is an error on a map as on a record:
+  `rename this[k]:=a` on `map{"a":"v"}` gives
+  `error("rename: no such field k")` (wrapped around the map), where Go
+  leaves the map unchanged.
+- Where: `crates/superdb-runtime/src/expr/renamer.rs` and
+  `expr/lval.rs`; the cases in `crates/superdb-runtime/tests/recordops.rs`
+  (`DIVERGENT`).  Go's `runtime/expr/renamer.go`.  Not yet fixed in Go.
+
+## rename: renaming nothing drops a record's type name (Go bug, fixed in Rust)
+
+- What: a rename that renames nothing in a record of a named type
+  gives the record with its underlying type, so
+  `echo 'type foo={a:int64} {a:1}::foo' | super -s -c 'rename c:=x' -`
+  gives `{a:1}` rather than `{a:1}::foo`.  Go's `dstType` gives the
+  record type it was handed (`TypeRecordOf` of the value's type) when
+  the field is absent.  Rust gives the value as it is when the renamed
+  type equals the type it started from.  (A record a rename changes
+  loses its name in both, since its type changes.)
+- Where: `Renamer::rename_record` and `rename_path` in
+  `crates/superdb-runtime/src/expr/renamer.rs`.  Go's
+  `runtime/sam/expr/renamer.go`.  Not yet fixed in Go.
+
+## rename: fields of nested named records aren't renamed (Go bug, fixed in Rust)
+
+- What: rename leaves a field of a nested record of a named type as it
+  is: `echo 'type foo={a:int64,b:int64} {x:{a:1,b:2}::foo}' | super -s -c 'rename x.c:=x.a' -`
+  gives the input unchanged, though `drop x.a` and `put x.c:=1` change
+  that record (giving `{x:{b:2}}` and `{x:{a:1,b:2,c:1}}`).  Go's
+  `dstType` descends only into a field of type `*super.TypeRecord`.
+  Rust renames in the record under the name, so this gives
+  `{x:{c:1,b:2}}`.
+- Where: `needs_vector_rename` and `Renamer::rename_path` in
+  `crates/superdb-runtime/src/expr/renamer.rs`.  Go's
+  `runtime/sam/expr/renamer.go`.  Not yet fixed in Go.
+
+## put, drop and rename: records in unions (Go bug, fixed in Rust)
+
+- What: Go's put, drop and rename treat a record in a union as a value
+  that isn't a record, though field access and record spreads see
+  through unions.  With `r={a:1,b:2}::({a:int64,b:int64}|int64)`:
+  - `put c:=1` on `r` gives `error({message:"put: not a record",...})`,
+    while `put x.c:=1` on `{x:r}` puts `c` into the record.
+  - `drop a` on `r`, and `drop x.a` on `{x:r}`, leave it as it is.
+  - `rename c:=a` on `r`, and `rename x.c:=x.a` on `{x:r}`, leave it
+    as it is.
+  Rust puts into, drops from and renames in each record member of a
+  union.  drop and rename give a union of the changed members and the
+  others (`drop a` on `r` gives `{b:2}::(int64|{b:int64})`, and on
+  `1::({a:int64,b:int64}|int64)` gives `1::(int64|{b:int64})`); a
+  record member whose fields are all dropped becomes `{}`.  put wraps
+  an error around each value of a member that isn't a record, keeping
+  the value's union type, as Go does.
+- Maps with string keys in unions are the same: Go's put, drop and
+  rename treat them as values that aren't maps, and Rust changes them
+  as it does maps outside unions.  `put c:=1` on
+  `map{"a":1}::(map{string:int64}|int64)` gives `map{"a":1,"c":1}` in
+  Rust and `error({message:"put: not a record",...})` in Go.
+- Where: `crates/superdb-runtime/src/expr/putter.rs`, `expr/dropper.rs`
+  (`drop_union`) and `expr/renamer.rs` (`rename_union`), with
+  `as_union` in `expr/mapspread.rs` and `merge_into_one` in
+  `expr/listexpr.rs`; the cases in
+  `crates/superdb-runtime/tests/recordops.rs` (`DIVERGENT`).  Go's
+  `runtime/expr/putter.go`, `dropper.go` and `renamer.go`.  Not yet
+  fixed in Go.
+
+## rename: renaming nothing in a map keeps its type (Rust behavior we keep)
+
+- What: a rename that changes nothing inside a map with string keys
+  narrows the map's value type in Go but not in Rust:
+  `echo 'map{"a":{},"x":1::(int64|string)}' | super -s -c 'rename x.c:=x.a' -`
+  gives `map{"a":{},"x":1}` in Go and
+  `map{"a":{},"x":1}::map{string:int64|string|{}}` in Rust.  Go's
+  `renameMap` rebuilds the map's values even when nothing in them is
+  renamed, and the rebuilt union has only the types present.  Rust
+  gives the value unchanged when nothing is renamed, the same
+  principle as the fix for "rename: renaming nothing drops a record's
+  type name" above.  (drop still narrows the type in this case, in
+  both Go and Rust, and is left as it is.)
+- Where: `Renamer::rename_map` and `rename_path` in
+  `crates/superdb-runtime/src/expr/renamer.rs`; the case in
+  `crates/superdb-runtime/tests/recordops.rs` (`DIVERGENT`).  Go's
+  `runtime/expr/renamer.go`.
+
+  and `nestedloopjoin.go`.  Not yet fixed in Go or Rust.  The same
+  done handling hangs subquery bodies: see "subquery: done after a fork
+  or switch merges hangs (shared with Go, not yet fixed)".
+
+## subquery: a body that passes done before it pulls its value hangs (Go bug, fixed in Rust)
+
+- What: with input `{a:[1]} {a:[2]} {a:[3]}`, each of these hangs in
+  Go:
+  - `values (head 0)` (Rust: no output)
+  - `values {x:(unnest a | head 0)}` (Rust: `{}` three times)
+  - `values (unnest a | head 0 | count())` (Rust: `0` three times)
+  - `unnest a into (head 0)` (Rust: no output)
+
+  Go's `Subquery.Eval` sends each value to its body on a channel with
+  a buffer of one.  `head 0` passes done without pulling, so the value
+  stays in the channel, and sending the next value blocks forever.
+  With one input value, nothing more is sent, so Go doesn't hang.  The
+  outputs are those of the same queries with `where false` for
+  `head 0`, which Go runs.
+- Why: a hang is a bug.
+- How: before it sends a value, the Rust subquery takes out any value
+  its body didn't pull for the last one.  (A body whose fork branch has
+  `head 0`, e.g., `values (unnest a | fork (head 0) (pass) | count())`,
+  also hangs in Go, for the reasons in "runtime: done after EOS or head
+  0 in a branch hangs a fork or switch"; each value is a new stream for
+  the body, and the router's fix covers these.  It doesn't cover done
+  that arrives after the branches merge: see "subquery: done after a
+  fork or switch merges hangs (shared with Go, not yet fixed)".)
+- Where: `Subquery::eval` in `crates/superdb-runtime/src/op/subquery.rs`;
+  tests `done_before_pull` and `head_zero_in_branch_go_hangs` in
+  `crates/superdb-runtime/tests/unnest.rs`.  Go's
+  `runtime/op/subquery.go`.  Not yet fixed in Go.
+
+## subquery: empty vectors from the body are skipped
+
+- What: Go takes the first vector its subquery's body returns as the
+  value, even if it's empty, which would make the subquery's result
+  shorter than its input and misalign every later value.  The Rust
+  subquery skips empty vectors.  No Go operator was found to return an
+  empty vector here, so there's no repro.
+- Why: an empty vector holds no values, so it can't be one.
+- Where: `subquery_body_pull` in
+  `crates/superdb-runtime/src/op/subquery.rs`; Go's
+  `subqueryBodyPull` in `runtime/op/subquery.go`.
+
+## unnest: an error for a non-array value goes in a record only among fused arrays (Go bug, fixed in Rust)
+
+- What: `unnest a with id` outputs an error, as it is, for a record
+  whose `a` isn't an array, but Go puts the error in the record when
+  `a` is a fused (super) value whose batch also has arrays:
+  `printf '{"id":6,"a":"notarray"}\n{"id":7,"a":[{"x":1},{"y":"s"}]}\n' | super -i json -s -c 'unnest a with id' -`
+  gives `{a:error({message:"unnest: encountered non-array value",on:"notarray"}),id:6}`,
+  but with the first line alone, or the same values in SUP, it gives
+  `error({message:"unnest: encountered non-array value",on:"notarray"})`.
+  So the output for one value depends on its neighbors.  Go's
+  `flattenRecord` gets the unnested values of the field with their
+  offsets, and once `flattenDynamic` has merged the errors for
+  non-array values with the elements of arrays, it can't tell them
+  apart, so it puts both in records.  An error that is an element of an
+  array (`[error("e")]`) rightly goes in a record.
+- Why: a value's output shouldn't depend on the other values in its
+  batch.  The Rust runtime outputs the error as it is, as Go does
+  without fusion.
+- How: `flatten` also returns the positions of errors for non-array
+  values among the elements, and `flatten_record` outputs those as
+  they are and puts only elements in records.  (Rust's record
+  expression splits records of different types, so JSON input doesn't
+  reach this path; SUP super values do.)
+- Where: `crates/superdb-runtime/src/op/unnest.rs` (`Flat::errs`,
+  `flatten_dynamic`, `flatten_record`); tests `json_inputs` (whose Go
+  references take the error out of the record) and
+  `nonarray_error_in_fused_record` in
+  `crates/superdb-runtime/tests/unnest.rs`.  Go's
+  `runtime/op/unnest.go`.  Not yet fixed in Go.
+
+## subquery: done after a fork or switch merges hangs (shared with Go, not yet fixed)
+
+- What: a subquery body that passes done after its fork or switch
+  branches merge can hang, in Go always and in Rust sometimes.  On 30
+  rows of `{a:[i,i+1]}` (i = 0 to 29):
+
+  | query                                              | Go     | Rust (this branch) | Rust (review) |
+  |----------------------------------------------------|--------|--------------------|---------------|
+  | `values (fork (pass) (pass) \| head 1)`            | 5 of 5 | 16 of 40           | 15 of 40      |
+  | `values (unnest a \| fork (pass) (pass) \| head 1)` | 5 of 5 | 11 of 40           | 11 of 40      |
+  | `unnest a into (fork (pass) (pass) \| head 1)`      | 5 of 5 | 10 of 40           | about 1 in 35 |
+
+  and on `{a:[1,2,3]} {a:[4,5]} {a:[]} {a:[6]}`,
+  `values (unnest a | switch this case 1 (count()) case 2 (count()) default (count()) | head 1 | count())`
+  hangs Rust 8 of 200 runs (Go: every run).  (Go killed after 3s, Rust
+  after 3s, on the in-process runtime, M-series Mac.)  Each value is a
+  new stream for the body.  In Rust, a route that has returned EOS for
+  stream i treats done as a no-op (its `at_eos` shortcut in
+  `Route::pull`), but the combine has already resumed it for stream
+  i+1, so `head`'s done for stream i+1 hits the stale shortcut and
+  never reaches the router, which then waits on a route no one pulls.
+- Why: a hang is a bug, but this is the router's done handling, the
+  design bug shared with Go behind "joins: hangs on a fork into a join
+  (shared with Go, not yet fixed)", so it's fixed with that, after
+  parity (PORT.md, "After parity"), not patched here.  A reviewer's
+  suggested design: tag done with a stream number, so the router
+  applies a done for its current stream and drops a stale one.
+- Where: `Route::pull` in `crates/superdb-runtime/src/op/router.rs` and
+  `op/combine.rs`; Go's `runtime/op/router.go` and `combine.go`.  No
+  test runs these queries (they would hang CI), and
+  `crates/superdb-runtime/tests/unnest.rs` keeps every fork or switch in
+  a subquery body free of done after the merge.  Not yet fixed in Go or
+  Rust.
+
+## slice: a start past the end panics (Go bug, fixed in Rust)
+
+- What: Go panics on a slice of an array, set or bytes value whose
+  start is past its end but no greater than the slice's end:
+
+      super -s -c 'values [1,2,3][5:10]'
+      super -s -c 'values 0x010203[5:10]'
+      super -s -c 'values {a:[]::[int64]} | values a[1:2]'
+
+  `FixSliceBounds` clamps the end to the length but leaves the start,
+  so for arrays and sets the new offset is negative (an out-of-range
+  index) and for bytes `slice[start:end]` is out of bounds.  Strings
+  don't panic, since `UTF8PrefixLen` clamps the start, and give "".
+  Rust clamps the start to the end, so each of these is empty
+  (`[]::[int64]`, `0x`), as for strings.
+- Where: `crates/superdb-runtime/src/expr/slice.rs`
+  (`fix_slice_bounds`); Go's `runtime/sam/expr/slice.go`
+  (`FixSliceBounds`) and `runtime/expr/slice.go`.  The differential
+  test `crates/superdb-runtime/tests/compare.rs` (`go_bugs_fixed`)
+  checks Rust's results and that Go still fails.
+
+## array and set expressions: spreading a value of a named type panics (Go bug, fixed in Rust)
+
+- What: Go panics on a spread of an array or set of a named type in an
+  array or set expression:
+
+      echo 'type myarr=[int64] {a:[1,2]::myarr}' | super -s -c 'values [...a,0]' -
+
+  `unwrapSpread` checks the kind, which is that of the underlying
+  type, but then expects the vector itself to be an array or set,
+  not a named one.  Rust spreads the underlying array or set, giving
+  `[1,2,0]`.
+- Where: `crates/superdb-runtime/src/expr/listexpr.rs`
+  (`unwrap_spread`); Go's `runtime/expr/arrayexpr.go`.  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
+
+## index and dot: a lookup in a map with error keys panics (Go bug, fixed in Rust)
+
+- What: Go panics on an index or field access of a map whose keys are
+  errors, unless the index is itself an error:
+
+      super -s -c 'values map{error(1):2}[1]'
+      super -s -c 'values map{error(1):2}["x"]'
+      super -s -c 'values map{error(1):2}.a'
+
+  `lookupMap` compares the index with the keys with a lenient `==`,
+  which returns a wrapped error for an error key, and `FlattenBool`
+  panics on it.  Rust's `flatten_bool` takes an error for false, so an
+  error key matches no index: the result is none for the index forms
+  (as for any absent key) and an error ("no such field") only for a
+  map with string keys.  `map{error(1):2}[error(1)]` is `error(1)` in
+  both, since an error index is returned as is.
+- Where: `crates/superdb-runtime/src/expr/index.rs` (`lookup_map`);
+  Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
