@@ -32,6 +32,18 @@ run python3 gen_mixed.py 600 records > zones.sup
 run "$SUPER" -f bsup -o zones.cols.bsup zones.sup
 rm -f zones.sup
 
+# Floats whose zone-map bounds depend on where NaN and the zeros sort:
+# one field per case, each with values in an order that tells a writer
+# that orders NaN first, or prefers -0 or 0, from one that keeps the
+# first of equal values as super does.
+cat > nans.sup <<'END'
+{nan_mid:1.,all_nan:NaN,zeros:0.,neg_first:-0.,nan_first:NaN,f32:1.::float32}
+{nan_mid:NaN,all_nan:NaN,zeros:-0.,neg_first:0.,nan_first:3.,f32:NaN::float32}
+{nan_mid:-2.,all_nan:NaN,zeros:2.,neg_first:-1.,nan_first:-Inf,f32:-0.::float32}
+END
+run "$SUPER" -f bsup -o nans.cols.bsup nans.sup
+rm -f nans.sup
+
 python3 -c 'for i in range(5000): print("{b:%s,n:%d}" % ("true" if i % 3 == 0 else "false", i % 5))' > bools.sup
 run "$SUPER" -f bsup -o bools.cols.bsup bools.sup
 rm -f bools.sup

@@ -13,6 +13,7 @@
 //! than 256 are distinct, and the bytes of strings and floats are
 //! compressed with LZ4 if that makes them smaller.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -934,18 +935,18 @@ pub(crate) fn stats(
                 collect(path, value(min), value(max));
             }
             (Column::Floats { ty, vals }, _) => {
-                // The order of NaN isn't certain, so floats with one have no
-                // bounds.
-                if vals.is_empty() || vals.iter().any(|v| v.is_nan()) {
+                if vals.is_empty() {
                     return;
                 }
+                // As in super's floatMinMax: NaN orders after every other
+                // value, as comparisons do, and equal values (such as -0
+                // and 0) keep the first one seen.
                 let (mut min, mut max) = (vals[0], vals[0]);
-                for &v in vals {
-                    // Negative zero is less than zero.
-                    if v < min || (v == min && v.is_sign_negative()) {
+                for &v in &vals[1..] {
+                    if compare_floats(v, min) == Ordering::Less {
                         min = v;
                     }
-                    if v > max || (v == max && v.is_sign_positive()) {
+                    if compare_floats(v, max) == Ordering::Greater {
                         max = v;
                     }
                 }
@@ -1065,6 +1066,16 @@ fn runs(tags: &[u32]) -> Vec<u32> {
     }
     runs.push(run);
     runs
+}
+
+/// Compares floats as super's coerce.CompareFloats does: NaN is greater
+/// than every other value and equal to NaN, and otherwise the usual order,
+/// in which -0 equals 0.
+fn compare_floats(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+        (a_nan, b_nan) => a_nan.cmp(&b_nan),
+    }
 }
 
 #[cfg(test)]
