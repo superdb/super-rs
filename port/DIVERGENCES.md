@@ -1808,6 +1808,26 @@ differences.
   `runtime/expr/aggregator.go` and `runtime/expr/agg/any.go`.  Not yet
   fixed in Go.
 
+## aggregate: dcount counts values of different types as one (Go bug, fixed in Rust)
+
+- What: dcount hashes each value as its type ID followed by its body,
+  with the ID written by `super.AppendInt` (zigzag, then as few
+  little-endian bytes as it takes, with no length), so an ID and a body
+  can run together into another ID and body.  ID 0 (uint8) is written
+  as no bytes and int64's ID 8 as 0x10, so 16::uint8 (body 0x10) and 0
+  (empty body) hash alike:
+  `echo '16::uint8 0' | super -s -c 'aggregate d:=dcount(this)' -`
+  gives `{d:1}` (count(distinct this) gives 2).  Likewise
+  `58::uint8 ""` (string's ID 29 is written as 0x3a), and complex types
+  whose IDs take more bytes collide with other types' values, so which
+  values collide depends on the type IDs of the context.  The port
+  writes the ID as a uvarint, which marks where it ends, giving `{d:2}`.
+  No other aggregate or operator keys on such bytes: count(distinct),
+  the distinct operator, union, collect_map, group-by and join keys use
+  per-type tables or self-delimiting keys, in Go and in the port.
+- Where: `crates/superdb-runtime/src/expr/agg/dcount.rs`; Go's
+  `runtime/expr/agg/dcount.go`.  Not yet fixed in Go.
+
 ## aggregate: sum's partial result loses strings (Go bug)
 
 - What: a sum over strings and numbers is the error "mixture of string

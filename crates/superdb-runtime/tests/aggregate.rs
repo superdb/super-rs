@@ -153,6 +153,15 @@ const DIVERGENT: &[(&str, &str, &[&str])] = &[
         r#"{x:"a"} {x:1}"#,
         &["{r:1}"],
     ),
+    // Go's dcount hashes a type ID and a body that can run together, so
+    // 16::uint8 and 0 count as one (DIVERGENCES.md, "aggregate: dcount
+    // counts values of different types as one").
+    ("aggregate d:=dcount(this)", "16::uint8 0", &["{d:2}"]),
+    (
+        "aggregate d:=dcount(x) by k",
+        r#"{k:1,x:58::uint8} {k:1,x:""} {k:2,x:1}"#,
+        &["{k:1,d:2}", "{k:2,d:1}"],
+    ),
     // Go's any takes the none a filter makes of a value it drops.
     (
         "aggregate a:=any(x) filter (y!=1)",
