@@ -2459,18 +2459,20 @@ differences.
   Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
 
-## super: -version prints the Rust port's version
+## super: -version without a tag to describe
 
-- What: `super -version` prints `Version: ` followed by the
-  `SUPER_VERSION` environment variable at build time if it was set,
-  else `v` and the `super` crate's version (`v0.1.0`).  Go prints the
-  version its build stamps in with `-ldflags` (e.g.,
-  `v0.5.1-12-gc2d392e1c`).
-- Why: there is no release process for the Rust binary yet.  A build
-  can stamp a version with `SUPER_VERSION=... cargo build`.
-- Where: `crates/super/src/cli/mod.rs` (`version`).  The differential
-  test (`crates/super/tests/differential.rs`) lists it as an expected
-  difference.
+- What: `super -version` prints `git describe --tags --dirty --always`
+  of the source, as Go's Makefile stamps it, except that when the
+  repository has no tag (super-rs has none yet) it prints the crate's
+  version followed by `-g` and git's output (`v0.1.0-gd62ea0a-dirty`)
+  where Go's Makefile would print the bare commit (`d62ea0a-dirty`).
+  `SUPER_VERSION` at build time overrides it.
+- Why: a bare commit doesn't read as a version (and fails
+  cmd/super/ztests/version.yaml, which expects `v` and a number).  Once
+  super-rs is tagged, the output is git's.
+- Where: `crates/super/build.rs`.  The differential test lists the
+  version as an expected difference, since the two builds' versions
+  differ.
 
 ## super: the profiling flags do nothing
 

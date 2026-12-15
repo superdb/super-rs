@@ -11,11 +11,11 @@ use std::rc::Rc;
 
 use crate::goflag::FlagSet;
 
-/// The version `super -version` prints.  A build can set it with the
-/// `SUPER_VERSION` environment variable (as Go's linker sets
-/// `cli.version`); otherwise it's the crate's version.
+/// The version `super -version` prints: the `git describe` of the
+/// source, or `SUPER_VERSION` if set at build time (see build.rs), as
+/// Go's Makefile stamps `cli.version`.
 pub fn version() -> &'static str {
-    option_env!("SUPER_VERSION").unwrap_or(concat!("v", env!("CARGO_PKG_VERSION")))
+    env!("SUPER_BUILD_VERSION")
 }
 
 /// The flags every command has (Go's `cli.Flags`).  The profiling flags

@@ -324,7 +324,7 @@ const CASES: &[Case] = &[
         args: &["-version"],
         stdin: None,
         outputs: &[],
-        expected_stdout_diff: Some("the version string (port/DIVERGENCES.md)"),
+        expected_stdout_diff: Some("each build's own version"),
         bsup_stdout: false,
     },
 ];
