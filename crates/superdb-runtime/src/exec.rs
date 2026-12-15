@@ -32,6 +32,13 @@ pub struct Environment {
     /// The options of the readers of inputs (Go's `ReaderOpts`), whose
     /// format and delimiter a file scan may override.
     pub reader_opts: ReaderOpts,
+    /// Report an input that can't be opened and go on to the next (Go's
+    /// `IgnoreOpenErrors`, `super -e=false`).
+    pub ignore_open_errors: bool,
+    /// Read "stdio:stdin" (and "-"), when no source was added for it,
+    /// from this process's standard input, as a stream (as the `super`
+    /// command does).  Otherwise it is a file of that name.
+    pub stream_stdin: bool,
 }
 
 impl Environment {
@@ -72,7 +79,13 @@ impl Environment {
     ) -> Result<BoxPuller> {
         let input = match self.sources.get(path) {
             Some(b) => Input::from_bytes(b.clone()),
-            None => Input::from_seekable(std::fs::File::open(path)?),
+            None if self.stream_stdin && path == "stdio:stdin" => {
+                Input::from_reader(std::io::stdin())
+            }
+            None => {
+                let file = local_path(path);
+                Input::from_seekable(std::fs::File::open(file).map_err(|e| open_error(file, &e))?)
+            }
         };
         let mut opts = self.reader_opts.clone();
         if !format.is_empty() {
@@ -86,6 +99,44 @@ impl Environment {
         let reader = anyio::new_reader(&rctx.sctx, input, &opts).map_err(sio_error)?;
         Ok(Box::new(ValuesReader::new(rctx, reader)))
     }
+}
+
+/// The local file a path names: the path itself, or the path of a
+/// "file:" URI (as Go's `storage.ParseURI` reads "file:/a/b" and
+/// "file:///a/b").
+pub fn local_path(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix("file://") {
+        if rest.starts_with('/') {
+            return rest;
+        }
+    } else if let Some(rest) = path.strip_prefix("file:")
+        && rest.starts_with('/')
+    {
+        return rest;
+    }
+    path
+}
+
+/// Go's error for a file that can't be opened, from its local storage
+/// engine: "file does not exist" for a missing file (Go's
+/// `fs.ErrNotExist`), else Go's `*fs.PathError` ("open path: reason",
+/// with the system's reason in Go's lowercase wording).
+fn open_error(path: &str, e: &std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return Error::new("file does not exist");
+    }
+    let reason = e.to_string();
+    // Rust's message is the C library's with " (os error N)" appended.
+    let reason = match reason.rfind(" (os error ") {
+        Some(i) => &reason[..i],
+        None => &reason,
+    };
+    let mut c = reason.chars();
+    let reason = match c.next() {
+        Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    };
+    Error::new(format!("open {path}: {reason}"))
 }
 
 /// The runtime's error for an error of `superdb_sio`.
