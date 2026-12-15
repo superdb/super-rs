@@ -782,50 +782,9 @@ pub fn go_base(path: &str) -> String {
     p.rsplit('/').next().unwrap_or(p).to_string()
 }
 
-/// Go's `anyio.ReadFormatFromPath`.
+/// Go's `anyio.ReadFormatFromPath` (see `superdb_sio::anyio`).
 pub fn read_format_from_path(path: &str) -> String {
-    for scheme in ["http://", "https://", "s3://"] {
-        if let Some(rest) = path.strip_prefix(scheme) {
-            let rest = rest.split(['?', '#']).next().unwrap_or("");
-            let upath = match rest.find('/') {
-                Some(i) => &rest[i..],
-                None => "",
-            };
-            let f = format_from_path(upath.strip_suffix(".gz").unwrap_or(upath));
-            if !f.is_empty() {
-                return f.into();
-            }
-            return "auto".into();
-        }
-    }
-    let f = format_from_path(path.strip_suffix(".gz").unwrap_or(path));
-    if !f.is_empty() {
-        return f.into();
-    }
-    match path {
-        "/dev/fd/0" | "/dev/stdin" | "stdio:stdin" => "auto".into(),
-        _ => String::new(),
-    }
-}
-
-/// Go's `sio.FormatFromPath`.
-fn format_from_path(path: &str) -> &'static str {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let ext = match base.rfind('.') {
-        Some(i) => &base[i..],
-        None => "",
-    };
-    match ext {
-        ".arrows" => "arrows",
-        ".bsup" => "bsup",
-        ".csv" => "csv",
-        ".json" | ".jsonl" | ".ndjson" => "json",
-        ".parquet" => "parquet",
-        ".sup" => "sup",
-        ".text" | ".txt" => "line",
-        ".tsv" => "tsv",
-        _ => "",
-    }
+    superdb_sio::anyio::read_format_from_path(path).to_string()
 }
 
 /// Go's `filepath.Glob`.

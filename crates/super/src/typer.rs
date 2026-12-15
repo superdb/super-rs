@@ -16,10 +16,11 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 
+use std::path::Path;
 use superdb::{Context, Fuser, Type};
 use superdb_compiler::compiler::FileTyper;
-use superdb_runtime::uri::Uri;
 use superdb_sio::anyio::{self, Input, ReaderOpts};
+use superdb_sio::uri::Uri;
 
 /// The inputs of a query, shared by the compiler, which types them, and
 /// the runtime, which reads what typing read into memory.
@@ -53,12 +54,16 @@ impl Sources {
 }
 
 /// Go's `isSeekable`: whether the input is a regular local file (or
-/// doesn't exist, so that the error comes when it's opened).
+/// doesn't exist, so that the error comes when it's opened).  The empty
+/// path has no scheme in Go, so it isn't a file here.
 fn is_seekable(uri: &Uri) -> bool {
     let Uri::File(path) = uri else {
         return false;
     };
-    if matches!(path.as_str(), "/dev/stdin" | "/dev/fd/0") {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if path == Path::new("/dev/stdin") || path == Path::new("/dev/fd/0") {
         return false;
     }
     match std::fs::metadata(path) {
@@ -83,8 +88,8 @@ impl Sources {
     ) -> Result<Option<Type>, String> {
         // The runtime looks inputs up by their paths as given (with "-"
         // as "stdio:stdin"), so buffers are keyed by them.
-        let path = if path == "-" { "stdio:stdin" } else { path };
-        let uri = Uri::parse(path);
+        let path = superdb_sio::uri::input_path(path);
+        let uri = Uri::parse(path)?;
         if let Uri::Remote(_) = uri {
             // Remote inputs aren't supported yet: the runtime says so.
             return Ok(None);
@@ -154,8 +159,8 @@ impl Sources {
         }
         let mut b = Vec::new();
         match uri {
-            Uri::Stdio(p) => {
-                Uri::stdio_input(p)?;
+            Uri::Stdio { path, uri } => {
+                Uri::stdio_input(path, uri)?;
                 std::io::stdin()
                     .read_to_end(&mut b)
                     .map_err(|e| e.to_string())?;
@@ -173,7 +178,7 @@ impl Sources {
 }
 
 /// Opens a local file with Go's storage engine's errors.
-fn open_file(file: &str) -> Result<std::fs::File, String> {
+fn open_file(file: &Path) -> Result<std::fs::File, String> {
     std::fs::File::open(file).map_err(|e| crate::goerr::file_error("open", file, &e))
 }
 
@@ -235,7 +240,7 @@ fn check_version(v: u16) -> Result<(), String> {
 
 /// Go's `bsup.Seekable.FusedType`: fuses the fused types of a BSUP
 /// file's super footers, read backward from the end of the file.
-fn bsup_fused_type(sctx: &Context, path: &str) -> Result<Option<Type>, String> {
+fn bsup_fused_type(sctx: &Context, path: &Path) -> Result<Option<Type>, String> {
     let mut f = open_file(path)?;
     let mut off = f.metadata().map_err(|e| e.to_string())?.len();
     let mut fuser = Fuser::new(sctx);

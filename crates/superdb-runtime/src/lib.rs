@@ -44,7 +44,6 @@ pub mod exec;
 pub mod expr;
 pub mod op;
 pub mod rungen;
-pub mod uri;
 pub mod vhash;
 pub mod vio;
 

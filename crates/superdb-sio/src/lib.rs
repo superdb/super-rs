@@ -26,6 +26,7 @@ pub mod jsonio;
 pub mod lineio;
 pub mod sonic;
 pub mod supio;
+pub mod uri;
 mod util;
 pub mod zeekio;
 

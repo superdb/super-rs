@@ -7,8 +7,8 @@ use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 
 use superdb::{Context, Value};
-use superdb_runtime::uri::Uri;
 use superdb_sio::anyio::{self, BoxWriter, WriterOpts};
+use superdb_sio::uri::Uri;
 
 use crate::goerr;
 
@@ -96,19 +96,19 @@ fn open_stream(path: &str) -> Result<(Box<dyn Write + Send>, bool), String> {
     if path.is_empty() {
         return open_stdio(false);
     }
-    open_uri(&Uri::parse(path))
+    open_uri(&Uri::parse(path)?)
 }
 
 /// Opens an output by its URI (see `superdb_runtime::uri`).
 fn open_uri(uri: &Uri) -> Result<(Box<dyn Write + Send>, bool), String> {
     let path = match uri {
         Uri::Remote(scheme) => return Err(crate::unsupported(&format!("{scheme} output"))),
-        Uri::Stdio(p) => return open_stdio(Uri::stdio_output(p)?),
+        Uri::Stdio { path, .. } => return open_stdio(Uri::stdio_output(path)?),
         Uri::File(p) => p,
     };
     // Go's checkPath: make the file's directory.
     let dir = goerr::dir(path);
-    if dir != "." {
+    if dir.as_os_str() != "." {
         goerr::mkdir_all(&dir)?;
     }
     let f = std::fs::OpenOptions::new()
@@ -189,6 +189,11 @@ fn extension(format: &str) -> &'static str {
     }
 }
 
+/// The `-split` directory, resolved as Go's `storage.ParseURI` does.
+fn split_dir(dir: &str) -> Result<Uri, String> {
+    Uri::parse(dir).map_err(|e| format!("-split option: {e}"))
+}
+
 /// Go's `emitter.Split`: one file per type in a directory, named by the
 /// order in which types first appear (`0.sup`, `1.sup`, ..., after
 /// `prefix-` if a prefix is given).
@@ -213,13 +218,14 @@ impl Split {
         unbuffered: bool,
         opts: WriterOpts,
     ) -> Result<Split, String> {
+        let dir = split_dir(dir)?;
         let ext = extension(&opts.format);
         if ext.is_empty() {
             return Err(format!("unknown format: {}", opts.format));
         }
         Ok(Split {
             sctx: sctx.clone(),
-            dir: Uri::parse(dir),
+            dir,
             prefix: if prefix.is_empty() {
                 String::new()
             } else {
@@ -320,13 +326,14 @@ impl SizeSplitter {
         opts: WriterOpts,
         size: u64,
     ) -> Result<SizeSplitter, String> {
+        let dir = split_dir(dir)?;
         let ext = extension(&opts.format);
         if ext.is_empty() {
             return Err(format!("unknown format: {}", opts.format));
         }
         Ok(SizeSplitter {
             sctx: sctx.clone(),
-            dir: Uri::parse(dir),
+            dir,
             prefix: if prefix.is_empty() {
                 String::new()
             } else {

@@ -17,8 +17,9 @@ use crate::context::{Context, unsupported_error};
 use crate::error::{Error, Result};
 use crate::op::{Mux, Outputs};
 use crate::rungen::Builder;
-pub use crate::uri::{Uri, go_abs};
 use crate::vio::{BoxPuller, Puller};
+use std::path::Path;
+pub use superdb_sio::uri::{Uri, go_abs};
 
 /// The number of values in a batch read from an input (Go's
 /// `sbuf.PullerBatchValues`).
@@ -65,7 +66,7 @@ impl Environment {
         format: &str,
         delim: &str,
     ) -> Result<BoxPuller> {
-        let path = if path == "-" { "stdio:stdin" } else { path };
+        let path = superdb_sio::uri::input_path(path);
         self.open_reader(rctx, path, format, delim)
             .map(|r| Box::new(ErrorPrefix::new(r, path)) as BoxPuller)
             .map_err(|e| e.prefixed(path))
@@ -80,15 +81,15 @@ impl Environment {
     ) -> Result<BoxPuller> {
         let input = match self.sources.get(path) {
             Some(b) => Input::from_bytes(b.clone()),
-            None => match Uri::parse(path) {
+            None => match Uri::parse(path).map_err(Error::new)? {
                 Uri::Remote(scheme) => {
                     return Err(unsupported_error(&format!("{scheme} input")));
                 }
-                Uri::Stdio(p) if self.stream_stdin => {
-                    Uri::stdio_input(&p).map_err(Error::new)?;
+                Uri::Stdio { path, uri } if self.stream_stdin => {
+                    Uri::stdio_input(&path, &uri).map_err(Error::new)?;
                     Input::from_reader(std::io::stdin())
                 }
-                Uri::Stdio(_) => {
+                Uri::Stdio { .. } => {
                     // Without streaming (as in tests), standard input has
                     // only the bytes given as its source.
                     return Err(Error::new("file does not exist"));
@@ -118,17 +119,22 @@ impl Environment {
 /// `fs.ErrNotExist`), else Go's `*fs.PathError` ("open path: reason",
 /// with the system's reason in Go's lowercase wording), for the path
 /// opened (see [`Uri`]).
-fn open_error(path: &str, e: &std::io::Error) -> Error {
+fn open_error(path: &Path, e: &std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         return Error::new("file does not exist");
     }
-    Error::new(format!("open {path}: {}", go_reason(e)))
+    Error::new(format!("open {}: {}", path.display(), go_reason(e)))
 }
 
 /// The system's reason for `e` in Go's wording: the C library's message
 /// with its first letter in lower case, without the " (os error N)" Rust
 /// appends.
 fn go_reason(e: &std::io::Error) -> String {
+    // Rust refuses a path with a NUL byte itself, where the system call
+    // Go makes fails with EINVAL.
+    if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput {
+        return "invalid argument".into();
+    }
     let reason = e.to_string();
     let reason = match reason.rfind(" (os error ") {
         Some(i) => &reason[..i],
@@ -150,10 +156,10 @@ struct GoFile {
 }
 
 impl GoFile {
-    fn new(file: std::fs::File, path: &str) -> GoFile {
+    fn new(file: std::fs::File, path: &Path) -> GoFile {
         GoFile {
             file,
-            name: path.to_string(),
+            name: path.display().to_string(),
         }
     }
 

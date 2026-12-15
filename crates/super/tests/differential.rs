@@ -385,6 +385,38 @@ const CASES: &[Case] = &[
         "split-cleaned-link",
         &["-s", "-split", "lnk/../sp", "a.sup"],
     ),
+    // "-" is standard input only as an input; elsewhere it's ./-.
+    case("split-dash", &["-s", "-split", "-", "-c", "values 1"]),
+    case(
+        "split-dash-prefix",
+        &["-s", "-split", "-", "-o", "pre", "-c", "values 1"],
+    ),
+    case(
+        "splitsize-dash",
+        &["-s", "-split", "-", "-splitsize", "1B", "-c", "values 1,2"],
+    ),
+    case("in-empty", &["-s", ""]),
+    case("from-empty", &["-s", "-c", "from ''"]),
+    // url.Parse's errors, and paths Go's open refuses.
+    case("in-bad-escape", &["-s", "file:/x%zz"]),
+    case("from-bad-escape", &["-s", "-c", "from 'file:/x%zz'"]),
+    case("o-bad-escape", &["-s", "-o", "file:/x%zz", "a.sup"]),
+    case("split-bad-escape", &["-s", "-split", "file:/x%z", "a.sup"]),
+    case("o-nul", &["-s", "-o", "file:/tmp/x%00.sup", "a.sup"]),
+    case("in-stdio-host", &["-s", "stdio://h/stdin"]),
+    // Standard input by other names is read with format detection.
+    stdin("in-file-dev-stdin", &["-s", "file:/dev/stdin"], "{b:1}\n"),
+    stdin("in-file-dev-fd-0", &["-s", "file:///dev/fd/0"], "{b:1}\n"),
+    stdin(
+        "in-dev-stdin-uncleaned",
+        &["-s", "/dev/../dev/stdin"],
+        "{b:1}\n",
+    ),
+    stdin(
+        "from-file-dev-stdin",
+        &["-s", "-c", "from 'file:/dev/stdin'"],
+        "{b:1}\n",
+    ),
     // Go reads -I files by the path as given.
     case("I-nosuch-parent", &["-s", "-I", "nosuch/../q.spq"]),
     case("I-link-parent", &["-s", "-I", "lnk/../q.spq"]),
