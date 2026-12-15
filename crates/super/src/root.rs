@@ -91,7 +91,7 @@ impl Command for Root {
         }
         let mut ast = parser::parse_files(&inputs).map_err(|e| e.to_string())?;
         if self.canon.borrow().get() {
-            println!("{}", crate::sfmt::ast(ast.parsed())?);
+            println!("{}", superdb_compiler::sfmt::ast(ast.parsed()));
             return Ok(());
         }
         let (paths, const_args) = split_args(args)?;

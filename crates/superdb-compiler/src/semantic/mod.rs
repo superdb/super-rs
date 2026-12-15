@@ -22,7 +22,7 @@ mod resolver;
 mod schema;
 mod scope;
 pub mod sem;
-mod sfmt;
+pub(crate) mod sfmt;
 mod sql;
 mod typeconv;
 

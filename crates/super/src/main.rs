@@ -18,7 +18,6 @@ mod goerr;
 mod goflag;
 mod query;
 mod root;
-mod sfmt;
 mod terminal;
 mod typer;
 
