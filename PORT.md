@@ -259,12 +259,14 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
   `>=` (#21), function calls: casts, type, value, string, math, regexp
   and grok functions, flatten and fuse (#26, #27), the aggregate
   functions (#23), and subqueries (correlated and materialized), which
-  give the `unnest` expression and `(query)` values.
+  give the `unnest` expression and `(query)` values; arithmetic
+  (`+ - * / %` and unary minus), `??`, and conditionals (`?:` and
+  CASE).
 * Search and pattern matching: `search` terms (strings, globs,
   regexps, numbers, IPs, nets and other values), grep, `~` and `like`
   (regexp and string matches), match expressions and type assertions.
-* Not yet: arithmetic, `in`, `??`, unary minus, array, set and map
-  expressions, conditionals, indexing, put/drop/rename/cut, distinct,
+* Not yet: `in`, array, set and map
+  expressions, indexing, put/drop/rename/cut, distinct,
   uniq, fuse/infer, user-defined functions and materialized queries,
   among others; `cargo xtask ztest` lists each failing test's first
   unsupported part.

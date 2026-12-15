@@ -15,7 +15,6 @@ use crate::expr::matchexpr::{Match, MatchCase};
 use crate::expr::search::{
     ContainsFoldMatcher, LiteralMatcher, LiteralOp, RegexpMatcher, Search, StringMatch,
 };
-use crate::expr::typeassert::TypeAssert;
 
 /// Go's `CompileRegexp` (in `runtime/sam/expr/boolean.go`): compiles
 /// `pattern`, giving an error that quotes the whole pattern.
@@ -87,13 +86,6 @@ impl Builder {
         Ok(Box::new(Search::new_term(
             &self.rctx, &e.text, val, operand,
         )))
-    }
-
-    /// The `TypeAssertExpr` case of Go's `compileVamExpr`.
-    pub(super) fn compile_type_assert(&mut self, e: &dag::TypeAssertExpr) -> Result<BoxEval> {
-        let operand = self.compile_expr_opt(&e.expr)?;
-        let typ = self.compile_expr_opt(&e.r#type)?;
-        Ok(Box::new(TypeAssert::new(&self.rctx, operand, typ)))
     }
 
     /// Go's `compileVamMatchExpr`.
