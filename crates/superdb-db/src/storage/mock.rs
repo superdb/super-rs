@@ -6,7 +6,7 @@
 //! objects in memory, records the calls made to it, and fails the calls a
 //! test picks.  That covers what Go's mock is for (checking which objects
 //! a writer puts) and also lets journal and commit tests run against
-//! storage that behaves like S3: no directories, and atomic
+//! storage that behaves like S3: no directories, and exclusive
 //! put-if-not-exists.
 
 use std::collections::BTreeMap;

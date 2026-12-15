@@ -2900,15 +2900,15 @@ differences.
   `crates/super/src/signals.rs`.  Checked by `sigint_cancels_the_query`
   in `crates/super/tests/cli.rs`.
 
-## storage: writes are all or nothing (crash-unsafe journal HEAD in Go)
+## storage: writes are all or nothing (crash-unsafe journal HEAD, Go bug fixed in Rust)
 
 - What: Go's file engine writes `Put` straight into the target file,
   truncating it first, so a write that fails or is interrupted leaves a
   partial file in place of the old one.  The journal rewrites its `HEAD`
   and `TAIL` files this way on every commit, so a crash (or a kill)
   between the truncate and the write leaves an empty `HEAD`, and the
-  lake can't be read again: after about 6 s of retries Go fails with
-  "tables: no such journal".  Repro, simulating the crash's result:
+  lake can't be read again: after about 3 s of retries Go fails with
+  "<lake>/tables: no such journal".  Repro, simulating the crash's result:
 
       super db init -q $T/lake
       super db -attach $T/lake create -q t1
@@ -2921,6 +2921,16 @@ differences.
   `Replacer` does for config files), and dropping the writer unclosed
   removes the temporary file and leaves the old object.  Readers see the
   old content or the new, never a mix.
+
+  Where a rename can't stand in for Go's write, the file engine writes
+  in place as Go does: a target that exists and isn't a regular file (a
+  symbolic link, which is written through rather than replaced, or a
+  device such as /dev/null, or a FIFO), a file with several hard links,
+  whose shared content Go writes, and a writable file in a
+  directory where the temporary file can't be made (a read-only
+  directory, where Go's write succeeds).  A read-only target fails as
+  Go's does ("open <path>: permission denied") rather than being
+  replaced.
 - Why: P4's writers must finish or roll back cleanly on SIGINT and
   SIGTERM (P4-PLAN.md, section 6), and an all-or-nothing writer is how a
   write rolls back.  It is also what S3 does (an object appears when its

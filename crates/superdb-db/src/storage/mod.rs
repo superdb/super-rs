@@ -21,7 +21,7 @@
 //!   `Replacer` does for config files; S3 completes a multipart upload).
 //!   Dropping a writer without closing it, on an error, a panic or a
 //!   graceful shutdown, leaves any old object as it was.
-//! * **Put-if-not-exists is atomic on every engine.**  Go's S3 engine
+//! * **Put-if-not-exists is exclusive on every engine.**  Go's S3 engine
 //!   doesn't support it, and its journal falls back to a plain put that
 //!   can clobber another writer's entry (Go issues #2686 and #2546).  The
 //!   Rust S3 engine is to use S3's conditional writes (`If-None-Match:
@@ -66,8 +66,10 @@ pub trait Engine: Send + Sync {
     fn put(&self, uri: &Uri) -> Result<Box<dyn Writer>>;
 
     /// Writes `data` as the object at `uri` if no object is there,
-    /// atomically: of several concurrent callers for one URI, exactly one
-    /// succeeds and the others fail with [`ErrorKind::Exists`].  The
+    /// exclusively: of several concurrent callers for one URI, exactly one
+    /// succeeds and the others fail with [`ErrorKind::Exists`].  (On the
+    /// file engine, as in Go, a concurrent reader can see a partial
+    /// object.)  The
     /// journal commits entries with this (Go's `PutIfNotExists`).
     fn put_if_not_exists(&self, uri: &Uri, data: &[u8]) -> Result<()>;
 

@@ -19,9 +19,6 @@ superdb-dag = { path = "../superdb-dag" }
 superdb-runtime = { path = "../superdb-runtime" }
 # URIs (Go's storage.URI) and Go's wording of OS errors.
 superdb-sio = { path = "../superdb-sio" }
-# Temporary files for the file engine's atomic replace (Go's pkg/fs
-# Replacer).
-tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"

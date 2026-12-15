@@ -76,6 +76,11 @@ struct Stdin;
 
 impl Read for Stdin {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Rust's buffered stdin would wait to fill its buffer even for an
+        // empty read; Go's returns at once.
+        if buf.is_empty() {
+            return Ok(0);
+        }
         io::stdin().read(buf)
     }
 }
