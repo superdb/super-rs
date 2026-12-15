@@ -2141,7 +2141,7 @@ differences.
   gives `false` and `-7.450581e-09::float32` in Go, though `c+d` prints
   as `0.3::float32`.  Rust rounds the result to its type (Go's
   `adjustFloatPrecision`, which casts use), giving `true` and
-  `0::float32`.  A single operation's output is the same in both,
+  `0.::float32`.  A single operation's output is the same in both,
   since the writer rounds.
 - Where: `crates/superdb-runtime/src/expr/arith.rs` (`eval_floats`);
   Go's `runtime/expr/arithfuncs.go`.  Checked by `go_bugs_fixed` in
