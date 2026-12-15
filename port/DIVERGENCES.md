@@ -2614,3 +2614,46 @@ differences.
 - Where: `crates/superdb/src/bsup/intcomp.rs` (`compress_uint64s`) and
   `colwriter.rs`; Go's `github.com/ronanh/intcomp` `CompressInt64`
   (`deltapackint64.go`).
+
+## BSUP reader: stricter than Go on corrupt files, in its own words
+
+- What: Rust's sequential BSUP reader rejects corrupt files that Go
+  reads, and words its errors its own way.  To reproduce, write
+  `printf '{a:1,s:"x"}\n{a:2,s:"y"}\n{a:3,s:"zz"}\n' | super -framecap 1
+  -o m.bsup -` and overwrite each byte of m.bsup in turn with 0x00 or
+  0xff (826 files).  157 differ:
+  - 32 that Go reads, printing the values and exiting 0, Rust fails.
+    For example, zeroing byte 157 (the first byte of the super footer's
+    fused type) gives Rust's "malformed BSUP: extra bytes after type
+    value" after the values, and 0xff at byte 14 (the column frame
+    header's fused type ID) gives "malformed BSUP: bad type ID 255".
+  - On 31, Go panics (29, e.g. "index out of range [1] with length 1"
+    from byte 75 zeroed) or hangs (2, bytes 79 and 107 zeroed), where
+    Rust fails with an error.
+  - The rest fail in both with different words, e.g. Go's `unknown
+    header magic: "\u0000UPC"` for Rust's `malformed BSUP: unknown frame
+    magic "\0UPC"`, and Go's "malformed BSUP locators: BSUP loader:
+    extra bytes in locator section" for Rust's "malformed BSUP: bad
+    type ID 48".
+- Why: Rust's reader checks each section it decodes (sizes, type IDs,
+  UTF-8, trailing bytes) and reports `malformed BSUP: ...`.  Go skips
+  some checks, which is behind its panics and hangs.  Matching Go would
+  mean copying those bugs.
+- Where: `crates/superdb/src/bsup/` (the readers); Go's `bsup` package.
+
+## BSUP reader: a type name bound two ways in one stream
+
+- What: BSUP input that binds a type name to two different types in one
+  query's stream fails in Rust with `type "foo" redefined`, while Go
+  reads it and drops the second name.  With `super -c "values
+  cast({a:1},'foo')" -o f1.bsup` and `super -c "values cast('x','foo')"
+  -o f2.bsup`, `cat f1.bsup f2.bsup | super -s -` (or `cat f1.bsup |
+  super -s - f2.bsup`) prints `{a:1}::foo` and then `"x"` in Go (exit 0)
+  and fails with `stdio:stdin: type "foo" redefined` in Rust.  Typing
+  the files (`super -s f1.bsup f2.bsup`) fails alike in both, with Go's
+  "f2.bsup: super footer fused type: bad type value encoding".
+- Why: Go's output loses the second value's type name without saying
+  so.  Rust's context refuses to rebind a name, as Go's does when it
+  decodes the fused type.
+- Where: `crates/superdb/src/context.rs` (`Error::Redefined`); Go's
+  `bsup` reader and `super.Context`.
