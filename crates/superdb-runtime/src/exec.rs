@@ -120,13 +120,13 @@ pub fn local_path(path: &str) -> &str {
 
 /// Go's error for a file that can't be opened, from its local storage
 /// engine: "file does not exist" for a missing file (Go's
-/// `fs.ErrNotExist`), else Go's `*fs.PathError` ("open path: reason",
-/// with the system's reason in Go's lowercase wording).
+/// `fs.ErrNotExist`), else Go's `*fs.PathError` ("open /abs/path:
+/// reason", with the system's reason in Go's lowercase wording).
 fn open_error(path: &str, e: &std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         return Error::new("file does not exist");
     }
-    Error::new(format!("open {path}: {}", go_reason(e)))
+    Error::new(format!("open {}: {}", go_abs(path), go_reason(e)))
 }
 
 /// The system's reason for `e` in Go's wording: the C library's message
@@ -202,7 +202,7 @@ fn pwd_if_cwd() -> Option<String> {
 
 /// Go's `filepath.Abs`: `path` joined to the working directory if it's
 /// relative, then cleaned (Go's `filepath.Clean`).
-fn go_abs(path: &str) -> String {
+pub fn go_abs(path: &str) -> String {
     let joined = if path.starts_with('/') {
         path.to_string()
     } else {

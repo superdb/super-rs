@@ -304,6 +304,11 @@ const CASES: &[Case] = &[
         &["-s", "-splitsize", "1B", "a.sup"],
     ),
     case("o-dash", &["-s", "-o", "-", "a.sup"]),
+    case("o-existing-dir", &["-s", "-o", ".", "a.sup"]),
+    case("o-under-file", &["-s", "-o", "a.sup/x", "b.sup"]),
+    case("split-onto-file", &["-s", "-split", "a.sup", "b.sup"]),
+    case("file-under-file", &["-s", "a.sup/x"]),
+    case("from-under-file", &["-s", "-c", "from a.sup/x"]),
     Case {
         name: "version",
         args: &["-version"],
@@ -415,10 +420,17 @@ fn run(bin: &Path, c: &Case) -> Outcome {
             )
         })
         .collect();
+    // Error messages hold absolute paths, which differ by directory.
+    let canon = dir.path().canonicalize().expect("canonical temp dir");
+    let norm = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .replace(&canon.display().to_string(), "$DIR")
+            .replace(&dir.path().display().to_string(), "$DIR")
+    };
     Outcome {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stdout: norm(&out.stdout),
         stdout_bytes: out.stdout.clone(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        stderr: norm(&out.stderr),
         status: out.status.code(),
         files,
     }

@@ -8,17 +8,16 @@ use std::io;
 /// library's message with a lowercase first letter (e.g., "no such file
 /// or directory").
 pub fn errno_text(e: &io::Error) -> String {
-    match e.raw_os_error() {
-        Some(code) => {
-            // SAFETY: strerror returns a pointer to a static or
-            // thread-local NUL-terminated string, which we copy at once.
-            let s = unsafe { std::ffi::CStr::from_ptr(libc::strerror(code)) }
-                .to_string_lossy()
-                .into_owned();
-            lower_first(&s)
-        }
-        None => e.to_string(),
+    if e.raw_os_error().is_none() {
+        return e.to_string();
     }
+    // Rust's message is the C library's with " (os error N)" appended.
+    let s = e.to_string();
+    let s = match s.rfind(" (os error ") {
+        Some(i) => &s[..i],
+        None => &s,
+    };
+    lower_first(s)
 }
 
 fn lower_first(s: &str) -> String {
@@ -29,8 +28,11 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-/// Go's `*fs.PathError` message: "op path: errno text".
+/// Go's `*fs.PathError` message, "op path: errno text", for the path
+/// made absolute, since Go's storage engine opens files and makes
+/// directories by absolute path.
 pub fn path_error(op: &str, path: &str, e: &io::Error) -> String {
+    let path = superdb_runtime::exec::go_abs(path);
     format!("{op} {path}: {}", errno_text(e))
 }
 
