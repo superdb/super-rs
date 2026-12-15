@@ -2899,3 +2899,28 @@ differences.
 - Where: `crates/super/src/main.rs` (the error print) and
   `crates/super/src/signals.rs`.  Checked by `sigint_cancels_the_query`
   in `crates/super/tests/cli.rs`.
+
+## UDFs: recursion through a subquery has no depth limit (Go bug, fixed in Rust)
+
+- What: Go limits a user-defined function to 10,000 open calls
+  (`MaxStackDepth`) and returns `error("stack overflow in function
+  \"f\"")` past that, but not when the recursion goes through a
+  subquery, e.g.
+
+      super -s -c 'fn b(k): (values b(k+1)) values b(1)'
+
+  runs for about two minutes and crashes ("fatal error: stack
+  overflow").  Go counts open calls in the one UDF evaluator that a
+  call site's recursive calls share, but a subquery re-entered by a
+  recursive call compiles a fresh copy of its body, with a fresh UDF
+  evaluator whose count starts at zero.  Rust compiles each recursive
+  call's body when it's first called and gives each copy its depth
+  (counting through subqueries), so the query returns Go's error.
+  Recursions that end within the limit give Go's results.
+- Why: a crash is a bug.
+- Where: `crates/superdb-runtime/src/rungen/udf.rs`
+  (`Builder::compile_udf`) and `crates/superdb-runtime/src/expr/udf.rs`;
+  Go's `compileVamUDFCall` and `compileVamSubquery` in
+  `compiler/rungen/vexpr.go` and `runtime/expr/udf.go`.  Checked by
+  `through_subquery` in `crates/superdb-runtime/tests/udf_depth.rs`.
+  Not yet fixed in Go.

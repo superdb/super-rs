@@ -261,15 +261,15 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
   functions (#23), and subqueries (correlated and materialized), which
   give the `unnest` expression and `(query)` values; arithmetic
   (`+ - * / %` and unary minus), `??`, and conditionals (`?:` and
-  CASE).
+  CASE), user-defined functions and operators, lambdas and `map`, and
+  materialized queries.
 * Search and pattern matching: `search` terms (strings, globs,
   regexps, numbers, IPs, nets and other values), grep, `~` and `like`
   (regexp and string matches), match expressions and type assertions.
 * Not yet: `in`, array, set and map
   expressions, indexing, put/drop/rename/cut, distinct,
-  uniq, fuse/infer, user-defined functions and materialized queries,
-  among others; `cargo xtask ztest` lists each failing test's first
-  unsupported part.
+  uniq, fuse/infer, among others; `cargo xtask ztest` lists each
+  failing test's first unsupported part.
 
 Detailed rows for whichever streams are starting go here when they
 start.

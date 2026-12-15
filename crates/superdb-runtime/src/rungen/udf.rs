@@ -1,0 +1,145 @@
+//! rungen for user-defined functions, `map` and materialized queries
+//! (Go's `compileVamUDFCall`, `compileVamMapCallExpr` and
+//! `compileMaterializedScan`, with the parts of `init` that set them up).
+//!
+//! The semantic pass specializes each function for the functions passed
+//! to it as arguments, so the DAG's functions are first order: a call
+//! names its function by tag, and a lambda is just another function.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use superdb_dag as dag;
+
+use super::Builder;
+use crate::error::{Error, Result};
+use crate::expr::BoxEval;
+use crate::expr::mapcall::MapCall;
+use crate::expr::udf::Udf;
+use crate::op::materialized::Materialized;
+use crate::vio::BoxPuller;
+
+/// What a query's functions and materialized queries need at build time,
+/// shared by the [`Builder`] and the builders that compile the bodies of
+/// recursive calls when they run.
+#[derive(Clone, Default)]
+pub(super) struct Defs {
+    /// The functions by tag (Go's `funcs`).
+    funcs: Arc<HashMap<String, dag::FuncDef>>,
+    /// The materialized queries' bodies, indexed by
+    /// [`dag::MaterializedScan::tag`] (Go's `materializedDefs`).
+    materialized_defs: Arc<Vec<dag::MaterializedDef>>,
+    /// The materialized queries built so far, indexed alike (Go's
+    /// `materialized`).
+    materialized: Arc<Mutex<Vec<Option<Arc<Materialized>>>>>,
+}
+
+impl Defs {
+    /// Go's `init`, for the functions and materialized queries.
+    pub(super) fn new(funcs: &[dag::FuncDef], materialized_defs: &[dag::MaterializedDef]) -> Defs {
+        Defs {
+            funcs: Arc::new(funcs.iter().map(|f| (f.tag.clone(), f.clone())).collect()),
+            materialized_defs: Arc::new(materialized_defs.to_vec()),
+            materialized: Arc::new(Mutex::new(vec![None; materialized_defs.len()])),
+        }
+    }
+
+    /// Whether `tag` names a user-defined function.
+    pub(super) fn is_func(&self, tag: &str) -> bool {
+        self.funcs.contains_key(tag)
+    }
+}
+
+impl Builder {
+    /// Go's `compileVamUDFCall`: the function `tag` names, with its body
+    /// compiled.
+    ///
+    /// Go compiles a function's body once per call site, and a recursive
+    /// call inside the body calls the function being compiled, re-entering
+    /// its body.  Here `udf_depths` holds, for each function whose body is
+    /// being compiled, the depth of that copy, and a call to one of them
+    /// gets a copy of the body, one deeper, that is compiled when it's
+    /// first called (see [`Udf`] and its `MAX_STACK_DEPTH`).
+    pub(super) fn compile_udf(&mut self, tag: &str) -> Result<Udf> {
+        let Some(f) = self.defs.funcs.get(tag).cloned() else {
+            return Err(Error::new(format!(
+                "internal error: no function with tag {tag}"
+            )));
+        };
+        let open = self.udf_depths.get(tag).copied();
+        let depth = open.unwrap_or(0) + 1;
+        if open.is_some() {
+            let mut b = self.fork();
+            b.udf_depths.insert(tag.to_string(), depth);
+            // A call past MAX_STACK_DEPTH returns an error without
+            // compiling the body.
+            let compile = Box::new(move || b.compile_expr_opt(&f.expr));
+            return Ok(Udf::lazy(&self.rctx, &f.name, &f.params, depth, compile));
+        }
+        self.udf_depths.insert(tag.to_string(), depth);
+        let body = self.compile_expr_opt(&f.expr);
+        self.udf_depths.remove(tag);
+        Ok(Udf::new(&self.rctx, &f.name, &f.params, depth, body?))
+    }
+
+    /// A builder for compiling the body of a recursive call when it runs:
+    /// it shares this one's query and definitions.
+    fn fork(&self) -> Builder {
+        let mapper = self
+            .typedefs
+            .as_ref()
+            .map(|defs| superdb::TypeDefsMapper::new(self.sctx(), defs.clone()));
+        Builder {
+            rctx: self.rctx.clone(),
+            env: self.env.clone(),
+            outputs: self.outputs.clone(),
+            typedefs: self.typedefs.clone(),
+            mapper,
+            defs: self.defs.clone(),
+            udf_depths: self.udf_depths.clone(),
+        }
+    }
+
+    /// Go's `compileVamMapCallExpr`.
+    pub(super) fn compile_map_call(&mut self, m: &dag::MapCallExpr) -> Result<BoxEval> {
+        let e = self.compile_expr_opt(&m.expr)?;
+        let Some(lambda) = &m.lambda else {
+            return Err(Error::new("null expression not allowed"));
+        };
+        let lambda = self.compile_call(lambda)?;
+        Ok(Box::new(MapCall::new(&self.rctx, e, lambda)))
+    }
+
+    /// Go's `compileMaterializedScan`: a scan of the materialized query
+    /// `tag`, whose body is built for its first scan.
+    pub(super) fn compile_materialized_scan(&mut self, tag: i64) -> Result<BoxPuller> {
+        let i = usize::try_from(tag)
+            .ok()
+            .filter(|&i| i < self.defs.materialized_defs.len())
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "internal error: no materialized query with tag {tag}"
+                ))
+            })?;
+        if let Some(m) = &self.materialized()[i] {
+            return Ok(Box::new(m.new_puller()));
+        }
+        // The lock isn't held while the body compiles, since the body may
+        // scan another materialized query.
+        let defs = self.defs.materialized_defs.clone();
+        let exits = self.compile_seq(&defs[i].body, Vec::new())?;
+        let body = super::need(self.combine(exits))?;
+        let m = self.materialized()[i]
+            .get_or_insert_with(|| Materialized::new(body))
+            .clone();
+        Ok(Box::new(m.new_puller()))
+    }
+
+    fn materialized(&self) -> std::sync::MutexGuard<'_, Vec<Option<Arc<Materialized>>>> {
+        // Building panics only on a bug, which has already ended the query.
+        self.defs
+            .materialized
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
