@@ -1,7 +1,7 @@
 # Divergences from Go
 
 This file records every intended difference between the Rust port and
-the Go implementation (pinned at e57d93de1), and every Go bug found
+the Go implementation (pinned at c2d392e1c), and every Go bug found
 while porting, as PORT.md's "Divergences" section requires.  Each entry
 says what differs, why, and where.  Go bugs are fixed in Rust, not in
 Go and not copied; a test that compares with Go lists them as expected
@@ -325,11 +325,14 @@ differences.
 ## An option of a named option type (same as Go)
 
 - What: as in Go, an option type's inner type can't be an option type
-  itself, but the check doesn't look through names, so `option(foo)`
-  with `foo=option(int64)` is accepted, and so is the type value
-  `list=option(list)` (an option whose inner type is the named type
-  bound to it).  Go's `LookupTypeOption` checks only the inner type's
-  own kind; `Context::try_lookup_type_option` does the same.
+  itself, but the context's check doesn't look through names, so
+  `option(foo)` with `foo=option(int64)` is accepted when decoding a
+  type value, and so is the type value `list=option(list)` (an option
+  whose inner type is the named type bound to it).  Go's
+  `LookupTypeOption` checks only the inner type's own kind;
+  `Context::try_lookup_type_option` does the same.  The SUP analyzer,
+  the compiler's type expressions and `option_type()` do look through
+  names and reject `option(foo)`, as Go does since superdb/super#7817.
   - Repro: Go's `DecodeTypeValue` of `list=option(list)` succeeds, and
     `LookupTypeOption` of `foo=option(int64)` gives `option(foo)`.
 - Why: left as Go has it; rejecting these would mean checking through
@@ -414,9 +417,9 @@ differences.
 
 - What: Go's SUP analyzer panics on some malformed input that its
   parser lets through as nil nodes: `error()` ("panic called with nil
-  argument") and `1::option(option(int64))` (`LookupTypeOption`
-  panics on an option of an option).  Rust returns errors ("value
-  expected", "bad option type: option(option(int64))").
+  argument").  Rust returns an error ("value expected").  (Go also
+  panicked on `1::option(option(int64))` until superdb/super#7817 made
+  it an error, as Rust does.)
 - Where: `crates/superdb/src/sup/analyzer.rs`; Go's `sup/analyzer.go`.
   Not yet fixed in Go.
 
@@ -576,6 +579,31 @@ differences.
 - Where: `crates/superdb/src/value.rs` (`Defuser::defuse_to`); Go's
   `runtime/sam/expr/function/defuse.go`.  The SUP harness lists the
   case as a known difference.
+
+## superdefuse: super values under a super value aren't defused (Go bug, fixed in Rust)
+
+- What: Go's vector `SuperDefuse`, behind the `superdefuse` and `defuse`
+  functions and the defusing of function arguments (and in Rust of sort
+  keys), returns the values under a super value as they are, so super values in
+  its subtype stay: `echo '[2::any]::any' | super -s -superfused -c
+  'values superdefuse(this)' -` gives `[2::any]` (and `defuse(this)`
+  likewise), where `echo '[2::any]' | ...` gives `[2]`.  The same holds
+  for a super type with subtypes, as in
+  `super([2::any]::([super(all)]|string),<[super(all)]>)`.  Rust defuses
+  the values under a super value in turn, so both give `[2]` with type
+  `[int64]`.  In sort keys, this puts `{x:[2::any]::any}` with `{x:[2]}`
+  and `{x:[2::any]}`, where it otherwise sorted apart: sorting
+  `{s:0,x:[3]} {s:1,x:[2::any]::any} {s:2,x:[2]} {s:3,x:[2::any]}
+  {s:4,x:[1.5]} {s:5,x:[1::any]::any}` by `x, s` gives s = 5 1 2 3 0 4
+  in Rust and 2 3 0 4 5 1 without the fix.
+- Why: a defused value should have no super types in it.
+- Where: `SuperDefuse::eval_here` (the `Kind::Super` case) in
+  `crates/superdb-runtime/src/expr/superdefuse.rs`; Go's
+  `runtime/expr/superdefuse.go` (`eval`, the `KindSuper` case);
+  `tests/functions.rs` (`superdefuse_nested_in_super_values`) and
+  `tests/sort.rs` (`SUPER_IN_SUPER_VALUES`).  `typeof` still gives the
+  subtype of a super value as is (`[super(all)]` for `[2::any]::any`),
+  as Go's does, since it computes types without reading values.
 
 ## SUP durations with two minus signs (Go bug)
 
@@ -1134,22 +1162,6 @@ differences.
   `crates/superdb-compiler/src/optimizer/mod.rs`;
   `tests/data/dag_edges.spq`.
 
-## optimizer: `sort | head` after a fork overwrites the next operator (Go bug)
-
-- What: when Go's `liftIntoParPaths` lifts a `top` (from `sort | head`
-  or `sort | tail`) into the paths of a fork, it puts the merge in the
-  top's place and a `head` in the place of the operator after the top,
-  which is lost: `values 1 | fork (values 2) (values 3) | sort this |
-  head 1 | values 5` drops `values 5`, and the main output drops its
-  `output` operator.  (With no operator after the top, Go would index
-  past the end of the sequence and panic.)  Rust inserts the `head`
-  after the merge.
-- Why: the query loses an operator.
-- Where: `Optimizer::lift_into_par_paths` and
-  `Optimizer::optimize_parallels` in
-  `crates/superdb-compiler/src/optimizer/parallelize.rs`;
-  `tests/data/dag_edges.spq`.
-
 ## optimizer: a filter on a join input of one operator panics (Go bug)
 
 - What: Go's `liftFilterIntoJoin` moves a filter that refers to one
@@ -1434,7 +1446,12 @@ differences.
     and `[]` for the empty one.
   - downcast puts an error inside an option: on `{x?:"a"::(int64|string)}`,
     `values downcast(this, <{x?:int64}>)` prints a garbage integer.
-    Rust returns the error.
+    Rust returns the error.  With a union in the option the same bug
+    panics: `printf '{a?:"z"}\n' | super -s -c 'values downcast(this,<{a?:int64|bytes}>)' -`
+    gives "panic: invalid union tag" (in the SUP formatter, from
+    `TypeUnion.Untag`).  Rust returns
+    `error({message:"downcast: invalid subtype int64|bytes",on:"z"})`,
+    as Go does for `{a:"z"}`.
   - search skips a view's index on error and option vectors, which
     would give a result of the wrong length (found by reading).
   - grep with a pattern that is a literal containing a surrogate
@@ -1590,11 +1607,33 @@ differences.
   wraps negative, and `"1e30"::time` gives 2262-04-11T23:47:16.854775807Z.
   Rust makes each a cast error.  One consequence:
   `"9223372036854775807"::duration`, which Go reads as the float 2^63
-  and saturates, is an error in Rust.
+  and saturates, is an error in Rust.  On arm64, NaN (and the strings
+  "NaN" and "nan") casts to 0, 0s and 1970-01-01T00:00:00Z.
 - Why: a platform-dependent result is a bug, and a value the input
   doesn't hold is wrong.
 - Where: `crates/superdb-runtime/src/expr/cast/number.rs`,
   `cast/string.rs`; Go's `runtime/expr/cast`.  Not yet fixed in Go.
+
+## cast: a string cast to net keeps its unmasked address (Go bug)
+
+- What: Go's cast of a string to net (`netip.ParsePrefix`) keeps the
+  address unmasked in the vector, and comparisons use Go's
+  `netip.Prefix.Compare`, which breaks ties on the unmasked address.  The
+  value prints masked, so `{s:"10.1.2.3/8"}` with `values s::net,
+  s::net == 10.0.0.0/8, s::net > 10.0.0.0/8` gives `10.0.0.0/8`, false
+  and true.  (`compare()` decodes the masked body and gives 0.)  Rust
+  masks the address in the cast, as Go's encoding does, so the
+  comparisons give true and false.
+- Why: a value that equals 10.0.0.0/8 when written out must compare
+  equal to it.
+- Where: `parse_prefix` in `crates/superdb-runtime/src/expr/cast/strconv.rs`;
+  Go's `runtime/expr/cast/ip.go`.  Pinned by `string_to_net_masks` in
+  `crates/superdb-runtime/tests/compare.rs`.  The hidden bits also
+  show in a cast back to string (`"10.1.2.3/8"::net::string` is
+  `"10.1.2.3/8"` in Go, `"10.0.0.0/8"` in Rust) and survive a trip
+  through BSUP; `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/cast.rs` checks the cast.  Not yet
+  fixed in Go.
 
 ## math: results match Go on arm64
 
@@ -1754,16 +1793,51 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/agg/union.rs`; Go's
   `runtime/sam/expr/agg/union.go`.  Not yet fixed in Go.
 
-## aggregate: any with a filter that fails on some values (Go bug)
+## aggregate: any with a filter takes a dropped value's none (Go bug)
 
-- What: when an aggregate's filter evaluates to an error for some
-  values, Go's any ignores the values the filter keeps:
+- What: a filter clause makes a none of each value it drops, but Go's
+  any skips nones only when a whole vector is none (its `IsNone` is
+  true only of an option's none), so when a batch mixes kept and
+  dropped values, it can take a dropped value's none as the group's
+  value:
+  `echo '{x:1,y:1} {x:2,y:0}' | GOMAXPROCS=1 super -s -c 'aggregate a:=any(x) filter (y!=1)' -`
+  gives `{a:none}` (typeof gives `<{a:none}>`), not the value the filter
+  kept, 2.  (On parallel paths, each value can land in a partial of
+  its own, and the combining any skips the partial that is all none,
+  giving null.)  When the filter evaluates to an error for some values, Go
+  ignores the values it keeps:
   `echo '{k:2,x:"a"} {k:2,x:1}' | super -s -c 'aggregate r:=any(x) filter (x != 2) by k' -`
-  gives `{k:2,r:null}` (collect gives `[1]`).  The port gives
-  `{k:2,r:1}`.
-- Where: `crates/superdb-runtime/src/expr/agg/any.rs`; Go's
-  `runtime/expr/agg/any.go` (on the Dynamic the filter makes).  Not yet
+  gives `{k:2,r:null}` (collect gives `[1]`).  A dropped value is wrong
+  in any order.  The port leaves the values a filter drops out of any's
+  values (`AggFunc::skips_filtered`, with
+  `Aggregator::eval_with_drops`), giving `{a:2}` and `{k:2,r:1}`.  A
+  plain none in the input is a value to any, as in Go:
+  `{x:none} {x:2}` gives `{a:none}` in both on one path (and an
+  option's none is skipped in both).
+- Where: `crates/superdb-runtime/src/expr/aggregator.rs`, `kept` in
+  `op/aggregate.rs` and `expr/agg/any.rs`; Go's
+  `runtime/expr/aggregator.go` and `runtime/expr/agg/any.go`.  Not yet
   fixed in Go.
+
+## aggregate: dcount counts values of different types as one (Go bug, fixed in Rust)
+
+- What: dcount hashes each value as its type ID followed by its body,
+  with the ID written by `super.AppendInt` (zigzag, then as few
+  little-endian bytes as it takes, with no length), so an ID and a body
+  can run together into another ID and body.  ID 0 (uint8) is written
+  as no bytes and int64's ID 8 as 0x10, so 16::uint8 (body 0x10) and 0
+  (empty body) hash alike:
+  `echo '16::uint8 0' | super -s -c 'aggregate d:=dcount(this)' -`
+  gives `{d:1}` (count(distinct this) gives 2).  Likewise
+  `58::uint8 ""` (string's ID 29 is written as 0x3a), and complex types
+  whose IDs take more bytes collide with other types' values, so which
+  values collide depends on the type IDs of the context.  The port
+  writes the ID as a uvarint, which marks where it ends, giving `{d:2}`.
+  No other aggregate or operator keys on such bytes: count(distinct),
+  the distinct operator, union, collect_map, group-by and join keys use
+  per-type tables or self-delimiting keys, in Go and in the port.
+- Where: `crates/superdb-runtime/src/expr/agg/dcount.rs`; Go's
+  `runtime/expr/agg/dcount.go`.  Not yet fixed in Go.
 
 ## aggregate: sum's partial result loses strings (Go bug)
 
@@ -1782,6 +1856,85 @@ differences.
   nulls string states).  Found by running partial aggregates on chunks
   of the input; a small input on Go's command line goes to one path, so
   it doesn't show there.  Not yet fixed in Go.
+
+## aggregate: collect out of order within a batch (Go bug, fixed in Rust)
+
+- What: Go's aggregate applies its consume function to the group keys
+  and the arguments of all of its aggregate functions together
+  (`vector.Apply` with `ApplyRipUnions|ApplyRipSupers`), which rips
+  every vector that mixes types (a Dynamic, a union or a super value)
+  and calls consume once per combination of types, so each function
+  sees the values of a batch grouped by type.  The input order of most
+  aggregate functions is undefined, so that's fine for them (any, fuse,
+  and sums and averages of floats give results that depend on it, as
+  they do on how parallel paths split the input).  But the
+  order-sensitive functions, collect and array_agg (whose result lists
+  its values in input order) and collect_map (where a later value of a
+  key replaces an earlier one), then give results that depend on where
+  the batch boundaries fall and on the other functions of the aggregate.
+  collect alone keeps input order, since it asks for its argument
+  unripped, but its values are reordered when:
+  - another function's argument mixes types:
+    `echo '{x:1} {x:"a"} {x:2}' | super -s -c 'aggregate c:=collect(x), s:=sum(x)' -`
+    gives `c:[1,2,"a"]`, where `collect(x)` alone gives `[1,"a",2]`;
+  - the group's keys come in more than one type that rip to one table:
+    `echo '{k:1,x:1} {k:1::(int64|string),x:2} {k:1,x:3}' | super -s -c 'collect(x) by k' -`
+    gives `[1,3,2]`;
+  - the input is a Dynamic of record types, so even a key of one type
+    is a Dynamic with a tag per record type:
+    `echo '{j:"a",x:1} {j:1,x:"s"} {j:"a",x:"t"} {j:"a",x:2}' | super -s -c 'collect(x) by j' -`
+    gives `{j:"a",collect:[1,2,"t"]}`;
+  - the distinct modifier consumes a Dynamic tag by tag:
+    `echo '{x:"b"} {y:1,x:"a"} {x:"c"} {x:"b"}' | super -s -c 'collect(distinct x)' -`
+    gives `["b","c","a"]`;
+  - collect_map rips its own argument:
+    `echo '{m:map{"a":1}} {m:map{"a":"x"}} {m:map{"a":2}}' | super -s -c 'collect_map(m)' -`
+    gives `map{"a":"x"}`, not the last value, 2.
+  Values of different batches are never reordered, so the results change
+  as values move across batch boundaries (100 values in a batch read from
+  SUP): putting values in front of the input that a `where` drops changes
+  them.  The ztests runtime/ztests/op/aggregate/per-group-types.yaml (its
+  first test) and runtime/ztests/op/aggregate/grouped-partials.yaml
+  expect Go's order, `collect:["y",[1,2]]` for the input
+  `{k:8,v:[1,2]} {k:8,v:"y"}` (which also has a sum), and
+  grouped-partials.yaml expects `collect_map:map{8:[1,2]}`.
+- The port consumes the other functions as Go does, by one apply over
+  the keys and their arguments.  Only the order-sensitive functions
+  (`AggFunc::order_sensitive`) are left out of it: for them it rips only
+  the keys, to find each value's table and group, and gives each
+  function the values of a table's slots in input order, ripping its
+  argument into runs of consecutive slots of one type
+  (`State::consume_in_order` in
+  `crates/superdb-runtime/src/op/aggregate.rs`); the distinct modifier
+  of an order-sensitive function consumes a Dynamic in runs of one tag
+  in order (`crates/superdb-runtime/src/expr/agg/distinct.rs`).  The
+  results of the examples above are `[1,"a",2]`, `[1,2,3]`,
+  `[1,"t",2]`, `["b","a","c"]` and `map{"a":2}`, however the batches
+  fall.  (collect(distinct x) still lists the distinct values of each
+  type together, the types in order of first appearance, as Go's tables
+  do.)  Partial aggregates over parallel paths can still combine their
+  results in any order, as in Go.
+- Where: `crates/superdb-runtime/src/op/aggregate.rs` and
+  `expr/agg/distinct.rs`; Go's `runtime/op/aggregate/aggregate.go`,
+  `scalar.go`, `runtime/expr/agg/distinct.go` and `collectmap.go`.
+  Found by the random differential test
+  `crates/superdb-runtime/tests/aggregate_random.rs`.  Not yet fixed in
+  Go.
+
+## aggregate: fuse with a filter fuses in none (Go bug, fixed in Rust)
+
+- What: a filter clause makes a none of each value it drops, which the
+  aggregate functions skip, but Go's fuse fuses the none type in:
+  `echo '{x:1} {x:2}' | super -s -c 'aggregate f:=fuse(x) filter (x==1)' -`
+  gives `{f:<int64|none>}`, and a group whose values are all dropped
+  gives `<none>` rather than null.  The port leaves the values a filter
+  drops out of fuse's values (`AggFunc::skips_filtered`), giving
+  `{f:<int64>}` and null.  A plain none in the input is fused in, as in
+  Go: `{x:1} {x:none}` gives `<int64|none>` and `none` gives `<none>`
+  in both.
+- Where: `crates/superdb-runtime/src/expr/aggregator.rs` and `kept` in
+  `op/aggregate.rs`; Go's `runtime/expr/aggregator.go` and
+  `runtime/expr/agg/fuse.go`.  Not yet fixed in Go.
 
 ## sort: a guessed sort key orders as top's does (Go inconsistency)
 
@@ -1802,21 +1955,45 @@ differences.
   `NewComparator` in Go's `runtime/sam/op/sort/sort.go`;
   `tests/sort.rs` (`guessed_key`).
 
-## sort: values of super(all) order by value, as top's do (Go bug)
+## sort, top and merge: super values in sort keys order as their defused values (Go bug)
 
-- What: Go's `sort` compares values of `super(all)` (e.g., `::any`)
-  with the sam comparator, which compares their bodies byte by byte, so
-  they come out in an order that isn't the ADM order and that differs
-  from `top`'s, which compares the values under them:
-  `echo '1::any "a"::any 0::any {x:1}::any null::any 2' | super -s -c
-  'sort this' -` gives `2 0 null {x:1} 1 "a"`, and `... -c 'top 10
-  this' -` gives `0 1 2 "a" {x:1} null`.  Rust's `sort` gives top's
-  order.
-- Why: `sort` and `top` should agree, and byte order of super bodies
-  isn't an order of values.
-- Where: `SortCol::new` (which rips super values) in
+- What: Rust defuses each sort key as it evaluates it, as the `defuse`
+  function would, so a key compares by the values under its super
+  values at every level: `1::any` sorts as `1`, `[1::any]` as `[1]`,
+  and `[super(-5::(int64|string),<int64>)]` as `[-5]`.  This holds for
+  sort (in memory and spilled), top and merge, with keys given or
+  guessed.  Go orders super values two other ways:
+  - Go's `sort` compares values of `super(all)` (e.g., `::any`) with
+    the sam comparator, which compares their bodies byte by byte, so
+    they come out in an order that isn't the ADM order and that differs
+    from `top`'s, which compares the values under them:
+    `echo '1::any "a"::any 0::any {x:1}::any null::any 2' | super -s -c
+    'sort this' -` gives `2 0 null {x:1} 1 "a"`, and `... -c 'top 10
+    this' -` gives `0 1 2 "a" {x:1} null`.  Rust gives top's order for
+    both.
+  - Go's `sort` and `top` both compare a super value nested in an array,
+    set, map, record or union as is: by its container's type, which
+    differs from that of the same container of plain values, and then by
+    its body.  `echo '[2::any] [1::any] ["a"::any] [1.5] [0] [3::any,1::any]'
+    | super -s -c 'sort this' -` (or `top 10 this`) gives
+    `[0] [1.5] [1] [2] [3,1] ["a"]`; Rust gives `[0] [1] [2] [3,1] [1.5]
+    ["a"]`, the order of the defused values (`values defuse(this) | sort
+    this` in Go).  Likewise `{x:2::any} {x:1::any} {x:1.5} {x:0}` sorts as
+    `{x:0} {x:1.5} {x:1} {x:2}` in Go and `{x:0} {x:1} {x:2} {x:1.5}` in
+    Rust, and `[super(-5::(int64|string),<int64>)]
+    [super(3::(int64|string),<int64>)] [2] [-7]` as `[-7] [2] [-5] [3]`
+    in Go and `[-7] [-5] [2] [3]` in Rust.
+  As `defuse` does, Rust doesn't defuse a super value under a named
+  type, which is a barrier to defusing.
+- Why: `sort` and `top` should agree, byte order of super bodies isn't
+  an order of values, and a value shouldn't sort differently for being
+  wrapped in a super type, which is an artifact of how it was fused.
+- Where: `Comparator::eval` (which defuses each key with `SuperDefuse`)
+  and `SortCol::new` (which rips top-level super values) in
   `crates/superdb-runtime/src/expr/sortcmp.rs`; Go's
-  `runtime/sam/expr/sort.go`; `tests/sort.rs` (`super_all_values`).
+  `runtime/sam/expr/sort.go` and `runtime/expr/sortcmp.go`;
+  `tests/sort.rs` (`super_all_values`, `super_values_sort_and_top`,
+  `super_values_guessed_key`, `super_values_merge`).
 
 ## sort: JSON keys fused into super values order by encoding (Go bug)
 
@@ -1947,6 +2124,188 @@ differences.
   `op/hashjoin.rs` (`HashJoin::pull` and `pull_race`) and
   `op/nestedloopjoin.rs`; Go's `runtime/op/router.go`, `hashjoin.go`
   and `nestedloopjoin.go`.  Not yet fixed in Go or Rust.
+
+## zeekio: the writer panics on a value that isn't a record (Go bug, fixed in Rust)
+
+- What: `echo 1 | super -i sup -f zeek -` panics in Go with a nil
+  pointer dereference.  Rust fails with `Zeek output encountered
+  non-record value: 1`, as the CSV writer does for its format.
+- Why: Go's Zeek writer passes the value to a flattener that assumes
+  a record.
+- Where: `crates/superdb-sio/src/zeekio/writer.rs`; Go's
+  `sio/zeekio/writer.go`.  The format harness
+  (`crates/superdb-sio/tests/formats.rs`) lists Go's panics as known.
+  Not yet fixed in Go.
+
+## zeekio: the writer's type error shows a Go struct (Go bug, fixed in Rust)
+
+- What: for a type Zeek can't represent, Go's error formats the type
+  with `%s`: `echo '{a:1::(int64|string)}' | super -i sup -f zeek -`
+  says `type &{%!s(int=48) [%!s(*super.TypeOfInt64=&{}) ...]}: type
+  cannot be represented in zeek format`, and `{a:null}` says `type
+  &{}: ...`.  Rust names the type in SUP: `type int64|string: ...`,
+  `type null: ...`.
+- Where: `crates/superdb-sio/src/zeekio/writer.rs` (`incompatible`);
+  Go's `sio/zeekio/writer.go` (`ErrIncompatibleZeekType`).  Not yet
+  fixed in Go.
+
+## zeekio: the writer escapes a code point, not its UTF-8 bytes (Go bug, fixed in Rust)
+
+- What: Go's Zeek writer escapes an unprintable non-ASCII character as
+  `\x` and the low bytes of its code point, which reads back as other
+  characters: `{a:"x​y"}` is written `x\x20\x0by` and reads back
+  as `"x \u000by"`.  Rust escapes each UTF-8 byte (`x\xe2\x80\x8by`),
+  as Zeek does, so the string round-trips.
+- Where: `crates/superdb-sio/src/zeekio/writer.rs` (`format_string`);
+  Go's `sio/zeekio/format.go`.  Not yet fixed in Go.
+
+## zeekio: the reader decodes `\x` with one bad hex digit (Go bug, fixed in Rust)
+
+- What: Go's `parseZeekEscape` accepts `\xhh` when either `h` is a hex
+  digit (it tests with `||`), so `a\xg4b` reads as `"a\\xf4b"` (the
+  `g` decodes as 15, giving byte 0xf4, which is then hex-escaped as
+  invalid UTF-8).  Rust decodes `\x` only before two hex digits and otherwise
+  keeps the backslash, as Go does for other unknown escapes:
+  `"a\\xg4b"`.
+- Where: `crates/superdb-sio/src/zeekio/escape.rs`; Go's
+  `sio/zeekio/escape.go`.  Not yet fixed in Go.
+
+## zeekio: the reader escapes a U+FFFD in a string that isn't UTF-8 (Go bug, fixed in Rust)
+
+- What: when an unescaped Zeek string isn't valid UTF-8, Go escapes
+  its invalid bytes as `\xhh`, but `utf8.DecodeRune` returns
+  `RuneError` for a valid U+FFFD too, so Go escapes U+FFFD's three
+  bytes as well: the string `\xef\xbf\xbd` then `b\xa0` (a real
+  U+FFFD, `b`, an escaped 0xa0) reads as `"\\xef\\xbf\\xbdb\\xa0"`.
+  Rust keeps the U+FFFD: `"�b\\xa0"`.
+- Where: `crates/superdb-sio/src/zeekio/escape.rs` (`escape_zeek_hex`);
+  Go's `sio/zeekio/escape.go` (`EscapeZeekHex`).  Not yet fixed in Go.
+
+## csvio: a quoted field in a final line without a newline (Go bug, fixed in Rust)
+
+- What: Go's CSV preprocessor rewrites a field like `"x,y" z` (text
+  after a quoted part) as one quoted field, except at the end of input
+  without a final newline: `printf 'a,b\n1,"x,y" z' | super -i csv -`
+  fails with `record on line 2: wrong number of fields`, while the
+  same input with a newline reads `{a:1.,b:"x,y z"}`.  Rust reads both.
+- Where: `crates/superdb-sio/src/csvio/preprocess.rs`; Go's
+  `sio/csvio/preprocess.go`, which drops the pending field at EOF.
+  Not yet fixed in Go.
+
+## csvio: a `\r` before a delimiter ends the line (Go bug, fixed in Rust)
+
+- What: after a quoted field, Go's preprocessor moves a `\r` into the
+  line ending even when a delimiter, not a newline, follows it, so
+  `printf 'a\n"x"\r,y\n' | super -i csv -` reads two records,
+  `{a:"x"}` and `{a:"y"}`.  Rust moves the `\r` only at the end of a
+  line and fails as encoding/csv does for the field count: `record on
+  line 2: wrong number of fields`.  Go does the same with a `\r` just
+  inside the closing quote: `"x""\r",42` ends the line after `"x"`,
+  where Rust reads the field `x"\r`.
+- Where: `crates/superdb-sio/src/csvio/preprocess.rs`; Go's
+  `sio/csvio/preprocess.go`.  Not yet fixed in Go.
+
+## anyio: CSV and TSV detection fails on a first line over 4 KiB (Go bug, fixed in Rust)
+
+- What: Go's `isCSVStream` reads the first line with `ReadSlice('\n')`
+  on a 4096-byte bufio.Reader, so a CSV whose header is longer isn't
+  detected (`csv: line 1: bufio: buffer full` in the detection error):
+  a 1000-column header such as `c0,c1,...,c999` fails in Go.  Rust
+  looks at the whole first line.
+- Where: `crates/superdb-sio/src/anyio/reader.rs` (`is_csv_stream`);
+  Go's `sio/anyio/reader.go`.  The format harness checks it
+  (`detects_wide_csv`).  Not yet fixed in Go.
+
+## lineio: invalid UTF-8 becomes U+FFFD when read
+
+- What: Go's line reader keeps a line's bytes as they are, so
+  `printf 'a\xffb\n' | super -i line -f line -` writes the 0xff back.
+  Rust replaces each invalid byte with U+FFFD, as the JSON reader does
+  ("jsonio: invalid UTF-8 in strings becomes U+FFFD when read").
+- Why: `superdb::Value::String` must be valid UTF-8.
+- Where: `crates/superdb-sio/src/lineio.rs`.
+
+## csvio, tsv and zeekio: values formatted with Go's SUP formatter bugs
+
+- What: the CSV, TSV and Zeek writers format values with SUP's
+  formatter, so they have its divergences: Go writes a float -0 as
+  `0` ("SUP formats -0.0 as `0.`"), and the CSV and TSV writers write
+  an empty array, set or map field as `[]`, `set[]` or `|{}|` without
+  its type ("SUP: an empty container at the top level loses its
+  type").  Rust writes `-0` and `[]::[int64]`.
+- Where: `crates/superdb-sio/src/csvio/mod.rs`,
+  `crates/superdb-sio/src/zeekio/writer.rs`.  The format harness
+  computes Go's output from Rust's for these.
+
+## anyio: gzip input (Go bugs, fixed in Rust)
+
+- What: after a gzip member, Go's reader expects another member or the
+  end of the input, so bytes after one fail: `(gzip -c a.sup; echo)
+  | super -s -` fails with `unexpected EOF`, and ten or more other
+  bytes with `gzip: invalid header`.  (Go's JSON reader drops the
+  `unexpected EOF` of a tail under ten bytes, but not the header
+  error.)  Rust, as gzip(1) does, ends the input at bytes after a
+  member that don't begin another.  Go also reads a stream of only a
+  gzip header, or one cut off before a member's trailer, as if it were
+  complete;
+  Rust fails with `unexpected EOF`.  Rust's error for corrupt deflate
+  data is `flate: corrupt input`, without the offset Go's has.
+- Where: `crates/superdb-sio/src/anyio/gzip.rs`; Go's
+  `sio/anyio/gzip.go` and `compress/gzip`.  Not yet fixed in Go.
+
+## csvio, tsv and zeekio: a duplicate flattened column panics (Go bug, fixed in Rust)
+
+- What: flattening `{"a.b":1,a:{b:2}}` gives two columns named `a.b`,
+  and `super -i sup -f csv -` (or tsv, or zeek) panics in Go with
+  `duplicate field: "a.b"`.  Rust fails with that error.
+- Where: `crates/superdb-sio/src/flatten.rs` (`check_unique`),
+  `crates/superdb-sio/src/csvio/mod.rs`; Go's
+  `runtime/sam/expr/flattener.go`.  Not yet fixed in Go.
+
+## csvio: invalid UTF-8 in a header becomes U+FFFD
+
+- What: Go keeps the bytes of a CSV header as the field name, so
+  `printf 'a\xffb\n1\n' | super -i csv -f csv -` writes the 0xff
+  back.  Rust replaces each invalid byte with U+FFFD, as for strings
+  ("lineio: invalid UTF-8 becomes U+FFFD when read").
+- Why: a field name must be valid UTF-8.
+- Where: `crates/superdb-sio/src/csvio/mod.rs`.
+
+## jsonio: JSON detection reads on after a syntax error (Go bug, fixed in Rust)
+
+- What: on input that isn't JSON, Go's value reader fills and then
+  grows its buffer, to 512 MiB, before it reports the syntax error, so
+  detecting the format of a large CSV file reads much of it into
+  memory, and on standard input it fills the 8 MiB detection buffer.
+  Rust reports a syntax error the scanner can't blame on the end of
+  the buffer at once.  The error can differ: for input over 512 MiB Go
+  says `value exceeded max buffer size`, and in detection over standard
+  input `buffer exceeded max size trying to infer input format`, where
+  Rust says `invalid JSON value`.
+- Where: `crates/superdb-sio/src/jsonio/valreader.rs`; Go's
+  `sio/jsonio/valreader.go`.  Not yet fixed in Go.
+
+## anyio: detection replays more of a stream than Go's
+
+- What: to detect the format of a stream (a pipe), Go replays its
+  start from a buffer with a `MaxBufferSize` of 10 MiB that, grown by
+  `slices.Grow`, holds up to about 10.4 MB.  Rust's holds 16 MiB, so
+  it detects every stream Go does and some Go doesn't (e.g., a first
+  JSON value of 12 MB).
+- Where: `crates/superdb-sio/src/anyio/input.rs` (`Track`); Go's
+  `sio/anyio/recorder.go`.
+
+## sup: the lexer's lookahead at the end of input depends on reads (Go bug, fixed in Rust)
+
+- What: Go's SUP lexer `peek(n)` returns nothing at the end of the
+  input only if the read that came up short brought in no bytes, so
+  whether the last value reads can depend on how the input arrives: a
+  pipe that delivers `{a:`, `1` and `}` separately fails with
+  `unexpected EOF` after `{a:1}`, which reads whole.  Rust returns
+  nothing whenever fewer than `n` bytes are left.
+- Where: `crates/superdb/src/sup/lexer.rs` (`peek`); Go's
+  `sup/lexer.go`.  The format harness checks every format read a byte
+  at a time (`reads_dont_depend_on_read_sizes`).  Not yet fixed in Go.
 
 ## rename: computed field names crash Go (Go bug, fixed in Rust)
 
@@ -2224,6 +2583,526 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/index.rs` (`lookup_map`);
   Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
+
+## optimizer: a regexp match of a surrogate escape becomes a match of U+FFFD (Go bug, fixed in Rust)
+
+- What: Go's optimizer rewrites a regexp match whose pattern is a
+  literal as a string match (`StringMatchExpr`), and a literal with a
+  surrogate escape becomes U+FFFD (`string(re.Rune)`), so
+  `echo '"�"' | super -s -c 'values this ~ "\\x{D800}"' -` gives
+  `true` (the DAG has `contains(this, "�")`).  A surrogate matches
+  nothing in valid UTF-8, so the regexp itself never matches.  Rust's
+  optimizer leaves such a pattern a regexp match, which gives `false`.
+  This is the compiler's side of the grep bug in "functions: wrong
+  results (Go bug)".
+- Where: `crates/superdb-compiler/src/optimizer/stringmatch.rs`
+  (`string_match_of`); Go's `compiler/optimizer/stringmatch.go`.  The
+  runtime's differential test (`crates/superdb-runtime/tests/search.rs`)
+  runs Go's DAGs, so it lists this as an expected difference.  Not yet
+  fixed in Go.
+
+## search: keywords miss case variants of another length (Go bug, fixed in Rust)
+
+- What: Go's keyword search (`StringContainsFold`) compares the term
+  with each run of the term's length in bytes, so it misses case
+  variants whose UTF-8 encodings have another length:
+  `echo '"xſy"' | super -s -c 'search s' -` gives nothing, and
+  `search k` misses the Kelvin sign (U+212A), and `search ß` misses
+  ẞ.  The regexp search `search /(?i)s/` matches all of them (Go's
+  `foldFallbackMatcher` exists for exactly this).  Rust's keyword search
+  matches the strings that the regexp `(?i)` followed by the quoted term
+  matches, so `search s` keeps `"xſy"`.  This also applies to the text
+  of a term that isn't a string (e.g., the `s` of `search 1s`).
+- Why: Steve's call: a keyword search should ignore case as the
+  regexp search does.
+- Where: `crates/superdb-runtime/src/expr/search.rs`
+  (`ContainsFoldMatcher`); Go's `runtime/expr/matcher.go` and
+  `StringContainsFold` in `runtime/sam/expr/filter.go`.
+  `crates/superdb-runtime/tests/search.rs` runs Go's regexp search for
+  such terms (`go_term`) and pins Rust's results (`kelvin_sign`).  Not
+  yet fixed in Go.
+
+## grep: a pattern of a named string type panics (Go bug, fixed in Rust)
+
+- What: `printf 'type mystr=string\n{a:"x"::mystr}\n' | super -s -c 'values grep(a, "x")' -`
+  panics in Go: its check of the pattern's type (`Type().ID()`)
+  accepts a named string, but the code after it reads the vector as a
+  plain string.  Rust treats a pattern of a named string type as its
+  string, so this gives `true`.
+- Where: `crates/superdb-runtime/src/expr/function/regexp.rs`
+  (`Grep::call`); Go's `runtime/expr/function/grep.go`.  Pinned by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/search.rs`.  Not yet
+  fixed in Go.
+
+## compiler: globs with non-ASCII characters match nothing (Go bug, fixed in Rust)
+
+- What: Go's `reglob.Reglob` appends each byte of a glob as
+  `string(c)` with `c` a byte, which makes a rune of each byte, so a
+  non-ASCII character becomes the characters of its UTF-8 bytes:
+  `search *ſ*` compiles to `^.*Å¿.*$`, and
+  `echo '{s:"ſ"}' | super -s -c 'search *ſ*' -` gives nothing.  Rust's
+  `reglob` copies the bytes, giving `^.*ſ.*$`, which matches.
+- Where: `crates/superdb-compiler/src/semantic/functions.rs`
+  (`reglob`); Go's `pkg/reglob/reglob.go`.  Pinned by `go_bugs_fixed`
+  in `crates/superdb-runtime/tests/search.rs`, which compiles the query
+  with the Rust compiler.  Not yet fixed in Go.
+
+## upcast: a view of named values to an option type recurses forever (Go bug, fixed in Rust)
+
+- What: Go's upcast to an option type pushes a view of values of a
+  named type down with `PushViewOrConst`, which returns the view
+  unchanged, and calls itself on it again until the stack overflows.
+  Such a view appears when a batch casts values of a named type to
+  several types, e.g.
+
+      printf 'type mystr=string\n{a:"a"::mystr,b:<enum(x)>}\n{a:"a"::mystr,b:<option(int64)>}\n' |
+        super -s -c 'values upcast(a,b)' -
+
+  crashes ("goroutine stack exceeds 1000000000-byte limit"), though
+  each row alone gives an error.  The Rust port had the same loop (the
+  view under the name is pushed, but the name wrapped around it isn't),
+  and overflowed its stack too.  Rust now pushes the view under the
+  name, keeps the name, and gives each row's result alone:
+  `error({message:"upcast: value not a subtype of enum(x)",on:"a"::mystr})`
+  and the same for `option(int64)`.
+- Why: a crash is a bug, and a result must not depend on the batch.
+- Where: `crates/superdb-runtime/src/expr/function/fuse.rs`
+  (`Upcast::to_option`); Go's `runtime/expr/function/upcast.go`
+  (`toOption`).  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/cast.rs`.  Not yet fixed in Go.
+
+## downcast: a result per element panics in a batch (Go bug, fixed in Rust)
+
+- What: a consequence of the downcast bug in "functions: wrong
+  results" (a result per element instead of per list when every
+  element fails): with other results in the same record, the extra
+  results make Go's record expression panic.
+
+      printf '{a:[1.5::(float64|string),[1,"a"]],b:<[[int64]]>}\n{a:[[1],[2]],b:<[string]>}\n' |
+        super -s -c 'values {d:downcast(a,b),t:typeof(downcast(a,b))}' -
+
+  panics ("slice bounds out of range [:3] with capacity 2").  Rust gives
+  a result per row.
+- Where: `crates/superdb-runtime/src/expr/downcast.rs`; Go's
+  `runtime/expr/downcast.go`.  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/cast.rs`.  Not yet fixed in Go.
+
+## cast: an empty container cast to a string keeps its type
+
+- What: Go casts a value to a string by formatting it as SUP at the top
+  level, where it leaves out the type of an empty container (see "SUP:
+  an empty container at the top level loses its type"), so
+  `[]::[int64]` casts to `"[]"` and `map{}::map{string:int64}` to
+  `"map{}"`.  Rust's formatter keeps the type, so they cast to
+  `"[]::[int64]"` and `"map{}::map{string:int64}"`, which cast back to
+  the same values.  The same goes for casts to bytes and errors, and
+  for the ztests `runtime/ztests/expr/cast/map.yaml` and
+  `cast/record-to-map.yaml/1`, which print such empty containers at
+  the top level, so they're on the skip list.
+- Where: `crates/superdb/src/sup/formatter.rs`, used by
+  `crates/superdb-runtime/src/expr/cast/string.rs`.  The cast
+  differential test (`crates/superdb-runtime/tests/cast.rs`) lists the
+  case as an expected difference.
+
+## upcast: a union in an array to an array of a super type panics (Go bug, fixed in Rust)
+
+- What: Go's upcast of an array holding union values to an array of
+  `super(all)` panics:
+
+      echo '["a"::(int64|string)]' | super -s -c 'values upcast(this,<[super(all)]>)' -
+
+  gives "panic: interface conversion: vector.Any is *vector.Empty, not
+  *vector.Super" in `vbuild.MergeSameTypesInDynamic` (called from
+  `Upcast.deunionAndUpcast`), which merges the empty vector of the
+  union's unused tag with the super vector of the used one.  Rust gives
+  `["a"]`.
+- Why: a crash is a bug.
+- Where: `crates/superdb-runtime/src/expr/function/fuse.rs` (`Upcast`);
+  Go's `runtime/expr/function/upcast.go` (`deunionAndUpcast`) and
+  `vector/vbuild/merge.go`.  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/cast.rs`.  Not yet fixed in Go.
+
+## arith: a narrow integer result out of its type's range (Go bug, fixed in Rust)
+
+- What: Go computes `+ - * / %` on integers in 64 bits and labels the
+  result with the operands' type, so a result out of the range of a
+  narrow type stays out of range:
+
+      echo '{a:127::int8,b:1::int8,u:255::uint8}' | super -s -c 'values a+b, u+u, a*2' -
+
+  gives `128::int8`, `510::uint8` and `254` (an int64 since 2 is one)
+  in Go.  Rust wraps the result to the width of its type, as Go (and
+  Rust) wrap int64 and uint64 results, giving `-128::int8` and
+  `254::uint8`.  `-128::int8 / -1::int8` is `-128::int8`, as
+  `i64::MIN / -1` is `i64::MIN`.
+- Where: `crates/superdb-runtime/src/expr/arith.rs` (`eval_ints`,
+  `eval_uints`); Go's `runtime/expr/arithfuncs.go`.  The differential
+  test `crates/superdb-runtime/tests/arith.rs` wraps Go's out-of-range
+  results before comparing (`as_rust_fixes`), and `go_bugs_fixed`
+  checks the case.
+
+## arith: float16 and float32 results aren't rounded to their type (Go bug, fixed in Rust)
+
+- What: Go computes float results in 64 bits and labels them float16 or
+  float32 without rounding them, as a cast would, so the value differs
+  from the same value read back or cast:
+
+      echo '{c:0.1::float32,d:0.2::float32,e:0.3::float32}' | super -s -c 'values c+d == e, (c+d)-e' -
+
+  gives `false` and `-7.450581e-09::float32` in Go, though `c+d` prints
+  as `0.3::float32`.  Rust rounds the result to its type (Go's
+  `adjustFloatPrecision`, which casts use), giving `true` and
+  `0.::float32`.  A single operation's output is the same in both,
+  since the writer rounds.
+- Where: `crates/superdb-runtime/src/expr/arith.rs` (`eval_floats`);
+  Go's `runtime/expr/arithfuncs.go`.  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/arith.rs`.
+
+## arith: a division by zero changes the type of the vector's other quotients (Go bug, fixed in Rust)
+
+- What: when a slot of a vector divides an integer, duration or time by
+  zero, Go recovers from the panic and recomputes the whole vector as
+  int64s (or uint64s), so the type of each other quotient depends on
+  its neighbors:
+
+      printf '{a:7::int8,b:2::int8}\n{a:7::int8,b:0::int8}\n{a:1m,b:2s}\n{a:1m,b:0s}\n' | super -s -c 'values a/b' -
+
+  gives `3` and `30` in Go, but `3::int8` and `30ns` without the zero
+  divisors.  Rust keeps the operands' type: `3::int8` and `30ns`, with
+  `error("divide by zero")` at the zero divisors in both.
+- Where: `crates/superdb-runtime/src/expr/arith.rs` (`eval_coerced`);
+  Go's `evalDivideByZero` in `runtime/expr/arith.go`.  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/arith.rs`; its
+  other queries divide only by nonzero columns or by zero literals.
+
+## arith and unary minus: an operand that can't be cast to the promoted type panics (Go bug, fixed in Rust)
+
+- What: Go promotes the operands of an arithmetic operator to one
+  type and casts them to it, and unary minus casts an unsigned operand
+  to the signed type of its width.  A value the cast can't convert
+  (an unsigned value above the signed type's maximum) leaves an error
+  in its slot, and Go panics ("vector kind mismatch after coerce", or
+  "can't call Type() on a vector.Dynamic" for unary minus):
+
+      echo '{a:255::uint8,b:1::int8}' | super -s -c 'values a+b' -
+      echo '{a:18446744073709551615,b:-1}' | super -s -c 'values a+b' -
+      echo '{a:200::uint8}' | super -s -c 'values -a' -
+
+  Rust gives the cast's error at that slot, e.g.
+  `error({message:"cannot cast to int8",on:255::uint8})`, and
+  computes the others.
+- Where: `crates/superdb-runtime/src/expr/arith.rs` (`eval2`),
+  `crates/superdb-runtime/src/expr/unaryminus.rs` (`eval1`); Go's
+  `runtime/expr/arith.go` and `unaryminus.go`.  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/arith.rs`; its
+  random inputs leave such values out, and `big_unsigned` pairs them
+  with the values Go handles.
+
+## super: -version without a tag to describe or without git
+
+- What: `super -version` prints `git describe --tags --dirty --always`
+  of the source, as Go's Makefile stamps it, except that when the
+  repository has no tag (super-rs has none yet) it prints the crate's
+  version followed by `-g` and git's output (`v0.1.0-gd62ea0a-dirty`)
+  where Go's Makefile would print the bare commit (`d62ea0a-dirty`),
+  and built outside git it prints the crate's version (`v0.1.0`) where
+  Go's Makefile prints "unknown".  A non-empty `SUPER_VERSION` at build
+  time overrides it.
+- Why: a bare commit or "unknown" doesn't read as a version (and fails
+  cmd/super/ztests/version.yaml, which expects `v` and a number).  Once
+  super-rs is tagged, the output in git is git's.
+- Where: `crates/super/build.rs`.  The differential test lists the
+  version as an expected difference, since the two builds' versions
+  differ.
+
+## super: the profiling flags do nothing
+
+- What: the hidden flags `-cpuprofile`, `-memprofile`, and `-trace` are
+  accepted and ignored.  Go writes a pprof CPU profile, a heap profile,
+  and an execution trace to the files they name.
+- Why: Go's profile formats come from its runtime and have no Rust
+  equivalent.  Rust profiling uses external tools (perf, Instruments,
+  samply).  Accepting the flags keeps scripts that pass them working.
+- Where: `crates/super/src/cli/mod.rs` (`Flags`).
+
+## super: -aggmem and -sortmem are checked but not enforced
+
+- What: `-aggmem` and `-sortmem` parse and validate as in Go ("aggmem
+  value must be greater than zero"), but the Rust runtime ignores the
+  limits: aggregate and sort hold their state in memory with no limit
+  and never spill.
+- Why: the Rust runtime doesn't spill to disk yet.  When it does, the
+  limits should be passed to it.
+- Where: `crates/super/src/cli/runtimeflags.rs`.
+
+## super: queries run with parallelism 1
+
+- What: `super` optimizes a query with parallelism 1, so its DAG has no
+  scatter.  Go uses the number of CPUs (`runtime.GOMAXPROCS`).
+  `super compile -P n` still parallelizes as Go does.
+- Why: the Rust runtime has no scatter operator yet.  Query results are
+  the same, except for the order of values where Go's own order varies
+  from run to run.
+- Where: `crates/super/src/query.rs` (`PARALLELISM`).
+
+## super: -color applies only to JSON output
+
+- What: `-color` (on by default on a terminal) colors JSON output as in
+  Go, but SUP output on a terminal isn't colored.
+- Why: not yet ported: the Rust SUP writer has no color support.
+- Where: `crates/super/src/cli/outputflags.rs` (`open`).
+
+## BSUP of constant vectors differs in bytes
+
+- What: BSUP output (the default) of values that the runtime makes
+  from literals, like `super -c 'values 1'`, `values "a"`, `values 1,2`
+  and `values 1,"a"`, has bytes that differ from Go's, though both
+  hold the same values (`super -s` reads them the same way).  The same
+  values read from a file, `echo 1 | super -`, give identical bytes, as
+  do record values (`values {a:1}`), at any `-framecap`, in row and
+  column frames.
+- Why: vector shape at the seam between the runtime and the output,
+  not a writer bug.  Go's runtime hands its BSUP writer constant (and
+  for mixed types, dynamic) vectors, which Go's column writer encodes
+  as such.  Rust's `super` turns each vector it pulls into values and
+  writes them, so the writer sees one batch of values.  Matching Go's
+  bytes needs a vector path from the runtime to the BSUP writer.
+- Where: `crates/super/src/query.rs` (`copy_mux`) and the BSUP writer
+  in `crates/superdb/src/bsup`.  The differential test compares BSUP
+  output of literals as decoded values.
+
+## super: a closed output pipe ends super quietly
+
+- What: when super's standard output is a pipe whose reader exits
+  (`super -i line big.txt | head -1`), Rust's super is killed by
+  SIGPIPE (exit 141 in a shell) with no message.  Go's catches SIGPIPE,
+  reports the failed write ("write /dev/stdout: broken pipe", or for
+  BSUP "system error: could not write BSUP data section: write
+  /dev/stdout: broken pipe"), and exits 1.
+- Why: dying by SIGPIPE is the conventional Unix behavior for a filter
+  whose reader has gone away, and it keeps pipelines like `| head`
+  free of spurious errors.
+- Where: `crates/super/src/main.rs` (`main`).
+
+## super: -h with an unknown command name panics (Go bug, fixed in Rust)
+
+- What: `super -h nosuch` panics in Go with a nil pointer dereference
+  (exit 2).  Rust prints `super`'s help and exits 0, as `super -h`
+  does.
+- Why: Go's charm looks up the command the arguments name for its help
+  and uses the nil result.  Rust's lookup stops at the last command it
+  finds.
+- Where: `crates/super/src/charm.rs`; Go's `pkg/charm`.  Not yet fixed
+  in Go.
+
+## sfmt: compile -C panics on infer, shapes and assert (Go bug, fixed in Rust)
+
+- What: `super compile -C infer`, `compile -C shapes` (or `shapes x`)
+  and `compile -C 'assert a>1'` panic in Go's AST formatter
+  ("panic: (*ast.InferOp) ...", exit 2).  Rust formats them as typed:
+  `infer`, `shapes x`, `assert a>1`.
+- Why: Go's `canon.op` has no case for these operators and panics in
+  its default case.
+- Where: `crates/superdb-compiler/src/semantic/sfmt.rs` (`op`); Go's
+  `compiler/sfmt/ast.go`.  Not yet fixed in Go.
+
+## super: standard input named twice is read once
+
+- What: `super -s - -` (or `super -s - stdio:stdin`) reads standard
+  input for the first name and gets end of input for the second, so
+  each value appears once.  With standard input a pipe (`echo '{a:1}' |
+  super -s - stdio:stdin`), Go and Rust agree.  With it redirected from
+  a regular file (`super -s - stdio:stdin < one.sup`, one.sup holding
+  `{a:1}`), Go prints `{a:1}` and then fails with `stdio:stdin: unknown
+  header magic: "{a:1"` (exit 1), where Rust prints `{a:1}` and exits
+  0.  (A file named twice is read twice.)
+- Why: standard input can't be reread.  Go's second reader sees the
+  file's bytes again but has taken the input for BSUP; Rust reads end
+  of input whatever standard input is.
+- Where: `crates/superdb-runtime/src/exec.rs` (`open_reader`).
+
+## bsup: an out-of-range size of 2^63 or more prints as negative (Go bug, fixed in Rust)
+
+- What: a BSUP size field of 2^63 or more is reported as a negative
+  number.  Setting the super footer's zone-map size (the u64 at offset
+  22 of the footer) to 2^63 in a BSUP file and running `super -s
+  bad.bsup` gives in Go:
+
+      bad.bsup: out-of-range value: footer zone maps: found -9223372036854775808, max 104857600
+
+  Rust reports the size read, "found 9223372036854775808".
+- Why: Go's `checkSize` takes the unsigned size converted to `int`,
+  which wraps.  The check itself still fails, as it should; only the
+  number printed is wrong.
+- Where: `crates/super/src/typer.rs` (`check_size`, for files) and
+  `crates/superdb/src/bsup/reader.rs` (`check_size`, for streams); Go's
+  `bsup/header.go` (`checkSize`).  Checked by `crafted_bsup_footer_sizes`
+  and `crafted_bsup_footer_sizes_on_stdin` in
+  `crates/super/tests/cli.rs`.  Not yet fixed in Go.
+
+## BSUP reader: stricter than Go on corrupt files, in its own words
+
+- What: Rust rejects corrupt BSUP files that Go reads, and words its
+  errors its own way.  To reproduce, write `printf '{a:1,s:"x"}\n{a:2,s:
+  "y"}\n{a:3,s:"zz"}\n' | super -framecap 1 -o m.bsup -` (413 bytes) and
+  overwrite each byte of m.bsup in turn with 0x00 and with 0xff,
+  skipping overwrites that change nothing (614 files).  Read as files
+  (`super -s f.bsup`), 131 differ; read from standard input (`super -s
+  - < f.bsup`), 156:
+  - 32 files (52 on standard input) that Go reads, printing the values
+    and exiting 0, Rust fails.  For example, zeroing byte 157 (the
+    first byte of the super footer's fused type) gives Rust's
+    "malformed BSUP: extra bytes after type value" after the values,
+    0xff at byte 14 (the column frame header's fused type ID) gives
+    "malformed BSUP: bad type ID 255", 0xff at byte 99 (a string's
+    byte) gives "malformed BSUP: string is not valid UTF-8" where Go
+    prints `"\ufffd"`, and 0xff at byte 160 (a field name in the fused
+    type) gives the typer's "super footer fused type: bad type value
+    encoding".
+  - On 31 (32), Go panics (29, e.g. "index out of range [1] with length
+    1" with byte 75 zeroed) or hangs (2, bytes 79 and 107 zeroed),
+    where Rust fails with an error.
+  - The other 68 (72) fail in both with different words, e.g. Go's
+    `unknown header magic: "\u0000UPC"` for Rust's `malformed BSUP:
+    unknown frame magic "\0UPC"`, and Go's "malformed BSUP locators:
+    BSUP loader: extra bytes in locator section" for Rust's "malformed
+    BSUP: bad type ID 48".
+- Why: Rust's readers check each section they decode (sizes, type IDs,
+  UTF-8, trailing bytes) and report `malformed BSUP: ...`.  Go skips
+  some checks, which is behind its panics and hangs.  Matching Go would
+  mean copying those bugs.
+- Where: `crates/superdb/src/bsup/` (the readers) and
+  `crates/super/src/typer.rs` (`bsup_fused_type`, which decodes the
+  super footers' fused types of a file, rejecting a name that isn't
+  UTF-8); Go's `bsup` package.
+
+## BSUP reader: a type name bound two ways in one stream
+
+- What: BSUP input that binds a type name to two different types in one
+  query's stream fails in Rust with `type "foo" redefined`, while Go
+  reads it and drops the second name.  With `super -c "values
+  cast({a:1},'foo')" -o f1.bsup` and `super -c "values cast('x','foo')"
+  -o f2.bsup`, Go prints
+
+      type foo={a:int64}
+      {a:1}::foo
+      "x"
+
+  and exits 0 for both `cat f1.bsup f2.bsup | super -s -` and `cat
+  f1.bsup | super -s - f2.bsup`.  Rust prints the first two lines and
+  then fails with `stdio:stdin: type "foo" redefined` for the first and
+  `f2.bsup: type "foo" redefined` for the second.  Typing the files
+  (`super -s f1.bsup f2.bsup`) fails alike in both, with Go's "f2.bsup:
+  super footer fused type: bad type value encoding".
+- Why: Go's output loses the second value's type name without saying
+  so.  Rust's context refuses to rebind a name, as Go's does when it
+  decodes the fused type.
+- Where: `crates/superdb/src/context.rs` (`Error::Redefined`); Go's
+  `bsup` reader and `super.Context`.
+
+## super: SIGINT and SIGTERM end super quietly
+
+- What: when SIGINT or SIGTERM cancels a running query (e.g., Ctrl-C on
+  `super -s -` reading a terminal), Go's super prints "context
+  canceled" and exits 1.  Rust's super cancels the query the same way
+  and exits 1, but prints nothing.  Both catch the signals even when
+  started with SIGINT ignored, and both leave an `-o` file as written so
+  far.
+- Why: a decision for the port (Steve): an interrupt the user asked for
+  isn't an error worth reporting.
+- Where: `crates/super/src/main.rs` (the error print) and
+  `crates/super/src/signals.rs`.  Checked by `sigint_cancels_the_query`
+  in `crates/super/tests/cli.rs`.
+
+## UDFs: recursion through a subquery has no depth limit (Go bug, fixed in Rust)
+
+- What: Go limits a user-defined function to 10,000 open calls
+  (`MaxStackDepth`) and returns `error("stack overflow in function
+  \"f\"")` past that, but not when the recursion goes through a
+  subquery, e.g.
+
+      super -s -c 'fn b(k): (values b(k+1)) values b(1)'
+
+  runs for about two minutes and crashes ("fatal error: stack
+  overflow").  Go counts open calls in the one UDF evaluator that a
+  call site's recursive calls share, but a subquery re-entered by a
+  recursive call compiles a fresh copy of its body, with a fresh UDF
+  evaluator whose count starts at zero.  Rust compiles each recursive
+  call's body when it's first called and gives each copy its depth
+  (counting through subqueries), so the query returns Go's error.
+  Recursions that end within the limit give Go's results.
+- Why: a crash is a bug.
+- Where: `crates/superdb-runtime/src/rungen/udf.rs`
+  (`Builder::compile_udf`) and `crates/superdb-runtime/src/expr/udf.rs`;
+  Go's `compileVamUDFCall` and `compileVamSubquery` in
+  `compiler/rungen/vexpr.go` and `runtime/expr/udf.go`.  Checked by
+  `through_subquery` in `crates/superdb-runtime/tests/udf_depth.rs`.
+  Not yet fixed in Go.
+
+## subquery: an error constant from a subquery panics (Go bug, fixed in Rust)
+
+- What: a subquery whose value is an error that the runtime holds as a
+  constant (e.g., a field of a type value) panics in Go, e.g.
+
+      super -s -c 'values <int64> | values (values this.x)'
+
+  panics with "interface conversion: vector.Any is *vector.Const, not
+  *vector.Error", where `values <int64> | values this.x` gives
+  `error({message:"no such field 'x'",on:<int64>})`.  Go's
+  `Subquery.Eval` collects the body's results with a `DynamicBuilder`,
+  whose error builder takes every error vector to be a
+  `*vector.Error`.  Rust gives the error, as without the subquery.
+- Why: a panic is a bug.
+- Where: `crates/superdb-runtime/src/op/subquery.rs`; Go's
+  `vector/vbuild/error.go` (`errorBuilder.Write`).  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/udf.rs`.  Not yet
+  fixed in Go.
+
+## UDFs: an overflow lowers the depth limit for later calls (Go bug, fixed in Rust)
+
+- What: Go's `UDF.Call` counts the calls open in a function's evaluator
+  and returns the stack overflow error when the count passes 10,000,
+  but it returns before its `defer` that takes the count back down.
+  Each overflow leaves the count one higher, so later calls on the same
+  evaluator (the next part of a batch of mixed types, or the next
+  batch) overflow sooner, e.g.
+
+      super -s -c 'fn f(k): k <= 0 ? 0 : f(k-1) values {k:10000}, {k:9999,s:1} | values is_error(f(k))'
+
+  gives `true` and `true`, though `f(9999)` alone gives `0`.  The
+  result depends on the values before it.  Rust gives each copy of a
+  function's body its depth when it's compiled, so the limit doesn't
+  change: `true` and `false`.
+- Why: a value's result must not depend on its neighbors.
+- Where: `crates/superdb-runtime/src/expr/udf.rs` (`Udf::call`); Go's
+  `runtime/expr/udf.go` (`UDF.Call`).  Checked by `go_bugs_fixed` in
+  `crates/superdb-runtime/tests/udf.rs`.  Not yet fixed in Go.
+
+## UDFs: a recursive call changes the arguments of the call it re-enters (Go bug, fixed in Rust)
+
+- What: a recursive function's result can depend on the other values
+  in its batch, e.g.
+
+      echo "8 9 10" | super -s -c 'fn f(n): n<=0 ? 0 : g(f(n-1)%3)+1 fn g(n): n<=0 ? 1 : f(n-1)+g(n-1) values f(this)' -
+
+  gives `4 2 2`, though `f(10)` alone (and by hand) is `4`.  Go's
+  `Call.Eval` keeps its argument vectors in one slice per call (its
+  `args` field) and passes that slice to `vector.Apply`.  When an
+  argument is a Dynamic (as a conditional's result is when its
+  branches give separate vectors), `Apply` rips the arguments with
+  `rip`, an iterator that reads the slice anew for each of the
+  Dynamic's vectors.  A recursive call evaluated for the first vector
+  re-enters the same `Call` and overwrites the slice, so the later
+  vectors are cut from another call's arguments.  (Passing a copy of
+  the slice to `Apply` gives `4 2 4`.)  Rust's `Call` builds its
+  arguments for each evaluation, and each level of a recursion runs its
+  own copy of the function's body, so it gives `4 2 4`.
+- Why: a value's result must not depend on its neighbors.
+- Where: `crates/superdb-runtime/src/expr/call.rs` and
+  `crates/superdb-runtime/src/expr/udf.rs`; Go's `runtime/expr/eval.go`
+  (`Call.Eval`) and `vector/apply.go` (`rip`).  Checked by
+  `go_bugs_fixed` in `crates/superdb-runtime/tests/udf.rs`.  Not yet
+  fixed in Go.
 
 ## fuse and superfuse: a map of super values (Go bug, fixed in Rust)
 

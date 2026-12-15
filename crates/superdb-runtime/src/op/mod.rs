@@ -14,6 +14,7 @@
 //! | [`head`]     | `head.go`                       |
 //! | [`infer`]    | `infer.go`, `inferer.go`        |
 //! | [`jointable`]| `jointable.go`                  |
+//! | [`materialized`] | `materialized.go`           |
 //! | [`merge`]    | `merge.go`                      |
 //! | [`mux`]      | `mux.go`                        |
 //! | [`nestedloopjoin`] | `nestedloopjoin.go`       |
@@ -43,6 +44,7 @@ pub mod infer;
 #[cfg(test)]
 mod join_tests;
 pub(crate) mod jointable;
+pub mod materialized;
 pub mod merge;
 pub mod mux;
 pub mod nestedloopjoin;

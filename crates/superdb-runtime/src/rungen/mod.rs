@@ -8,7 +8,12 @@
 
 mod aggregate;
 mod recordops;
+mod search;
+mod udf;
 
+pub use udf::QueryState;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use superdb_dag as dag;
@@ -30,7 +35,8 @@ use crate::expr::logic::{And, Not, Or};
 use crate::expr::recordexpr::{RecordElem, RecordExpr};
 use crate::expr::slice::Slice;
 use crate::expr::sortcmp::{Comparator, SortExpr};
-use crate::expr::{BoxEval, Grow};
+use crate::expr::typeassert::TypeAssert;
+use crate::expr::{Arith, BoxEval, Conditional, Grow, Noneish, UnaryMinus};
 use crate::op::hashjoin::Style;
 use crate::op::{CachedSubquery, Subquery, Unnest};
 use crate::op::{
@@ -44,7 +50,18 @@ pub struct Builder {
     rctx: Arc<Context>,
     env: Arc<Environment>,
     outputs: Arc<Outputs>,
+    /// The DAG's type table, which `mapper` reads.
+    typedefs: Option<Arc<superdb::TypeDefs>>,
     mapper: Option<superdb::TypeDefsMapper>,
+    /// The DAG's functions and materialized queries.
+    defs: udf::Defs,
+    /// The functions whose bodies are being compiled, with the depth of
+    /// each (see [`Builder::compile_udf`]).
+    udf_depths: HashMap<String, usize>,
+    /// The state the query will own, until it takes it (see
+    /// [`Builder::take_state`]).  Builders that compile the bodies of
+    /// recursive calls while the query runs have none.
+    state: Option<udf::QueryState>,
 }
 
 impl Builder {
@@ -54,7 +71,11 @@ impl Builder {
             rctx: rctx.clone(),
             env,
             outputs,
+            typedefs: None,
             mapper: None,
+            defs: udf::Defs::default(),
+            udf_depths: HashMap::new(),
+            state: None,
         }
     }
 
@@ -70,21 +91,19 @@ impl Builder {
                 "internal error: DAG entry point is not a data source",
             ));
         }
-        // Go's init.  Functions and materialized queries aren't ported
-        // yet.
+        // Go's init.
         let types = &main.types.0;
         if !types.is_empty() {
             let Some(defs) = superdb::TypeDefs::from_bytes(types) else {
                 return Err(Error::new(format!("bad typedefs: {types:?}")));
             };
-            self.mapper = Some(superdb::TypeDefsMapper::new(self.sctx(), Arc::new(defs)));
+            let defs = Arc::new(defs);
+            self.mapper = Some(superdb::TypeDefsMapper::new(self.sctx(), defs.clone()));
+            self.typedefs = Some(defs);
         }
-        if !main.funcs.is_empty() {
-            return Err(unsupported_error("user-defined functions"));
-        }
-        if !main.materialized_defs.is_empty() {
-            return Err(unsupported_error("materialized queries"));
-        }
+        let (defs, state) = udf::Defs::new(&main.funcs, &main.materialized_defs);
+        self.defs = defs;
+        self.state = Some(state);
         // A leaf is missing when an output operator has no parent.
         self.compile_seq(&main.body, Vec::new())
     }
@@ -116,7 +135,7 @@ impl Builder {
             }
             Op::MergeOp(m) => {
                 let exprs = self.compile_sort_exprs(&m.exprs)?;
-                let cmp = Comparator::new(exprs);
+                let cmp = Comparator::new(&self.rctx, exprs);
                 Ok(vec![Box::new(Merge::new(&self.rctx, parents, cmp))])
             }
             Op::SwitchOp(s) => {
@@ -314,6 +333,7 @@ impl Builder {
                     parent,
                     o.paths.clone(),
                     o.formats.clone(),
+                    o.delim.clone(),
                 ))
             }
             Op::FilterOp(o) => {
@@ -323,6 +343,7 @@ impl Builder {
             Op::FuseOp(o) => Box::new(crate::op::Fuse::new(&self.rctx, need(parent)?, o.complete)),
             Op::HeadOp(o) => Box::new(Head::new(need(parent)?, o.count)),
             Op::InferOp(o) => Box::new(crate::op::Infer::new(&self.rctx, need(parent)?, o.limit)),
+            Op::MaterializedScan(o) => self.compile_materialized_scan(o.tag)?,
             Op::NullScan(_) => null_puller(),
             Op::OutputOp(o) => match parent {
                 None => return Ok(None),
@@ -396,6 +417,7 @@ impl Builder {
             Ok(match e {
                 Expr::BinaryExpr(_)
                 | Expr::UnaryExpr(_)
+                | Expr::CondExpr(_)
                 | Expr::DotExpr(_)
                 | Expr::RecordExpr(_)
                 | Expr::CallExpr(_)
@@ -405,7 +427,14 @@ impl Builder {
                 | Expr::ArrayExpr(_)
                 | Expr::SetExpr(_)
                 | Expr::MapExpr(_)
-                | Expr::SubqueryExpr(_) => Grow::boxed(evaluator),
+                | Expr::MapCallExpr(_)
+                | Expr::SubqueryExpr(_)
+                | Expr::RegexpMatchExpr(_)
+                | Expr::RegexpSearchExpr(_)
+                | Expr::StringMatchExpr(_)
+                | Expr::SearchExpr(_)
+                | Expr::MatchExpr(_)
+                | Expr::TypeAssertExpr(_) => Grow::boxed(evaluator),
                 _ => evaluator,
             })
         })
@@ -449,6 +478,7 @@ impl Builder {
             }
             Expr::BinaryExpr(e) => self.compile_binary(e),
             Expr::CallExpr(e) => self.compile_call(e),
+            Expr::MapCallExpr(e) => self.compile_map_call(e),
             Expr::DotExpr(e) => self.compile_dot_expr(e),
             Expr::PrimitiveExpr(e) => {
                 let val = superdb::sup::parse_value(self.sctx(), &e.value)?;
@@ -465,7 +495,18 @@ impl Builder {
                 Ok(Box::new(Literal::new(self.sctx(), val)))
             }
             Expr::UnaryExpr(e) => self.compile_unary(e),
+            Expr::CondExpr(e) => self.compile_conditional(e),
             Expr::SubqueryExpr(e) => self.compile_subquery(e),
+            Expr::RegexpMatchExpr(e) => self.compile_regexp_match(e),
+            Expr::RegexpSearchExpr(e) => self.compile_regexp_search(e),
+            Expr::StringMatchExpr(e) => self.compile_string_match(e),
+            Expr::SearchExpr(e) => self.compile_search(e),
+            Expr::MatchExpr(e) => self.compile_match_expr(e),
+            Expr::TypeAssertExpr(e) => {
+                let expr = self.compile_expr_opt(&e.expr)?;
+                let typ = self.compile_expr_opt(&e.r#type)?;
+                Ok(Box::new(TypeAssert::new(&self.rctx, expr, typ)))
+            }
             e => Err(unsupported_error(&format!(
                 "vector expression type {}",
                 e.kind()
@@ -521,11 +562,16 @@ impl Builder {
 
     /// Go's `compileVamCall`.
     fn compile_call(&mut self, call: &dag::CallExpr) -> Result<BoxEval> {
-        if matches!(call.tag.as_str(), "get" | "put" | "deref") {
+        let is_udf = self.defs.is_func(&call.tag);
+        if !is_udf && matches!(call.tag.as_str(), "get" | "put" | "deref") {
             return Err(unsupported_error(&format!("function {}", call.tag)));
         }
-        let func = function::new(&self.rctx, &call.tag, call.args.len())
-            .map_err(|e| e.prefixed(&call.tag))?;
+        let func: Box<dyn function::Function> = if is_udf {
+            Box::new(self.compile_udf(&call.tag)?)
+        } else {
+            function::new(&self.rctx, &call.tag, call.args.len())
+                .map_err(|e| e.prefixed(&call.tag))?
+        };
         let mut exprs = call
             .args
             .iter()
@@ -560,11 +606,20 @@ impl Builder {
                 Ok(Box::new(Compare::new(&self.rctx, &e.op, lhs, rhs)))
             }
             "in" => Ok(Box::new(In::new(&self.rctx, lhs, rhs))),
-            "+" | "-" | "*" | "/" | "%" | "??" => {
-                Err(unsupported_error(&format!("binary operator {}", e.op)))
-            }
+            "+" | "-" | "*" | "/" | "%" => Ok(Box::new(Arith::new(&self.rctx, &e.op, lhs, rhs))),
+            "??" => Ok(Box::new(Noneish::new(lhs, rhs))),
             op => Err(Error::new(format!("invalid binary operator {op}"))),
         }
+    }
+
+    /// Go's `compileVamConditional`.
+    fn compile_conditional(&mut self, e: &dag::CondExpr) -> Result<BoxEval> {
+        let predicate = self.compile_expr_opt(&e.cond)?;
+        let then_expr = self.compile_expr_opt(&e.then)?;
+        let else_expr = self.compile_expr_opt(&e.r#else)?;
+        Ok(Box::new(Conditional::new(
+            &self.rctx, predicate, then_expr, else_expr,
+        )))
     }
 
     /// Go's `compileVamUnary`.
@@ -572,7 +627,7 @@ impl Builder {
         let operand = self.compile_expr_opt(&e.operand)?;
         match e.op.as_str() {
             "!" => Ok(Box::new(Not::new(&self.rctx, operand))),
-            "-" => Err(unsupported_error("unary minus")),
+            "-" => Ok(Box::new(UnaryMinus::new(&self.rctx, operand))),
             op => Err(Error::new(format!("unknown unary operator {op}"))),
         }
     }

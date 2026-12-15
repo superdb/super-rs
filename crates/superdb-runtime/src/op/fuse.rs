@@ -186,8 +186,7 @@ mod tests {
         let rctx = rctx();
         let parent = Box::new(VecPuller::new(vecs(&rctx, texts, chunk)));
         let mut op = Fuse::new(&rctx, parent, complete);
-        let mut f = superdb::sup::Formatter::new();
-        f.set_superfused(true);
+        let mut f = superdb::sup::Formatter::new().superfused();
         let mut out = Vec::new();
         while let Some(vec) = op.pull(false).unwrap() {
             for v in to_values(&vec).unwrap() {

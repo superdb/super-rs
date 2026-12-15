@@ -99,7 +99,9 @@ fn run_rust(main: &dag::Main, input: &str, superfused: bool) -> Result<Vec<Strin
     let rctx = superdb_runtime::Context::new(superdb::Context::new());
     let mut q = Query::new(&rctx, Arc::new(env), main).map_err(|e| e.to_string())?;
     let mut f = superdb::sup::Formatter::new();
-    f.set_superfused(superfused);
+    if superfused {
+        f = f.superfused();
+    }
     let mut out = Vec::new();
     while let Some(vec) = q.pull(false).map_err(|e| e.to_string())? {
         if let (Some(vec), _) = unlabel(&vec) {

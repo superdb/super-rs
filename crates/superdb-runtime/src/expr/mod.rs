@@ -5,9 +5,11 @@
 //! | this module    | `eval.go` (`Evaluator`, `Catch*`), `This` in `dot.go` |
 //! | [`agg`]        | `agg/` (aggregate functions)                     |
 //! | [`aggregator`] | `aggregator.go`                                  |
+//! | [`arith`]      | `arith.go`, `arithfuncs.go` (generated), `coerceVals` in `coerce.go` |
 //! | [`call`]       | `Call` in `eval.go`                              |
 //! | [`cast`]       | the `cast` package                               |
 //! | [`function`]   | the `function` package                           |
+//! | [`conditional`]| `conditional.go`                                 |
 //! | [`compare`]    | `compare.go`, `gencomparefuncs.go` (generated), and the parts of `runtime/sam/expr/coerce` it uses |
 //! | [`defuse`]     | `defuse.go`                                      |
 //! | [`dot`]        | `dot.go`                                         |
@@ -21,25 +23,32 @@
 //! | [`literalcast`]| `cast.go`                                        |
 //! | [`logic`]      | `logic.go` (`And`, `Or`, `Not`)                  |
 //! | [`lval`]       | `runtime/sam/expr/lval.go`, `CheckRenameField`   |
+//! | [`mapcall`]    | `mapcall.go`                                     |
 //! | [`mapspread`]  | `mapspread.go`                                   |
+//! | [`matchexpr`]  | `match.go`                                       |
 //! | [`merge`]      | `vector/vbuild/merge.go`                         |
+//! | [`noneish`]    | `noneish.go`                                     |
 //! | [`order`]      | `orderValues` and its helpers in `compare.go`    |
 //! | [`predicatewalk`] | `PredicateWalk` in `logic.go`                 |
 //! | [`putter`]     | `putter.go`                                      |
 //! | [`recordexpr`] | `recordexpr.go`                                  |
 //! | [`renamer`]    | `renamer.go`, `runtime/sam/expr/renamer.go`      |
 //! | [`sortcmp`]    | `sortcmp.go`                                     |
-//! | [`search`]     | `search.go`, the regexp matcher in `matcher.go`  |
+//! | [`search`]     | `search.go`, `matcher.go`                        |
 //! | [`slice`]      | `slice.go`                                       |
 //! | [`superdefuse`]| `superdefuse.go`, `SuperChecker` in `runtime/sam/expr/function/defuse.go` |
-//! | [`typeassert`] | `IsType` in `typeassert.go`                      |
+//! | [`udf`]        | `udf.go`                                         |
+//! | [`typeassert`] | `typeassert.go` (`TypeAssert`, `IsType`)         |
+//! | [`unaryminus`] | `unaryminus.go`                                  |
 
 pub mod agg;
 pub mod aggregator;
+pub mod arith;
 pub mod call;
 pub mod cast;
 pub mod coerce;
 pub mod compare;
+pub mod conditional;
 pub mod defuse;
 pub mod dot;
 pub mod downcast;
@@ -53,8 +62,11 @@ pub mod literal;
 pub mod literalcast;
 pub mod logic;
 pub mod lval;
+pub mod mapcall;
 pub mod mapspread;
+pub mod matchexpr;
 pub mod merge;
+pub mod noneish;
 pub mod order;
 pub mod predicatewalk;
 pub mod putter;
@@ -65,17 +77,23 @@ pub mod slice;
 pub mod sortcmp;
 pub mod superdefuse;
 pub mod typeassert;
+pub mod udf;
+pub mod unaryminus;
 
 use superdb_vector::{Any, ApplyOpt, Error as ErrorVec, Kind, apply};
 
 use crate::context::Context;
 
+pub use arith::Arith;
 pub use compare::Compare;
+pub use conditional::Conditional;
 pub use dot::{DotExpr, new_dotted_expr};
 pub use literal::Literal;
 pub use logic::{And, Not, Or};
+pub use noneish::Noneish;
 pub use recordexpr::{RecordElem, RecordExpr};
 pub use superdefuse::{SuperChecker, SuperDefuse};
+pub use unaryminus::UnaryMinus;
 
 /// An expression evaluated on a vector, the value of `this`, giving a
 /// vector of results of the same length (Go's `Evaluator`).
