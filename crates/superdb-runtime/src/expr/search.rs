@@ -128,6 +128,9 @@ fn contains_bytes(s: &[u8], lit: &[u8]) -> bool {
 /// the literal's length in bytes, so it misses case variants whose UTF-8
 /// encodings have another length: `search k` misses the Kelvin sign and
 /// `search s` the long s (a Go bug; see port/DIVERGENCES.md).
+///
+/// Both ways of matching take time linear in the length of the string,
+/// whatever the literal.
 pub struct ContainsFoldMatcher(Fold);
 
 /// How a [`ContainsFoldMatcher`] finds its literal.
@@ -135,11 +138,9 @@ enum Fold {
     /// A literal whose characters have no case variants outside ASCII
     /// (e.g., no `k` or `s`): an ASCII case-insensitive search.
     Ascii(Vec<u8>),
-    /// The regexp engine, on `(?i)` and the quoted literal.
-    Regexp(RegexpMatcher),
-    /// The literal's characters, compared one at a time, for a literal
-    /// too long for the regexp engine.
-    Scan(Vec<u32>),
+    /// Any other literal: a search for its characters' case-fold orbits
+    /// among those of the string's characters.
+    Runes(FoldSearch),
 }
 
 impl ContainsFoldMatcher {
@@ -148,10 +149,7 @@ impl ContainsFoldMatcher {
         let fold = if lit.bytes().all(|b| b.is_ascii() && !b"kKsS".contains(&b)) {
             Fold::Ascii(lit.to_ascii_lowercase().into_bytes())
         } else {
-            match Regexp::compile(&format!("(?i){}", quote_meta(lit))) {
-                Ok(re) => Fold::Regexp(RegexpMatcher(re)),
-                Err(_) => Fold::Scan(lit.chars().map(u32::from).collect()),
-            }
+            Fold::Runes(FoldSearch::new(lit))
         };
         ContainsFoldMatcher(fold)
     }
@@ -169,13 +167,13 @@ impl StringMatcher for ContainsFoldMatcher {
                     finder.find(&lower).is_some()
                 })
             }
-            Fold::Regexp(m) => m.match_strings(vec, index),
-            Fold::Scan(lit) => match_each(vec, index, |s| contains_fold_scan(s, lit)),
+            Fold::Runes(f) => match_each(vec, index, |s| f.is_match(s, &mut 0)),
         }
     }
 }
 
 /// Go's `regexp.QuoteMeta`: `s` with its regexp metacharacters escaped.
+#[cfg(test)]
 fn quote_meta(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -187,52 +185,85 @@ fn quote_meta(s: &str) -> String {
     out
 }
 
-/// Whether some run of the characters of `s` (each invalid byte read as
-/// U+FFFD, as Go's regexps read it) equals `lit` under simple case
-/// folding.
-fn contains_fold_scan(s: &[u8], lit: &[u32]) -> bool {
-    let mut start = 0;
-    loop {
-        let mut pos = start;
-        let mut matched = true;
-        for &r in lit {
-            if pos == s.len() {
-                return false;
+/// A Knuth-Morris-Pratt search for a literal's characters, ignoring case:
+/// it compares the case-fold orbits of characters (see [`fold_class`]),
+/// so a run of characters matches if each equals the literal's
+/// corresponding character under simple case folding, which is what the
+/// regexp `(?i)` followed by the quoted literal matches.  Each string's
+/// characters are decoded once, as Go's regexps decode them (each invalid
+/// byte is U+FFFD), and the search takes at most two steps a character.
+struct FoldSearch {
+    /// The fold classes of the literal's characters.
+    pat: Vec<u32>,
+    /// KMP's failure function: `fail[i]` is the length of the longest
+    /// proper prefix of `pat[..=i]` that is also its suffix.
+    fail: Vec<usize>,
+}
+
+impl FoldSearch {
+    fn new(lit: &str) -> FoldSearch {
+        let pat: Vec<u32> = lit.chars().map(|c| fold_class(u32::from(c))).collect();
+        let mut fail = vec![0; pat.len()];
+        let mut k = 0;
+        for i in 1..pat.len() {
+            while k > 0 && pat[i] != pat[k] {
+                k = fail[k - 1];
             }
-            let (c, n) = decode_rune(&s[pos..]);
-            if !fold_eq(c, r) {
-                matched = false;
-                break;
+            if pat[i] == pat[k] {
+                k += 1;
             }
-            pos += n;
+            fail[i] = k;
         }
-        if matched {
+        FoldSearch { pat, fail }
+    }
+
+    /// Whether `s` contains the literal, ignoring case.  `steps` counts
+    /// the comparisons of characters, for tests.
+    fn is_match(&self, s: &[u8], steps: &mut usize) -> bool {
+        if self.pat.is_empty() {
             return true;
         }
-        if start == s.len() {
-            return false;
+        let mut k = 0;
+        let mut pos = 0;
+        while pos < s.len() {
+            let (r, n) = decode_rune(&s[pos..]);
+            pos += n;
+            let c = fold_class(r);
+            loop {
+                *steps += 1;
+                if self.pat[k] == c {
+                    k += 1;
+                    break;
+                }
+                if k == 0 {
+                    break;
+                }
+                k = self.fail[k - 1];
+            }
+            if k == self.pat.len() {
+                return true;
+            }
         }
-        start += decode_rune(&s[start..]).1;
+        false
     }
 }
 
-/// Whether runes `a` and `b` are equal under simple case folding (i.e.,
-/// one is in the other's `SimpleFold` orbit).
-fn fold_eq(a: u32, b: u32) -> bool {
-    if a == b {
-        return true;
+/// The smallest code point in the simple case-fold orbit of `r` (Go's
+/// `unicode.SimpleFold` orbit), so two runes are equal under simple case
+/// folding exactly when their classes are equal.
+fn fold_class(r: u32) -> u32 {
+    if r < 0x80 {
+        // An ASCII letter's orbit is its two cases, plus the Kelvin sign
+        // for k and the long s for s, and the upper case is the smallest.
+        return u32::from((r as u8).to_ascii_uppercase());
     }
-    if a < 0x80 && b < 0x80 && !b"kKsS".contains(&(a as u8)) {
-        return (a as u8).eq_ignore_ascii_case(&(b as u8));
-    }
-    let mut f = superdb_regexp::unicode::simple_fold(a);
-    while f != a {
-        if f == b {
-            return true;
-        }
+    let mut min = r;
+    let mut f = superdb_regexp::unicode::simple_fold(r);
+    while f != r {
+        min = min.min(f);
         f = superdb_regexp::unicode::simple_fold(f);
     }
-    false
+    min
 }
 
 /// Go's `utf8.DecodeRune`: the rune at the start of `b` and its length in
@@ -581,7 +612,7 @@ mod tests {
         assert_eq!(m("\u{fffd}k"), [f, f, f, f, f, f, f, f, t, f]);
     }
 
-    /// The three ways of matching agree.
+    /// Both ways of matching agree with the regexp engine.
     #[test]
     fn contains_fold_paths_agree() {
         let alphabet = [
@@ -595,13 +626,13 @@ mod tests {
             seed ^= seed << 17;
             (seed % n as u64) as usize
         };
-        for _ in 0..300 {
-            let lit: String = (0..1 + next(3))
+        for _ in 0..2000 {
+            let lit: String = (0..1 + next(5))
                 .map(|_| alphabet[next(alphabet.len())])
                 .collect();
             let mut strs: Vec<Vec<u8>> = Vec::new();
             for _ in 0..20 {
-                let mut s: Vec<u8> = (0..next(6))
+                let mut s: Vec<u8> = (0..next(12))
                     .flat_map(|_| alphabet[next(alphabet.len())].bytes())
                     .collect();
                 if next(4) == 0 {
@@ -612,13 +643,76 @@ mod tests {
             let strs: Vec<&[u8]> = strs.iter().map(|s| &s[..]).collect();
             let regexp = Regexp::compile(&format!("(?i){}", quote_meta(&lit))).unwrap();
             let want = matches(&RegexpMatcher(regexp), &strs);
-            let scan = ContainsFoldMatcher(Fold::Scan(lit.chars().map(u32::from).collect()));
-            assert_eq!(matches(&scan, &strs), want, "{lit:?} on {strs:?}");
+            let runes = ContainsFoldMatcher(Fold::Runes(FoldSearch::new(&lit)));
+            assert_eq!(matches(&runes, &strs), want, "{lit:?} on {strs:?}");
             assert_eq!(
                 matches(&ContainsFoldMatcher::new(&lit), &strs),
                 want,
                 "{lit:?}"
             );
+        }
+    }
+
+    /// Long literals with case variants of another length, which the
+    /// regexp engine searches in time proportional to the product of the
+    /// lengths: the matches are pinned, and agree with the engine's.
+    #[test]
+    fn contains_fold_long_literals() {
+        let lit = format!("{}k", "s".repeat(2000));
+        let long_s = format!("x{}\u{212a}y", "\u{17f}".repeat(2000));
+        let mixed = format!("{}{}K", "S".repeat(1000), "\u{17f}".repeat(1000));
+        let near = format!("{}k", "s".repeat(1999)).repeat(3);
+        let short = format!("{}k", "s".repeat(1999));
+        let strs: &[&[u8]] = &[
+            long_s.as_bytes(),
+            mixed.as_bytes(),
+            near.as_bytes(),
+            short.as_bytes(),
+            b"",
+        ];
+        let got = matches(&ContainsFoldMatcher::new(&lit), strs);
+        assert_eq!(got, [true, true, false, false, false]);
+        let regexp = Regexp::compile(&format!("(?i){}", quote_meta(&lit))).unwrap();
+        assert_eq!(matches(&RegexpMatcher(regexp), strs), got);
+        // A periodic literal, which exercises the failure function.
+        let lit = "s\u{17f}s\u{17f}k";
+        let strs: &[&[u8]] = &[
+            "SSSSK".as_bytes(),
+            "s\u{17f}s\u{17f}s\u{17f}K".as_bytes(),
+            "s\u{17f}s\u{17f}\u{17f}k".as_bytes(),
+            "ssssk".as_bytes(),
+            "sssk".as_bytes(),
+        ];
+        let got = matches(&ContainsFoldMatcher::new(lit), strs);
+        assert_eq!(got, [true, true, true, true, false]);
+    }
+
+    /// The search takes at most two comparisons a character of the string,
+    /// whatever the literal (a check against quadratic time that doesn't
+    /// depend on timing).
+    #[test]
+    fn contains_fold_is_linear() {
+        let cases = [
+            (
+                format!("{}k", "s".repeat(2000)),
+                format!("{}k", "s".repeat(1999)).repeat(500),
+            ),
+            (format!("{}k", "s".repeat(20000)), "s".repeat(1_000_000)),
+            (
+                format!("{}k", "\u{17f}".repeat(2000)),
+                "S".repeat(1_000_000),
+            ),
+            (
+                "s\u{17f}s\u{17f}k".to_string(),
+                "s\u{17f}s\u{17f}s".repeat(100_000),
+            ),
+        ];
+        for (lit, s) in &cases {
+            let f = FoldSearch::new(lit);
+            let mut steps = 0;
+            assert!(!f.is_match(s.as_bytes(), &mut steps));
+            let n = s.chars().count();
+            assert!(steps <= 2 * n, "{steps} steps for {n} characters");
         }
     }
 
