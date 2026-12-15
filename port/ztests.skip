@@ -1,3 +1,4 @@
 # Ztests the Rust port deliberately won't pass, one per line as
 #   <test id> # <reason>
 # The team approves every entry.  See PORT.md, "Testing".
+runtime/ztests/op/aggregate/per-group-types.yaml/1 # Go reorders a group's values by type within a batch; see port/DIVERGENCES.md, "aggregate: values out of order within a batch"

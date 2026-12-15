@@ -707,7 +707,6 @@ runtime/ztests/op/aggregate/option-key.yaml/5  e67dddba
 runtime/ztests/op/aggregate/option-key.yaml/6  a0d1faa7
 runtime/ztests/op/aggregate/option-key.yaml/7  892ab40c
 runtime/ztests/op/aggregate/option-key.yaml/8  13b94f6a
-runtime/ztests/op/aggregate/per-group-types.yaml/1  e5c77620
 runtime/ztests/op/aggregate/per-group-types.yaml/2  851b5d9f
 runtime/ztests/op/aggregate/quantile.yaml/1  5a7e8956
 runtime/ztests/op/aggregate/quantile.yaml/2  7dcfc915
