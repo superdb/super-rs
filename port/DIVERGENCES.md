@@ -2458,3 +2458,69 @@ differences.
 - Where: `crates/superdb-runtime/src/expr/index.rs` (`lookup_map`);
   Go's `runtime/expr/index.go` (`lookupMap`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/compare.rs`.
+
+## super: -version prints the Rust port's version
+
+- What: `super -version` prints `Version: ` followed by the
+  `SUPER_VERSION` environment variable at build time if it was set,
+  else `v` and the `super` crate's version (`v0.1.0`).  Go prints the
+  version its build stamps in with `-ldflags` (e.g.,
+  `v0.5.1-12-gc2d392e1c`).
+- Why: there is no release process for the Rust binary yet.  A build
+  can stamp a version with `SUPER_VERSION=... cargo build`.
+- Where: `crates/super/src/cli/mod.rs` (`version`).  The differential
+  test (`crates/super/tests/differential.rs`) lists it as an expected
+  difference.
+
+## super: the profiling flags do nothing
+
+- What: the hidden flags `-cpuprofile`, `-memprofile`, and `-trace` are
+  accepted and ignored.  Go writes a pprof CPU profile, a heap profile,
+  and an execution trace to the files they name.
+- Why: Go's profile formats come from its runtime and have no Rust
+  equivalent.  Rust profiling uses external tools (perf, Instruments,
+  samply).  Accepting the flags keeps scripts that pass them working.
+- Where: `crates/super/src/cli/mod.rs` (`Flags`).
+
+## super: -aggmem and -sortmem are checked but not enforced
+
+- What: `-aggmem` and `-sortmem` parse and validate as in Go ("aggmem
+  value must be greater than zero"), but the Rust runtime ignores the
+  limits: aggregate and sort hold their state in memory with no limit
+  and never spill.
+- Why: the Rust runtime doesn't spill to disk yet.  When it does, the
+  limits should be passed to it.
+- Where: `crates/super/src/cli/runtimeflags.rs`.
+
+## super: queries run with parallelism 1
+
+- What: `super` optimizes a query with parallelism 1, so its DAG has no
+  scatter.  Go uses the number of CPUs (`runtime.GOMAXPROCS`).
+  `super compile -P n` still parallelizes as Go does.
+- Why: the Rust runtime has no scatter operator yet.  Query results are
+  the same, except for the order of values where Go's own order varies
+  from run to run.
+- Where: `crates/super/src/query.rs` (`PARALLELISM`).
+
+## super: -color applies only to JSON output
+
+- What: `-color` (on by default on a terminal) colors JSON output as in
+  Go, but SUP output on a terminal isn't colored.
+- Why: not yet ported: the Rust SUP writer has no color support.
+- Where: `crates/super/src/cli/outputflags.rs` (`open`).
+
+## BSUP of constant vectors differs in bytes
+
+- What: `super -c 'values 1'` (BSUP, the default output) writes a
+  column frame whose bytes differ from Go's, though both hold the same
+  values (`super -s` reads both as `1`).  The same value read from a
+  file, `echo 1 | super -`, gives identical bytes, as do record values
+  (`values {a:1}`).
+- Why: open question for the vector and BSUP writer owners.  Go's
+  runtime hands its BSUP writer a constant vector for a literal, which
+  Go's writer encodes as such; Rust's writer encodes the values it is
+  given.  Values matter, not bytes (cf. "BSUP root vector order"), but
+  this should be confirmed before the writer is considered done.
+- Where: the seam between `crates/superdb-runtime` and the BSUP writer
+  in `crates/superdb/src/bsup`.  The differential test compares BSUP
+  output as decoded values.
