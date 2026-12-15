@@ -1162,6 +1162,26 @@ differences.
   `crates/superdb-compiler/src/optimizer/mod.rs`;
   `tests/data/dag_edges.spq`.
 
+## optimizer: skip runs in each parallel path (Go bug, fixed in Rust)
+
+- What: Go's `concurrentPath` doesn't end the parallel section at a
+  `skip`, as it does at `head`, `tail`, `uniq` and `distinct`, so a
+  parallelized scan runs `skip` in each path, each skipping the first
+  values of its own share of the input:
+  `seq 1 3000 > s.txt; super -s -c 'skip 1023 | count()' s.txt` gives
+  1977, 1677, 977 or others from run to run (`super compile -C -dag -O
+  -P 4 'from s.txt | skip 1023 | count()'` shows the scatter).  Rust
+  ends the section at `skip`, so it runs once on the whole input.
+  (The Rust runtime runs a single path for now, which hid the bug.)
+- Why: the query returns the wrong values.
+- Where: `concurrent_path` in
+  `crates/superdb-compiler/src/optimizer/parallelize.rs`; Go's
+  `compiler/optimizer/parallelize.go`.  Checked by
+  `order_sensitive_ops_end_the_parallel_section` in
+  `crates/superdb-compiler/tests/optimizer_units.rs`; `dag_corpus.rs`
+  pins the difference from Go's parallelized DAG
+  (`tests/data/dag_edges.spq`).  Not yet fixed in Go.
+
 ## optimizer: a filter on a join input of one operator panics (Go bug)
 
 - What: Go's `liftFilterIntoJoin` moves a filter that refers to one
