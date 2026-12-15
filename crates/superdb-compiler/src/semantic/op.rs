@@ -1039,24 +1039,14 @@ impl Translator {
                     }
                     let format = self.file_format(p);
                     formats.push(format.clone());
-                    // Go stops computing formats at the first file it
-                    // can't type (which is the first one when inputs are
-                    // dynamically typed).
-                    let typ = match &self.env.file_typer {
-                        Some(typer) if !self.env.dynamic => {
-                            typer.0.file_type(&self.sctx, p, &format, "")
-                        }
-                        _ => Ok(None),
-                    };
-                    match typ {
-                        Ok(Some(t)) => {
+                    // An untyped file fuses as unknown (any).  Go stops
+                    // at the first file it can't type because of an error,
+                    // leaving the formats of the files after it out.
+                    match self.file_type(p, &format, "") {
+                        Ok(t) => {
                             if let Some(f) = &mut fuser {
                                 let _ = f.fuse(&t);
                             }
-                        }
-                        Ok(None) => {
-                            fuser = None;
-                            break;
                         }
                         Err(err) => {
                             self.reporter.add_error_at(&format!("{p}: {err}"), -1, -1);
