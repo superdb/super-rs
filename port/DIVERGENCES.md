@@ -1655,6 +1655,67 @@ differences.
   `crates/superdb-runtime/tests/cast.rs` checks the cast.  Not yet
   fixed in Go.
 
+## cast: best fit in a union (Go bug)
+
+- What: the book (super-sql/expressions/cast.md, "Union Types") says a
+  cast to a union type picks the member that is the best fit, and that
+  a string, number, bool or timestamp may be cast to a union.  Go picks
+  a member only when the value's type is a member (or a member of a
+  member that is a union), when the union is one type and null or
+  missing, or, for a record, array, set or map, by structure
+  (`BestUnionMatch`).  Every other value is an error.  Rust keeps all
+  of those rules and only then, value by value, casts the value to
+  each member and picks the member if exactly one cast succeeds, that
+  is, gives a value whose type's underlying type is the member's.  An
+  error-typed member is never picked this way (a failed cast is an
+  error too); it's picked only when the value's type is that member,
+  as in Go.  A value with no such member, or with several, is still
+  Go's error.  So is a string cast to a union with a timestamp member
+  when Rust's dateparse doesn't have the string's layout yet (see
+  "functions: not yet ported"), since whether the
+  string is a time isn't known: `"word1"::(timestamp|ip)` is the
+  error, as in Go, and so is `"192.168.1.1"::(timestamp|ip)`, which
+  would be the ip once dateparse is complete (Go's dateparse refuses
+  it), while `"10.1.2.3"` and `"1.2.3.4"`, which Go takes as 1753
+  times, fit both.  (A cast of such a string to a timestamp alone is
+  refused as unsupported; inside a union it doesn't fail the query.)
+  - `values "5"::(int64|ip)` gives
+    `error({message:"cannot cast to int64|ip",on:"5"})` in Go and
+    `5::(int64|ip)` in Rust.
+  - `values "192.168.1.1"::(int64|ip)` gives the error in Go and
+    `192.168.1.1::(int64|ip)` in Rust.
+  - `values 200::(int8|uint8), 5::(ip|string), 1::(bool|ip),
+    "1s"::(duration|ip), "5.5"::(int64|float64), [1]::(string|ip)`
+    are all errors in Go; Rust gives `200::uint8::(uint8|int8)`,
+    `"5"::(string|ip)`, `true::(bool|ip)`, `1s::(duration|ip)`,
+    `5.5::(int64|float64)` and `"[1]"::(string|ip)`.
+  - Unchanged, as several members fit: `"5"::(int64|float64)`,
+    `1::(int8|uint8)`, `5::(int32|string)` and `true::(int64|string)`
+    are errors in both.  The book leaves the choice open ("A future
+    version of this documentation will provide detailed documentation
+    for the best-fit selection algorithm"); deferred to after parity
+    (PORT.md, "Cast to a union: values that fit several members").
+  - A fit is any cast that succeeds, lossy ones included:
+    `1.5::(int64|ip)` gives `1`, `1e300::(float32|ip)` gives `+Inf`
+    and `"5.5"::(duration|ip|net)` gives `5ns`.
+  - Records, arrays, sets and maps go through Go's structural match
+    first, so `{a:"1.2.3.4"}::({a:int64}|{a:ip})` still picks
+    `{a:int64}` and gives a nested error.
+- Why: Steve's ruling, per the book.  The cast is per value, so a
+  column of strings cast to `int64|ip` gives a union of both.
+- Where: `ComplexCaster::to_union_fit` in
+  `crates/superdb-runtime/src/expr/cast/complex.rs`, which casts to the
+  members in a probing context (`Context::probe`, which
+  `cast_string_to_number` in `cast/number.rs` checks); Go's `toUnion` in
+  `runtime/expr/cast/complex.go`.  `union_best_fit` and
+  `union_best_fit_mixed_batches` in `cast/tests.rs`; in
+  `crates/superdb-runtime/tests/cast.rs`, `union_best_fit` checks Rust
+  against Go's casts to each member, `go_bugs_fixed` checks the repros,
+  and `expected_difference` (`union_fits_match`) lets Rust have a value
+  where Go has this error.  Go's infer test `runtime/ztests/op/infer.yaml`
+  (the strings cast to `int64|ip`, marked "errors below are a bug in
+  cast") encodes Go's refusal.  Not yet fixed in Go.
+
 ## math: results match Go on arm64
 
 - What: Go's math results depend on the platform (amd64 uses assembly
@@ -3120,12 +3181,14 @@ differences.
 
   Six runs printed four different orders.
 - Why: the order comes from iterating a Go map in the journal store.
-  Not yet ported: the Rust journal store (P4-1) and CLI (P4-7) should
-  give a fixed order (e.g., by name), and ztests that depend on Go's
-  order will need it.
+  The Rust journal store keeps its table in a `BTreeMap`, so `all` and
+  `keys` list entries by key (tables and branches by name).  The CLI
+  (P4-7) will list in that order; ztests that depend on Go's order will
+  need it.
 - Where: Go's `db/journal/store.go` (`All`), `cmd/super/db/ls` and
-  `db/log` formatting.  `crates/superdb-db/tests/go_storage.rs` sorts
-  Go's output before comparing.
+  `db/log` formatting; `crates/superdb-db/src/journal/store.rs`.
+  `crates/superdb-db/tests/go_storage.rs` and `go_journal.rs` sort Go's
+  output before comparing.
 
 ## UDFs: recursion through a subquery has no depth limit (Go bug, fixed in Rust)
 
@@ -3425,3 +3488,220 @@ differences.
 - What: the service's JSON and NDJSON query output defuses values
   first, as the Rust `json` writer expects.
 - Where: `crates/superdb-client/src/queryio.rs` (`Writer`).
+
+## db merge: both branches delete an object, and Go corrupts the branch (Go bug, fixed in Rust)
+
+- What: when a branch and the branch merged into it both delete the
+  same data object (e.g., both deleted or compacted it), Go's merge
+  succeeds and commits a second delete of the object, after which the
+  target branch's snapshot can't be built: every read of it fails.  In
+  a lake with two objects on `main` and a branch `child` of it:
+
+      super db delete -use t1@main <id>
+      super db delete -use t1@child <id>
+      super db merge -use t1@child main
+      super db -s -c "from t1@main:objects"
+
+  Go prints `"child": merged into branch "main"` and then fails with
+  `<id>: delete of a non-existent data object: write conflict`, and
+  `main` stays broken.  Rust's `diff` (which merge runs on the
+  patches `patch_of_path` gives) fails with `delete conflict: <id>`, so
+  the merge, when P4-3b ports it, will fail with Go's wrapping, `error
+  merging "child" into "main": delete conflict: <id>`, and leave `main`
+  as it was.
+- Why: Go's `commits.Diff` checks that the parent patch's view has each
+  object the child deletes, but a patch's view (`Patch.Lookup`) still
+  has the objects the patch deletes from its base, so the check never
+  fails for an object of the common base.  Rust's `diff` also checks
+  the parent patch's deletions.  Patch views otherwise keep Go's
+  meaning, which `diff`'s adds rely on (an object the parent deleted
+  and the child kept isn't added back).  Go's other error in `Diff`,
+  "parent branch deletes object that child branch adds", formats the
+  ID with `%d` (a list of bytes); Rust prints the UUID.  It can't
+  happen in either.
+- Where: `crates/superdb-db/src/commits/patch.rs` (`diff`); Go's
+  `db/commits/patch.go` and `db/branch.go` (`merge`).  Merge itself
+  comes in P4-3b.
+
+## db commits: snapshots and commit objects list data objects in ID order
+
+- What: a snapshot lists its data objects (`Select`, `SelectAll`, the
+  `.snap.bsup` and `.base.bsup` files) and a patch's commit object
+  lists its adds in order of their IDs, which for UUIDv7s is the order
+  they were made.  Go keeps them in a map, so its order is random from
+  run to run.  `:objects` sorts by span either way, and ties (objects
+  with the same bounds) come out in ID order in Rust and in a random
+  order in Go.
+- Why: deterministic files and output.
+- Where: `crates/superdb-db/src/commits/snapshot.rs`; Go's
+  `db/commits/snapshot.go` and `patch.go`.
+
+## db data: object sort order compares bounds by value only
+
+- What: the lister's order of data objects (Go's `sortObjects`) sorts by
+  first bound and then last bound.  Go's less function also compares
+  the bounds' encodings (`bytes.Equal` on their bodies, ignoring their
+  types): first bounds that aren't less but encode differently (e.g.,
+  `1` and `1.`, or `-0.` and `0.`) are unordered without looking at the
+  last bounds, and bounds of different types with equal encodings count
+  as equal: every empty body (`0`, `""`, `0x`), and integers of
+  different types (`1` and `2::uint64` both encode as 2).  So Go's
+  order depends on encodings,
+  and Rust compares bounds only by value.  E.g., with `super db create
+  -orderby k t`, loading `{k:0} {k:"zz"}` and then `{k:""}`, Go lists
+  the object `{min:"",max:""}` before `{min:0,max:"zz"}` (the first
+  bounds encode alike, so Go falls back to the last bounds, `""` before
+  `"zz"`), and Rust lists the object with min `0` first (numbers before
+  strings).
+- Why: Go's function isn't a consistent order, which Rust's sort may
+  reject with a panic.
+- Where: `crates/superdb-db/src/data.rs` (`sort_objects`); Go's
+  `runtime/op/lister.go`.
+
+## db data: dead code left out
+
+- What: Go's `data.FileKind` and `data.FileMatch` and `Object.Remove`
+  aren't ported.  `FileMatch`'s regexp expects 27-character KSUIDs and
+  returns a kind that's never `data` or `meta`; `Remove` deletes by the
+  prefix `data/<id>`, which names no file, so it deletes nothing on
+  files.  Nothing in Go calls any of them.  Go's `Snapshot` also tracks
+  a set of vectors that nothing reads; Rust's has none.
+- Where: `crates/superdb-db/src/data.rs` and `commits/snapshot.rs`; Go's
+  `db/data/object.go` and `db/commits/snapshot.go`.
+
+## db revert: the earliest commit after a vacate can't be reverted (Go bug, fixed in Rust)
+
+- What: after a vacate, the earliest commit left has no commit object
+  for its parent, only the parent's base snapshot.  Go's
+  `PatchOfCommit` patches an empty snapshot there, as for a branch's
+  first commit, so any delete in the commit fails.  Load two objects,
+  delete one (commit D), then
+
+      super db vacate -f -use t1@D
+      super db revert -use t1 D
+
+  Go fails with `commit not found: <id>`.  Rust's `patch_of_commit`
+  patches the snapshot at the parent (its base), so the revert of D
+  adds the object back.
+- Where: `crates/superdb-db/src/commits/store.rs` (`patch_of_commit`);
+  Go's `db/commits/store.go`.  Revert itself comes in P4-3b.
+
+## db patches: an object deleted and added back (Go bug, fixed in Rust)
+
+- What: a revert of a delete adds back an object with the ID it had.
+  A patch that plays both the delete and the re-add (Go's `Patch`)
+  fails with `commit object already exists`, because the object is
+  still in the patch's base.  So once main has a delete and its revert,
+  every merge into main over those commits fails.  With a branch
+  `child` of `main`:
+
+      super db delete -use t2 <id>
+      super db revert -use t2 <commit of the delete>
+      super db load -use t2@child more.sup
+      super db merge -use t2@child main
+
+  Go fails with `commit object already exists`.  Rust's patch treats
+  the re-add as undoing the delete.  A patch's second delete of an
+  object it deleted already fails in Rust with `commit object not
+  found`; Go records it twice, and the commit made from the patch then
+  fails with `delete of a non-existent data object`.
+- Where: `crates/superdb-db/src/commits/patch.rs` (`add_data_object`,
+  `delete_object`); Go's `db/commits/patch.go`.
+
+## db delete: an object named twice is deleted twice (Go bug, fixed in Rust)
+
+- What: `super db delete -use t1 X X` commits two deletes of X, after
+  which every read of the branch fails with `X: delete of a
+  non-existent data object: write conflict`.  Rust's `new_deletes`
+  (Go's `NewDeletesObject`) deletes each ID once, so the delete
+  command, when P4-3b ports it, deletes X once.
+- Where: `crates/superdb-db/src/commits/object.rs` (`new_deletes`);
+  Go's `db/commits/object.go`.
+
+## db: an empty superdb.bsup panics (Go bug, fixed in Rust)
+
+- What: Go's `readMagic` dereferences the first value of the lake's
+  magic file without checking for one, so an empty `superdb.bsup` (a
+  crash during `db init`, say) panics with a nil pointer dereference:
+
+      super db init -q $T/lake
+      : > $T/lake/superdb.bsup
+      super db -attach $T/lake ls
+
+  Rust fails with "corrupt database version file: no value".  Go's other
+  magic file errors are worded as Go's.
+- Where: `crates/superdb-db/src/magic.rs` (`read_magic`); Go's
+  `db/root.go` (`readMagic`).
+
+## journal store: smaller differences
+
+- What:
+  - A snapshot (`snap.bsup`) that fails to read part way is ignored and
+    the table is rebuilt from the base and the entries; Go keeps the
+    entries it read before the error.  A snapshot whose following
+    entries are gone (a reader wrote it while a move of the tail removed
+    them) is ignored too, where Go fails to load.
+  - A snapshot as of entry N is applied from entry N+1.  Go applies entry
+    N again (harmless: every action is idempotent), so Go needs entry N
+    to exist and Rust doesn't.
+  - Snapshots and bases are written whole (temporary file and rename);
+    Go writes them in place (superdb/super#4277), so a Go reader can
+    load a table from half a snapshot.
+  - An update of a missing key, or an entry of an unknown type, is an
+    error; Go panics.  `walk_entries` (Go's `WalkEntries`) returns an
+    entry's read error; Go's swallows it, or panics.
+  - `Store::lookup` loads again after the store's own change; Go's
+    `Lookup` can miss it for up to a second (Go never calls `Lookup`).
+  - Errors writing a snapshot aren't logged (Go logs them with zap).
+  - Reading a `tables.Config` or `branches.Config` requires every
+    field; Go's unmarshaler gives a missing field its zero value.  Go
+    always writes every field, so only a hand-made or foreign entry
+    differs.
+  - Each entry is read as a BSUP stream of its own, not as one stream
+    of the concatenated files (the reader of the concatenation, Go's
+    `journal.Reader`, is ported too).
+- Why: the first four are Go bugs or crash-safety gaps; the rest follow
+  from the Rust store having no logger and a fixed order.
+- Where: `crates/superdb-db/src/journal/store.rs`; Go's
+  `db/journal/store.go`.  `crates/superdb-db/tests/go_journal.rs` checks
+  that Go and Rust read each other's entries, snapshots and bases.
+
+## journal store: a commit from a shared store can land below the tail (Go bug, fixed in Rust)
+
+- What: Go's `Store.commit` loads the table, then reads the position to
+  commit after from the store's state.  Another goroutine's successful
+  commit on the same `Store` resets that state to 0 in between, so this
+  one calls `CommitAt(0)`, a put-if-not-exists of `1.bsup`.  Usually that
+  loses (the entry exists) and retries, but after a move of the tail
+  (vacate) has deleted `1.bsup` it succeeds: the entry lands below the
+  tail, `HEAD` drops to 1, and later commits are lost or the journal
+  livelocks.  It takes one process committing from several goroutines to
+  one store after a vacate, as the service does.  The Rust test
+  `journal::tests::shared_store_commits_after_its_table` (one store, 3
+  inserts, a move of the tail, 8 threads inserting) recreated `1.bsup`
+  and lost entries, or hung, with Go's logic.
+- Fix: `load` returns the table and the position it loaded, and the
+  commit uses that pair; nothing resets the position (a commit marks the
+  table stale for `lookup` instead), so the store only commits after
+  position 0 when `HEAD` read 0.
+- Where: `crates/superdb-db/src/journal/store.rs` (`load`, `commit`);
+  Go's `db/journal/store.go` (`commit`, `MoveTail`).
+
+## journal store: a load during a move of the tail can miss entries (Go bug, fixed in Rust)
+
+- What: Go's `load` reads `TAIL` ("tail base"), then the base file and
+  the entries from the tail.  A concurrent `MoveTail` (in any process)
+  writes a new base, moves `TAIL`, then deletes the old base and
+  entries.  If the old base is gone when the reader gets to it, Go's
+  `loadBase` takes the missing file for an empty table and the load
+  succeeds without the base's entries; if entries are gone, the load
+  fails.  The Rust test `journal::tests::load_during_move_tail` (a writer
+  inserting and moving the tail, readers loading fresh stores) saw loads
+  fail, and the reviewer saw short tables ("0 < 29"), with Go's logic.
+- Fix: a missing base file is an error unless there is no base, and a
+  load that read `TAIL` before its base and entries reads it again after;
+  if it moved, the load starts over (up to 100 times), so readers see the
+  table as of before or after the move, whole.
+- Where: `crates/superdb-db/src/journal/store.rs` (`load`, `try_load`,
+  `load_base`); Go's `db/journal/store.go` (`load`, `loadBase`).
+
