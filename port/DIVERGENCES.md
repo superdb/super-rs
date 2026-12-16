@@ -3120,12 +3120,14 @@ differences.
 
   Six runs printed four different orders.
 - Why: the order comes from iterating a Go map in the journal store.
-  Not yet ported: the Rust journal store (P4-1) and CLI (P4-7) should
-  give a fixed order (e.g., by name), and ztests that depend on Go's
-  order will need it.
+  The Rust journal store keeps its table in a `BTreeMap`, so `all` and
+  `keys` list entries by key (tables and branches by name).  The CLI
+  (P4-7) will list in that order; ztests that depend on Go's order will
+  need it.
 - Where: Go's `db/journal/store.go` (`All`), `cmd/super/db/ls` and
-  `db/log` formatting.  `crates/superdb-db/tests/go_storage.rs` sorts
-  Go's output before comparing.
+  `db/log` formatting; `crates/superdb-db/src/journal/store.rs`.
+  `crates/superdb-db/tests/go_storage.rs` and `go_journal.rs` sort Go's
+  output before comparing.
 
 ## UDFs: recursion through a subquery has no depth limit (Go bug, fixed in Rust)
 
@@ -3325,3 +3327,48 @@ differences.
   as a date of dotted numbers, or not), the query fails as not yet
   supported rather than guessing.
 - Where: `crates/superdb-runtime/src/op/infer.rs` (`is_time`).
+
+## db: an empty superdb.bsup panics (Go bug, fixed in Rust)
+
+- What: Go's `readMagic` dereferences the first value of the lake's
+  magic file without checking for one, so an empty `superdb.bsup` (a
+  crash during `db init`, say) panics with a nil pointer dereference:
+
+      super db init -q $T/lake
+      : > $T/lake/superdb.bsup
+      super db -attach $T/lake ls
+
+  Rust fails with "corrupt database version file: no value".  Go's other
+  magic file errors are worded as Go's.
+- Where: `crates/superdb-db/src/magic.rs` (`read_magic`); Go's
+  `db/root.go` (`readMagic`).
+
+## journal store: smaller differences
+
+- What:
+  - A snapshot (`snap.bsup`) that fails to read part way is ignored and
+    the table is rebuilt from the base and the entries; Go keeps the
+    entries it read before the error.  A snapshot whose following
+    entries are gone (a reader wrote it while a move of the tail removed
+    them) is ignored too, where Go fails to load.
+  - A snapshot as of entry N is applied from entry N+1.  Go applies entry
+    N again (harmless: every action is idempotent), so Go needs entry N
+    to exist and Rust doesn't.
+  - Snapshots and bases are written whole (temporary file and rename);
+    Go writes them in place (superdb/super#4277), so a Go reader can
+    load a table from half a snapshot.
+  - An update of a missing key, or an entry of an unknown type, is an
+    error; Go panics.  `walk_entries` (Go's `WalkEntries`) returns an
+    entry's read error; Go's swallows it, or panics.
+  - `Store::lookup` loads again after the store's own change; Go's
+    `Lookup` can miss it for up to a second (Go never calls `Lookup`).
+  - Errors writing a snapshot aren't logged (Go logs them with zap).
+  - Each entry is read as a BSUP stream of its own, not as one stream
+    of the concatenated files (the reader of the concatenation, Go's
+    `journal.Reader`, is ported too).
+- Why: the first four are Go bugs or crash-safety gaps; the rest follow
+  from the Rust store having no logger and a fixed order.
+- Where: `crates/superdb-db/src/journal/store.rs`; Go's
+  `db/journal/store.go`.  `crates/superdb-db/tests/go_journal.rs` checks
+  that Go and Rust read each other's entries, snapshots and bases.
+
