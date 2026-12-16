@@ -3,6 +3,7 @@
 //! `db/root.go`).
 
 use superdb::{Marshal, Marshaler, Type, Value};
+use superdb_sio::go_quote;
 
 use crate::error::{Error, Result};
 use crate::journal::{self, Fields};
@@ -79,8 +80,9 @@ pub fn read_magic(engine: &dyn Engine, root: &Uri) -> Result<Magic> {
     let magic = decode(val)?;
     if magic.magic != MAGIC_STRING {
         return Err(corrupt(format!(
-            "magic {:?} should be {MAGIC_STRING:?}",
-            magic.magic
+            "magic {} should be {}",
+            go_quote(magic.magic.as_bytes()),
+            go_quote(MAGIC_STRING.as_bytes())
         )));
     }
     if magic.version != VERSION {

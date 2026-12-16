@@ -101,7 +101,13 @@ impl<'a> Fields<'a> {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| unnamed(v))
-            .ok_or_else(|| Error::other(format!("{}: no field {name:?}", self.what)))
+            .ok_or_else(|| {
+                Error::other(format!(
+                    "{}: no field {}",
+                    self.what,
+                    superdb_sio::go_quote(name.as_bytes())
+                ))
+            })
     }
 
     pub(crate) fn string(&self, name: &str) -> Result<String> {

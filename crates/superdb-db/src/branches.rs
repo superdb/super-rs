@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use superdb::{Marshal, Marshaler, Timestamp, Type, Value};
 use superdb_dag::Uuid;
+use superdb_sio::go_quote;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::journal::{self, Constraint, Entry, Fields, Id, Store as JournalStore};
@@ -109,7 +110,7 @@ impl Store {
             .ok_or_else(|| {
                 Error::new(
                     ErrorKind::BranchNotFound,
-                    format!("{name:?}: branch not found"),
+                    format!("{}: branch not found", go_quote(name.as_bytes())),
                 )
             })
     }
@@ -142,8 +143,8 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::Constraint => Err(Error::new(
                 ErrorKind::Constraint,
                 format!(
-                    "{:?}: branch at commit {commit} operated on during removal.. aborted",
-                    config.name
+                    "{}: branch at commit {commit} operated on during removal.. aborted",
+                    go_quote(config.name.as_bytes())
                 ),
             )),
             r => r,

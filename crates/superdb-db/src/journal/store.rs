@@ -149,10 +149,19 @@ pub type Constraint<'a, E> = &'a dyn Fn(&E) -> bool;
 
 struct State<E> {
     table: Arc<BTreeMap<String, E>>,
-    /// The journal position `table` is as of, or [`NIL`] to load again.
+    /// The journal position `table` is as of.
     at: Id,
+    /// When `table` was loaded, or `None` if this store has changed the
+    /// journal since (for [`Store::lookup`]).
     loaded: Option<Instant>,
 }
+
+/// How many times a load starts over because a move of the tail changed
+/// the entries under it.
+const MAX_LOAD_RETRIES: usize = 100;
+
+/// The table loaded and the position it's as of.
+type Loaded<E> = (Arc<BTreeMap<String, E>>, Id);
 
 /// A key-to-entry table kept as a journal (Go's `journal.Store`): each
 /// change is an entry of [`Action`]s, and the table is the result of
@@ -183,6 +192,11 @@ struct State<E> {
 ///   error rather than a panic, and so is an entry that can't be read in
 ///   [`Store::walk_entries`], where Go stops walking without an error, or
 ///   panics.
+/// * A commit is made after the table it was checked against, which a
+///   concurrent commit on the same store can't change (a Go bug), and a
+///   load that a move of the tail overlaps starts over rather than
+///   missing the base's entries (a Go bug).  See port/DIVERGENCES.md.
+/// * Positions that overflow (a corrupt `HEAD` or snapshot) are errors.
 /// * [`Store::lookup`] loads again after the store's own change.
 /// * Errors writing a snapshot are ignored; Go logs them.
 pub struct Store<E> {
@@ -231,17 +245,37 @@ impl<E: Entry> Store<E> {
         self.journal.path().join(&format!("{base}.base.{EXT}"))
     }
 
-    /// The table and the position it's as of.
-    fn current(&self) -> (Arc<BTreeMap<String, E>>, Id) {
-        let s = self.state.read().unwrap();
-        (s.table.clone(), s.at)
+    /// Brings the table up to the journal's head and returns it with
+    /// the position it's as of (Go's `load`).  Callers act on the pair
+    /// returned, not on the store's state, which other threads change.
+    ///
+    /// A move of the tail (by any process) can delete the base and
+    /// entries a load is reading, so a load whose `TAIL` changed while it
+    /// read starts over.
+    fn load(&self) -> Result<Loaded<E>> {
+        let mut tries = 0;
+        loop {
+            if let Some(loaded) = self.try_load()? {
+                return Ok(loaded);
+            }
+            tries += 1;
+            if tries >= MAX_LOAD_RETRIES {
+                return Err(Error::other(format!(
+                    "{}: journal tail moved during {MAX_LOAD_RETRIES} loads",
+                    self.journal.path()
+                )));
+            }
+        }
     }
 
-    /// Brings the table up to the journal's head (Go's `load`).
-    fn load(&self) -> Result<()> {
+    /// One try of [`Store::load`]: `None` if the tail moved while it read.
+    fn try_load(&self) -> Result<Option<Loaded<E>>> {
         let head = self.journal.read_head()?;
-        if head == self.state.read().unwrap().at {
-            return Ok(());
+        {
+            let s = self.state.read().unwrap();
+            if head == s.at {
+                return Ok(Some((s.table.clone(), s.at)));
+            }
         }
         let replay = |table: &mut BTreeMap<String, E>, next: Id| {
             if next > head {
@@ -251,7 +285,8 @@ impl<E: Entry> Store<E> {
                 .read_values(head, next, |_, v| apply(table, Action::decode(&v)?))
         };
         let from_snapshot = match self.get_snapshot() {
-            Ok(Some((at, mut table))) => match replay(&mut table, at + 1) {
+            // A snapshot at the largest position is corrupt.
+            Ok(Some((at, mut table))) if at < Id::MAX => match replay(&mut table, at + 1) {
                 Ok(()) => Some((table, at)),
                 // The snapshot is older than the tail: a reader wrote it
                 // while a move of the tail removed the entries after it.
@@ -262,25 +297,36 @@ impl<E: Entry> Store<E> {
         let (table, at) = match from_snapshot {
             Some(t) => t,
             None => {
-                let (tail, base) = self.journal.read_tail()?;
-                let mut table = self.load_base(base)?;
-                replay(&mut table, tail)?;
-                (table, tail)
+                let bounds = self.journal.read_tail()?;
+                let (tail, base) = bounds;
+                let loaded = self.load_base(base).and_then(|mut table| {
+                    replay(&mut table, tail)?;
+                    Ok(table)
+                });
+                // A mover may have deleted the base or entries meanwhile.
+                if self.journal.read_tail()? != bounds {
+                    return Ok(None);
+                }
+                (loaded?, tail)
             }
         };
         let table = Arc::new(table);
         {
             let mut s = self.state.write().unwrap();
-            s.table = table.clone();
-            s.at = head;
-            s.loaded = Some(Instant::now());
+            // Don't go back to an older table another thread loaded
+            // past.
+            if head >= s.at {
+                s.table = table.clone();
+                s.at = head;
+                s.loaded = Some(Instant::now());
+            }
         }
         // Write a snapshot only when it saves reading more than 10
         // entries, so that snapshots are written seldom.
         if head.saturating_sub(at) > 10 {
             let _ = self.put_snapshot(head, &table);
         }
-        Ok(())
+        Ok(Some((table, head)))
     }
 
     /// Reads `snap.bsup`: its position, then the table's entries (Go's
@@ -303,12 +349,14 @@ impl<E: Entry> Store<E> {
         storage::put(self.engine(), &self.snapshot_uri(), &codec::to_bsup(&vals)?)
     }
 
-    /// Reads `<base>.base.bsup`, the table as of `base`, which is empty if
-    /// there's no such file (Go's `loadBase`).
+    /// Reads `<base>.base.bsup`, the table as of `base`, which is empty
+    /// for no base ([`NIL`]).  Go's `loadBase` takes a missing base file
+    /// for an empty table; here it's an error, as a move of the tail can
+    /// delete it under a reader.
     fn load_base(&self, base: Id) -> Result<BTreeMap<String, E>> {
         match storage::get(self.engine(), &self.base_uri(base)) {
             Ok(b) => read_table(&codec::from_bsup(&b)?),
-            Err(e) if e.is_not_exist() => Ok(BTreeMap::new()),
+            Err(e) if e.is_not_exist() && base == NIL => Ok(BTreeMap::new()),
             Err(e) => Err(e),
         }
     }
@@ -316,24 +364,21 @@ impl<E: Entry> Store<E> {
     /// Whether the table is over a second old, or this store changed the
     /// journal since loading it.
     fn stale(&self) -> bool {
-        let s = self.state.read().unwrap();
-        match s.loaded {
-            Some(t) => s.at == NIL || t.elapsed() > Duration::from_secs(1),
+        match self.state.read().unwrap().loaded {
+            Some(t) => t.elapsed() > Duration::from_secs(1),
             None => true,
         }
     }
 
     /// The keys, in order (Go's `Keys`, which ignores its key argument).
     pub fn keys(&self) -> Result<Vec<String>> {
-        self.load()?;
-        Ok(self.current().0.keys().cloned().collect())
+        Ok(self.load()?.0.keys().cloned().collect())
     }
 
     /// The entries, in key order (Go's `All` and `Values`, which list them
     /// in map order).
     pub fn all(&self) -> Result<Vec<E>> {
-        self.load()?;
-        Ok(self.current().0.values().cloned().collect())
+        Ok(self.load()?.0.values().cloned().collect())
     }
 
     /// The entry of `key` (Go's `Lookup`), failing with
@@ -342,19 +387,17 @@ impl<E: Entry> Store<E> {
     /// a store's own change can go unseen for a second; Go never calls
     /// `Lookup`) if this store changed the journal since loading it.
     pub fn lookup(&self, key: &str) -> Result<E> {
-        let mut fresh = false;
-        if self.stale() {
-            self.load()?;
-            fresh = true;
-        }
-        if let Some(e) = self.current().0.get(key) {
+        let stale = self.stale();
+        let table = if stale {
+            self.load()?.0
+        } else {
+            self.state.read().unwrap().table.clone()
+        };
+        if let Some(e) = table.get(key) {
             return Ok(e.clone());
         }
-        if !fresh {
-            self.load()?;
-            if let Some(e) = self.current().0.get(key) {
-                return Ok(e.clone());
-            }
+        if !stale && let Some(e) = self.load()?.0.get(key) {
+            return Ok(e.clone());
         }
         Err(no_such_key())
     }
@@ -434,13 +477,17 @@ impl<E: Entry> Store<E> {
     ) -> Result<()> {
         let b = Action::encode_entry(actions)?;
         for _ in 0..MAX_RETRIES {
-            self.load()?;
-            let (table, at) = self.current();
+            // Commit after the table checked, which is the one this load
+            // returned: another thread can load or commit meanwhile.  (Go
+            // reads the position back from the store's state, where
+            // another thread's commit can have reset it to 0; see
+            // port/DIVERGENCES.md.)
+            let (table, at) = self.load()?;
             check(&table)?;
             match self.journal.commit_at(at, &b) {
                 Ok(()) => {
-                    // Load again after a change.
-                    self.state.write().unwrap().at = NIL;
+                    // Lookups load again after a change.
+                    self.state.write().unwrap().loaded = None;
                     return Ok(());
                 }
                 Err(e) if e.is_exists() => {
@@ -491,7 +538,6 @@ impl<E: Entry> Store<E> {
         }
         self.put_base(new_base, tail, base)?;
         self.journal.move_tail(new_tail, new_base)?;
-        self.state.write().unwrap().at = NIL;
         // Delete the old base and the entries now in the new one.  Errors
         // leave garbage behind but no inconsistency, so they're ignored,
         // as in Go.

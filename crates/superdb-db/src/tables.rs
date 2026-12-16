@@ -6,6 +6,7 @@ use std::sync::Arc;
 use superdb::{Marshal, Marshaler, Timestamp, Type, Value};
 use superdb_compiler::optimizer::sortkey::{SortKey, SortKeys};
 use superdb_dag::{Uuid, Which};
+use superdb_sio::go_quote;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::journal::{self, Entry, Fields, Store as JournalStore};
@@ -154,7 +155,12 @@ pub(crate) fn decode_sort_keys(vals: &[Value]) -> Result<SortKeys> {
             let order = match f.string("order")?.as_str() {
                 "asc" => Which::Asc,
                 "desc" => Which::Desc,
-                s => return Err(Error::other(format!("unknown sort order: {s:?}"))),
+                s => {
+                    return Err(Error::other(format!(
+                        "unknown sort order: {}",
+                        go_quote(s.as_bytes())
+                    )));
+                }
             };
             let path = f
                 .array("path")?
@@ -305,9 +311,9 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::Constraint => Err(Error::new(
                 ErrorKind::Constraint,
                 format!(
-                    "{}: table {:?} renamed during removal",
+                    "{}: table {} renamed during removal",
                     config.name,
-                    id.to_string()
+                    go_quote(id.to_string().as_bytes())
                 ),
             )),
             r => r,

@@ -407,3 +407,120 @@ fn unparsable_head() {
     );
     assert!(start.elapsed() > std::time::Duration::from_millis(100));
 }
+
+/// Retries an insert past Go's limit of lost races.
+fn insert_retrying(store: &Store<Config>, c: Config) {
+    loop {
+        match store.insert(c.clone()) {
+            Ok(()) => return,
+            Err(e) if e.message().contains("unavailable after") => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Threads sharing one store, after a move of the tail: each must
+/// commit after the table it checked, never at position 0 (which would
+/// recreate 1.bsup below the tail and lose later entries).
+#[test]
+fn shared_store_commits_after_its_table() {
+    const THREADS: usize = 8;
+    const PER: usize = 150;
+    let engine = Arc::new(MockEngine::new());
+    let store =
+        Arc::new(Store::<Config>::create(engine.clone(), Uri::parse("/j").unwrap()).unwrap());
+    for i in 0..3 {
+        store.insert(branch(&format!("init{i}"), 0)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                for i in 0..PER {
+                    insert_retrying(&store, branch(&format!("t{t}-{i}"), 1));
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(!engine.keys().contains(&"/j/1.bsup".to_string()));
+    let fresh = Store::<Config>::open(engine, Uri::parse("/j").unwrap()).unwrap();
+    assert_eq!(fresh.all().unwrap().len(), 3 + THREADS * PER);
+    assert_eq!(
+        fresh.journal().read_head().unwrap(),
+        (3 + THREADS * PER) as Id
+    );
+}
+
+/// Readers loading while a writer inserts and moves the tail never see
+/// a table missing entries that were committed before the load began.
+#[test]
+fn load_during_move_tail() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const ROUNDS: usize = 300;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine: Arc<dyn Engine> = Arc::new(FileSystem::new());
+    let path = Uri::parse(tmp.path().to_str().unwrap()).unwrap();
+    let writer = Store::<Config>::create(engine.clone(), path.clone()).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let inserted = Arc::new(AtomicUsize::new(0));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (engine, path, done, inserted) =
+                (engine.clone(), path.clone(), done.clone(), inserted.clone());
+            std::thread::spawn(move || {
+                let mut short = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    let before = inserted.load(Ordering::SeqCst);
+                    let store = Store::<Config>::open(engine.clone(), path.clone()).unwrap();
+                    match store.all() {
+                        Ok(all) if all.len() < before => {
+                            short.push(format!("{} < {before}", all.len()))
+                        }
+                        Ok(_) => {}
+                        Err(e) => short.push(format!("error: {e}")),
+                    }
+                }
+                short
+            })
+        })
+        .collect();
+    for i in 0..ROUNDS {
+        writer.insert(branch(&format!("b{i:04}"), 0)).unwrap();
+        inserted.fetch_add(1, Ordering::SeqCst);
+        let head = writer.journal().read_head().unwrap();
+        writer.move_tail(head).unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    let short: Vec<String> = readers
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    assert!(short.is_empty(), "{short:?}");
+}
+
+/// Corrupt positions are errors, not overflows.
+#[test]
+fn corrupt_positions() {
+    let (engine, store) = mock_store();
+    store.insert(branch("a", 0)).unwrap();
+    let head = Uri::parse("/j/HEAD").unwrap();
+    storage::put(&*engine, &head, u64::MAX.to_string().as_bytes()).unwrap();
+    assert!(store.journal().commit(b"x").is_err());
+    assert!(store.journal().commit_at(u64::MAX, b"x").is_err());
+    assert!(store.insert(branch("b", 0)).is_err());
+    storage::put(&*engine, &head, b"1").unwrap();
+    let snap = Uri::parse("/j/snap.bsup").unwrap();
+    storage::put(
+        &*engine,
+        &snap,
+        &to_bsup(&[superdb::Value::Uint64(u64::MAX)]).unwrap(),
+    )
+    .unwrap();
+    let fresh = Store::<Config>::open(engine, Uri::parse("/j").unwrap()).unwrap();
+    // The snapshot is ignored; the entries give the table.
+    assert_eq!(names(&fresh), ["a"]);
+}

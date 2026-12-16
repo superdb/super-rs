@@ -152,8 +152,14 @@ impl Queue {
     ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
     pub fn commit_at(&self, at: Id, b: &[u8]) -> Result<()> {
-        self.engine.put_if_not_exists(&self.uri(at + 1), b)?;
-        self.write_head(at + 1)
+        let next = at.checked_add(1).ok_or_else(|| {
+            Error::other(format!(
+                "{}: corrupt journal: no position after {at}",
+                self.path
+            ))
+        })?;
+        self.engine.put_if_not_exists(&self.uri(next), b)?;
+        self.write_head(next)
     }
 
     /// A reader of the entries from `tail` to `head`, concatenated (Go's

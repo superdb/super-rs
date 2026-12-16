@@ -3363,6 +3363,10 @@ differences.
   - `Store::lookup` loads again after the store's own change; Go's
     `Lookup` can miss it for up to a second (Go never calls `Lookup`).
   - Errors writing a snapshot aren't logged (Go logs them with zap).
+  - Reading a `tables.Config` or `branches.Config` requires every
+    field; Go's unmarshaler gives a missing field its zero value.  Go
+    always writes every field, so only a hand-made or foreign entry
+    differs.
   - Each entry is read as a BSUP stream of its own, not as one stream
     of the concatenated files (the reader of the concatenation, Go's
     `journal.Reader`, is ported too).
@@ -3371,4 +3375,43 @@ differences.
 - Where: `crates/superdb-db/src/journal/store.rs`; Go's
   `db/journal/store.go`.  `crates/superdb-db/tests/go_journal.rs` checks
   that Go and Rust read each other's entries, snapshots and bases.
+
+## journal store: a commit from a shared store can land below the tail (Go bug, fixed in Rust)
+
+- What: Go's `Store.commit` loads the table, then reads the position to
+  commit after from the store's state.  Another goroutine's successful
+  commit on the same `Store` resets that state to 0 in between, so this
+  one calls `CommitAt(0)`, a put-if-not-exists of `1.bsup`.  Usually that
+  loses (the entry exists) and retries, but after a move of the tail
+  (vacate) has deleted `1.bsup` it succeeds: the entry lands below the
+  tail, `HEAD` drops to 1, and later commits are lost or the journal
+  livelocks.  It takes one process committing from several goroutines to
+  one store after a vacate, as the service does.  The Rust test
+  `journal::tests::shared_store_commits_after_its_table` (one store, 3
+  inserts, a move of the tail, 8 threads inserting) recreated `1.bsup`
+  and lost entries, or hung, with Go's logic.
+- Fix: `load` returns the table and the position it loaded, and the
+  commit uses that pair; nothing resets the position (a commit marks the
+  table stale for `lookup` instead), so the store only commits after
+  position 0 when `HEAD` read 0.
+- Where: `crates/superdb-db/src/journal/store.rs` (`load`, `commit`);
+  Go's `db/journal/store.go` (`commit`, `MoveTail`).
+
+## journal store: a load during a move of the tail can miss entries (Go bug, fixed in Rust)
+
+- What: Go's `load` reads `TAIL` ("tail base"), then the base file and
+  the entries from the tail.  A concurrent `MoveTail` (in any process)
+  writes a new base, moves `TAIL`, then deletes the old base and
+  entries.  If the old base is gone when the reader gets to it, Go's
+  `loadBase` takes the missing file for an empty table and the load
+  succeeds without the base's entries; if entries are gone, the load
+  fails.  The Rust test `journal::tests::load_during_move_tail` (a writer
+  inserting and moving the tail, readers loading fresh stores) saw loads
+  fail, and the reviewer saw short tables ("0 < 29"), with Go's logic.
+- Fix: a missing base file is an error unless there is no base, and a
+  load that read `TAIL` before its base and entries reads it again after;
+  if it moved, the load starts over (up to 100 times), so readers see the
+  table as of before or after the move, whole.
+- Where: `crates/superdb-db/src/journal/store.rs` (`load`, `try_load`,
+  `load_base`); Go's `db/journal/store.go` (`load`, `loadBase`).
 
