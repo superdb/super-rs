@@ -257,9 +257,21 @@ fn infer_input(n: usize, seed: u64) -> String {
 /// Checks each query on `input` against Go.  A query whose name ends in
 /// `superfuse` and that has no `typeof` is written with `-superfused`.
 fn check_queries(sup: &Path, queries: &[&str], input: &str) {
+    check(sup, queries, input, |q| q.ends_with("superfuse"));
+}
+
+/// Checks each query on `input` against Go, written as `super` writes it
+/// by default (super values defused for display).
+fn check_display(sup: &Path, queries: &[&str], input: &str) {
+    check(sup, queries, input, |_| false);
+}
+
+/// Checks each query on `input` against Go, written with `-superfused`
+/// if `superfused` says so for the query.
+fn check(sup: &Path, queries: &[&str], input: &str, superfused: impl Fn(&str) -> bool) {
     let mut failures = Vec::new();
     for &q in queries {
-        let superfused = q.ends_with("superfuse");
+        let superfused = superfused(q);
         let mut args = vec!["-s"];
         if superfused {
             args.push("-superfused");
@@ -306,6 +318,10 @@ const FUSE_QUERIES: &[&str] = &[
     "aggregate f:=fuse(this), s:=superfuse(this)",
 ];
 
+/// Queries whose super values are written as `super` writes them by
+/// default, defused for display.
+const DISPLAY_QUERIES: &[&str] = &["superfuse", "fuse | superfuse", "superfuse | superfuse"];
+
 /// Fusing random values of many shapes, read in many batches.
 #[test]
 fn random_values() {
@@ -313,7 +329,9 @@ fn random_values() {
         return;
     };
     for (seed, n, depth) in [(1, 1500, 2), (2, 1200, 3), (3, 400, 1), (4, 30, 3)] {
-        check_queries(&sup, FUSE_QUERIES, &input(n, seed, depth));
+        let input = input(n, seed, depth);
+        check_queries(&sup, FUSE_QUERIES, &input);
+        check_display(&sup, DISPLAY_QUERIES, &input);
     }
 }
 
@@ -326,6 +344,7 @@ fn uniform_and_empty() {
     };
     let uniform: String = (0..500).map(|i| format!("{{a:{i},b:\"s\"}}\n")).collect();
     check_queries(&sup, FUSE_QUERIES, &uniform);
+    check_display(&sup, DISPLAY_QUERIES, &uniform);
     check_queries(&sup, &["fuse", "superfuse"], "");
 }
 
