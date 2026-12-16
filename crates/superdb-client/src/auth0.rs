@@ -294,8 +294,16 @@ const VERSION: i64 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credentials {
     pub version: i64,
-    /// Tokens by service URL.
+    /// Tokens by service URL.  Missing or null is none, as in Go.
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub services: BTreeMap<String, Tokens>,
+}
+
+fn null_as_empty<'de, D>(d: D) -> Result<BTreeMap<String, Tokens>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
 impl Default for Credentials {
@@ -389,8 +397,6 @@ impl Store {
         }
         let mut creds: Credentials =
             serde_json::from_slice(&b).map_err(|e| Error::Other(json_error(&e)))?;
-        // Go's json.Unmarshal leaves a null map nil, which AddTokens
-        // would panic on; an empty map is what it means.
         creds.version = VERSION;
         Ok(creds)
     }
@@ -639,6 +645,12 @@ mod tests {
         // Another version is ignored.
         std::fs::write(&path, r#"{"version":2,"services":{"x":{}}}"#).unwrap();
         assert_eq!(store.load().unwrap(), Credentials::default());
+        // Missing or null services are no tokens, as in Go.
+        for text in [r#"{"version":1}"#, r#"{"version":1,"services":null}"#] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(store.load().unwrap(), Credentials::default(), "{text}");
+            assert_eq!(store.tokens("http://x").unwrap(), None);
+        }
         // A malformed file is an error.
         std::fs::write(&path, "{").unwrap();
         assert!(store.tokens("http://x").is_err());

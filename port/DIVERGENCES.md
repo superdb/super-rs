@@ -3388,6 +3388,17 @@ differences.
   `api/client/connection.go` and `api/client/auth0/store.go`.
   Checked by `invalid_token_without_store`.  Not yet fixed in Go.
 
+## client: "invalid token" from the auth method (Go bug, fixed in Rust)
+
+- What: on a 401 "invalid token", Go's `Do` refreshes the token by
+  asking for the auth method through `Do` again, so a service that
+  answers `/auth/method` with "invalid token" too sends the client into
+  recursion until the stack overflows.  Rust asks for the auth method
+  without the refresh and fails with `status code 401: invalid token`.
+- Where: `crates/superdb-client/src/client.rs` (`send_inner`,
+  `refresh_auth_token`); Go's `api/client/connection.go`.  Checked by
+  `invalid_token_everywhere` in `client.rs`.  Not yet fixed in Go.
+
 ## client: load input errors (Go bug, fixed in Rust)
 
 - What: when the input to a remote load fails to parse, Go sends what

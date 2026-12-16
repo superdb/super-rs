@@ -241,7 +241,15 @@ impl Connection {
     /// Sends `req`, refreshing the auth token and sending it again if the
     /// service says the token is invalid (Go's `Do`).  A response with an
     /// error status is an [`Error::Response`].
-    pub fn send(&self, mut req: Request<'_>) -> Result<Response> {
+    pub fn send(&self, req: Request<'_>) -> Result<Response> {
+        self.send_inner(req, true)
+    }
+
+    /// [`Connection::send`], refreshing the token on "invalid token" only
+    /// if `refresh`.  The refresh itself asks for the auth method without
+    /// it, as a 401 there would otherwise refresh again without end (Go's
+    /// `Do` recurses until the stack overflows).
+    fn send_inner(&self, mut req: Request<'_>, refresh: bool) -> Result<Response> {
         let mut replay: Option<Vec<u8>> = None;
         for i in 0.. {
             let start = Instant::now();
@@ -289,7 +297,7 @@ impl Connection {
                 Error::Response(ErrorResponse { status: 401, err })
                     if err.to_string() == "invalid token"
             );
-            if i == 0 && invalid_token {
+            if refresh && i == 0 && invalid_token {
                 if req.headers.iter().any(|(n, _)| n == NOREPLAY) {
                     return Err(Error::Other(
                         "request cannot be replayed: read buffer exceeded size limit".into(),
@@ -378,7 +386,11 @@ impl Connection {
     /// Sends `req` and decodes the first value of the BSUP response (Go's
     /// `doAndUnmarshal`).  An empty response is `T`'s default.
     fn send_and_decode<T: FromValue + Default>(&self, req: Request<'_>) -> Result<T> {
-        let res = self.send(req)?;
+        self.decode(self.send(req)?)
+    }
+
+    /// The first value of a BSUP response as a `T`.
+    fn decode<T: FromValue + Default>(&self, res: Response) -> Result<T> {
         let mut r = superdb::bsup::Reader::new(res.into_reader());
         match r.next_value().map_err(|e| Error::Other(e.to_string()))? {
             Some(v) => T::from_value(&v).map_err(Error::Other),
@@ -471,7 +483,8 @@ impl Connection {
     /// Gets new tokens with the stored refresh token and stores them (Go's
     /// `refreshAuthToken`).
     fn refresh_auth_token(&self) -> Result<String> {
-        let method = self.auth_method()?;
+        let req = Request::new(http::Method::GET, "/auth/method");
+        let method: api::AuthMethodResponse = self.decode(self.send_inner(req, false)?)?;
         let Some(details) = method.auth0 else {
             return Err(Error::Other(format!(
                 "auth not available on database: {}",
@@ -684,7 +697,12 @@ pub fn parse_id(s: &str) -> std::result::Result<Uuid, String> {
     let bad = || format!("invalid ID: {s}");
     if s.len() == 34 && s.starts_with("0x") {
         let mut b = [0u8; 16];
-        for (i, chunk) in s.as_bytes()[2..].chunks(2).enumerate() {
+        let hex = &s.as_bytes()[2..];
+        // from_str_radix would take a sign.
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return Err(bad());
+        }
+        for (i, chunk) in hex.chunks(2).enumerate() {
             let hex = std::str::from_utf8(chunk).map_err(|_| bad())?;
             b[i] = u8::from_str_radix(hex, 16).map_err(|_| bad())?;
         }
@@ -803,8 +821,11 @@ impl Database for Connection {
     }
 
     fn table_id(&self, ctx: &Arc<Context>, name: &str) -> superdb_db::Result<Uuid> {
+        // As in Go, an error looking up by ID falls through to the name.
         if let Ok(id) = parse_id(name)
-            && self.lookup_tables(ctx, &format!("id == {id}"))?.len() == 1
+            && self
+                .lookup_tables(ctx, &format!("id == {id}"))
+                .is_ok_and(|ids| ids.len() == 1)
         {
             return Ok(id);
         }
@@ -856,7 +877,7 @@ impl Database for Connection {
             object_cap,
             frame_cap,
             typ: typ
-                .map(|t| superdb::sup::format_value(&Value::Type(t.clone())))
+                .map(|t| superdb::sup::Formatter::new().format(&Value::Type(t.clone())))
                 .unwrap_or_default(),
             sql,
         };
@@ -1199,6 +1220,8 @@ mod tests {
         );
         assert_eq!(parse_id("t1").unwrap_err(), "invalid ID: t1");
         assert!(parse_id("0x01a27fe08e587a6abb3ac5942b48a22g").is_err());
+        // from_str_radix takes a sign; Go's hex decoder doesn't.
+        assert!(parse_id("0x+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1").is_err());
     }
 
     #[test]
@@ -1356,6 +1379,40 @@ mod tests {
         assert_eq!(
             conn.version().unwrap_err().to_string(),
             format!("auth credentials not set for database: {}", srv.url())
+        );
+    }
+
+    /// A 401 "invalid token" from /auth/method itself fails rather than
+    /// refreshing again (Go recurses until the stack overflows).
+    #[test]
+    fn invalid_token_everywhere() {
+        let srv = TestServer::start(|_| Reply::new(401, "invalid token"));
+        let conn = Connection::new(&srv.url());
+        conn.set_auth_token("x");
+        assert_eq!(
+            conn.version().unwrap_err().to_string(),
+            "status code 401: invalid token"
+        );
+    }
+
+    /// As in Go, a failed lookup by ID falls through to the lookup by name.
+    #[test]
+    fn table_id_by_id_error() {
+        let srv = TestServer::start(|req| {
+            if req.body.windows(5).any(|w| w == b"id ==") {
+                Reply::new(500, "boom")
+            } else {
+                Reply::new(200, Vec::new())
+            }
+        });
+        let conn = Connection::new(&srv.url());
+        let ctx = Context::new(superdb::Context::new());
+        let err = conn
+            .table_id(&ctx, "01a27fe0-8e58-7a6a-bb3a-c5942b48a228")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "\"01a27fe0-8e58-7a6a-bb3a-c5942b48a228\": table not found"
         );
     }
 

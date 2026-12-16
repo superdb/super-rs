@@ -254,6 +254,14 @@ fn database_calls_against_go_service() {
     let quoted = conn
         .create_table(&ctx, "a'b\\c", &vec![], 1_000, 100, None, false)
         .unwrap();
+    // A type with named types in it, which the service needs declared.
+    let v = superdb::sup::Reader::new(&sctx, "type foo={x:int64}\n{a:{x:1}::foo}".as_bytes())
+        .next()
+        .unwrap()
+        .unwrap();
+    let named = v.typ(&sctx);
+    conn.create_table(&ctx, "named", &vec![], 1_000, 100, Some(&named), false)
+        .unwrap();
     let ls = svc.ok(&["ls"]);
     assert!(
         ls.contains(&format!(
@@ -268,6 +276,7 @@ fn database_calls_against_go_service() {
         "{ls}"
     );
     assert!(ls.contains(" type {x:int64}\n"), "{ls}");
+    assert!(ls.contains(" type {a:foo}\n"), "{ls}");
     // The db format of the tables matches Go's.
     assert_eq!(db_format(&conn, "from :tables | sort name", ""), {
         let mut lines: Vec<&str> = ls.lines().collect();
