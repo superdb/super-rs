@@ -3605,3 +3605,21 @@ differences.
 - Where: `crates/superdb-db/src/journal/store.rs` (`load`, `try_load`,
   `load_base`); Go's `db/journal/store.go` (`load`, `loadBase`).
 
+
+## db: `from :branches` fails while a table is dropped (Go bug, fixed in Rust)
+
+- What: Go's `Root.BatchifyBranches` lists the tables, then opens each
+  one and reads its branches.  It means to skip a table dropped in
+  between ("We could have race here because a table got deleted"), but
+  it checks for `tables.ErrNotFound`, which neither opening a dropped
+  table's stores nor reading a cached table's branches returns (they
+  fail with "<lake>/<table-id>/branches: no such journal" or a missing
+  file).  So the query fails.  Repro: make 200 tables, then drop them
+  one by one while running `super db -c 'from :branches | count()'` 60
+  times; 29 of the 60 queries failed with "no such journal".
+- Fix: when a table can't be opened or its branches can't be read, the
+  Rust `Root` reads the tables journal again and skips the table if it's
+  gone (and drops it from the table cache); otherwise the error stands.
+- Where: `crates/superdb-db/src/root.rs` (`batchify_branches_of`),
+  test `root::tests::branches_of_removed_table`; Go's `db/root.go`
+  (`BatchifyBranches`).
