@@ -1635,6 +1635,46 @@ differences.
   `crates/superdb-runtime/tests/cast.rs` checks the cast.  Not yet
   fixed in Go.
 
+## cast: best fit in a union (Go bug)
+
+- What: the book (super-sql/expressions/cast.md, "Union Types") says a
+  cast to a union type picks the member that is the best fit, and that
+  a string, number, bool or timestamp may be cast to a union.  Go picks
+  a member only when the value's type is a member (or a member of a
+  member that is a union), when the union is one type and null or
+  missing, or, for a record, array, set or map, by structure
+  (`BestUnionMatch`).  Every other value is an error.  Rust then casts
+  the value to each member and picks the one member to which its cast
+  succeeds, value by value.  A value with no such member, or with
+  several, is still the error.
+  - `values "5"::(int64|ip)` gives
+    `error({message:"cannot cast to int64|ip",on:"5"})` in Go and
+    `5::(int64|ip)` in Rust.
+  - `values "192.168.1.1"::(int64|ip)` gives the error in Go and
+    `192.168.1.1::(int64|ip)` in Rust.
+  - `values 200::(int8|uint8), 5::(ip|string), 1::(bool|ip),
+    "1s"::(duration|ip), "5.5"::(int64|float64), [1]::(string|ip)`
+    are all errors in Go; Rust gives `200::uint8::(uint8|int8)`,
+    `"5"::(string|ip)`, `true::(bool|ip)`, `1s::(duration|ip)`,
+    `5.5::(int64|float64)` and `"[1]"::(string|ip)`.
+  - Unchanged, as several members fit: `"5"::(int64|float64)`,
+    `1::(int8|uint8)`, `5::(int32|string)` and `true::(int64|string)`
+    are errors in both.  The book leaves the choice open ("A future
+    version of this documentation will provide detailed documentation
+    for the best-fit selection algorithm").
+- Why: Steve's ruling, per the book.  The cast is per value, so a
+  column of strings cast to `int64|ip` gives a union of both.
+- Where: `ComplexCaster::to_union_fit` in
+  `crates/superdb-runtime/src/expr/cast/complex.rs`; Go's `toUnion` in
+  `runtime/expr/cast/complex.go`.  `union_best_fit` and
+  `union_best_fit_mixed_batches` in `cast/tests.rs`; in
+  `crates/superdb-runtime/tests/cast.rs`, `union_best_fit` checks Rust
+  against Go's casts to each member, `go_bugs_fixed` checks the repros,
+  and `expected_difference` (`union_fits_match`) lets Rust have a value
+  where Go has this error.  Go's infer test `runtime/ztests/op/infer.yaml`
+  (the strings cast to `int64|ip`, marked "errors below are a bug in
+  cast") encodes Go's refusal.  Not yet fixed in Go.
+
 ## math: results match Go on arm64
 
 - What: Go's math results depend on the platform (amd64 uses assembly

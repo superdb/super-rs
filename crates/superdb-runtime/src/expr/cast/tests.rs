@@ -201,6 +201,14 @@ fn vector_shapes() {
         "{type:string,ref:string}|{type:string,action:string,repo:option(string)}|{type:string,num:int64,ref:option(string)}",
         "{a:int64}|{a:string}",
         "{a:int64}|{b:string,c:int64}",
+        // Unions of members to which a value's cast may succeed.
+        "int64|ip",
+        "int8|uint8",
+        "int64|float64",
+        "bool|ip",
+        "ip|string",
+        "foo|ip",
+        "[int64]|ip",
         "[int64]|[string]",
         "super(all)",
         "enum(x,a)",
@@ -581,4 +589,149 @@ fn has_error_recursive_type() {
     });
     let got = rx.recv_timeout(std::time::Duration::from_secs(10));
     assert_eq!(got, Ok((false, true)));
+}
+
+/// A cast to a union type picks the member the value fits: the member
+/// itself, or the one member to which the value's cast succeeds
+/// (port/DIVERGENCES.md, "cast: best fit in a union").
+#[test]
+fn union_best_fit() {
+    let cases = [
+        // A value of a member's type is that member.
+        ("5", "int64|string", "5::(int64|string)"),
+        ("\"5\"", "int64|string", "\"5\"::(int64|string)"),
+        // Strings to the one member they parse as.
+        ("\"5\"", "int64|ip", "5::(int64|ip)"),
+        ("\"192.168.1.1\"", "int64|ip", "192.168.1.1::(int64|ip)"),
+        ("\"10.0.0.0/8\"", "int64|net", "10.0.0.0/8::(int64|net)"),
+        ("\"1s\"", "duration|ip", "1s::(duration|ip)"),
+        ("\"true\"", "bool|ip", "true::(bool|ip)"),
+        ("\"5.5\"", "int64|float64", "5.5::(int64|float64)"),
+        (
+            "\"2020-01-01\"",
+            "timestamp|ip",
+            "2020-01-01T00:00:00Z::(timestamp|ip)",
+        ),
+        // Numbers to the one member they're in range of, or to string.
+        ("200", "int8|uint8", "200::uint8::(uint8|int8)"),
+        ("-1", "int8|uint8", "-1::int8::(uint8|int8)"),
+        ("300", "int8|string", "\"300\"::(int8|string)"),
+        ("5", "ip|string", "\"5\"::(string|ip)"),
+        ("1", "bool|ip", "true::(bool|ip)"),
+        // A named member, and a member that's a named union.
+        ("\"5\"", "port|ip", "5::port::(port|ip)"),
+        ("\"5\"", "iu|ip", "\"5\"::iu::(iu|ip)"),
+        ("0x31", "iu|ip", "\"1\"::iu::(iu|ip)"),
+        // Several members of the inner union fit.
+        (
+            "5.",
+            "iu|ip",
+            "error({message:\"cannot cast to iu|ip\",on:5.})",
+        ),
+        // A null member doesn't fit a string.
+        ("\"5\"", "int64|ip|null", "5::(int64|ip|null)"),
+        // A complex value that matches no member structurally.
+        ("[1]", "string|ip", "\"[1]\"::(string|ip)"),
+        // No member fits.
+        (
+            "\"x\"",
+            "int64|ip",
+            "error({message:\"cannot cast to int64|ip\",on:\"x\"})",
+        ),
+        (
+            "\"300\"",
+            "uint8|ip",
+            "error({message:\"cannot cast to uint8|ip\",on:\"300\"})",
+        ),
+        // Several members fit, which the book leaves open: an error, as
+        // in Go.
+        (
+            "\"5\"",
+            "int64|float64",
+            "error({message:\"cannot cast to int64|float64\",on:\"5\"})",
+        ),
+        (
+            "1",
+            "int8|uint8",
+            "error({message:\"cannot cast to uint8|int8\",on:1})",
+        ),
+        (
+            "5",
+            "int32|string",
+            "error({message:\"cannot cast to int32|string\",on:5})",
+        ),
+        // Unchanged: null, errors and a union of a type and null.
+        ("null", "int64|ip", "null::(int64|ip|null)"),
+        ("error(\"e\")", "int64|ip", "error(\"e\")"),
+        ("\"5\"", "int64|null", "5::(int64|null)"),
+        (
+            "\"x\"",
+            "int64|null",
+            "error({message:\"cannot cast to int64\",on:\"x\"})",
+        ),
+    ];
+    for (val, typ, want) in cases {
+        let rctx = rctx();
+        let sctx = &rctx.sctx;
+        sctx.lookup_type_named("port", &Type::UINT16).unwrap();
+        let iu = parse_type(sctx, "int64|string").unwrap();
+        sctx.lookup_type_named("iu", &iu).unwrap();
+        let typ = parse_type(sctx, typ).unwrap();
+        let got = format_at(&cast_vec(&rctx, &singleton(&rctx, val), &typ), 0);
+        assert_eq!(got, want, "{val}::({typ})");
+    }
+}
+
+/// Casts to union types of values of mixed types in many vectors, each
+/// value's cast the same as when it's cast alone.
+#[test]
+fn union_best_fit_mixed_batches() {
+    let values = [
+        "\"5\"",
+        "\"192.168.1.1\"",
+        "\"x\"",
+        "5",
+        "200",
+        "-1",
+        "1.5",
+        "true",
+        "10.0.0.1",
+        "null",
+        "\"1s\"",
+        "[1]",
+        "{a:1}",
+        "error(\"e\")",
+        "\"5\"::(int64|string)",
+    ];
+    let types = [
+        "int64|ip",
+        "int8|uint8",
+        "bool|ip",
+        "ip|string",
+        "[int64]|ip",
+    ];
+    let rctx = rctx();
+    let sctx = &rctx.sctx;
+    for t in types {
+        let typ = parse_type(sctx, t).unwrap();
+        let alone: Vec<String> = values
+            .iter()
+            .map(|v| format_at(&cast_vec(&rctx, &singleton(&rctx, v), &typ), 0))
+            .collect();
+        // Batches of different lengths, each starting at a different
+        // value, so every batch mixes the types differently.
+        for batch in 0..20usize {
+            let n = 1 + batch * 7;
+            let mut b = DynamicValueBuilder::new();
+            let order: Vec<usize> = (0..n).map(|i| (i * 7 + batch) % values.len()).collect();
+            for &k in &order {
+                b.write_value(sctx, &parse_value(sctx, values[k]).unwrap());
+            }
+            let out = cast_vec(&rctx, &b.build(sctx), &typ);
+            assert_eq!(out.len(), n as u32);
+            for (i, &k) in order.iter().enumerate() {
+                assert_eq!(format_at(&out, i as u32), alone[k], "{}::({t})", values[k]);
+            }
+        }
+    }
 }
