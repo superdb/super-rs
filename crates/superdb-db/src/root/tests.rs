@@ -80,6 +80,44 @@ fn open_and_create() {
     Root::create_or_open(engine, path).unwrap();
 }
 
+/// Creating a lake over one with a bad magic file fails with the magic
+/// file's error and leaves the tables journal alone (Go rewrites it,
+/// losing every table; port/DIVERGENCES.md).
+#[test]
+fn create_over_bad_magic() {
+    let (_, engine, path) = lake();
+    let root = Root::create(engine.clone(), path.clone()).unwrap();
+    add_table(&root, "t", SortKeys::new());
+    let magic_file = path.join(magic::MAGIC_FILE);
+    let good = storage::get(&*engine, &magic_file).unwrap();
+    let sctx = Context::new();
+    let bad: Vec<Value> =
+        superdb::sup::Reader::new(&sctx, "{magic:\"SUPERDB\",version:7}".as_bytes())
+            .collect::<superdb::Result<_>>()
+            .unwrap();
+    for b in [Vec::new(), journal::to_bsup(&bad).unwrap()] {
+        storage::put(&*engine, &magic_file, &b).unwrap();
+        let want = Root::open(engine.clone(), path.clone()).err().unwrap();
+        let e = Root::create(engine.clone(), path.clone()).err().unwrap();
+        assert_eq!(e, want);
+        assert_eq!(
+            Root::create_or_open(engine.clone(), path.clone())
+                .err()
+                .unwrap(),
+            want
+        );
+    }
+    storage::put(&*engine, &magic_file, &good).unwrap();
+    let names: Vec<_> = Root::open(engine, path)
+        .unwrap()
+        .list_tables()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["t"]);
+}
+
 /// A bad magic file or a missing tables journal is Go's error, not "does
 /// not exist".
 #[test]

@@ -3623,3 +3623,20 @@ differences.
 - Where: `crates/superdb-db/src/root.rs` (`batchify_branches_of`),
   test `root::tests::branches_of_removed_table`; Go's `db/root.go`
   (`BatchifyBranches`).
+
+## db init: a bad magic file makes init wipe the tables journal (Go bug, fixed in Rust)
+
+- What: Go's `db.Create` takes any failure of `loadConfig` for "no
+  lake", including a corrupt or empty `superdb.bsup` or an unsupported
+  version.  It then creates the tables journal, which rewrites
+  `tables/HEAD` to 0, and only then does writing the magic file fail
+  ("file exists").  Every table is lost, even after the magic file is
+  restored.  Repro: `super db init $L`, `super db create t`, overwrite
+  `$L/superdb.bsup` with `{magic:"SUPERDB",version:7}`; `super db init
+  $L` exits 1 with "file exists" and `tables/HEAD` is 0; restore the
+  magic file and `super db ls` is empty.
+- Fix: the Rust `Root::create` reads the magic file first: a good one
+  is "database already exists", a bad one is its own error (as `open`
+  gives), and only a missing one goes on to create the lake.
+- Where: `crates/superdb-db/src/root.rs` (`create`), test
+  `root::tests::create_over_bad_magic`; Go's `db/root.go` (`Create`).

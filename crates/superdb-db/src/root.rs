@@ -68,8 +68,9 @@ fn not_exist(path: &Uri) -> Error {
 
 impl Root {
     /// Go's `Open`: opens the lake at `path`, failing with
-    /// [`ErrorKind::DatabaseNotExist`] if its magic file or tables journal
-    /// is missing, and with Go's errors if the magic file is bad.
+    /// [`ErrorKind::DatabaseNotExist`] if its magic file is missing, and
+    /// with Go's errors if the magic file is bad or the tables journal is
+    /// missing ("<lake>/tables: no such journal").
     pub fn open(engine: Arc<dyn Engine>, path: Uri) -> Result<Root> {
         let tables = Root::load_config(&engine, &path).map_err(|e| {
             if e.is_not_exist() {
@@ -82,13 +83,23 @@ impl Root {
     }
 
     /// Go's `Create`: makes an empty lake at `path`, failing with
-    /// [`ErrorKind::DatabaseExists`] if one opens there.
+    /// [`ErrorKind::DatabaseExists`] if it has a magic file, and with the
+    /// magic file's error if that file is there but bad.
+    ///
+    /// Go takes any failure to open the lake for "no lake" and creates
+    /// the tables journal, which resets an existing one, before writing
+    /// the magic file fails; so a bad magic file loses every table
+    /// (port/DIVERGENCES.md).  Only a missing magic file goes on here.
     pub fn create(engine: Arc<dyn Engine>, path: Uri) -> Result<Root> {
-        if Root::load_config(&engine, &path).is_ok() {
-            return Err(Error::new(
-                ErrorKind::DatabaseExists,
-                format!("{path}: database already exists"),
-            ));
+        match magic::read_magic(&*engine, &path) {
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::DatabaseExists,
+                    format!("{path}: database already exists"),
+                ));
+            }
+            Err(e) if !e.is_not_exist() => return Err(e),
+            Err(_) => {}
         }
         let tables = tables::Store::create(engine.clone(), path.join(TABLES_TAG))?;
         magic::write_magic(&*engine, &path)?;
