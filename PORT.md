@@ -109,6 +109,26 @@ new one fails against a broken implementation before relying on it.
 Check once that the runner itself can fail, with a deliberately wrong
 expected output in its own test suite.
 
+**Differential tests** run queries and inputs through both the Rust code
+and Go's `super`, found by the `SUPER` environment variable (and its
+source tree by `SUPER_SRC`, default `~/repo/super-pin`).  Without
+`SUPER` they pass without checking anything.  Many generate random
+queries or inputs from fixed seeds.
+
+**Test scale** (`SUPER_TEST_SCALE`): the randomized differential tests
+run a small number of random cases by default, which CI and everyday
+`cargo test` use.  `SUPER_TEST_SCALE=full` runs all of them (more seeds,
+inputs and random queries), several times as many Go runs:
+
+    SUPER=~/repo/super-pin/dist/super SUPER_SRC=~/repo/super-pin \
+        SUPER_TEST_SCALE=full cargo test --workspace
+
+Deep reviews run at full scale.  Hand-written cases and corpus cases
+(ztests, book examples) always run in full.  A new randomized test
+takes its counts from `superdb_testutil::scaled(small, full)`; keep
+its small count to a few seconds of CI time.  Prefer fewer Go runs to
+fewer cases: compile a query once for all its inputs.
+
 **Differential fuzzing** (later): generate queries and inputs, run both
 Go and Rust `super`, and compare outputs.  This catches what the ztests
 miss.
@@ -254,10 +274,12 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
 * Operators: aggregate (#23), combine, fork, merge, switch (both forms)
   (#29), count, file scan, filter, head, null scan, output, pass, tail,
   values (#21), sort, top (#30), hash and nested loop joins (#31),
-  unnest, including `unnest ... into (...)`.
+  unnest, including `unnest ... into (...)`, put, drop, rename, cut
+  (#34), uniq, skip, distinct, debug, fuse, superfuse and infer.
 * Expressions: `this` and dotted paths, primitive, record and type
   literals, `and`, `or`, `!`, the comparisons `==` `!=` `<` `<=` `>`
-  `>=` (#21), function calls: casts, type, value, string, math, regexp
+  `>=` (#21), `in`, array, set and map expressions, indexing and
+  slices (#32), function calls: casts, type, value, string, math, regexp
   and grok functions, flatten and fuse (#26, #27), the aggregate
   functions (#23), and subqueries (correlated and materialized), which
   give the `unnest` expression and `(query)` values; arithmetic
@@ -267,10 +289,10 @@ Ported to `superdb-runtime` so far (rungen rejects anything else with a
 * Search and pattern matching: `search` terms (strings, globs,
   regexps, numbers, IPs, nets and other values), grep, `~` and `like`
   (regexp and string matches), match expressions and type assertions.
-* Not yet: `in`, array, set and map
-  expressions, indexing, put/drop/rename/cut, distinct,
-  uniq, fuse/infer, among others; `cargo xtask ztest` lists each
-  failing test's first unsupported part.
+* Not yet: the robot and HTTP scans, the `parse_uri`, `get` and
+  `deref` functions, and the database's operators and scans (load,
+  delete and table scans; see P4), among others; `cargo xtask ztest`
+  lists each failing test's first unsupported part.
 
 Detailed rows for whichever streams are starting go here when they
 start.

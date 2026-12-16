@@ -1162,6 +1162,26 @@ differences.
   `crates/superdb-compiler/src/optimizer/mod.rs`;
   `tests/data/dag_edges.spq`.
 
+## optimizer: skip runs in each parallel path (Go bug, fixed in Rust)
+
+- What: Go's `concurrentPath` doesn't end the parallel section at a
+  `skip`, as it does at `head`, `tail`, `uniq` and `distinct`, so a
+  parallelized scan runs `skip` in each path, each skipping the first
+  values of its own share of the input:
+  `seq 1 3000 > s.txt; super -s -c 'skip 1023 | count()' s.txt` gives
+  1977, 1677, 977 or others from run to run (`super compile -C -dag -O
+  -P 4 'from s.txt | skip 1023 | count()'` shows the scatter).  Rust
+  ends the section at `skip`, so it runs once on the whole input.
+  (The Rust runtime runs a single path for now, which hid the bug.)
+- Why: the query returns the wrong values.
+- Where: `concurrent_path` in
+  `crates/superdb-compiler/src/optimizer/parallelize.rs`; Go's
+  `compiler/optimizer/parallelize.go`.  Checked by
+  `order_sensitive_ops_end_the_parallel_section` in
+  `crates/superdb-compiler/tests/optimizer_units.rs`; `dag_corpus.rs`
+  pins the difference from Go's parallelized DAG
+  (`tests/data/dag_edges.spq`).  Not yet fixed in Go.
+
 ## optimizer: a filter on a join input of one operator panics (Go bug)
 
 - What: Go's `liftFilterIntoJoin` moves a filter that refers to one
@@ -3257,3 +3277,112 @@ differences.
   (`Call.Eval`) and `vector/apply.go` (`rip`).  Checked by
   `go_bugs_fixed` in `crates/superdb-runtime/tests/udf.rs`.  Not yet
   fixed in Go.
+
+## uniq: done returns the pending run, and `uniq | head` in a subquery loses later rows, or hangs (Go bug, fixed in Rust)
+
+- What: Go's `Uniq` holds the last run of a stream until the stream
+  ends.  When it's pulled with done, it passes done upstream and then
+  returns that pending run instead of EOS, and sets a flag that makes
+  its next pull return EOS without pulling.  A subquery whose body is
+  `uniq | head` (head passes done once it has its values) then gets
+  the wrong result for the next row, and hangs on the row after that:
+
+      super -s -c 'values [1,1,2],[3,4] | values [(unnest this | uniq | head 1)]'
+      super -s -c 'values [1,1,2],[3,4],[5,6] | values [(unnest this | uniq | head 1)]'
+
+  The first gives `[1]` and `[]` in Go, and the second hangs.  Rust's
+  uniq answers done as the other operators do: it discards the pending
+  run, passes done upstream and returns EOS, giving `[1]` and `[3]`,
+  and `[1]`, `[3]` and `[5]`.
+- Where: `crates/superdb-runtime/src/op/uniq.rs`; Go's
+  `runtime/op/uniq.go`.  Checked by `go_bugs` in
+  `crates/superdb-runtime/tests/streamops.rs`.
+
+## debug: a filter that's false for a whole vector panics (Go bug, fixed in Rust)
+
+- What: when `debug <expr> filter (<cond>)` gets a vector in which
+  `<cond>` is true for no value, Go evaluates `<expr>` on a nil vector,
+  which panics for any expression but `this`.  Whether it panics thus
+  depends on how the input is split into vectors:
+
+      super -s -c 'values 1,2 | debug {x:this} filter (this>5)'
+
+  Rust sends no debug values for such a vector and passes the input
+  through, giving `1` and `2`.
+- Where: `crates/superdb-runtime/src/op/debug.rs`; Go's
+  `runtime/op/debug.go`.  Checked by `go_bugs` in
+  `crates/superdb-runtime/tests/streamops.rs`.
+
+## fuse and superfuse: a map of super values (Go bug, fixed in Rust)
+
+- What: Go's fuse and superfuse operators superdefuse their input, and
+  Go's superdefuse drops the entries of a map whose values are of super
+  types and gives it a union type with duplicate members (see
+  "Defusing a map loses its entries").  So
+
+      echo 'map{"k0":super(1::(int64|string),<int64>),"k1":4}' | super -s -c superfuse -
+
+  panics ("NewUnion: multiple vectors with the same type int64"), and
+  `fuse` gives `map{}`.  Rust gives `map{"k0":1,"k1":4}` for both.
+- Where: `crates/superdb-runtime/src/op/fuse.rs`, which uses the Rust
+  `SuperDefuse`; Go's `runtime/op/fuse.go` and
+  `runtime/expr/superdefuse.go`.  Checked by `divergent` in
+  `crates/superdb-runtime/tests/fuse.rs`.  Not yet fixed in Go.
+
+## fuse and superfuse: types fused in the order of their first values
+
+- What: Go fuses the types of each defused vector in the order of its
+  Dynamic's pieces; Rust fuses them in the order of the values that
+  first have them, so the sequence doesn't depend on how the input is
+  split into vectors.  Go's fuser is designed so that its result depends
+  only on the set of types fused, so the output is the same; this only
+  keeps the Rust fuser's input independent of batch boundaries.
+- Where: `crates/superdb-runtime/src/op/fuse.rs` (`value_types`).
+
+## infer: output order is random and depends on batches (Go bug, fixed in Rust)
+
+- What: Go's infer writes the values it held back for several types
+  (until a type's queue reaches the limit, or the input ends) in the
+  order of a Go map's iteration, which is random: run several times,
+
+      printf '{a:"1"}\n{b:"2"}\n{c:"3"}\n{d:"4"}\n{e:"5"}\n' | super -s -c infer -
+
+  writes `{a:1} ... {e:5}` sometimes and `{e:5} {a:1} ...` or
+  `{c:3} {d:4} {e:5} {a:1} {b:2}` other times.  With a limit, Go also
+  drains a full queue only after the rest of its batch, so where a
+  type's values come out among the others depends on the batch
+  boundaries.  Rust writes values whose type's target is known at once,
+  a type's queue as soon as it reaches the limit, and the queues left
+  at the end of the input in the order of their types' first values, so
+  the order depends only on the input.  The values written are the same.
+- Where: `crates/superdb-runtime/src/op/infer.rs` (`Converter`); Go's
+  `runtime/op/infer.go` (`drain`).  Checked by `batch_boundaries` and
+  `order` in `op/infer.rs`.  Not yet fixed in Go.
+
+## infer: an option's none adds an empty string (Go bug, fixed in Rust)
+
+- What: Go's inferer loads an option's none as an empty string (it
+  compares the type `TypeOption.Decode` returns with `missing`, but a
+  none decodes to a nil type), so a string field with a none is never
+  inferred:
+
+      printf '{x?:"1"}\n{x?:none::string}\n{x?:"2"}\n' | super -s -c infer -
+
+  leaves the strings as they are.  Rust skips the none and gives
+  `{x?:1}`, `{x?:none::int64}` and `{x?:2}`.
+- Where: `crates/superdb-runtime/src/op/infer.rs` (`Inferer::load`);
+  Go's `runtime/op/inferer.go`.  Checked by `option_none_has_no_string`
+  in `op/infer.rs` and `divergent` in
+  `crates/superdb-runtime/tests/fuse.rs`.  Not yet fixed in Go.
+
+## infer: times in layouts the port of dateparse leaves out
+
+- What: infer tries strings as times with `dateparse.ParseAny`, whose
+  Rust port covers the common layouts (see
+  `crates/superdb-runtime/src/expr/cast/dateparse.rs`, which now also
+  has `Jan 2, 2006`, `Jan 2 2006` and `January 2, 2006`).  When none of
+  a field's strings certainly fails to parse but one is in a layout not
+  ported (e.g., an IPv4 address among networks, which `ParseAny` reads
+  as a date of dotted numbers, or not), the query fails as not yet
+  supported rather than guessing.
+- Where: `crates/superdb-runtime/src/op/infer.rs` (`is_time`).
