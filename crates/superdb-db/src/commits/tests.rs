@@ -427,3 +427,70 @@ fn store_find_nearest_and_set_base() {
     );
     assert_eq!(ids(&fresh.snapshot(c[3]).unwrap().select_all()), [2, 3, 4]);
 }
+
+#[test]
+fn patch_of_commit_after_vacate() {
+    // Go bug: the earliest commit left by a vacate patched an empty
+    // base, so its deletes failed (see port/DIVERGENCES.md).
+    let (engine, store) = store();
+    let c = chain(
+        &store,
+        &[
+            (&[object(1, 1, 2)], &[]),
+            (&[object(2, 3, 4)], &[]),
+            (&[], &[1]),
+        ],
+    );
+    store.set_base(c[2]).unwrap();
+    let fresh = Store::open(
+        engine as Arc<dyn Engine>,
+        Uri::parse("/lake/t/commits").unwrap(),
+    );
+    assert_eq!(*fresh.path(c[2]).unwrap(), [c[2]]);
+    let p = fresh.patch_of_commit(c[2]).unwrap();
+    assert_eq!(p.deleted_objects(), [id(1)]);
+    // Reverting it adds the object back.
+    let tip = fresh.snapshot(c[2]).unwrap();
+    let o = p.revert(&tip, c[2], 0, "a", "revert").unwrap();
+    assert_eq!(o.actions[1].to_string(), format!("ADD {}", object(1, 1, 2)));
+}
+
+#[test]
+fn patch_readds_deleted_object() {
+    // Go bug: a patch couldn't add back an object it deleted (as a
+    // revert of a delete does), so merges over such commits failed.
+    let mut p = Patch::new(base());
+    p.delete_object(id(1)).unwrap();
+    p.add_data_object(Arc::new(object(1, 1, 2))).unwrap();
+    assert!(p.deleted_objects().is_empty());
+    assert!(p.data_objects().is_empty());
+    // A second delete of a deleted object fails.
+    p.delete_object(id(2)).unwrap();
+    let err = p.delete_object(id(2)).unwrap_err();
+    assert_eq!(err.to_string(), "commit object not found");
+    assert_eq!(p.deleted_objects(), [id(2)]);
+    // The same through the store: delete then revert, then a load.
+    let (_, store) = store();
+    let c = chain(
+        &store,
+        &[
+            (&[object(1, 1, 2)], &[]),
+            (&[], &[1]),
+            (&[object(1, 1, 2)], &[]),
+            (&[object(3, 5, 6)], &[]),
+        ],
+    );
+    let base = store.snapshot(c[0]).unwrap();
+    let p = store.patch_of_path(base, c[0], c[3]).unwrap();
+    assert_eq!(p.data_objects(), [id(3)]);
+    assert!(p.deleted_objects().is_empty());
+}
+
+#[test]
+fn new_deletes_dedupes() {
+    // Go bug: `super db delete X X` committed two deletes of X, after
+    // which the branch's snapshot couldn't be built.
+    let o = Object::new_deletes(Uuid::default(), 0, "a", "m", &[id(1), id(2), id(1)]);
+    let dels: Vec<String> = o.actions[1..].iter().map(|a| a.to_string()).collect();
+    assert_eq!(dels, [format!("DEL {}", id(1)), format!("DEL {}", id(2))]);
+}

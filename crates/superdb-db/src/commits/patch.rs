@@ -121,6 +121,13 @@ impl View for Patch {
 
 impl Writeable for Patch {
     fn add_data_object(&mut self, object: DataObject) -> Result<()> {
+        // Adding back an object the patch deleted from its base (as a
+        // revert of a delete does) undoes the delete.  Go fails here (see
+        // port/DIVERGENCES.md).
+        if let Some(i) = self.deleted_objects.iter().position(|id| *id == object.id) {
+            self.deleted_objects.remove(i);
+            return Ok(());
+        }
         if self.base.exists(object.id) {
             return Err(Error::other("commit object already exists"));
         }
@@ -131,7 +138,9 @@ impl Writeable for Patch {
         if self.diff.exists(id) {
             return self.diff.delete_object(id);
         }
-        if !self.base.exists(id) {
+        // An object the patch deleted already is gone.  (Go deletes it
+        // again, and the commit then fails.)
+        if !self.base.exists(id) || self.deleted_objects.contains(&id) {
             return Err(Error::other("commit object not found"));
         }
         // Keep the deletions from the base for the commit object's

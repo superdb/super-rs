@@ -279,7 +279,7 @@ impl Marshal for Partition {
         m.lookup_type_record(vec![
             ("min", m.lookup_type::<Value>()?),
             ("max", m.lookup_type::<Value>()?),
-            ("objects", m.lookup_type::<Option<Vec<Object>>>()?),
+            ("objects", m.lookup_type::<Vec<Object>>()?),
         ])
     }
 
@@ -287,7 +287,11 @@ impl Marshal for Partition {
         m.encode_record(vec![
             ("min", m.encode_value(&self.min)?),
             ("max", m.encode_value(&self.max)?),
-            ("objects", m.encode_value(&self.objects)?),
+            // Go marshals a nil slice as an empty array.
+            (
+                "objects",
+                m.encode_value(self.objects.as_deref().unwrap_or(&[]))?,
+            ),
         ])
     }
 
@@ -527,5 +531,14 @@ mod tests {
         assert_eq!(p.format_range(), "[1-9]");
         assert_eq!(p.format_range_of(0), "[1-9,2-3]");
         assert!(!p.is_zero() && Partition::default().is_zero());
+        // Go marshals a nil slice as an empty array.
+        let sctx = Context::new();
+        let mut m = Marshaler::new(&sctx);
+        m.decorate(TypeStyle::Package);
+        let v = m.marshal(&Partition::default()).unwrap();
+        assert_eq!(
+            superdb::sup::format_value(&v),
+            "{min:null::any,max:null::any,objects:[]}::data.Partition"
+        );
     }
 }

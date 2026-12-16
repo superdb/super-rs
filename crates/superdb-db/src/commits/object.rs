@@ -58,7 +58,9 @@ impl Object {
         o
     }
 
-    /// Go's `NewDeletesObject`: a commit object that deletes `ids`.
+    /// Go's `NewDeletesObject`: a commit object that deletes `ids`, each
+    /// once.  (Go deletes a repeated ID twice, which leaves the branch's
+    /// snapshot unbuildable; see port/DIVERGENCES.md.)
     pub fn new_deletes(
         parent: Uuid,
         retries: usize,
@@ -67,8 +69,11 @@ impl Object {
         ids: &[Uuid],
     ) -> Object {
         let mut o = Object::new(parent, author, message, Value::Null, retries);
+        let mut seen = std::collections::HashSet::new();
         for id in ids {
-            o.append_delete(*id);
+            if seen.insert(*id) {
+                o.append_delete(*id);
+            }
         }
         o
     }

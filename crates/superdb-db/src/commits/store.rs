@@ -299,16 +299,23 @@ impl Store {
 
     /// Go's `PatchOfCommit`: the patch that commit `commit` makes to the
     /// snapshot at its parent.
+    ///
+    /// The earliest commit left by a vacate has a parent whose snapshot is
+    /// a base; Go patches an empty snapshot there, as for a branch's
+    /// first commit, so the commit's deletes fail (see
+    /// port/DIVERGENCES.md).
     pub fn patch_of_commit(&self, commit: Uuid) -> Result<Patch> {
         let path = self.path(commit)?;
+        let object = self.get(commit)?;
         let base = match path.len() {
             0 => return Err(Error::other("system error: no error on pathless commit")),
             // The first commit of a branch patches an empty snapshot.
-            1 => Arc::new(Snapshot::new()),
+            1 if object.parent == Uuid::default() => Arc::new(Snapshot::new()),
+            // The parent was vacated: its snapshot is a base.
+            1 => self.snapshot(object.parent)?,
             _ => self.snapshot(path[1])?,
         };
         let mut patch = Patch::new(base);
-        let object = self.get(commit)?;
         for action in &object.actions {
             play_action(&mut patch, action)?;
         }
