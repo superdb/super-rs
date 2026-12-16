@@ -1643,10 +1643,11 @@ differences.
   a member only when the value's type is a member (or a member of a
   member that is a union), when the union is one type and null or
   missing, or, for a record, array, set or map, by structure
-  (`BestUnionMatch`).  Every other value is an error.  Rust then casts
-  the value to each member and picks the one member to which its cast
-  succeeds, value by value.  A value with no such member, or with
-  several, is still the error.
+  (`BestUnionMatch`).  Every other value is an error.  Rust keeps all
+  of those rules and only then, value by value, casts the value to
+  each member and picks the member if exactly one cast succeeds (gives
+  a value of that member's type, with no error in it).  A value with
+  no such member, or with several, is still Go's error.
   - `values "5"::(int64|ip)` gives
     `error({message:"cannot cast to int64|ip",on:"5"})` in Go and
     `5::(int64|ip)` in Rust.
@@ -1661,7 +1662,8 @@ differences.
     `1::(int8|uint8)`, `5::(int32|string)` and `true::(int64|string)`
     are errors in both.  The book leaves the choice open ("A future
     version of this documentation will provide detailed documentation
-    for the best-fit selection algorithm").
+    for the best-fit selection algorithm"); deferred to after parity
+    (PORT.md, "Cast to a union: values that fit several members").
 - Why: Steve's ruling, per the book.  The cast is per value, so a
   column of strings cast to `int64|ip` gives a union of both.
 - Where: `ComplexCaster::to_union_fit` in
