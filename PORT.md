@@ -341,7 +341,15 @@ exactly:
   `true::(int64|string)` giving `1` and `5::(timestamp|float64)` giving
   a 1970 time.  The leading candidate is "members of the value's own
   kind first, then type order".  The rule also matters for a future
-  JSON reader that decodes straight into a sum type.
+  JSON reader that decodes straight into a sum type.  Questions to
+  settle with it:
+  - Should a lossy cast count as a fit?  Today any cast that succeeds
+    does: `1.5::(int64|ip)` gives `1`, `1e300::(float32|ip)` gives
+    `+Inf` and `"5.5"::(duration|ip|net)` gives `5ns`.
+  - Should the structural match for records and arrays give way to a
+    member that fits?  It runs first, as in Go, so
+    `{a:"1.2.3.4"}::({a:int64}|{a:ip})` picks `{a:int64}` and gives a
+    nested error rather than `{a:1.2.3.4}`.
 
 ## How a task runs
 

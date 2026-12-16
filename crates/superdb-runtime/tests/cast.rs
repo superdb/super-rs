@@ -1452,7 +1452,19 @@ const UNIONS: &[&str] = &[
     "{a:int64}|string",
     "[int64]|ip",
     "iu|ip",
+    // Error members, which a cast never fits.
+    "int64|ip|error({message:string,on:string})",
+    "int64|error(string)",
+    "ip|error(int64)",
 ];
+
+/// The union types with a timestamp member that [`union_best_fit`] casts
+/// to, on the rows whose cast to a timestamp Rust supports and on a few
+/// strings that neither Go nor Rust takes as times.  (A string in a
+/// layout Rust's dateparse doesn't have yet is a union error in Rust,
+/// which Go may take as a time; `union_best_fit` in `cast/tests.rs`
+/// checks those.)
+const TIME_UNIONS: &[&str] = &["timestamp|ip", "timestamp|int64", "timestamp|bool|net"];
 
 /// The query Go runs to give what a cast of `a` to the union `u`, one of
 /// [`UNIONS`], is expected to give (port/DIVERGENCES.md, "cast: best fit
@@ -1489,15 +1501,20 @@ fn union_best_fit() {
         return;
     };
     let typedefs = "type iu=int64|string ";
-    let fields = |f: &dyn Fn(&str) -> String| {
-        let fields: Vec<String> = UNIONS
+    let fields = |unions: &[&str], f: &dyn Fn(&str) -> String| {
+        let fields: Vec<String> = unions
             .iter()
             .enumerate()
             .map(|(i, u)| format!("u{i}:{}", f(u)))
             .collect();
         format!("{TYPEDEFS}{typedefs}values {{{}}}", fields.join(","))
     };
-    let query = (fields(&|u| format!("a::({u})")), fields(&best_fit_oracle));
+    let pair = |unions: &[&str]| {
+        (
+            fields(unions, &|u| format!("a::({u})")),
+            fields(unions, &best_fit_oracle),
+        )
+    };
     let mut input: Vec<String> = ATOMS
         .iter()
         .chain(EMPTIES)
@@ -1505,7 +1522,23 @@ fn union_best_fit() {
         .filter(|row| parses(row))
         .collect();
     input.extend(rows(7, 400));
-    report(check_pairs(&sup, &[query], &input));
+    let mut failures = check_pairs(&sup, &[pair(UNIONS)], &input);
+    let main = compile(&sup, &format!("{TYPEDEFS}values a::timestamp")).unwrap();
+    let n = input.len();
+    input.retain(|row| run(&main, &format!("{PRELUDE}{row}")).is_ok());
+    assert!(
+        input.len() * 4 > n * 3,
+        "{} of {n} rows are supported",
+        input.len()
+    );
+    // Strings Rust's dateparse doesn't have the layout of yet and Go's
+    // doesn't take as times either, among the others, so they fit no
+    // timestamp member in both and must not fail the query.
+    for (i, s) in ["word1", "a1", "x1y", "10 apples"].iter().enumerate() {
+        input.insert(i * 50, format!("{{a:{}}}", quote(s)));
+    }
+    failures.extend(check_pairs(&sup, &[pair(TIME_UNIONS)], &input));
+    report(failures);
 }
 
 /// The Go bugs this port fixes that the tests above leave out or can't

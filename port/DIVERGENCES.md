@@ -1645,9 +1645,20 @@ differences.
   missing, or, for a record, array, set or map, by structure
   (`BestUnionMatch`).  Every other value is an error.  Rust keeps all
   of those rules and only then, value by value, casts the value to
-  each member and picks the member if exactly one cast succeeds (gives
-  a value of that member's type, with no error in it).  A value with
-  no such member, or with several, is still Go's error.
+  each member and picks the member if exactly one cast succeeds, that
+  is, gives a value whose type's underlying type is the member's.  An
+  error-typed member is never picked this way (a failed cast is an
+  error too); it's picked only when the value's type is that member,
+  as in Go.  A value with no such member, or with several, is still
+  Go's error.  So is a string cast to a union with a timestamp member
+  when Rust's dateparse doesn't have the string's layout yet (see
+  "functions: not yet ported"), since whether the
+  string is a time isn't known: `"word1"::(timestamp|ip)` is the
+  error, as in Go, and so is `"192.168.1.1"::(timestamp|ip)`, which
+  would be the ip once dateparse is complete (Go's dateparse refuses
+  it), while `"10.1.2.3"` and `"1.2.3.4"`, which Go takes as 1753
+  times, fit both.  (A cast of such a string to a timestamp alone is
+  refused as unsupported; inside a union it doesn't fail the query.)
   - `values "5"::(int64|ip)` gives
     `error({message:"cannot cast to int64|ip",on:"5"})` in Go and
     `5::(int64|ip)` in Rust.
@@ -1664,10 +1675,18 @@ differences.
     version of this documentation will provide detailed documentation
     for the best-fit selection algorithm"); deferred to after parity
     (PORT.md, "Cast to a union: values that fit several members").
+  - A fit is any cast that succeeds, lossy ones included:
+    `1.5::(int64|ip)` gives `1`, `1e300::(float32|ip)` gives `+Inf`
+    and `"5.5"::(duration|ip|net)` gives `5ns`.
+  - Records, arrays, sets and maps go through Go's structural match
+    first, so `{a:"1.2.3.4"}::({a:int64}|{a:ip})` still picks
+    `{a:int64}` and gives a nested error.
 - Why: Steve's ruling, per the book.  The cast is per value, so a
   column of strings cast to `int64|ip` gives a union of both.
 - Where: `ComplexCaster::to_union_fit` in
-  `crates/superdb-runtime/src/expr/cast/complex.rs`; Go's `toUnion` in
+  `crates/superdb-runtime/src/expr/cast/complex.rs`, which casts to the
+  members in a probing context (`Context::probe`, which
+  `cast_string_to_number` in `cast/number.rs` checks); Go's `toUnion` in
   `runtime/expr/cast/complex.go`.  `union_best_fit` and
   `union_best_fit_mixed_batches` in `cast/tests.rs`; in
   `crates/superdb-runtime/tests/cast.rs`, `union_best_fit` checks Rust
