@@ -226,12 +226,31 @@ jobs:
         cargo --version
         cargo test ${{ matrix.crates }} --no-run
 
+    # The memory and disk around the tests, and the memory every 30
+    # seconds during them, so a runner that dies (as one out of memory
+    # does, with no output from the tests) leaves a trace in the log.
+    - name: Memory and disk before testing
+      run: |
+        free -m
+        df -h
+
     - name: Test
       working-directory: super-rs
       run: |
         export SUPER="$GITHUB_WORKSPACE/super/dist/super"
         export SUPER_SRC="$GITHUB_WORKSPACE/super"
-        cargo test ${{ matrix.crates }} --no-fail-fast
+        (while sleep 30; do echo "memory: $(free -m | awk '/^Mem:/ {print $3 " MB used, " $7 " MB available"}')"; done) &
+        monitor=$!
+        status=0
+        cargo test ${{ matrix.crates }} --no-fail-fast || status=$?
+        kill $monitor
+        exit $status
+
+    - name: Memory and disk after testing
+      if: always()
+      run: |
+        free -m
+        df -h
 
     - name: Inform Slack users of test failures
       uses: tiloio/slack-webhook-action@v1.1.2
