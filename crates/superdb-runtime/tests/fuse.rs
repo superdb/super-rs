@@ -328,7 +328,13 @@ fn random_values() {
     let Some(sup) = go_super() else {
         return;
     };
-    for (seed, n, depth) in [(1, 1500, 2), (2, 1200, 3), (3, 400, 1), (4, 30, 3)] {
+    // Fewer and smaller inputs at the small scale (see
+    // superdb_testutil::SCALE_VAR), still spanning several batches.
+    let cases: &[(u64, usize, u32)] = superdb_testutil::scaled(
+        &[(1, 600, 2), (2, 300, 3), (4, 30, 3)],
+        &[(1, 1500, 2), (2, 1200, 3), (3, 400, 1), (4, 30, 3)],
+    );
+    for &(seed, n, depth) in cases {
         let input = input(n, seed, depth);
         check_queries(&sup, FUSE_QUERIES, &input);
         check_display(&sup, DISPLAY_QUERIES, &input);
@@ -364,7 +370,11 @@ fn infer() {
         "fuse | infer | sort this",
         "infer | values typeof(this) | sort this",
     ];
-    check_queries(&sup, &queries, &infer_input(1300, 9));
+    check_queries(
+        &sup,
+        &queries,
+        &infer_input(superdb_testutil::scaled(600, 1300), 9),
+    );
 }
 
 /// Cases where the port fixes a Go bug (see port/DIVERGENCES.md), with
