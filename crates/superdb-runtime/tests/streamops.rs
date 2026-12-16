@@ -20,7 +20,8 @@
 //! [`DIVERGENT`] and port/DIVERGENCES.md).
 //!
 //! These tests need Go's `super`: set SUPER to its path.  Without it,
-//! they pass without checking anything.
+//! they pass without checking anything, except those that compile with
+//! the Rust compiler and give their expected output.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -474,4 +475,34 @@ fn go_bugs() {
         .filter_map(|(q, i, _, _)| check(&sup, q, i))
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Compiles `query` with the Rust compiler.
+fn compile_rust(query: &str) -> dag::Main {
+    use superdb_compiler::{compiler, parser};
+    let ast = parser::parse_text(query).expect("parsing");
+    let env = compiler::Environment {
+        dynamic: true,
+        ..Default::default()
+    };
+    let mut main = compiler::analyze(&ast, &env, false).expect("analyzing");
+    compiler::optimize(&mut main, &env, 1).expect("optimizing");
+    main
+}
+
+/// A fork whose branches all want nothing gets done in each subquery
+/// stream before it starts, passes it up to the outer fork, and the next
+/// stream reaches both.  (A router that loses the done, or doesn't pass it
+/// up, hangs here: there's no timeout, so a regression shows as a hang.)
+/// Needs no Go.
+#[test]
+fn fork_of_head_zeros_in_subqueries() {
+    let main = compile_rust(
+        "values {a:[1,2]}, {a:[3]}, {a:[]}, {a:[4,5,6]}, {a:[7]} \
+         | values [unnest a | fork (fork (head 0) (head 0)) (pass)] \
+         | sum(len(this))",
+    );
+    let got = run_rust(&main, "").unwrap();
+    assert_eq!(got.main, ["7"]);
+    assert!(got.debug.is_empty());
 }

@@ -171,7 +171,8 @@ struct Core<F> {
 }
 
 /// A router's state: not started (with what its thread will run),
-/// started, or failed to start.
+/// started, or failed (to start, or its parent failed when passed done
+/// before it started).
 enum State<F> {
     Ready(Core<F>),
     Started,
@@ -188,7 +189,8 @@ trait Start: Send + Sync {
     /// what the route returns, or `None` if the thread has started (or
     /// failed to).  Once every route has sent done this way, the parent
     /// gets done here, so a router whose routes want nothing never pulls
-    /// its parent for values.
+    /// its parent for values.  If that fails, the router fails: every
+    /// route gets the error from then on.
     fn done_before_start(&self, i: usize) -> Option<Result<Option<Any>>>;
 }
 
@@ -242,9 +244,25 @@ impl<F: Forwarder> Start for Mutex<State<F>> {
         if routes.nblocked < routes.len() {
             return Some(Ok(None));
         }
-        // As in run_loop: every route has sent done, so send it upstream.
+        // As in run_loop: every route has sent done, so send it upstream,
+        // catching a panic as run does.  The lock is held across the pull,
+        // as start holds it while spawning.  That's safe: the parent is
+        // upstream of every route, so it never waits on this lock, and any
+        // other route's consumer that waits on it would otherwise wait on
+        // the parent anyway, since every route is blocked until the
+        // parent's done is through.
         routes.unblock();
-        Some(core.parent.pull(true).map(|_| None))
+        let res = catch_unwind(AssertUnwindSafe(|| core.parent.pull(true)))
+            .unwrap_or_else(|panic| Err(Error::new(format!("panic: {}", panic_message(&panic)))));
+        match res {
+            Ok(_) => Some(Ok(None)),
+            Err(err) => {
+                // As in run_loop, every route gets the error and the router
+                // ends: each route's next start returns it.
+                *state = State::Failed(err.clone());
+                Some(Err(err))
+            }
+        }
     }
 }
 
