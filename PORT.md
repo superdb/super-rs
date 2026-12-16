@@ -64,7 +64,7 @@ ownership for parallel work as well as a unit of compilation.
 | `superdb-runtime`        | `runtime/*`, `compiler/rungen`              | rungen builds the runtime from the DAG, so it lives here |
 | `superdb-sio`            | `sio/*`                                     | One module per format |
 | `superdb-regexp`         | Go's `regexp`, `regexp/syntax`, `unicode`   | Go's regexps, shared by the compiler and the runtime |
-| `superdb-db`             | `db`, `dbid`, `pkg/storage`, `runtime/database.go` | P4: storage engines and the `Database` trait so far |
+| `superdb-db`             | `db`, `dbid`, `pkg/storage`, `runtime/database.go` | P4: storage engines, the `Database` trait, journals, table and branch stores so far |
 | `superdb-client`         | `api`, `api/client`, `api/queryio`, `sio/dbio` | P4: skeleton |
 | `superdb-service`        | `service`, `service/mcp`                    | P4: skeleton |
 | `super` (bin)            | `cmd/super`, `cli`                          | |
@@ -352,6 +352,26 @@ exactly:
   whether the merge drops a done on its way upstream; fix the merge,
   or the test if its reasoning is wrong, and turn the test back on.
   Look at it together with the router's done handling.
+* **Cast to a union: values that fit several members.**  A cast to a
+  union picks the one member a value fits (port/DIVERGENCES.md, "cast:
+  best fit in a union"), but a value that fits several members is an
+  error today, as in Go: `"5"::(int64|float64)`, `1::(int8|uint8)` and
+  `true::(int64|string)`.  The book leaves the rule open.  Union
+  members are stored in canonical type-ID order (unsigned ints, signed
+  ints, duration, time, floats, bool, bytes, string, ip, net), not as
+  written, so "first fit in type order" gives surprises such as
+  `true::(int64|string)` giving `1` and `5::(timestamp|float64)` giving
+  a 1970 time.  The leading candidate is "members of the value's own
+  kind first, then type order".  The rule also matters for a future
+  JSON reader that decodes straight into a sum type.  Questions to
+  settle with it:
+  - Should a lossy cast count as a fit?  Today any cast that succeeds
+    does: `1.5::(int64|ip)` gives `1`, `1e300::(float32|ip)` gives
+    `+Inf` and `"5.5"::(duration|ip|net)` gives `5ns`.
+  - Should the structural match for records and arrays give way to a
+    member that fits?  It runs first, as in Go, so
+    `{a:"1.2.3.4"}::({a:int64}|{a:ip})` picks `{a:int64}` and gives a
+    nested error rather than `{a:1.2.3.4}`.
 
 ## How a task runs
 
