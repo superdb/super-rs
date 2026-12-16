@@ -9,16 +9,22 @@
 //!   engine comes in P4-11.
 //! * [`database`]: Go's `runtime.Database`, the interface through which
 //!   the CLI reaches a database, local or remote.
-//! * Later units add the journal, the table and branch stores, commits,
-//!   data objects and `Root` (Go's `db/journal`, `db/tables`,
-//!   `db/branches`, `db/commits`, `db/data`, `db` and `dbid`).
+//! * [`commits`], [`data`] and [`extent`]: commit objects, snapshots,
+//!   patches and their store; data objects and partitions; and spans of
+//!   sort keys (Go's `db/commits`, `db/data` and
+//!   `runtime/sam/expr/extent`).
+//! * Later units add the journal, the table and branch stores and `Root`
+//!   (Go's `db/journal`, `db/tables`, `db/branches`, `db` and `dbid`).
 //!
 //! The crate is synchronous: no async runtime, so it fits the runtime's
 //! threads and stays usable as a plain library.  Async code lives only in
 //! the service (`superdb-service`) and inside the S3 engine.
 
+pub mod commits;
+pub mod data;
 pub mod database;
 pub mod error;
+pub mod extent;
 pub mod storage;
 
 pub use error::{Error, ErrorKind, Result};
