@@ -4222,3 +4222,19 @@ differences.
   as the client does.
 - Where: `crates/superdb-service/src/server.rs` (`Linger`); Go's
   `net/http/server.go` (`closeWriteAndWait`, `rstAvoidanceDelay`).
+
+## service: Go resets a closing connection whose body arrives late
+
+- What: Go's server answers some requests before it reads their bodies,
+  for example a load with a bad `SuperDB-Commit` header, a bad
+  `csv.delim` or an unknown table or branch.  If the request says
+  `Connection: close`, net/http's `body.Close` skips draining the body
+  ("closing the connection next"), and the connection closes without
+  `closeWriteAndWait`.  A body that arrives after that close draws a
+  RST.  On a busy machine the RST can reach the client before the
+  response does, and the client's read fails with ECONNRESET.  Rust's
+  server waits for the body (up to 256 KiB) before it answers, so it
+  sends no RST.  Clients that send a small request in one write, as
+  curl and Go's client do, don't see the difference.
+- Where: `crates/superdb-service/src/server.rs` (`Unread`); Go's
+  `net/http/transfer.go` (`body.Close`) and `server.go`.

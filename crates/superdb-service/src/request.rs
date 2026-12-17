@@ -160,7 +160,8 @@ impl Request {
         w: &Writer,
     ) -> Result<T, Reply> {
         let format = self.format(w, crate::DEFAULT_FORMAT)?;
-        let body = crate::body::BodyReader::new(std::mem::take(&mut self.body), w.shutdown());
+        let (body, task) =
+            crate::body::BodyReader::new(std::mem::take(&mut self.body), w.shutdown());
         // Reading blocks, so it runs off the runtime's worker threads.
         let res = tokio::task::spawn_blocking(move || -> Result<T, Error> {
             let sctx = Context::new();
@@ -176,6 +177,9 @@ impl Request {
             }
         })
         .await;
+        // The reader is dropped: the body is back with the server once the
+        // forwarding task ends.
+        task.done().await;
         match res {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(w.error(e)),
