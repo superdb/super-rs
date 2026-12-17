@@ -3506,9 +3506,9 @@ differences.
   `<id>: delete of a non-existent data object: write conflict`, and
   `main` stays broken.  Rust's `diff` (which merge runs on the
   patches `patch_of_path` gives) fails with `delete conflict: <id>`, so
-  the merge, when P4-3b ports it, will fail with Go's wrapping, `error
-  merging "child" into "main": delete conflict: <id>`, and leave `main`
-  as it was.
+  the merge fails with Go's wrapping, `error merging "child" into
+  "main": delete conflict: <id>`, and leaves `main` as it was
+  (`merge_delete_conflict` in crates/superdb-db/tests/go_write.rs).
 - Why: Go's `commits.Diff` checks that the parent patch's view has each
   object the child deletes, but a patch's view (`Patch.Lookup`) still
   has the objects the patch deletes from its base, so the check never
@@ -3519,9 +3519,9 @@ differences.
   "parent branch deletes object that child branch adds", formats the
   ID with `%d` (a list of bytes); Rust prints the UUID.  It can't
   happen in either.
-- Where: `crates/superdb-db/src/commits/patch.rs` (`diff`); Go's
-  `db/commits/patch.go` and `db/branch.go` (`merge`).  Merge itself
-  comes in P4-3b.
+- Where: `crates/superdb-db/src/commits/patch.rs` (`diff`) and
+  `crates/superdb-db/src/branch.rs` (`merge_into`); Go's
+  `db/commits/patch.go` and `db/branch.go` (`mergeInto`).
 
 ## db commits: snapshots and commit objects list data objects in ID order
 
@@ -3740,3 +3740,39 @@ differences.
   gives), and only a missing one goes on to create the lake.
 - Where: `crates/superdb-db/src/root.rs` (`create`), test
   `root::tests::create_over_bad_magic`; Go's `db/root.go` (`Create`).
+
+## db delete-where: fails whenever its commit is retried (Go bug, fixed in Rust)
+
+- What: a delete-where whose commit loses the race for the branch tip to
+  another writer (so the commit loop tries again) fails with `invalid
+  delete where query: must be a single filter operation`.  With loads
+  running into the same branch, it fails every time:
+
+      for k in $(seq 30); do echo "{x:1,k:$k}" | super db load -q -use t -; done
+      (for k in $(seq 200); do echo "{x:2}" | super db load -q -use t -; done) &
+      super db delete -q -use t -where 'x==1'
+
+- Why: Go's `Branch.DeleteWhere` passes its parsed AST to
+  `NewDeleteQuery` on each try, and `NewDeleteQuery` prepends a Delete
+  op to the AST in place (`ConvertToDeleteWhere`), so the second try sees
+  three ops and rejects the query.  Rust's `Compiler::new_delete_query`
+  borrows the AST, so the compiler converts a copy and each try compiles
+  the same query.
+- Where: `crates/superdb-db/src/compiler.rs`, `branch.rs`
+  (`delete_where`); Go's `db/branch.go` and `compiler/compiler.go`.
+
+## db commit messages: "..." after each object past the tenth (Go bug, fixed in Rust)
+
+- What: the messages of deletes, delete-wheres and compactions list the
+  first eleven data objects, then `  ...`, but Go goes on listing the
+  rest, each followed by `  ...`.  After loading 13 one-value objects:
+
+      super db delete -q -use t $(super db -f line -c 'from t:objects | values id')
+      super db -f line -c 'from t:log | message.is_ok() | head 1 | values message'
+
+  Go lists all 13 objects with `...` after the 11th, 12th and 13th.
+  Rust stops after the first `...`, as Go's load messages do.
+- Why: Go's `printObjects` doesn't `break` after writing `...`, as the
+  loop in `loadMessage` does.
+- Where: `crates/superdb-db/src/branch.rs` (`print_objects`); Go's
+  `db/branch.go`.
