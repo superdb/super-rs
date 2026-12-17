@@ -19,6 +19,11 @@ use superdb_runtime::context::Context;
 use superdb_sio::anyio::Input;
 use superdb_sio::uri::Uri;
 
+/// The allocator the `super` command uses, so loads take the time
+/// they take there.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (lake, file) = (&args[1], &args[2]);
