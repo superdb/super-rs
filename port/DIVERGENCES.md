@@ -549,10 +549,12 @@ differences.
   `{a:[]::[int64]}`.  The same happens inside one value, since the
   elements of a container are a vector too:
   `[[]::[super(int64|null)],[super(1::(int64|null),<int64>)]]` is
-  written as `[[]::[int64],[1]]`.  `Value::defuse` and SUP formatting
-  defuse each value, and each part of a value, apart from the others,
-  so Rust writes `[[],[1]]`.
-- Where: `crates/superdb/src/value.rs` (`defuse`); Go's
+  written as `[[]::[int64],[1]]`.  The defuser in front of Rust's
+  writers (the runtime's vector `SuperDefuse`) defuses each value, and
+  each part of a value, apart from the others, so Rust writes
+  `[[],[1]]`.
+- Where: `crates/superdb-runtime/src/expr/superdefuse.rs`, which
+  `writer_defuse` hands the writers; Go's
   `runtime/expr/superdefuse.go`.  The SUP harness lists the case as a
   known difference.  Not yet fixed in Go.
 
@@ -4060,3 +4062,20 @@ differences.
   is.
 - Where: `crates/superdb-vector/src/vbuild.rs`
   (`merge_same_types_in_dynamic`); Go's `vector/vbuild/merge.go`.
+
+## -framecap past 2^32 - 1 wraps (Go bug, fixed in Rust)
+
+- What: Go compares the number of values in a BSUP frame with the frame
+  cap truncated to 32 bits (`uint32(c.framecap)` in `ColumnWriter.Push`,
+  `uint32(opt.FrameCap)` for row frames), so `-framecap 4294967296`
+  acts as 0 and `-framecap 4294967297` as 1: both end a frame after
+  every batch pushed to the writer, as small caps do (frames end only
+  between pushes):
+
+      seq 1 30000 | super -i line -f bsup -framecap 4294967297 -o out.bsup -
+
+  Go writes 300 frames (one per batch of 100 lines); so does Rust with
+  `-framecap 1`.  Rust compares the cap as 64 bits, so a cap that large
+  puts every value in one frame.
+- Where: `crates/superdb-vector/src/bsup/writer.rs`; Go's
+  `bsup/writer.go`.

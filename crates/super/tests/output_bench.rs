@@ -40,7 +40,10 @@ fn load(sctx: &Context, path: &str) -> Vec<Any> {
 /// `RUSTFLAGS="-C force-frame-pointers=yes"`) go to a file there named
 /// for the part, one stack of hex addresses per line, after a line with
 /// the address the executable is loaded at.  `perf` needs privileges this
-/// isn't given on shared machines.
+/// isn't given on shared machines.  Linux on x86-64 only (it reads the
+/// registers of the signal's context and /proc/self/maps); elsewhere
+/// the parts are timed but not profiled.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod prof {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -130,6 +133,15 @@ mod prof {
         }
         std::fs::write(path, out).unwrap();
     }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod prof {
+    pub fn start() {
+        eprintln!("OUTPUT_BENCH_PROFILE: profiling is for Linux on x86-64 only");
+    }
+
+    pub fn stop(_: &std::path::Path) {}
 }
 
 fn best(name: &str, mut f: impl FnMut()) -> Duration {

@@ -2,7 +2,7 @@
 //! every way the runtime may hold values in vectors (one dynamic vector,
 //! one vector per type, per value, the BSUP loader's dict, const and
 //! union vectors, views of picked slots with repeats, consts, and values
-//! of several type contexts in one output), `Writer::write_vector` must
+//! of several type contexts in one output), `Writer::push` must
 //! write the bytes, or fail with the error, that `write_batch` of the
 //! vector's values does.
 
