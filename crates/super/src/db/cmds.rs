@@ -1,6 +1,7 @@
 //! The small subcommands of `super db`, each a port of the Go package of
 //! its name under `cmd/super/db`.  `load`, `manage` and `compile` have
-//! modules of their own; `serve` (P4-8) and `mcp` (P4-10) are stubs.
+//! modules of their own; `serve` is `crate::dbserve` (P4-8) and `mcp`
+//! (P4-10) is a stub.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -815,7 +816,7 @@ pub fn mcp_spec() -> Spec {
     )
 }
 
-/// A subcommand that isn't ported yet: `mcp` (P4-10) and `serve` (P4-8).
+/// A subcommand that isn't ported yet: `mcp` (P4-10).
 struct Stub<const C: char>;
 
 impl<const C: char> Sub for Stub<C> {
@@ -824,12 +825,7 @@ impl<const C: char> Sub for Stub<C> {
     }
 
     fn run(&self, _d: &Db, _args: &[String]) -> Result<(), Error> {
-        let what = if C == 'm' {
-            "super db mcp"
-        } else {
-            "super db serve"
-        };
-        Err(crate::unsupported(what).into())
+        Err(crate::unsupported("super db mcp").into())
     }
 }
 
@@ -997,17 +993,6 @@ impl Sub for Revert {
         );
         Ok(())
     }
-}
-
-// ---- serve (P4-8) -------------------------------------------------------
-
-pub fn serve_spec() -> Spec {
-    sub_spec::<Stub<'s'>>(
-        "serve",
-        "serve [options] <path>",
-        "service requests to a database",
-        "\nSee https://superdb.org/command/db.html#super-db-serve\n",
-    )
 }
 
 // ---- use ----------------------------------------------------------------

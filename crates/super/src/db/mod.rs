@@ -62,10 +62,12 @@ pub fn spec() -> Spec {
         cmds::merge_spec(),
         cmds::rename_spec(),
         cmds::revert_spec(),
-        cmds::serve_spec(),
         cmds::use_spec(),
         cmds::vacate_spec(),
         cmds::vacuum_spec(),
+        // Go registers serve from its own package (service), after the
+        // db subcommands, so it lists last.
+        crate::dbserve::spec(),
     ];
     s
 }
