@@ -3729,6 +3729,55 @@ differences.
   case of the loader); tested by the `divergent` test in
   `crates/superdb-vector/tests/loader_diff.rs`.  Not fixed in Go.
 
+## BSUP loader: projecting into an error (Go bug, fixed in Rust)
+
+- What: a field access on an error evaluates to the whole error, but
+  Go's loader (`Error.project` in `bsup/loader/named.go`) passes the
+  scan's projection into the error's values, so it loads only part of
+  the error, or none of it.
+  - Wrong value: `echo '{a:error({c:1,d:2})}' > err.sup`,
+    `super -f bsup -o err.bsup err.sup`, then
+    `super -dynamic -s -c 'values a.c' err.bsup` gives `error({c:1})`;
+    over SUP it's `error({c:1,d:2})`.  A root `error({c:1,d:2})` comes
+    out of a projection onto `i8` as `error({i8:missing})`.
+  - Panic: `{c:error({a:1,b:2})}` as BSUP with
+    `values c.a.(string)` (or `{a:error({a:[1],b:2})}` with
+    `values a.(int64)`) panics with "data of type-only vector of type
+    int64 accessed: bad demand analysis", because the type-only part
+    of the projection leaves the error's values unloaded.
+- Why: a projection into an error must load all of it, except when the
+  projection asks only for types.  Rust gives the value decoder's and
+  the SUP path's answers.
+- Where: `crates/superdb-vector/src/loader.rs` (the `Shadow::Error` case
+  of `project_shadow`); tested by `divergent_error` and the oracle in
+  `crates/superdb-vector/tests/loader_diff.rs` and by
+  `bsup_errors_match_sup` in `crates/super/tests/bsup_pushdown.rs`.
+  `loader_diff` accepts Go's different answer only for values with an
+  error and only when Rust's matches the oracle.  Not fixed in Go.
+
+## BSUP loader: an option in a named union panics Go (Go bug, not in Rust)
+
+- What: a projection through an option in the records of a union (here
+  a named union of named records, as in GitHub event data) panics in
+  Go with "interface conversion: vector.Any is *vector.Record, not
+  *vector.Int".  Go's loader keeps the option's unprojected type (see
+  "projecting into an option keeps the old type" above), and merging
+  the union's members (`vbuild.MergeSameTypesInDynamic`) then builds
+  the projected record with the old type's field builders.
+  - Repro: write as BSUP
+    `type A={k:int64,r?:{id:int64,o:{l:string}}}`,
+    `type B={k:string,r?:{id:int64,o:{l:string}}}`, `type Event=A|B`,
+    `{k:1,r?:{id:7,o:{l:"x"}}}::"A"::Event`,
+    `{k:"s",r?:{id:8,o:{l:"y"}}}::"B"::Event`, then
+    `super -dynamic -s -c 'values r?.o' ev.bsup`.  Found with
+    `values payload?.pull_request?.head?.repo?.owner` on 100k GitHub
+    events.
+- Why: Rust gives options their projected type, so the members merge;
+  its answer matches the SUP path.
+- Where: `crates/superdb-vector/src/loader.rs`; tested by
+  `bsup_option_in_named_union_matches_sup` in
+  `crates/super/tests/bsup_pushdown.rs`.  Not fixed in Go.
+
 ## BSUP loader: ref vectors unsupported
 
 - What: the Rust vector crate has no ref vector yet, so loading a

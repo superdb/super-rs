@@ -1158,7 +1158,12 @@ impl FrameLoader {
                 Enum::new(typ, vals).into()
             }
             Shadow::Error { values, .. } => {
-                let vec = self.project(values, projection)?;
+                // A field of an error is the whole error, so a projection
+                // into one needs all of its values, except for types only.
+                // Go projects into the values (see port/DIVERGENCES.md).
+                let all = Projection::all();
+                let p = if types_only { projection } else { &all };
+                let vec = self.project(values, p)?;
                 let typ = self.sctx.lookup_type_error(&vec.typ());
                 crate::Error::new(typ, vec).into()
             }

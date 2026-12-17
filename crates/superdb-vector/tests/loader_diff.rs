@@ -238,8 +238,8 @@ fn changes(t: &Type) -> bool {
 }
 
 /// The projection of `v` as the loader projects a value, or `None` if
-/// this oracle doesn't know (a union, option, error or super value whose
-/// type the projection may change).
+/// this oracle doesn't know (a union, option or super value whose type
+/// the projection may change).
 fn project_value(sctx: &Context, v: &Value, p: &Projection) -> Option<Value> {
     if p.is_all() {
         return Some(v.clone());
@@ -258,16 +258,21 @@ fn project_value(sctx: &Context, v: &Value, p: &Projection) -> Option<Value> {
         }
         // The name doesn't apply to the projected type.
         Value::Named(_, inner) => project_value(sctx, inner, p),
-        // The loader loads all of the values of a container.
-        Value::Array(..) | Value::Set(..) | Value::Map(..) => Some(v.clone()),
-        Value::Union(..) | Value::Option(..) | Value::Error(_) | Value::Super(..)
-            if changes(&v.typ(sctx)) =>
-        {
-            None
-        }
+        // The loader loads all of the values of a container, and a field
+        // of an error is the whole error.
+        Value::Array(..) | Value::Set(..) | Value::Map(..) | Value::Error(_) => Some(v.clone()),
+        Value::Union(..) | Value::Option(..) | Value::Super(..) if changes(&v.typ(sctx)) => None,
         Value::Super(_, inner, _) => Some((**inner).clone()),
         _ => Some(v.clone()),
     }
+}
+
+/// Whether Go's loader may get the projection of `vals` wrong where Rust's
+/// is right: Go projects into the values of an error, but a field of an
+/// error is the whole error (see port/DIVERGENCES.md).  A difference from
+/// Go is accepted for these only if Rust's projection matches the oracle.
+fn go_error_bug(vals: &[String]) -> bool {
+    vals.iter().any(|v| v.contains("error("))
 }
 
 fn go_super() -> Option<PathBuf> {
@@ -353,14 +358,15 @@ fn check(
                 .iter()
                 .map(|v| project_value(&sctx, v, &projection))
                 .collect();
-            if let Some(oracle) = oracle
-                && sups(&oracle) != got
+            let oracle = oracle.map(|o| sups(&o));
+            if let Some(oracle) = &oracle
+                && *oracle != got
             {
                 failures.push(format!(
-                    "{who}-written, projection {paths:?} of\n{text}\nwant {:#?}\ngot {got:#?}",
-                    sups(&oracle)
+                    "{who}-written, projection {paths:?} of\n{text}\nwant {oracle:#?}\ngot {got:#?}"
                 ));
             }
+            let go_may_differ = oracle.as_ref() == Some(&got) && go_error_bug(&want);
             // Go's loader.
             if let Some((sup, dir)) = go {
                 let path = dir.join("p.bsup");
@@ -371,7 +377,7 @@ fn check(
                     Ok(out) => {
                         let gctx = Context::new();
                         let go_vals = sups(&decode(&gctx, &out));
-                        if go_vals != got {
+                        if go_vals != got && !go_may_differ {
                             failures.push(format!(
                                 "{who}-written, projection {paths:?} vs Go of\n{text}\ngo {go_vals:#?}\nrust {got:#?}"
                             ));
@@ -559,12 +565,25 @@ fn corpus() {
                     .unwrap()
                     .projected,
             );
+            let oracle: Option<Vec<Value>> = decode(&sctx, &b)
+                .iter()
+                .map(|v| project_value(&sctx, v, &Projection::new(&fp)))
+                .collect();
+            let oracle = oracle.map(|o| sups(&o));
+            if let Some(oracle) = &oracle
+                && *oracle != got
+            {
+                failures.push(format!(
+                    "{name}: projection {paths:?}: want {oracle:#?}\nrust {got:#?}"
+                ));
+            }
+            let go_may_differ = oracle.as_ref() == Some(&got) && go_error_bug(&want);
             let mut args = vec!["dev", "vector", "project", "-f", "bsup", "p.bsup"];
             args.extend(paths.iter().map(String::as_str));
             match run_go(sup, dir.path(), &args) {
                 Ok(out) => {
                     let go_vals = sups(&decode(&Context::new(), &out));
-                    if go_vals != got {
+                    if go_vals != got && !go_may_differ {
                         failures.push(format!(
                             "{name}: projection {paths:?}: go {go_vals:#?}\nrust {got:#?}"
                         ));
@@ -598,4 +617,42 @@ fn divergent() {
         sups(&loaded.projected),
         ["{x?:{a:1}}", "{x?:none::{a:int64}}", "{x?:{a:3}}"]
     );
+}
+
+/// Where the loader fixes a Go bug (see port/DIVERGENCES.md): a field of an
+/// error is the whole error, so projecting into an error keeps all of its
+/// values, as the value decoder and the query over SUP give.  Go projects
+/// into the error's values, giving `error({c:1})` and, for a root error,
+/// `error({i8:missing})`.
+#[test]
+fn divergent_error() {
+    let sctx = Context::new();
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("{a:error({c:1,d:2})}", &["a.c"], &["{a:error({c:1,d:2})}"]),
+        (
+            "{a:error({c:1,d:2})}",
+            &["a", "a.c"],
+            &["{a:error({c:1,d:2})}"],
+        ),
+        ("error({c:1,d:2})", &["i8"], &["error({c:1,d:2})"]),
+        (
+            "{a:error({a:[1],b:2})}",
+            &["a.a"],
+            &["{a:error({a:[1],b:2})}"],
+        ),
+        (
+            "{a:1,e:error({x:\"s\",y:{z:2}})}\n{a:2,e:error({x:\"t\",y:{z:3}})}",
+            &["e.y.z"],
+            &[
+                "{e:error({x:\"s\",y:{z:2}})}",
+                "{e:error({x:\"t\",y:{z:3}})}",
+            ],
+        ),
+    ];
+    for (text, paths, want) in cases {
+        let vals = parse(&sctx, text);
+        let fp: Vec<FieldPath> = paths.iter().map(|p| dotted(p)).collect();
+        let loaded = load_file(&sctx, rust_bsup(&vals, 100), &Projection::new(&fp)).unwrap();
+        assert_eq!(sups(&loaded.projected), *want, "{text} projected {paths:?}");
+    }
 }
