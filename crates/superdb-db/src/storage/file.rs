@@ -450,7 +450,7 @@ impl Write for FileWriter {
         match self {
             FileWriter::Replace(r) => r.write(buf),
             FileWriter::InPlace { file, path } => file
-                .write(&buf[..buf.len().min(super::replace::MAX_WRITE)])
+                .write(buf)
                 .map_err(|e| io::Error::new(e.kind(), goerr::path_error("write", &*path, &e))),
         }
     }

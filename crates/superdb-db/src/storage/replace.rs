@@ -12,29 +12,19 @@
 
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use superdb_sio::{goerr, uri};
 
 use crate::error::{Error, Result};
 
-/// The most bytes written to a file in one system call.  On macOS, a data
-/// object's file written a frame (about 16 MB for big values) per write
-/// was allocated about a frame more disk than its size, which stayed after
-/// the file was closed (a copy of the file didn't have it); Go's, written
-/// in many small writes, wasn't.  Writes of at most this size, as Go's
-/// are, keep any such allocation small.  (On Linux's ext4 the files were
-/// allocated their size either way.)
-pub(crate) const MAX_WRITE: usize = 1 << 20;
-
 /// A file being replaced atomically (Go's `fs.Replacer`).  Either
 /// [`close`](FileReplacer::close) it, which renames the temporary file
 /// over the target, or drop it (or [`abort`](FileReplacer::abort) it),
 /// which removes the temporary file and leaves the target as it was.
 pub struct FileReplacer {
-    /// The temporary file, open until close.
-    file: Option<File>,
+    file: File,
     /// The temporary file, until it is renamed over the target.
     tmp: Option<PathBuf>,
     path: PathBuf,
@@ -82,7 +72,7 @@ impl FileReplacer {
     /// A replacement of `path` by the temporary file `tmp`.
     fn from_temp(file: File, tmp: PathBuf, path: &Path) -> FileReplacer {
         FileReplacer {
-            file: Some(file),
+            file,
             tmp: Some(tmp),
             path: path.to_path_buf(),
             write_name: path.to_path_buf(),
@@ -101,12 +91,11 @@ impl FileReplacer {
     #[cfg(unix)]
     pub(crate) fn keep_owner_and_mode(&self, old: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
-        let file = self.file.as_ref().expect("open until close");
-        let Ok(new) = file.metadata() else {
+        let Ok(new) = self.file.metadata() else {
             return false;
         };
         if (new.uid(), new.gid()) != (old.uid(), old.gid())
-            && std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid())).is_err()
+            && std::os::unix::fs::fchown(&self.file, Some(old.uid()), Some(old.gid())).is_err()
         {
             return false;
         }
@@ -115,9 +104,10 @@ impl FileReplacer {
         // (Linux) clears them too; writes then clear them as the kernel
         // clears them for Go's writes, so the file ends with the mode
         // Go's write in place leaves, whatever the system's rules.
-        file.set_permissions(permissions(old.mode() & 0o7777))
+        self.file
+            .set_permissions(permissions(old.mode() & 0o7777))
             .is_ok()
-            && file.set_len(0).is_ok()
+            && self.file.set_len(0).is_ok()
     }
 
     #[cfg(not(unix))]
@@ -146,10 +136,6 @@ impl FileReplacer {
             return Err(Error::other(msg));
         }
         let tmp = self.tmp.clone().expect("temporary file");
-        // Closed before it's renamed, as Go closes the files it writes:
-        // some file systems release the blocks they allocated ahead of
-        // the writes only when the file is closed.
-        drop(self.file.take());
         #[cfg(unix)]
         if let Some(perm) = self.perm {
             std::fs::set_permissions(&tmp, permissions(perm))
@@ -193,9 +179,8 @@ impl FileReplacer {
             })?;
         let path = &self.path;
         let werr = |e: io::Error| Error::other(goerr::path_error("write", path, &e));
-        let tmp = self.tmp.as_ref().expect("temporary file");
-        let mut file = File::open(tmp).map_err(werr)?;
-        io::copy(&mut file, &mut target).map_err(werr)?;
+        self.file.seek(io::SeekFrom::Start(0)).map_err(werr)?;
+        io::copy(&mut self.file, &mut target).map_err(werr)?;
         Ok(())
     }
 
@@ -214,13 +199,7 @@ impl Drop for FileReplacer {
 
 impl Write for FileReplacer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // The file is written at most MAX_WRITE bytes at a time (a frame
-        // of a data object may be many megabytes).  Go's writes are small,
-        // and APFS allocates a large write's blocks well past the end of
-        // the file and keeps them (see MAX_WRITE).
-        let buf = &buf[..buf.len().min(MAX_WRITE)];
-        let file = self.file.as_mut().expect("open until close");
-        file.write(buf).map_err(|e| {
+        self.file.write(buf).map_err(|e| {
             let msg = goerr::path_error("write", &self.write_name, &e);
             self.failed = Some(msg.clone());
             io::Error::new(e.kind(), msg)
@@ -228,10 +207,7 @@ impl Write for FileReplacer {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self.file.as_mut() {
-            Some(file) => file.flush(),
-            None => Ok(()),
-        }
+        self.file.flush()
     }
 }
 
@@ -321,23 +297,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn writes_at_most_max_write() {
-        // A big buffer is written MAX_WRITE bytes at a time (see
-        // MAX_WRITE), and the file closed before it's renamed.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f");
-        let mut r = FileReplacer::new(&path, 0o644).unwrap();
-        let buf = vec![7u8; 3 * MAX_WRITE + 5];
-        assert_eq!(r.write(&buf).unwrap(), MAX_WRITE);
-        r.write_all(&buf).unwrap();
-        r.close().unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len() as usize,
-            MAX_WRITE + buf.len()
-        );
-    }
 
     // Go's TestReplaceFileAbort.
     #[test]
