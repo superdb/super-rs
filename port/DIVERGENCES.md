@@ -4079,3 +4079,26 @@ differences.
   puts every value in one frame.
 - Where: `crates/superdb-vector/src/bsup/writer.rs`; Go's
   `bsup/writer.go`.
+
+## vbuild: -0 becomes 0 (Go bug, fixed in Rust)
+
+- What: Go's vector builders (`vector/vbuild`) key float constants and
+  dict entries with a Go `map[float64]` and `==`, where 0 and -0 are
+  equal, so a -0 that follows a 0 in a constant or dict is built as 0.
+  `collect` and the BSUP writer build vectors this way.  Two files with
+  constant columns, one of 0 and one of -0:
+
+      echo '{x:0.} {x:0.}' | super -f bsup -o z1.bsup -
+      echo '{x:-0.} {x:-0.}' | super -f bsup -o z2.bsup -
+      cat z1.bsup z2.bsup > z.bsup
+      super -s -c "values 1./x" z.bsup                              # +Inf +Inf -Inf -Inf
+      super -s -c "collect(x) | unnest this | values 1./this" z.bsup  # Go: +Inf +Inf +Inf +Inf
+      super -f bsup z.bsup | super -s -c "values 1./x" -            # Go: +Inf +Inf +Inf +Inf
+
+  (Go's SUP formats -0 as `0.`, so `1./x` shows the sign.)  Rust gives
+  `+Inf +Inf -Inf -Inf` for all three.
+- Why: Rust keys floats by their bits, with every NaN still a key of its
+  own as in Go, so a value's bits are kept and the BSUP bytes are Go's
+  for every input without both 0 and -0.
+- Where: `crates/superdb-vector/src/vbuild.rs` (`FloatKey`); Go's
+  `vector/vbuild/generic.go`.
