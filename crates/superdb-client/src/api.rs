@@ -976,6 +976,91 @@ impl FromValue for QueryStats {
     }
 }
 
+// The request bodies, which the service decodes (Go's handlers unmarshal
+// them with super.Unmarshal).
+
+impl FromValue for QueryRequest {
+    fn from_value(v: &Value) -> Result<Self, String> {
+        let v = record(v)?;
+        Ok(QueryRequest {
+            query: get_string(v, "query")?,
+            args: field(v, "args")
+                .map(|_| get_vec(v, "args", string_of))
+                .transpose()?,
+        })
+    }
+}
+
+impl FromValue for TablePostRequest {
+    fn from_value(v: &Value) -> Result<Self, String> {
+        let v = record(v)?;
+        let sort_keys = match field(v, "sort_keys").map(Value::under) {
+            None => Vec::new(),
+            Some(Value::Array(_, keys)) => keys
+                .iter()
+                .map(sort_key_of)
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(other) => return Err(mismatch("sort_keys", "array", other)),
+        };
+        Ok(TablePostRequest {
+            name: get_string(v, "name")?,
+            sort_keys,
+            object_cap: get_u64(v, "object_cap")?,
+            frame_cap: get_u64(v, "frame_cap")?,
+            typ: get_string(v, "type")?,
+            sql: get_bool(v, "sql")?,
+        })
+    }
+}
+
+/// An `order.SortKey` record: `{order:"asc"|"desc",path:[string]}`.
+fn sort_key_of(v: &Value) -> Result<SortKey, String> {
+    let v = record(v)?;
+    // Go's order.Which is a string unmarshaled as is; only "desc" sorts
+    // down.
+    let order = match get_string(v, "order")?.as_str() {
+        "desc" => superdb_dag::Which::Desc,
+        _ => superdb_dag::Which::Asc,
+    };
+    Ok(SortKey::new(order, get_vec(v, "path", string_of)?))
+}
+
+impl FromValue for TablePutRequest {
+    fn from_value(v: &Value) -> Result<Self, String> {
+        Ok(TablePutRequest {
+            name: get_string(record(v)?, "name")?,
+        })
+    }
+}
+
+impl FromValue for BranchPostRequest {
+    fn from_value(v: &Value) -> Result<Self, String> {
+        let v = record(v)?;
+        Ok(BranchPostRequest {
+            name: get_string(v, "name")?,
+            commit: get_string(v, "commit")?,
+        })
+    }
+}
+
+impl FromValue for CompactRequest {
+    fn from_value(v: &Value) -> Result<Self, String> {
+        Ok(CompactRequest {
+            object_ids: get_vec(record(v)?, "object_ids", uuid_of)?,
+        })
+    }
+}
+
+impl FromValue for DeleteRequest {
+    fn from_value(v: &Value) -> Result<Self, String> {
+        let v = record(v)?;
+        Ok(DeleteRequest {
+            object_ids: get_vec(v, "object_ids", string_of)?,
+            where_: get_string(v, "where")?,
+        })
+    }
+}
+
 /// The name of a value's named type, if it has one.
 pub(crate) fn type_name(v: &Value) -> Option<&str> {
     match v {

@@ -4042,3 +4042,61 @@ differences.
   column z.  Rust gives `<{x:u,z:u}>`: the column's type is u.
 - Where: `crates/superdb-db/src/cast.rs` (`denull`); Go's
   `db/cast.go`.
+
+## service: no /metrics or /debug/pprof
+
+- What: Go's service serves Prometheus metrics at `/metrics` and Go's
+  profiler at `/debug/pprof/...`.  The Rust service serves neither, so
+  those paths are 404s.
+- Why: they expose Go runtime internals (decision 6 in
+  port/P4-PLAN.md drops pprof; the metrics are Go's process and
+  request counters, which nothing in the port reads).
+- Where: `crates/superdb-service/src/router.rs` (`aux`); Go's
+  `service/core.go`.
+
+## service: -log.filemode=rotate appends
+
+- What: Go's `rotate` file mode rotates the log file with lumberjack
+  (by size, keeping old files).  Rust's opens the file to append and
+  never rotates it.
+- Why: log rotation is better left to the system (logrotate, the
+  service manager); `append` and `truncate` behave as Go's.
+- Where: `crates/superdb-service/src/logger.rs` (`FileMode`); Go's
+  `service/logger/file.go`.
+
+## service: GET / ignores Range and conditional headers
+
+- What: Go serves `/` (the root content) with `http.ServeContent`,
+  which answers `Range`, `If-Range` and `If-Modified-Since` requests
+  with 206 and 304 responses.  Rust always answers 200 with the whole
+  content (and Go's `Accept-Ranges: bytes` header and sniffed
+  Content-Type).
+- Why: the root content is a small page for browsers; nothing fetches
+  ranges of it.
+- Where: `crates/superdb-service/src/router.rs` (`aux`).
+
+## service: JSON and timestamp parse error messages
+
+- What: a request with bad JSON (e.g., the `SuperDB-Commit` header of
+  a load) fails with serde_json's message after Go's prefix, such as
+  `key must be a string at line 1 column 2`, where Go gives
+  encoding/json's `invalid character 'b' looking for beginning of
+  object key string`.  A bad `ts` for `/vacate` fails with SUP's
+  timestamp parse error (`invalid ISO time: bad`) where Go gives Go's
+  `time.Parse` error.  The status and kind are Go's.
+- Why: the messages come from the parsers; copying Go's would mean
+  porting encoding/json's and time.Parse's errors.
+- Where: `crates/superdb-service/src/request.rs` (`commit_message`),
+  `handlers.rs` (`vacate`).  Allowed by `responses_like_go` in
+  `crates/super/tests/serve.rs`.
+
+## service: a load keeps the values before a read error
+
+- What: when a load's body fails to parse partway, the values before
+  the error are loaded and the error becomes a warning in the commit
+  response, as in Go, but Go also drops the values of the batch the
+  error was in (see "runtime: a SUP read error discards its batch's
+  earlier values").  Rust loads every value before the error.
+- Where: `crates/superdb-service/src/body.rs` (`WarningsReader`); Go's
+  `service/handlers.go` (`handleBranchLoad`) and `sbuf.WarningsReader`.
+

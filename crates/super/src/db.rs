@@ -12,6 +12,7 @@ pub fn spec() -> Spec {
     s.usage = "db <sub-command> [options] [arguments...]";
     s.short = "run database commands";
     s.long = "\nSee https://superdb.org/command/db.html\n";
+    s.children = vec![crate::dbserve::spec()];
     s
 }
 

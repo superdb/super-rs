@@ -11,6 +11,7 @@ mod charm;
 mod cli;
 mod compile;
 mod db;
+mod dbserve;
 mod dev;
 mod devbsup;
 mod emitter;
