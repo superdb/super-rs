@@ -110,6 +110,47 @@ fn object_scanner_merges_in_sort_order() {
     assert_eq!(got, ["1", "2", "3"]);
 }
 
+/// The scanner merges overlapping objects as a stream: it holds a frame
+/// of each object at a time, not the objects' values.
+#[test]
+fn object_scanner_memory_is_bounded() {
+    const OBJECTS: usize = 4;
+    const PER_OBJECT: usize = 3000;
+    let root = lake();
+    let rctx = rctx();
+    for (name, order) in [("asc", Which::Asc), ("desc", Which::Desc)] {
+        let keys = vec![SortKey::new(order, vec!["x".into()])];
+        let table = root.create_table(name, keys, 0, 0, None, false).unwrap();
+        // Each object holds every OBJECTS-th key, so all of them overlap.
+        for k in 0..OBJECTS {
+            let vals: Vec<String> = (0..PER_OBJECT)
+                .map(|i| format!("{{x:{},o:{k}}}", i * OBJECTS + k))
+                .collect();
+            let vals: Vec<&str> = vals.iter().map(String::as_str).collect();
+            load(&rctx, &table, &vals);
+        }
+        let table = root.open_table(table.id()).unwrap();
+        let commit = table.lookup_branch_by_name("main").unwrap().commit;
+        let objects = table.snapshot(commit).unwrap().select_all();
+        assert_eq!(objects.len(), OBJECTS, "{name}");
+        let mut s = super::scanner::ObjectScanner::new(&rctx, table, &objects);
+        let got = values(&mut s);
+        let mut want: Vec<String> = (0..OBJECTS * PER_OBJECT)
+            .map(|x| format!("{{x:{x},o:{}}}", x % OBJECTS))
+            .collect();
+        if order == Which::Desc {
+            want.reverse();
+        }
+        assert_eq!(got, want, "{name}");
+        let bound = OBJECTS * super::scanner::REFILL + super::scanner::BATCH_VALUES;
+        assert!(
+            s.peak_buffered() <= bound,
+            "{name}: peak {} > {bound}",
+            s.peak_buffered()
+        );
+    }
+}
+
 /// A script's query statement runs in a context of its own: the script
 /// goes on after it, and stopping the script cancels the script's context
 /// but not its caller's.

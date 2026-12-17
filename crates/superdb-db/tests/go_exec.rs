@@ -18,6 +18,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use superdb_compiler::parser::parse_text;
 use superdb_dag::Uuid;
@@ -28,9 +29,9 @@ use superdb_db::exec::{self, Engine, Environment, QueryCompiler};
 use superdb_db::storage::{FileSystem, Uri};
 use superdb_db::{Root, api};
 use superdb_runtime::context::Context;
-use superdb_runtime::vio::Puller;
+use superdb_runtime::vio::{Puller, VecPuller};
 use superdb_sio::Writer as _;
-use superdb_vector::{Any, to_values, unlabel};
+use superdb_vector::{Any, from_values, to_values, unlabel};
 
 /// The Go `super` to compare with, if `$SUPER` names one.
 fn go_super() -> Option<PathBuf> {
@@ -670,8 +671,133 @@ fn compact_through_compiler() {
     }
 }
 
-/// Delete-where through the real compiler on a Go-made lake, with the
-/// filter retried after a concurrent load.
+/// Compacting objects loaded out of key order: Go's scanner orders the
+/// objects by key range in place, so its commit message lists them in
+/// that order, not in write order.
+#[test]
+fn compact_message_order() {
+    let Some(bin) = go_super() else { return };
+    let go = Go::new(bin);
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "x",
+            &[
+                "{x:1}\n{s:1}\n{x:null}\n",
+                "{x:2}\n{x:null,s:2}\n",
+                "{x:0}\n",
+            ],
+        ),
+        (
+            "x:desc",
+            &[
+                "{x:1}\n{s:1}\n{x:null}\n",
+                "{x:2}\n{x:null,s:2}\n",
+                "{x:0}\n",
+            ],
+        ),
+        (
+            "x",
+            &["{x:\"b\"}\n{x:3}\n", "{x:1.5}\n", "{x:\"a\"}\n{x:0}\n"],
+        ),
+    ];
+    for (k, (orderby, loads)) in cases.iter().enumerate() {
+        let g = go.lake(&format!("g{k}"));
+        let r = go.lake(&format!("r{k}"));
+        for lake in [&g, &r] {
+            lake.db(&["create", "-q", "-orderby", orderby, "t"]);
+            for data in *loads {
+                lake.load("t", data);
+            }
+        }
+        let go_ids = g.lines("from t:objects | values id");
+        let mut args = vec!["compact", "-q", "-use", "t"];
+        args.extend(go_ids.iter().map(String::as_str));
+        g.db(&args);
+        let db = r.local();
+        let ctx = rctx();
+        let id = db.table_id(&ctx, "t").unwrap();
+        let rs_ids: Vec<Uuid> = r
+            .lines("from t:objects | values id")
+            .iter()
+            .map(|s| parse_id(s).unwrap())
+            .collect();
+        let msg = CommitMessage {
+            author: "tester".into(),
+            body: String::new(),
+            meta: String::new(),
+        };
+        db.compact(&ctx, id, "main", &rs_ids, &msg).unwrap();
+        let log = |l: &Lake| -> Vec<String> {
+            l.lines("from t:log | message.is_ok() | values message")
+                .iter()
+                .map(|m| mask(m))
+                .collect()
+        };
+        assert_eq!(log(&g), log(&r), "{orderby} {loads:?}");
+        let objects = |l: &Lake| l.lines("from t:objects | values {count,min,max}");
+        assert_eq!(objects(&g), objects(&r), "{orderby} {loads:?}");
+    }
+}
+
+/// The real compiler, but its first delete query loads `data` into the
+/// table, as a concurrent writer would between the delete's read of the
+/// branch and its commit, so the commit retries once.
+struct LoadOnFirstDelete {
+    inner: Arc<dyn Compiler>,
+    root: Arc<Root>,
+    data: &'static str,
+    deletes: AtomicUsize,
+}
+
+impl Compiler for LoadOnFirstDelete {
+    fn new_query(
+        &self,
+        rctx: &Arc<Context>,
+        ast: &superdb_compiler::parser::AST,
+        parallelism: usize,
+    ) -> superdb_db::Result<Box<dyn superdb_db::compiler::Query>> {
+        self.inner.new_query(rctx, ast, parallelism)
+    }
+
+    fn new_delete_query(
+        &self,
+        rctx: &Arc<Context>,
+        ast: &superdb_compiler::parser::AST,
+        head: &Committish,
+    ) -> superdb_db::Result<Box<dyn superdb_db::compiler::DeleteQuery>> {
+        if self.deletes.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+            let ctx = crate::rctx();
+            let vals: Vec<superdb::Value> = self
+                .data
+                .lines()
+                .map(|l| superdb::sup::parse_value(&ctx.sctx, l).unwrap())
+                .collect();
+            let mut p = VecPuller::new(from_values(&ctx.sctx, &vals).into_iter().collect());
+            let id = parse_id(&head.table).unwrap();
+            self.root
+                .open_table(id)
+                .unwrap()
+                .open_branch_by_name("main")
+                .unwrap()
+                .load(&ctx, &mut p, "tester", "", "")
+                .unwrap();
+        }
+        self.inner.new_delete_query(rctx, ast, head)
+    }
+
+    fn new_object_scanner(
+        &self,
+        rctx: &Arc<Context>,
+        table: Uuid,
+        objects: &[superdb_db::commits::DataObject],
+    ) -> superdb_db::Result<superdb_runtime::vio::BoxPuller> {
+        self.inner.new_object_scanner(rctx, table, objects)
+    }
+}
+
+/// Delete-where through the real compiler on a Go-made lake, with a load
+/// between the delete's read of the branch and its commit, so the delete
+/// compiles its filter again from the same AST and commits on the retry.
 #[test]
 #[ignore = "needs the runtime's deleter (DeleterScan) and ScatterOp (P4-4a)"]
 fn delete_where_through_compiler() {
@@ -679,7 +805,7 @@ fn delete_where_through_compiler() {
     let go = Go::new(bin);
     let g = go.lake("g");
     let r = go.lake("r");
-    let data = r#"{x:1}
+    const DATA: &str = r#"{x:1}
 {x:2}
 {x:3,s:"c"}
 {x:"str"}
@@ -688,22 +814,39 @@ fn delete_where_through_compiler() {
 "#;
     for lake in [&g, &r] {
         lake.db(&["create", "-q", "-objectcap", "3", "-orderby", "x", "t"]);
-        lake.load("t", data);
-        lake.load("t", data);
+        lake.load("t", DATA);
+        lake.load("t", DATA);
     }
+    // Go's side: the concurrent load, then the delete.
+    g.load("t", DATA);
     g.db(&["delete", "-q", "-use", "t", "-where", "x > 2"]);
-    let db = r.local();
-    let ctx = rctx();
-    let id = db.table_id(&ctx, "t").unwrap();
-    let msg = CommitMessage {
-        author: "tester".into(),
-        body: String::new(),
-        meta: String::new(),
+    let root = r.root();
+    let comp = LoadOnFirstDelete {
+        inner: exec::new_compiler_for_db(&root),
+        root: root.clone(),
+        data: DATA,
+        deletes: AtomicUsize::new(0),
     };
-    db.delete_where(&ctx, id, "main", "x > 2", &msg).unwrap();
+    let id = root.table_id("t").unwrap();
+    let branch = root
+        .open_table(id)
+        .unwrap()
+        .open_branch_by_name("main")
+        .unwrap();
+    let ast = parse_text("x > 2").unwrap();
+    let ctx = rctx();
+    branch
+        .delete_where(&ctx, &comp, &ast, "tester", "", "")
+        .unwrap();
+    assert_eq!(
+        comp.deletes.load(AtomicOrdering::SeqCst),
+        2,
+        "the delete retried once"
+    );
     assert_eq!(g.lines("from t"), r.lines("from t"));
-    let e = db
-        .delete_where(&ctx, id, "main", "x > 2", &msg)
+    // Nothing left to delete: Go's error.
+    let e = branch
+        .delete_where(&ctx, &comp, &ast, "tester", "", "")
         .unwrap_err();
     let out = g.try_db_in("", &["delete", "-use", "t", "-where", "x > 2"]);
     assert_eq!(
@@ -783,6 +926,16 @@ fn table_stats() {
     g.load("n", "{x:1}\n{x:2}\n");
     g.db(&["create", "-q", "plain"]);
     g.load("plain", "1\n2\n");
+    // An object whose max is null: Go decodes the null as a time and
+    // reports {ts:1970-01-01T00:00:00Z,dur:1704067200000000001}; Rust
+    // reports no span (see DIVERGENCES.md).
+    g.db(&["create", "-q", "-orderby", "ts", "nullmax"]);
+    g.load("nullmax", "{ts:2024-01-01T00:00:00Z}\n{ts:null}\n");
+    assert_eq!(
+        g.lines("from nullmax:objects | values max"),
+        ["null"],
+        "nullmax's object has a null max"
+    );
     let root = g.root();
     for (t, span) in [
         (
@@ -794,6 +947,7 @@ fn table_stats() {
         ),
         ("n", None),
         ("plain", None),
+        ("nullmax", None),
     ] {
         let table = root.open_table(root.table_id(t).unwrap()).unwrap();
         let branch = table.open_branch_by_name("main").unwrap();
