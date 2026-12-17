@@ -8,5 +8,6 @@ pub mod encoder;
 mod writer;
 
 pub use writer::{
-    ColumnWriter, DEFAULT_FRAME_CAP, RowWriter, Writer, WriterOpts, new_writer, write_column_frame,
+    ColumnWriter, DEFAULT_FRAME_CAP, EncodedFrame, RowWriter, Writer, WriterOpts, encode_frame,
+    new_writer, write_column_frame,
 };

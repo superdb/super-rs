@@ -160,15 +160,24 @@ impl<W: Write> ColumnWriter<W> {
         if vec.is_empty() {
             return Ok(());
         }
-        // The fused type of just the frame, which is fused into the super
-        // frame's.
-        let fused = self.fuser.fuse_vecs_standalone(&vec.values)?;
-        let (enc, header) = write_column_frame(&mut self.writer, &vec, fused.as_ref())?;
+        self.write_encoded(encode_frame(&vec)?)
+    }
+
+    /// Writes a frame [`encode_frame`] encoded, which may have been on
+    /// another thread, after the frames written so far, ending the frame
+    /// of any values pushed first.  (Go's `pushFrame` after it encodes.)
+    pub fn write_encoded(&mut self, frame: EncodedFrame) -> superdb::Result<()> {
+        if !self.dynamic.is_empty() {
+            self.push_frame()?;
+        }
+        self.writer.write_all(&frame.bytes)?;
         let zone_maps = &mut self.zone_maps;
-        enc.stats(&mut |path, min, max| zone_maps.collect(path, min, max));
+        frame
+            .encoder
+            .stats(&mut |path, min, max| zone_maps.collect(path, min, max));
         self.zone_maps.end_frame(self.size);
-        self.size += header.frame_size;
-        if let Some(t) = &fused {
+        self.size += frame.bytes.len() as u64;
+        if let Some(t) = &frame.fused {
             self.fuser.fuse(t)?;
         }
         Ok(())
@@ -198,6 +207,32 @@ impl<W: Write> ColumnWriter<W> {
         write_column_frame(&mut out, &vec, Some(&fused))?;
         Ok(out)
     }
+}
+
+/// A column frame encoded by [`encode_frame`], for
+/// [`ColumnWriter::write_encoded`] to write.
+pub struct EncodedFrame {
+    bytes: Vec<u8>,
+    /// The fused type of the frame's values, in a context of its own.
+    fused: Option<Type>,
+    encoder: DynamicEncoder,
+}
+
+/// Encodes the values of `vec` (as [`crate::vbuild::DynamicBuilder`]
+/// builds them) as a column frame, for [`ColumnWriter::write_encoded`].
+/// It needs no writer, so frames can be encoded on other threads and
+/// written in order.
+pub fn encode_frame(vec: &Dynamic) -> superdb::Result<EncodedFrame> {
+    // The fused type of just the frame, which the writer fuses into the
+    // super frame's.
+    let fused = TypeFuser::new(&Context::new()).fuse_vecs_standalone(&vec.values)?;
+    let mut bytes = Vec::new();
+    let (encoder, _) = write_column_frame(&mut bytes, vec, fused.as_ref())?;
+    Ok(EncodedFrame {
+        bytes,
+        fused,
+        encoder,
+    })
 }
 
 /// Go's `writeColumnFrame`: encodes `vec`, whose fused type is `fused`, as
