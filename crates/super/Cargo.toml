@@ -13,12 +13,17 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+serde_json = "1"
 superdb = { path = "../superdb" }
+superdb-client = { path = "../superdb-client" }
 superdb-compiler = { path = "../superdb-compiler" }
 superdb-dag = { path = "../superdb-dag" }
+superdb-db = { path = "../superdb-db" }
 superdb-runtime = { path = "../superdb-runtime" }
 superdb-sio = { path = "../superdb-sio" }
 superdb-vector = { path = "../superdb-vector" }
+# super db manage's YAML configuration.
+yaml-rust2 = "0.10"
 
 [dev-dependencies]
 libc = "0.2"
