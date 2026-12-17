@@ -2922,15 +2922,13 @@ differences.
 
 - What: `super` optimizes a query with parallelism 1, so its DAG has no
   scatter.  Go uses the number of CPUs (`runtime.GOMAXPROCS`).
-  `super compile -P n` still parallelizes as Go does.  The same goes
-  for queries against a database (the default parallelism of
-  `Compiler::new_query`) and for delete-where, whose deleter Go
-  replicates once per CPU and Rust once.
-- Why: the Rust runtime has no scatter operator yet.  Query results are
-  the same, except for the order of values where Go's own order varies
-  from run to run.
-- Where: `crates/super/src/query.rs` and `crates/superdb-db/src/exec/mod.rs`
-  (`PARALLELISM`).
+  `super compile -P n` still parallelizes as Go does.  Queries against
+  a database (the default parallelism of `Compiler::new_query`) and
+  delete-where use the number of CPUs, as in Go.
+- Why: not yet switched over; the runtime runs scatter since P4-4a.
+  Query results are the same, except for the order of values where
+  Go's own order varies from run to run.
+- Where: `crates/super/src/query.rs` (`PARALLELISM`).
 
 ## super: -color applies only to JSON output
 
@@ -3787,17 +3785,16 @@ differences.
   `bsup_option_in_named_union_matches_sup` in
   `crates/super/tests/bsup_pushdown.rs`.  Not fixed in Go.
 
-## BSUP loader: ref vectors unsupported
+## dev vector copy: only the first frame is copied (Go bug, fixed in Rust)
 
-- What: the Rust vector crate has no ref vector yet, so loading a
-  column frame with a ref type fails with "not yet supported by the
-  Rust runtime: vectors of ref types (the BSUP loader)" where Go loads
-  it.  (Before the loader, the runtime panicked on these values in
-  its value builder.)  A projection that leaves out the ref fields,
-  like `count()`, still works.
-- Why: a gap in the port's vectors, not a choice; it goes away when
-  ref vectors are ported.
-- Where: `crates/superdb-vector/src/loader.rs` (`Shadow::Ref`).
+- What: `super dev vector copy` means to copy a BSUP file of column
+  frames through the frame loader, but Go's (`cmd/super/dev/vector/
+  copy/command.go`) reads only the file's first frame, so a file of
+  25000 values in frames of 10000 copies 10000 values.  Rust copies
+  every frame.  As in Go, a file whose first frame isn't a column
+  frame (or that has no frames) fails with "input not in BSUP column
+  form"; so does a later row frame.
+- Where: `crates/super/src/dev.rs` (`copy_vectors`).
 
 ## db: `from :branches` fails while a table is dropped (Go bug, fixed in Rust)
 

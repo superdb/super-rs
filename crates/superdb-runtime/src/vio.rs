@@ -76,3 +76,22 @@ pub fn copy(dst: &mut dyn Pusher, src: &mut dyn Puller) -> Result<()> {
         }
     }
 }
+
+/// A puller that several pullers share, e.g., the paths of a scatter,
+/// which take turns pulling it (Go shares the `vio.Puller` itself, which
+/// its parent locks, as the slicer does).
+#[derive(Clone)]
+pub struct SharedPuller(std::sync::Arc<std::sync::Mutex<BoxPuller>>);
+
+impl SharedPuller {
+    /// Shares `p`.
+    pub fn new(p: BoxPuller) -> SharedPuller {
+        SharedPuller(std::sync::Arc::new(std::sync::Mutex::new(p)))
+    }
+}
+
+impl Puller for SharedPuller {
+    fn pull(&mut self, done: bool) -> Result<Option<Any>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).pull(done)
+    }
+}

@@ -1,0 +1,109 @@
+//! Tests of the database operators that Go's `super db` can't show: which
+//! frames a lookup reads (Go's `runtime/op/lookup_test.go`).
+
+use std::sync::Arc;
+
+use superdb::Value;
+use superdb_compiler::optimizer::sortkey::SortKey;
+use superdb_dag::Which;
+use superdb_runtime::context::Context;
+use superdb_runtime::vio::VecPuller;
+use superdb_vector::from_values;
+
+use super::lookup::Lookup;
+use crate::storage::{Engine, FileSystem, Uri};
+use crate::{Root, Table};
+
+/// Loads the rows `{k:<key>,content:<msg>}` into `table` as one commit.
+fn load_rows(table: &Table, rows: &[(String, String)]) {
+    let rctx = Context::new(superdb::Context::new());
+    let vals: Vec<Value> = rows
+        .iter()
+        .map(|(k, msg)| {
+            superdb::sup::parse_value(&rctx.sctx, &format!("{{k:{k:?},content:{msg:?}}}")).unwrap()
+        })
+        .collect();
+    let mut p = VecPuller::new(from_values(&rctx.sctx, &vals).into_iter().collect());
+    table
+        .open_branch_by_name("main")
+        .unwrap()
+        .load(&rctx, &mut p, "", "", "")
+        .unwrap();
+}
+
+fn key(n: usize) -> String {
+    format!("k{n:05}")
+}
+
+#[test]
+fn lookup_reads_only_candidate_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine: Arc<dyn Engine> = Arc::new(FileSystem::new());
+    let root = Root::create(engine, Uri::parse(dir.path().to_str().unwrap()).unwrap()).unwrap();
+    let keys = vec![SortKey::new(Which::Asc, vec!["k".to_string()])];
+    let table = root
+        .create_table("msgs", keys, 0, 100, None, false)
+        .unwrap();
+    // Three commits of 1000 rows each, whose keys interleave, so each
+    // object spans the same key range in 10 frames of 100 rows.
+    for c in 0..3 {
+        let rows: Vec<(String, String)> = (0..1000)
+            .map(|i| 3 * i + c)
+            .map(|n| (key(n), format!("message {n}")))
+            .collect();
+        load_rows(&table, &rows);
+    }
+    let rctx = Context::new(superdb::Context::new());
+    let new_lookup = || {
+        let commit = table.lookup_branch_by_name("main").unwrap().commit;
+        Lookup::new(&rctx, table.clone(), commit, vec!["k".to_string()])
+    };
+    let lookup = new_lookup();
+    let get = |lookup: &Lookup, keys: &[String]| -> Vec<Option<String>> {
+        let keys: Vec<Value> = keys.iter().map(|k| Value::String(k.clone())).collect();
+        lookup
+            .get(&keys)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.map(|v| superdb::sup::format_value(&v)))
+            .collect()
+    };
+
+    // A key is found by reading at most one candidate frame from each of
+    // the three objects whose key range holds it.
+    let rows = get(&lookup, &[key(7)]);
+    assert_eq!(
+        rows[0].as_deref(),
+        Some(r#"{k:"k00007",content:"message 7"}"#)
+    );
+    assert!(lookup.frames_read() <= 3, "{}", lookup.frames_read());
+    let read = lookup.frames_read();
+
+    // A resolved key and a key outside every object's key range read
+    // nothing more.
+    let rows = get(&lookup, &[key(7), "zzz".to_string()]);
+    assert!(rows[0].is_some());
+    assert_eq!(rows[1], None);
+    assert_eq!(lookup.frames_read(), read);
+
+    // A key in range that isn't in the table is resolved once.
+    assert_eq!(get(&lookup, &["k00007x".to_string()]), [None]);
+    let read = lookup.frames_read();
+    get(&lookup, &["k00007x".to_string()]);
+    assert_eq!(lookup.frames_read(), read);
+
+    // Looking up every key reads each of the 30 frames exactly once.
+    let all: Vec<String> = (0..3000).map(key).collect();
+    for (n, row) in get(&lookup, &all).iter().enumerate() {
+        assert!(row.is_some(), "{}", key(n));
+    }
+    assert_eq!(lookup.frames_read(), 30);
+
+    // The row of the most recently written object wins.
+    load_rows(&table, &[(key(7), "new".to_string())]);
+    let lookup = new_lookup();
+    assert_eq!(
+        get(&lookup, &[key(7)])[0].as_deref(),
+        Some(r#"{k:"k00007",content:"new"}"#)
+    );
+}
