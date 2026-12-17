@@ -17,17 +17,19 @@ use superdb_runtime::bsupio::{Pushdown, Reader};
 use superdb_runtime::context::Context;
 use superdb_runtime::error::{Error as RtError, Result as RtResult};
 use superdb_runtime::expr::BoxEval;
-use superdb_runtime::op::Merge;
 use superdb_runtime::op::filter::apply_mask;
 use superdb_runtime::vio::{BoxPuller, Puller};
 use superdb_vector::Any;
 
 use crate::data::{Object, Partition};
+use crate::extent::ValueCompare;
 use crate::storage;
 use crate::table::Table;
-use crate::writer::sort_comparator;
+use crate::writer::{new_sort_key_expr, sort_comparator};
+use superdb_dag::Which;
 
 use super::lister::one_value;
+use super::merge::{ObjectMerge, Open, PrimaryKey, Source};
 
 /// A filter applied to the values of each object scanned (Go's
 /// `FilterFactory`, which makes an evaluator per object scanner since
@@ -145,7 +147,9 @@ pub(crate) fn new_scanner(
 }
 
 /// Go's `newObjectsScanner`: the values of `objects`, merged on the
-/// table's sort key if there are more than one.
+/// table's sort key if there are more than one.  Go merges them with a
+/// goroutine per object; here they're merged on the caller's thread, each
+/// opened only when its values may come next (see [`ObjectMerge`]).
 pub(crate) fn new_objects_scanner(
     rctx: &Arc<Context>,
     table: &Table,
@@ -153,22 +157,51 @@ pub(crate) fn new_objects_scanner(
     pushdown: &Pushdown,
     filter: Option<&Filter>,
 ) -> RtResult<BoxPuller> {
-    let mut pullers = Vec::with_capacity(objects.len());
-    for o in objects {
+    let scanner = |o: &Object| -> RtResult<BoxPuller> {
         let reader = object_reader(rctx, table, o, pushdown.clone())?;
-        pullers.push(match filter {
+        Ok(match filter {
             Some(f) => Box::new(FilterScanner {
                 reader: Some(reader),
                 filter: f.clone(),
-            }) as BoxPuller,
+            }),
             None => reader,
-        });
+        })
+    };
+    if let [o] = objects {
+        return scanner(o);
     }
-    if pullers.len() == 1 {
-        return Ok(pullers.pop().expect("one puller"));
-    }
-    let cmp = sort_comparator(rctx, &table.config.sort_keys);
-    Ok(Box::new(Merge::new(rctx, pullers, cmp)))
+    let keys = &table.config.sort_keys;
+    let primary = keys.first().map(|k| PrimaryKey {
+        eval: new_sort_key_expr(rctx, &k.path),
+        cmp: ValueCompare::nulls_max(k.order),
+        more: keys.len() > 1,
+    });
+    let order = keys.first().map(|k| k.order);
+    let sources = objects
+        .iter()
+        .map(|o| {
+            let (rctx, table, o, pushdown) =
+                (rctx.clone(), table.clone(), o.clone(), pushdown.clone());
+            let filter = filter.cloned();
+            let first = order.map(|order| match order {
+                Which::Asc => o.min.clone(),
+                Which::Desc => o.max.clone(),
+            });
+            let open: Open = Box::new(move || {
+                let reader = object_reader(&rctx, &table, &o, pushdown)?;
+                Ok(match filter {
+                    Some(f) => Box::new(FilterScanner {
+                        reader: Some(reader),
+                        filter: f,
+                    }) as BoxPuller,
+                    None => reader,
+                })
+            });
+            Source { first, open }
+        })
+        .collect();
+    let cmp = sort_comparator(rctx, keys);
+    Ok(Box::new(ObjectMerge::new(rctx, sources, cmp, primary)))
 }
 
 /// Go's `Table.NewReader`: a reader of the values of `object` with

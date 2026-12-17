@@ -239,15 +239,16 @@ impl Builder {
         let parent = parent.ok_or_else(|| {
             Error::new("internal error: scatter operator requires a single parent")
         })?;
-        let mut parent = Some(parent);
-        let shared = (scatter.paths.len() > 1)
-            .then(|| crate::vio::SharedPuller::new(parent.take().expect("a parent")));
+        let parents: Vec<BoxPuller> = if scatter.paths.len() > 1 {
+            crate::vio::SharedPuller::new(parent, scatter.paths.len())
+                .into_iter()
+                .map(|p| Box::new(p) as BoxPuller)
+                .collect()
+        } else {
+            vec![parent]
+        };
         let mut exits = Vec::new();
-        for seq in &scatter.paths {
-            let p: BoxPuller = match &shared {
-                Some(s) => Box::new(s.clone()),
-                None => parent.take().expect("one path"),
-            };
+        for (seq, p) in scatter.paths.iter().zip(parents) {
             exits.extend(self.compile_seq(seq, vec![p])?);
         }
         Ok(exits)

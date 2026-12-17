@@ -3785,6 +3785,18 @@ differences.
   `bsup_option_in_named_union_matches_sup` in
   `crates/super/tests/bsup_pushdown.rs`.  Not fixed in Go.
 
+## db: a table scan in unnest's `into` panics Go (Go bug, not in Rust)
+
+- What: `values {a:[1,2]} | unnest a into (from t)` against a database
+  panics Go with "internal error: table scan cannot have a parent
+  operator": rungen returns that error for the table scan, but
+  `compileVamSubquery` runs the subquery's compile in a function that
+  panics on an error.  Rust returns the error from the query.
+- Where: `crates/superdb-db/src/ops/mod.rs` (the TableScan case of
+  `compile_op`); tested by `unnest_into_table_scan_errors` in
+  `crates/superdb-db/tests/go_ops.rs`.  Go's
+  `compiler/rungen/vexpr.go` (`compileVamSubquery`).
+
 ## dev vector copy: only the first frame is copied (Go bug, fixed in Rust)
 
 - What: `super dev vector copy` means to copy a BSUP file of column

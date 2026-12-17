@@ -23,6 +23,7 @@
 mod deleter;
 mod lister;
 mod lookup;
+mod merge;
 mod meta;
 mod put;
 mod scanner;

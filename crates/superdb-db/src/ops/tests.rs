@@ -11,6 +11,7 @@ use superdb_runtime::vio::VecPuller;
 use superdb_vector::from_values;
 
 use super::lookup::Lookup;
+use crate::commits::View;
 use crate::storage::{Engine, FileSystem, Uri};
 use crate::{Root, Table};
 
@@ -106,4 +107,55 @@ fn lookup_reads_only_candidate_frames() {
         get(&lookup, &[key(7)])[0].as_deref(),
         Some(r#"{k:"k00007",content:"new"}"#)
     );
+}
+
+/// A partition of more objects than a process may have threads or open
+/// files (as compaction or a lister of overlapping objects gives the
+/// scanner): the merge runs on one thread and holds few objects open.
+#[test]
+fn scan_of_many_overlapping_objects() {
+    let mock = crate::storage::MockEngine::new();
+    let engine: Arc<dyn Engine> = Arc::new(mock.clone());
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let keys = vec![SortKey::new(Which::Asc, vec!["x".to_string()])];
+    let table = root.create_table("t", keys, 1, 1, None, false).unwrap();
+    // Unsorted input, a value at a time, makes an object of each value,
+    // five to a key.
+    let n = 5000;
+    let rctx = Context::new(superdb::Context::new());
+    let vecs: Vec<_> = (0..n)
+        .map(|i| {
+            let x = (i * 7919) % 1000;
+            let v = superdb::sup::parse_value(&rctx.sctx, &format!("{{x:{x},i:{i}}}")).unwrap();
+            from_values(&rctx.sctx, &[v]).unwrap()
+        })
+        .collect();
+    table
+        .open_branch_by_name("main")
+        .unwrap()
+        .load(&rctx, &mut VecPuller::new(vecs), "", "", "")
+        .unwrap();
+    let tip = table.lookup_branch_by_name("main").unwrap().commit;
+    let mut objects = crate::commits::to_objects(&table.snapshot(tip).unwrap().select_all());
+    crate::data::lister_order(&mut objects, Some(Which::Asc));
+    assert_eq!(objects.len(), n);
+    let mut scan =
+        super::scanner::new_objects_scanner(&rctx, &table, &objects, &Default::default(), None)
+            .unwrap();
+    let mut got = Vec::new();
+    while let Some(vec) = scan.pull(false).unwrap() {
+        got.extend(superdb_vector::to_values(&vec).unwrap());
+    }
+    assert_eq!(got.len(), n);
+    let xs: Vec<i64> = got
+        .iter()
+        .map(|v| match v.field("x") {
+            Some(Value::Int64(x)) => *x,
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    assert!(xs.windows(2).all(|w| w[0] <= w[1]));
+    // The objects of one key at most, plus those of the next.
+    let open = mock.max_open_readers();
+    assert!(open <= 10, "{open} objects open at once");
 }

@@ -976,6 +976,8 @@ fn retype(vec: &Any, typ: &Type) -> Any {
     let vec = vunder(vec);
     match typ {
         Type::Named(n) => Named::new(typ.clone(), retype(vec, n.inner())).into(),
+        // A ref vector is a named vector of the ref type.
+        Type::Ref(r) => Named::new(typ.clone(), retype(vec, &r.1)).into(),
         _ => vec.clone(),
     }
 }

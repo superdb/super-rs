@@ -623,6 +623,79 @@ fn queries_match_go() {
     );
 }
 
+/// Scans that merge many overlapping objects (random keys, ascending,
+/// descending and on two keys) give Go's values in Go's order at every
+/// parallelism.
+#[test]
+fn sorted_merges_match_go() {
+    let Some(bin) = go_super() else { return };
+    let go = Go::new(bin);
+    let g = go.lake("g");
+    for (t, key) in [("a", "x:asc"), ("d", "x:desc"), ("m", "a:asc,b:desc")] {
+        g.db(&[
+            "create",
+            "-q",
+            "-objectcap",
+            "5",
+            "-framecap",
+            "2",
+            "-orderby",
+            key,
+            t,
+        ]);
+    }
+    let mut seed = 12345u64;
+    let mut rnd = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for k in 0..25 {
+        let (mut s, mut m) = (String::new(), String::new());
+        for i in 0..12 {
+            let base = if k % 3 == 0 { 0 } else { k * 7 };
+            let x = base + rnd(60);
+            s.push_str(&format!("{{x:{x},k:{k},i:{i}}} "));
+            m.push_str(&format!("{{a:{},b:{},k:{k},i:{i}}} ", rnd(5), rnd(5)));
+        }
+        g.load("a", &s);
+        g.load("d", &s);
+        g.load("m", &m);
+    }
+    let root = g.root();
+    let mut bad = Vec::new();
+    for q in [
+        "from a",
+        "from d",
+        "from m",
+        "from a | x > 50",
+        "from d | x < 70",
+        "from a | head 17",
+        "from d | head 23",
+        "from a | tail 9",
+        "from d | tail 31",
+        "from a | x > 20 | head 5",
+        "from m | head 13",
+        "from a | skip 30 | head 4",
+        "from a:partitions | values {min,max,n:len(objects)}",
+    ] {
+        let want = g.run(q).masked();
+        for p in [1, 2, 4, 8] {
+            let got = rust_run(&root, q, p).masked();
+            if got != want {
+                bad.push(format!("{q} (-P {p}):\n  go:   {want:?}\n  rust: {got:?}"));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} mismatches:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
 /// The filters that prune give the values a scan without pruning gives
 /// (Go's `super` on a dump of the table).
 #[test]
@@ -745,6 +818,38 @@ fn writes_match_go() {
     assert_eq!(g.state(), r.state());
 }
 
+/// Loads into tables whose type has a ref (alone and in a union), which
+/// cast the loaded values to it.
+#[test]
+fn ref_typed_tables_match_go() {
+    let Some(bin) = go_super() else { return };
+    let go = Go::new(bin);
+    let g = go.lake("g");
+    g.db(&["create", "-q", "-orderby", "id", "users"]);
+    let u = g
+        .lines("from :tables | where name=='users' | values id")
+        .remove(0);
+    let u = u.trim_matches('"');
+    for (t, author) in [
+        ("posts", format!("ref({u},int64)")),
+        ("posts2", format!("ref({u},int64)|null")),
+    ] {
+        let ty = format!("{{id:int64,author:{author}}}");
+        g.db(&["create", "-q", "-orderby", "id", "-type", &ty, t]);
+    }
+    let r = g.copy("r");
+    for q in [
+        "values {id:1,author:7} | load posts",
+        "values {id:2,author:'8'} | load posts",
+        "from posts | values {author, t:typeof(author)}",
+        "values {id:1,author:7},{id:2,author:null} | load posts2",
+        "from posts2 | values {author, t:typeof(author)}",
+    ] {
+        assert_eq!(r.rust(q, 1).masked(), g.run(q).masked(), "{q}");
+    }
+    assert_eq!(g.state(), r.state());
+}
+
 /// A ref to a dropped table derefs to an error, and deref needs a
 /// database.
 #[test]
@@ -769,6 +874,22 @@ fn deref_errors_match_go() {
     let rctx = Context::new(superdb::Context::new());
     let mut rq: Box<dyn Puller> = comp.new_query(&rctx, &ast, 1).unwrap();
     assert_eq!(drain(&mut *rq), go.query(&q));
+}
+
+/// A table scan in a subquery of unnest's `into`, which Go's rungen
+/// panics on, is an error (port/DIVERGENCES.md).
+#[test]
+fn unnest_into_table_scan_errors() {
+    let Some(bin) = go_super() else { return };
+    let go = Go::new(bin);
+    let g = go.lake("g");
+    g.db(&["create", "-q", "-orderby", "x", "t"]);
+    g.load("t", "{x:1}");
+    let got = g.rust("values {a:[1,2]} | unnest a into (from t)", 1);
+    assert_eq!(
+        got.err.as_deref(),
+        Some("internal error: table scan cannot have a parent operator")
+    );
 }
 
 /// Delete-where on twin lakes: Go's `super db delete -where` and Rust's
