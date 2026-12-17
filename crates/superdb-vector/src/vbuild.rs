@@ -199,7 +199,11 @@ fn push_down(vec: &Any) -> Any {
             Any::NoRip(r) => r.any.clone(),
             Any::View(v) if pushes_view(&v.any) => push_view_or_const(&vec),
             Any::View(v) => pick(&v.any, &v.index),
-            Any::Const(c) if pushes_view(&c.any) => push_view_or_const(&vec),
+            // push_view_or_const leaves a constant option as it is (Go's
+            // option builder would panic on it), so it's picked below.
+            Any::Const(c) if pushes_view(&c.any) && !matches!(c.any, Any::Option(_)) => {
+                push_view_or_const(&vec)
+            }
             Any::Const(c) => pick(&c.any, &vec![0; c.len as usize]),
             Any::Dict(d) => {
                 let index: Vec<u32> = d.index.iter().map(|&i| u32::from(i)).collect();
@@ -257,14 +261,16 @@ fn flat_values<'a, E: Clone>(vec: &'a Any, values_of: ValuesOf<E>) -> Cow<'a, [E
 /// The values of a plain vector of a primitive type.
 type ValuesOf<E> = for<'a> fn(&'a Any) -> Cow<'a, [E]>;
 
-/// A float keyed as Go's `map[float64]` keys it: by value, with 0 and -0
-/// the same and every NaN different.
+/// A float keyed as Go's `map[float64]` keys it, with every NaN different,
+/// except that 0 and -0 are different keys: Go's are the same, so its
+/// constant and dict writers turn -0 into 0 (port/DIVERGENCES.md, "vbuild:
+/// -0 becomes 0").
 #[derive(Clone, Copy, Debug)]
 struct FloatKey(f64);
 
 impl PartialEq for FloatKey {
     fn eq(&self, other: &FloatKey) -> bool {
-        self.0 == other.0
+        !self.0.is_nan() && self.0.to_bits() == other.0.to_bits()
     }
 }
 
@@ -272,10 +278,8 @@ impl Eq for FloatKey {}
 
 impl Hash for FloatKey {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        // 0 and -0 hash alike; a NaN is equal to nothing, so its hash
-        // doesn't matter.
-        let v = if self.0 == 0.0 { 0.0 } else { self.0 };
-        v.to_bits().hash(h)
+        // A NaN is equal to nothing, so its hash doesn't matter.
+        self.0.to_bits().hash(h)
     }
 }
 
@@ -530,7 +534,7 @@ impl BytesBuilder {
         match state {
             Bytesish::Const { mut val, len } => {
                 if let Any::Const(c) = vec {
-                    let t = bytes_table_of(&c.any);
+                    let t = bytes_table_of_any(&c.any);
                     let v = t.bytes(0);
                     if val.is_none() {
                         val = Some(v.to_vec());
@@ -579,7 +583,7 @@ impl BytesBuilder {
                 };
                 match vec {
                     Any::Const(c) => {
-                        let t = bytes_table_of(&c.any);
+                        let t = bytes_table_of_any(&c.any);
                         if let Some(idx) = entry(&mut dict, t.bytes(0), c.len) {
                             index.resize(index.len() + c.len as usize, idx);
                             return Bytesish::Dict {
@@ -591,7 +595,7 @@ impl BytesBuilder {
                         }
                     }
                     Any::Dict(d) => {
-                        let t = bytes_table_of(&d.any);
+                        let t = bytes_table_of_any(&d.any);
                         let mut remap = Vec::with_capacity(t.len() as usize);
                         let mut ok = true;
                         for i in 0..t.len() {
