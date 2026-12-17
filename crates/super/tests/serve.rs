@@ -854,21 +854,23 @@ fn parse_responses(mut buf: &[u8]) -> Vec<Response> {
 #[test]
 fn unmarshal_reads_only_the_first_value() {
     let s = Server::start(&rust_super(), &[]);
-    let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    let c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     // The first value, then a megabyte of others, and then the body
     // stalls with most of it unsent.  (A body that stalls right after
     // the first value gets no response from Go either: its reader reads
     // ahead.)
-    write!(
-        c,
-        "POST /query HTTP/1.1\r\nHost: x\r\nAccept: application/x-sup\r\nContent-Length: 200000000\r\n\r\n{{query:\"values 1\"}}\n"
-    )
-    .unwrap();
-    c.write_all(&b"{x:1}\n".repeat(1 << 18)).unwrap();
+    let mut body = b"{query:\"values 1\"}\n".to_vec();
+    body.extend(b"{x:1}\n".repeat(1 << 18));
+    let writer = send_partial_body(
+        &c,
+        "POST /query HTTP/1.1\r\nHost: x\r\nAccept: application/x-sup\r\n",
+        body,
+    );
     let mut buf = Vec::new();
-    c.read_to_end(&mut buf)
+    (&c).read_to_end(&mut buf)
         .expect("a response before the body ends");
+    writer.join().unwrap();
     let res = parse_response(&buf);
     assert_eq!(res.status, 200, "{res:?}");
     assert_eq!(res.body, b"1\n", "{res:?}");
@@ -882,11 +884,19 @@ fn unmarshal_reads_only_the_first_value() {
 fn unread_bodies_and_keep_alive() {
     let s = Server::start(&rust_super(), &[]);
     let exchange = |reqs: &[u8]| -> Vec<Response> {
-        let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+        let c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        c.write_all(reqs).unwrap();
+        // The requests go from a thread of their own, whose write errors
+        // are ignored: the server may close the connection before it
+        // reads them all.
+        let mut w = c.try_clone().unwrap();
+        let reqs = reqs.to_vec();
+        let writer = std::thread::spawn(move || {
+            let _ = w.write_all(&reqs);
+        });
         let mut buf = Vec::new();
-        c.read_to_end(&mut buf).unwrap();
+        (&c).read_to_end(&mut buf).unwrap();
+        writer.join().unwrap();
         parse_responses(&buf)
     };
     let get = |path: &str, body: &[u8], last: bool| -> Vec<u8> {
@@ -926,4 +936,57 @@ fn unread_bodies_and_keep_alive() {
     let res = exchange(&[chunked(300 << 10), get("/status", b"", true)].concat());
     assert_eq!(res.len(), 1, "{res:?}");
     assert_eq!(res[0].header("connection"), Some("close"), "{res:?}");
+}
+
+/// Sends a request on `c` with a `Content-Length` far beyond `body`,
+/// which is all of the body it sends, and that from a thread of its own
+/// whose write errors are ignored: the server stops reading the body
+/// when it has what it needs, and may close the connection.
+fn send_partial_body(c: &TcpStream, head: &str, body: Vec<u8>) -> std::thread::JoinHandle<()> {
+    let mut w = c.try_clone().unwrap();
+    write!(w, "{head}Content-Length: 200000000\r\n\r\n").unwrap();
+    std::thread::spawn(move || {
+        let _ = w.write_all(&body);
+    })
+}
+
+/// A response the server closes its connection after, with request body
+/// it never read, reaches the client whole.  Closing a socket with
+/// unread input sends a RST, which discards whatever of the response
+/// the kernel hasn't delivered (on Linux, what's still in the server's
+/// send queue; on macOS, also what the client hasn't read), so the
+/// server shuts down its write side and drains its input for a while
+/// before closing, as Go's net/http does (`closeWriteAndWait`).  The
+/// response here is megabytes, so some of it is still queued when the
+/// server is done writing.
+#[test]
+fn response_survives_close_with_unread_input() {
+    let (s, _) = join_server(&[], 1500);
+    let c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let q = r#"{"query":"select x.a from j as x join j as y on x.a = y.a"}"#;
+    let mut body = format!("{q}\n").into_bytes();
+    body.extend(b"{x:1}\n".repeat(1 << 18));
+    let writer = send_partial_body(
+        &c,
+        "POST /query HTTP/1.1\r\nHost: x\r\nAccept: application/x-sup\r\n",
+        body,
+    );
+    // The client reads slowly, so the response backs up in the server's
+    // send queue.
+    let mut buf = Vec::new();
+    let mut chunk = vec![0; 16 << 10];
+    loop {
+        std::thread::sleep(Duration::from_millis(2));
+        match (&c).read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => panic!("after {} bytes: {e}", buf.len()),
+        }
+    }
+    let res = parse_response(&buf);
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("connection"), Some("close"));
+    assert_eq!(res.body.len(), 1500 * 1500 * "{a:1}\n".len());
+    writer.join().unwrap();
 }

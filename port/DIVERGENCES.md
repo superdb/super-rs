@@ -4211,3 +4211,14 @@ differences.
   `Connection: close`.  Go writes only those headers.  Rust's server
   (hyper) also adds `Date` and `Content-Length`.
 - Where: `crates/superdb-service/src/server.rs` (`bad_request`).
+
+## service: a lingering close reads and ends when the client closes
+
+- What: when a connection closes after a request whose body wasn't all
+  read, both servers shut down the write side and wait up to 500 ms
+  before the full close, so that a RST doesn't discard the end of the
+  response.  Go's `closeWriteAndWait` sleeps the whole 500 ms.  Rust
+  reads and discards the client's input meanwhile, and closes as soon
+  as the client does.
+- Where: `crates/superdb-service/src/server.rs` (`Linger`); Go's
+  `net/http/server.go` (`closeWriteAndWait`, `rstAvoidanceDelay`).

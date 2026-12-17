@@ -1,7 +1,9 @@
 //! Listening and serving (Go's `pkg/httpd`).
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::Core;
@@ -101,15 +103,20 @@ impl Server {
                 _ = stop.wait_for(|v| *v) => break,
             };
             let router = router.clone();
+            // Set when a request's body is left unread, so the connection
+            // closes after its response, lingering (see Linger).
+            let linger = Arc::new(AtomicBool::new(false));
+            let lingers = linger.clone();
             let svc = hyper::service::service_fn(move |req: hyper::Request<_>| {
                 // Go's net/http rejects a request whose path has a bad
                 // escape before any handler sees it.
                 if !valid_escapes(req.uri().path()) {
+                    lingers.store(true, Ordering::Relaxed);
                     return futures_util::future::Either::Left(std::future::ready(Ok(
                         bad_request(),
                     )));
                 }
-                let unread = Arc::new(Unread::default());
+                let unread = Arc::new(Unread::new(lingers.clone()));
                 let mut req = req.map(|b| DrainBody::new(b, unread.clone()));
                 req.extensions_mut()
                     .insert(axum::extract::ConnectInfo(remote));
@@ -133,7 +140,10 @@ impl Server {
             // "Content-Type"), which scripts grep for.
             let conn = hyper::server::conn::http1::Builder::new()
                 .title_case_headers(true)
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc);
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(Linger::new(stream, linger)),
+                    svc,
+                );
             let conn = graceful.watch(conn);
             let logger = self.logger.clone();
             while conns.try_join_next().is_some() {}
@@ -207,6 +217,121 @@ fn sort_headers<B>(mut res: hyper::Response<B>) -> hyper::Response<B> {
     res
 }
 
+/// How long a connection closed with request input unread waits for the
+/// client to finish reading before it closes (Go's net/http
+/// `rstAvoidanceDelay`).
+const RST_AVOIDANCE_DELAY: Duration = Duration::from_millis(500);
+
+/// A connection that, closed after a request whose body wasn't all read,
+/// closes the way Go's net/http does (`closeWriteAndWait`): it shuts down
+/// its write side, sending a FIN after the response, and then waits up
+/// to [`RST_AVOIDANCE_DELAY`] before it closes, reading and discarding
+/// what the client sends and stopping early when the client closes.
+/// Closing a socket with unread input sends a RST, which discards
+/// whatever of the response the kernel hasn't delivered (on macOS, even
+/// what's in the client's receive buffer), so the client would get a
+/// reset instead of the end of the response.  (Go only sleeps; reading
+/// lets the client's writes finish, and ends the wait when it closes.)
+struct Linger {
+    inner: tokio::net::TcpStream,
+    /// Set when the close should linger.
+    linger: Arc<AtomicBool>,
+    /// The deadline of the wait, once it has started.
+    wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// The write side is shut down.
+    write_shut: bool,
+}
+
+impl Linger {
+    fn new(inner: tokio::net::TcpStream, linger: Arc<AtomicBool>) -> Linger {
+        Linger {
+            inner,
+            linger,
+            wait: None,
+            write_shut: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for Linger {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Linger {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    /// hyper's last call on a connection it closes.
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if !this.write_shut {
+            let res = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_shutdown(cx));
+            this.write_shut = true;
+            if res.is_err() || !this.linger.load(Ordering::Relaxed) {
+                return Poll::Ready(res);
+            }
+        }
+        if !this.linger.load(Ordering::Relaxed) {
+            return Poll::Ready(Ok(()));
+        }
+        let wait = this
+            .wait
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(RST_AVOIDANCE_DELAY)));
+        let mut scratch = [0u8; 16 << 10];
+        loop {
+            let mut buf = tokio::io::ReadBuf::new(&mut scratch);
+            match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut this.inner), cx, &mut buf)
+            {
+                // The client closed (or the connection failed): no more
+                // input can arrive to trigger a RST.
+                Poll::Ready(Ok(())) if buf.filled().is_empty() => return Poll::Ready(Ok(())),
+                Poll::Ready(Err(_)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(())) => continue,
+                Poll::Pending => {
+                    return match wait.as_mut().poll(cx) {
+                        Poll::Ready(()) => Poll::Ready(Ok(())),
+                        Poll::Pending => Poll::Pending,
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// Whether every `%` in `path` starts an escape of two hex digits (Go's
 /// `url.ParseRequestURI` fails otherwise).
 fn valid_escapes(path: &str) -> bool {
@@ -238,9 +363,11 @@ const MAX_DRAIN: usize = 256 << 10;
 
 /// A request body the handler dropped unread, handed back for the server
 /// to drain (see [`Unread::finish`]).
-#[derive(Default)]
 struct Unread {
     state: std::sync::Mutex<UnreadState>,
+    /// The connection's flag for a lingering close (see [`Linger`]), set
+    /// if the body can't be drained.
+    linger: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -253,6 +380,13 @@ struct UnreadState {
 }
 
 impl Unread {
+    fn new(linger: Arc<AtomicBool>) -> Unread {
+        Unread {
+            state: Default::default(),
+            linger,
+        }
+    }
+
     /// Go's net/http's handling of an unread request body when the
     /// response header is written: discards what's left if it's at most
     /// [`MAX_DRAIN`] bytes, and returns whether the connection can serve
@@ -265,10 +399,14 @@ impl Unread {
             st.responded = true;
             st.body.take()
         };
-        match body {
+        let drained = match body {
             Some(body) => drain(body).await,
             None => true,
+        };
+        if !drained {
+            self.linger.store(true, Ordering::Relaxed);
         }
+        drained
     }
 }
 
@@ -369,7 +507,12 @@ impl Drop for DrainBody {
         }
         drop(st);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(drain(body));
+            let linger = self.unread.linger.clone();
+            rt.spawn(async move {
+                if !drain(body).await {
+                    linger.store(true, Ordering::Relaxed);
+                }
+            });
         }
     }
 }
