@@ -151,32 +151,35 @@ impl Request {
         Ok(m)
     }
 
-    /// Reads the whole body.
-    pub async fn body_bytes(&mut self, w: &Writer) -> Result<Vec<u8>, Reply> {
-        let body = std::mem::take(&mut self.body);
-        axum::body::to_bytes(body, usize::MAX)
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| w.error(Error::other(e.to_string())))
-    }
-
     /// Go's `Unmarshal`: the body's first value, in the format of its
     /// `Content-Type` (default SUP), decoded into a `T`, or `T`'s default
-    /// if the body has no value.
-    pub async fn unmarshal<T: FromValue + Default>(&mut self, w: &Writer) -> Result<T, Reply> {
+    /// if the body has no value.  Like Go, it reads the body only as far
+    /// as the first value, as it arrives, not all of it.
+    pub async fn unmarshal<T: FromValue + Default + Send + 'static>(
+        &mut self,
+        w: &Writer,
+    ) -> Result<T, Reply> {
         let format = self.format(w, crate::DEFAULT_FORMAT)?;
-        let bytes = self.body_bytes(w).await?;
-        let sctx = Context::new();
-        let opts = anyio::ReaderOpts {
-            format,
-            ..Default::default()
-        };
-        let mut r = anyio::new_reader(&sctx, anyio::Input::from_bytes(bytes), &opts)
-            .map_err(|e| w.error(Error::invalid(e.to_string())))?;
-        match r.read() {
-            Err(e) => Err(w.error(Error::invalid(e.to_string()))),
-            Ok(None) => Ok(T::default()),
-            Ok(Some(v)) => T::from_value(&v).map_err(|e| w.error(Error::invalid(e))),
+        let body = crate::body::BodyReader::new(std::mem::take(&mut self.body), w.shutdown());
+        // Reading blocks, so it runs off the runtime's worker threads.
+        let res = tokio::task::spawn_blocking(move || -> Result<T, Error> {
+            let sctx = Context::new();
+            let opts = anyio::ReaderOpts {
+                format,
+                ..Default::default()
+            };
+            let mut r = anyio::new_reader(&sctx, anyio::Input::from_reader(body), &opts)
+                .map_err(|e| Error::invalid(e.to_string()))?;
+            match r.read().map_err(|e| Error::invalid(e.to_string()))? {
+                None => Ok(T::default()),
+                Some(v) => T::from_value(&v).map_err(Error::invalid),
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(w.error(e)),
+            Err(e) => Err(w.error(Error::other(e.to_string()))),
         }
     }
 }
@@ -248,6 +251,15 @@ impl Writer {
         }
     }
 
+    /// A receiver of the service's shutdown flag (see
+    /// [`crate::body::BodyReader`]).
+    pub fn shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        match self.ctx.core.upgrade() {
+            Some(c) => c.shutdown.subscribe(),
+            None => tokio::sync::watch::channel(true).1,
+        }
+    }
+
     /// The request's runtime context.
     pub fn rctx(&self) -> &Arc<superdb_runtime::context::Context> {
         self.ctx.ctx()
@@ -301,6 +313,16 @@ impl Writer {
 
     /// Go's `Error`: the JSON of the error, with its status.
     pub fn error(&self, err: Error) -> Response {
+        // Go writes nothing for its request context's own cancellation
+        // (the client went away, or the server is shutting down), so the
+        // response is an empty 200.
+        if err.kind == crate::srverr::Kind::Other
+            && err.message() == "context canceled"
+            && self.rctx().err().is_err()
+        {
+            self.logger.info("Request context canceled", &[]);
+            return self.empty(StatusCode::OK);
+        }
         let (status, body) = err.response();
         if status >= 500 {
             self.logger.warn(
@@ -339,5 +361,32 @@ mod tests {
         assert_eq!(query_unescape("a%2Fb+c").unwrap(), "a/b c");
         assert!(query_unescape("a%2").is_none());
         assert!(query_unescape("%zz").is_none());
+    }
+
+    /// A canceled request's "context canceled" is an empty 200, as in Go;
+    /// any other error, or that one while the request still runs, is an
+    /// error response.
+    #[test]
+    fn canceled_request_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Core::new(crate::Config {
+            root: dir.path().join("lake").display().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let w = Writer::new(&c, HeaderMap::new(), Logger::default());
+        let canceled = || Error::other("context canceled");
+        assert_eq!(
+            w.error(canceled()).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        w.rctx().cancel();
+        let res = w.error(canceled());
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get("content-type").is_none());
+        assert_eq!(
+            w.error(Error::other("boom")).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

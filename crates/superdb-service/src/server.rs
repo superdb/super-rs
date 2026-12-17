@@ -102,11 +102,32 @@ impl Server {
             };
             let router = router.clone();
             let svc = hyper::service::service_fn(move |req: hyper::Request<_>| {
-                let mut req = req.map(DrainBody::new);
+                // Go's net/http rejects a request whose path has a bad
+                // escape before any handler sees it.
+                if !valid_escapes(req.uri().path()) {
+                    return futures_util::future::Either::Left(std::future::ready(Ok(
+                        bad_request(),
+                    )));
+                }
+                let unread = Arc::new(Unread::default());
+                let mut req = req.map(|b| DrainBody::new(b, unread.clone()));
                 req.extensions_mut()
                     .insert(axum::extract::ConnectInfo(remote));
                 let res = tower_service::Service::call(&mut router.clone(), req);
-                async move { res.await.map(sort_headers) }
+                futures_util::future::Either::Right(async move {
+                    let mut res = res.await?;
+                    // Go's net/http, as it writes the response header:
+                    // discards what's left of the request body (up to
+                    // MAX_DRAIN), or else closes the connection after the
+                    // response.
+                    if !unread.finish().await {
+                        res.headers_mut().insert(
+                            hyper::header::CONNECTION,
+                            hyper::header::HeaderValue::from_static("close"),
+                        );
+                    }
+                    Ok::<_, std::convert::Infallible>(sort_headers(res))
+                })
             });
             // Go writes header names in canonical form (e.g.,
             // "Content-Type"), which scripts grep for.
@@ -171,9 +192,11 @@ fn sort_headers<B>(mut res: hyper::Response<B>) -> hyper::Response<B> {
         }
         entries.push((name.clone().expect("first entry has a name"), v));
     }
+    // Go writes the headers it adds itself (a sniffed Content-Type,
+    // Connection) after the handler's.
     entries.sort_by_key(|(k, _)| {
         (
-            sniffed && k == hyper::header::CONTENT_TYPE,
+            (sniffed && k == hyper::header::CONTENT_TYPE) || k == hyper::header::CONNECTION,
             k.as_str().to_owned(),
         )
     });
@@ -184,27 +207,119 @@ fn sort_headers<B>(mut res: hyper::Response<B>) -> hyper::Response<B> {
     res
 }
 
+/// Whether every `%` in `path` starts an escape of two hex digits (Go's
+/// `url.ParseRequestURI` fails otherwise).
+fn valid_escapes(path: &str) -> bool {
+    let b = path.as_bytes();
+    let hex = |i: usize| b.get(i).is_some_and(u8::is_ascii_hexdigit);
+    (0..b.len()).all(|i| b[i] != b'%' || (hex(i + 1) && hex(i + 2)))
+}
+
+/// Go's net/http's answer to a request it can't parse.
+fn bad_request() -> axum::response::Response {
+    let mut res = axum::response::Response::new(axum::body::Body::from("400 Bad Request"));
+    *res.status_mut() = hyper::StatusCode::BAD_REQUEST;
+    let h = res.headers_mut();
+    h.insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    res
+}
+
 /// The most of a request body left unread that the server reads and
 /// discards so the connection can serve another request (Go's
 /// net/http `maxPostHandlerReadBytes`).
 const MAX_DRAIN: usize = 256 << 10;
 
-/// A request body that, dropped unread, reads and discards what's left
-/// of it (up to [`MAX_DRAIN`]), as Go's server does after a handler
-/// returns.  hyper closes a connection whose request body wasn't read to
-/// its end, and Go's client sends a body (an empty BSUP stream) even with
-/// a GET, so without this every request would end its connection, and a
-/// client reusing the connection meanwhile would get a broken pipe.
+/// A request body the handler dropped unread, handed back for the server
+/// to drain (see [`Unread::finish`]).
+#[derive(Default)]
+struct Unread {
+    state: std::sync::Mutex<UnreadState>,
+}
+
+#[derive(Default)]
+struct UnreadState {
+    /// The body, if the handler dropped it unread.
+    body: Option<hyper::body::Incoming>,
+    /// The response has gone, so a body dropped from now on is drained
+    /// where it's dropped.
+    responded: bool,
+}
+
+impl Unread {
+    /// Go's net/http's handling of an unread request body when the
+    /// response header is written: discards what's left if it's at most
+    /// [`MAX_DRAIN`] bytes, and returns whether the connection can serve
+    /// another request (if not, the response says `Connection: close`).
+    /// A body the handler still holds (e.g., while its response streams)
+    /// is drained when it's dropped.
+    async fn finish(&self) -> bool {
+        let body = {
+            let mut st = self.state.lock().unwrap();
+            st.responded = true;
+            st.body.take()
+        };
+        match body {
+            Some(body) => drain(body).await,
+            None => true,
+        }
+    }
+}
+
+/// Reads and discards what's left of `body`, unless it's known to be
+/// more than [`MAX_DRAIN`] bytes, and returns whether all of it was read.
+/// Like Go, a body with more than that left isn't read further (a
+/// chunked one is read up to the limit).
+async fn drain(mut body: hyper::body::Incoming) -> bool {
+    if http_body::Body::size_hint(&body).lower() > MAX_DRAIN as u64 {
+        return false;
+    }
+    let mut n = 0;
+    loop {
+        if http_body::Body::is_end_stream(&body) {
+            return true;
+        }
+        let frame = std::future::poll_fn(|cx| {
+            http_body::Body::poll_frame(std::pin::Pin::new(&mut body), cx)
+        })
+        .await;
+        match frame {
+            Some(Ok(f)) => {
+                n += f.data_ref().map_or(0, |d| d.len());
+                if n > MAX_DRAIN {
+                    return false;
+                }
+            }
+            Some(Err(_)) => return false,
+            None => return true,
+        }
+    }
+}
+
+/// A request body that, dropped unread, goes to the server to drain (see
+/// [`Unread`]), as Go's server drains it after a handler returns.  hyper
+/// closes a connection whose request body wasn't read to its end, and
+/// Go's client sends a body (an empty BSUP stream) even with a GET, so
+/// without this every request would end its connection, and a client
+/// reusing the connection meanwhile would get a broken pipe.
 struct DrainBody {
     inner: Option<hyper::body::Incoming>,
     done: bool,
+    unread: Arc<Unread>,
 }
 
 impl DrainBody {
-    fn new(inner: hyper::body::Incoming) -> DrainBody {
+    fn new(inner: hyper::body::Incoming, unread: Arc<Unread>) -> DrainBody {
         DrainBody {
             inner: Some(inner),
             done: false,
+            unread,
         }
     }
 }
@@ -241,31 +356,20 @@ impl http_body::Body for DrainBody {
 
 impl Drop for DrainBody {
     fn drop(&mut self) {
-        let Some(mut body) = self.inner.take() else {
+        let Some(body) = self.inner.take() else {
             return;
         };
         if self.done || http_body::Body::is_end_stream(&body) {
             return;
         }
-        // Like Go, it doesn't wait for more than it would read: the
-        // connection closes instead.
-        if http_body::Body::size_hint(&body).lower() > MAX_DRAIN as u64 {
+        let mut st = self.unread.state.lock().unwrap();
+        if !st.responded {
+            st.body = Some(body);
             return;
         }
+        drop(st);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let mut n = 0;
-                while n <= MAX_DRAIN {
-                    let frame = std::future::poll_fn(|cx| {
-                        http_body::Body::poll_frame(std::pin::Pin::new(&mut body), cx)
-                    })
-                    .await;
-                    match frame {
-                        Some(Ok(f)) => n += f.data_ref().map_or(0, |d| d.len()),
-                        _ => return,
-                    }
-                }
-            });
+            rt.spawn(drain(body));
         }
     }
 }

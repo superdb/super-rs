@@ -291,8 +291,8 @@ fn serve(
     brimfd: i64,
     logger: Logger,
 ) -> Result<(), String> {
-    // Why the service shuts down: Go's context cause, which is "context
-    // closed" for a signal and "Zui pipe closed" for -brimfd.
+    // Why the service shuts down: Go's context cause, such as "received
+    // terminated signal" for SIGTERM and "Zui pipe closed" for -brimfd.
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<String>();
     // A context the signals cancel, as Go's InitWithSignals.
     let signaled = superdb_runtime::Context::new(superdb::Context::new());
@@ -304,7 +304,12 @@ fn serve(
             .name("super-serve-signal".into())
             .spawn(move || {
                 let _ = done.recv();
-                let _ = tx.send("context closed".into());
+                // Go's signal context's cause.
+                let reason = match crate::signals::signal_name() {
+                    Some(name) => format!("received {name} signal"),
+                    None => "context closed".into(),
+                };
+                let _ = tx.send(reason);
             })
             .map_err(|e| e.to_string())?;
     }

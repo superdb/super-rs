@@ -745,13 +745,14 @@ pub(crate) fn get_i64(v: &Value, name: &str) -> Result<i64, String> {
 pub(crate) fn get_u64(v: &Value, name: &str) -> Result<u64, String> {
     match field(v, name).map(Value::under) {
         None => Ok(0),
-        Some(x) => as_i64(x)
-            .and_then(|i| u64::try_from(i).ok())
-            .or(match x {
-                Value::Uint64(u) => Some(*u),
-                _ => None,
-            })
-            .ok_or_else(|| mismatch(name, "uint64", x)),
+        // Go's unmarshaler puts only unsigned values in a uint64.
+        Some(x) => match *x {
+            Value::Uint8(u) => Ok(u.into()),
+            Value::Uint16(u) => Ok(u.into()),
+            Value::Uint32(u) => Ok(u.into()),
+            Value::Uint64(u) => Ok(u),
+            _ => Err(mismatch(name, "uint64", x)),
+        },
     }
 }
 
@@ -769,11 +770,17 @@ pub(crate) fn get_vec<T>(
     name: &str,
     f: impl Fn(&Value) -> Option<T>,
 ) -> Result<Vec<T>, String> {
+    // The elements' Go type, for an error.
+    let elem = if std::any::type_name::<T>().ends_with("Uuid") {
+        "uuid"
+    } else {
+        "string"
+    };
     match field(v, name).map(Value::under) {
         None => Ok(Vec::new()),
         Some(Value::Array(_, vals) | Value::Set(_, vals)) => vals
             .iter()
-            .map(|e| f(e.under()).ok_or_else(|| mismatch(name, "element", e)))
+            .map(|e| f(e.under()).ok_or_else(|| mismatch(name, elem, e)))
             .collect(),
         Some(other) => Err(mismatch(name, "array", other)),
     }
@@ -793,11 +800,20 @@ fn as_i64(v: &Value) -> Option<i64> {
     })
 }
 
-fn mismatch(name: &str, want: &str, got: &Value) -> String {
-    format!(
-        "cannot unmarshal field {name:?}: want {want}, got {}",
-        superdb::sup::format_value(got)
-    )
+/// Go's unmarshaler's error for a value of the field `name` that isn't
+/// the `want` it needs.
+fn mismatch(_name: &str, want: &str, got: &Value) -> String {
+    let (go_type, go_kind) = match want {
+        "array" => return "not an array".into(),
+        "uuid" => ("uuid.UUID", "array"),
+        other => (other, other),
+    };
+    let typ = got.typ(&superdb::Context::new());
+    let typ = match &typ {
+        superdb::Type::Primitive(_) => superdb::sup::format_type(&typ),
+        _ => format!("{:?}", typ.kind()).to_lowercase(),
+    };
+    format!("incompatible type translation: Super type {typ}, Go type {go_type}, Go kind {go_kind}")
 }
 
 pub(crate) fn uuid_of(v: &Value) -> Option<Uuid> {
@@ -818,10 +834,8 @@ pub(crate) fn string_of(v: &Value) -> Option<String> {
 fn record(v: &Value) -> Result<&Value, String> {
     match v.under() {
         r @ Value::Record(_) => Ok(r),
-        other => Err(format!(
-            "cannot unmarshal {} into a struct",
-            superdb::sup::format_value(other)
-        )),
+        // Go's unmarshaler's error.
+        _ => Err("cannot unmarshal value into Go struct".into()),
     }
 }
 

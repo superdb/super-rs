@@ -45,11 +45,22 @@ pub(crate) fn publish_event<T: Marshal>(c: &Core, w: &Writer, name: &str, data: 
         sctx,
         value,
     };
-    c.subscriptions
-        .lock()
-        .unwrap()
-        .retain(|sub| sub.send(ev.clone()).is_ok());
+    let mut subs = c.subscriptions.lock().unwrap();
+    subs.retain(|sub| match sub.try_send(ev.clone()) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            // Go blocks a goroutine per event on a subscriber that
+            // doesn't keep up, without limit; here the subscriber is
+            // dropped, which ends its stream.
+            w.logger.warn("Dropping a slow event subscriber", &[]);
+            false
+        }
+    });
 }
+
+/// The most events a subscriber can fall behind before it's dropped.
+pub(crate) const SUBSCRIBER_BACKLOG: usize = 1024;
 
 /// Go's `eventStreamWriter.writeEvent`.
 fn format_event(ev: &Event, format: &str) -> Result<Vec<u8>, superdb_sio::Error> {
@@ -73,7 +84,7 @@ pub(crate) async fn handle_events(c: Arc<Core>, w: Writer, r: Request) -> Respon
     if let Err(e) = api::format_to_media_type(&format) {
         return w.error(Error::invalid(e));
     }
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_BACKLOG);
     c.subscriptions.lock().unwrap().push(tx);
     let state = (rx, c.shutdown.subscribe(), format, w.logger.clone());
     let stream =
@@ -100,4 +111,36 @@ pub(crate) async fn handle_events(c: Arc<Core>, w: Writer, r: Request) -> Respon
         HeaderValue::from_static("text/event-stream"),
     );
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A subscriber that falls too far behind is dropped; one that keeps
+    /// up isn't.
+    #[test]
+    fn slow_subscribers_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Core::new(crate::Config {
+            root: dir.path().join("lake").display().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let w = Writer::new(&c, Default::default(), crate::Logger::default());
+        let (slow, _slow_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_BACKLOG);
+        let (fast, mut fast_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_BACKLOG);
+        c.subscriptions.lock().unwrap().extend([slow, fast]);
+        let ev = api::EventTable {
+            table_id: Default::default(),
+        };
+        for _ in 0..SUBSCRIBER_BACKLOG {
+            publish_event(&c, &w, "table-update", &ev);
+            fast_rx.try_recv().unwrap();
+        }
+        assert_eq!(c.subscriptions.lock().unwrap().len(), 2);
+        publish_event(&c, &w, "table-update", &ev);
+        assert_eq!(c.subscriptions.lock().unwrap().len(), 1);
+        assert!(fast_rx.try_recv().is_ok());
+    }
 }

@@ -563,14 +563,83 @@ fn sniff(b: &[u8]) -> &'static str {
     "text/plain; charset=utf-8"
 }
 
-/// Logs a panic in a handler (Go's `panicCatchMiddleware`).
-pub(crate) fn log_panic(logger: &Logger, id: &str) {
-    logger.dpanic("Panic", &[("request_id", Field::from(id))]);
+/// Logs a panic in a handler (Go's `panicCatchMiddleware`), with its
+/// value and the stack where it happened (see [`catch_panic`]).
+pub(crate) fn log_panic(logger: &Logger, id: &str, p: &Panic) {
+    logger.dpanic(
+        "Panic",
+        &[
+            // Go's srverr.RecoverError.
+            (
+                "error",
+                Field::from(format!("panic: {}\n{}\n", p.value, p.stack)),
+            ),
+            ("request_id", Field::from(id)),
+            ("stack", Field::from(p.stack.clone())),
+        ],
+    );
+}
+
+/// A panic caught by [`catch_panic`].
+pub(crate) struct Panic {
+    /// The panic's value, if it's a string.
+    pub value: String,
+    /// The stack where it happened.
+    pub stack: String,
+}
+
+thread_local! {
+    /// The stack of the last panic on this thread inside [`catch_panic`].
+    static PANIC_STACK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// This thread is inside [`catch_panic`].
+    static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, catching a panic, as Go's `recover` does, with its value and
+/// stack.  A panic hook, installed once in front of the existing one,
+/// records the stack of a panic inside this.
+pub(crate) fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, Panic> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if CATCHING.get() {
+                let stack = std::backtrace::Backtrace::force_capture().to_string();
+                PANIC_STACK.set(Some(stack));
+            }
+            prev(info)
+        }));
+    });
+    let was = CATCHING.replace(true);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    CATCHING.set(was);
+    res.map_err(|payload| Panic {
+        value: payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(non-string panic value)".into()),
+        stack: PANIC_STACK.take().unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caught_panics_have_values_and_stacks() {
+        assert_eq!(catch_panic(|| 1).ok(), Some(1));
+        let p = catch_panic(|| panic!("boom {}", 1)).err().unwrap();
+        assert_eq!(p.value, "boom 1");
+        assert!(
+            p.stack.contains("caught_panics_have_values_and_stacks"),
+            "{}",
+            p.stack
+        );
+        let p = catch_panic(|| panic!("static")).err().unwrap();
+        assert_eq!(p.value, "static");
+    }
 
     #[test]
     fn paths() {

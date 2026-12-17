@@ -44,23 +44,40 @@ async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Reply> {
     match c.run_blocking(f).await {
-        Some(v) => Ok(v),
-        None => {
-            crate::router::log_panic(&c.logger, id);
+        Ok(v) => Ok(v),
+        Err(p) => {
+            crate::router::log_panic(&c.logger, id, &p);
             Err(w.empty(StatusCode::OK))
         }
     }
 }
 
-/// Go's `Request.TableID`: the path's table, by ID or name.
-fn table_id(c: &Core, r: &Request, w: &Writer) -> Result<Uuid, Reply> {
-    let s = r.string_from_path(w, "table")?;
-    if let Ok(id) = superdb_db::dbid::parse_id(&s)
-        && c.root.open_table(id).is_ok()
-    {
-        return Ok(id);
-    }
-    match c.root.table_id(&s) {
+/// Go's `Request.TableID`: the path's table, by ID or name.  Like all of
+/// the lake's I/O, the lookup runs off the runtime's worker threads.
+/// (It takes what it needs of `r` before it waits, since a `&Request`
+/// can't be held across an await: its body isn't `Sync`.)
+fn table_id(
+    c: &Arc<Core>,
+    r: &Request,
+    w: &Writer,
+) -> impl Future<Output = Result<Uuid, Reply>> + Send + use<> {
+    let s = r.string_from_path(w, "table");
+    let (c, w, id) = (c.clone(), w.clone(), r.id.clone());
+    async move { table_id_of(&c, &w, &id, s?).await }
+}
+
+async fn table_id_of(c: &Arc<Core>, w: &Writer, rid: &str, s: String) -> Result<Uuid, Reply> {
+    let (cc, name) = (c.clone(), s.clone());
+    let res = blocking(c, w, rid, move || {
+        if let Ok(id) = superdb_db::dbid::parse_id(&name)
+            && cc.root.open_table(id).is_ok()
+        {
+            return Ok(id);
+        }
+        cc.root.table_id(&name)
+    })
+    .await?;
+    match res {
         Ok(id) => Ok(id),
         Err(e) if e.kind() == ErrorKind::TableNotFound => Err(w.error(e.into())),
         Err(e) => Err(w.error(Error::invalid(format!("invalid path param {s:?}: {e}")))),
@@ -68,13 +85,29 @@ fn table_id(c: &Core, r: &Request, w: &Writer) -> Result<Uuid, Reply> {
 }
 
 /// Go's `Request.openTable`.
-fn open_table(c: &Core, r: &Request, w: &Writer) -> Result<Table, Reply> {
-    let id = table_id(c, r, w)?;
-    c.root.open_table(id).map_err(|e| w.error(e.into()))
+fn open_table(
+    c: &Arc<Core>,
+    r: &Request,
+    w: &Writer,
+) -> impl Future<Output = Result<Table, Reply>> + Send + use<> {
+    let table = table_id(c, r, w);
+    let (c, w, rid) = (c.clone(), w.clone(), r.id.clone());
+    async move {
+        let id = table.await?;
+        let cc = c.clone();
+        lake(&c, &w, &rid, move || cc.root.open_table(id)).await
+    }
 }
 
-fn db_err(w: &Writer) -> impl Fn(superdb_db::Error) -> Reply + '_ {
-    move |e| w.error(e.into())
+/// Runs `f`, some of the lake's I/O, off the runtime's worker threads
+/// (see [`blocking`]), with its error as the response.
+async fn lake<T: Send + 'static>(
+    c: &Arc<Core>,
+    w: &Writer,
+    id: &str,
+    f: impl FnOnce() -> Result<T, superdb_db::Error> + Send + 'static,
+) -> Result<T, Reply> {
+    blocking(c, w, id, f).await?.map_err(|e| w.error(e.into()))
 }
 
 pub(crate) async fn auth_identity(_c: Arc<Core>, w: Writer, r: Request) -> Response {
@@ -139,7 +172,11 @@ pub(crate) async fn query_describe(c: Arc<Core>, w: Writer, mut r: Request) -> R
             // Go's describe.Analyze parses the text and analyzes it, with
             // any error as an invalid request.
             let ast = parse(&req.query)?;
-            superdb_compiler::describe::analyze(&ast, &env).map_err(Error::invalid)
+            // describe::analyze without losing the semantic pass's error
+            // list, which the response gives as compilation_errors.
+            let main = superdb_compiler::semantic::analyze(&ast, &env, false)
+                .map_err(|list| Error::from(list).with_kind(Kind::Invalid))?;
+            superdb_compiler::describe::analyze_dag(&main, &env).map_err(Error::invalid)
         })
         .await
     );
@@ -151,9 +188,9 @@ pub(crate) async fn query_describe(c: Arc<Core>, w: Writer, mut r: Request) -> R
 
 pub(crate) async fn branch_get(c: Arc<Core>, w: Writer, r: Request) -> Response {
     let branch = tri!(r.string_from_path(&w, "branch"));
-    let table = tri!(open_table(&c, &r, &w));
+    let table = tri!(open_table(&c, &r, &w).await);
     if !branch.is_empty() {
-        let b = tri!(table.lookup_branch_by_name(&branch).map_err(db_err(&w)));
+        let b = tri!(lake(&c, &w, &r.id, move || table.lookup_branch_by_name(&branch)).await);
         return w.respond(
             StatusCode::OK,
             &api::CommitResponse {
@@ -162,7 +199,9 @@ pub(crate) async fn branch_get(c: Arc<Core>, w: Writer, r: Request) -> Response 
             },
         );
     }
-    w.respond(StatusCode::OK, &table_config(&c, &table))
+    let cc = c.clone();
+    let config = tri!(blocking(&c, &w, &r.id, move || table_config(&cc, &table)).await);
+    w.respond(StatusCode::OK, &config)
 }
 
 fn table_config(c: &Core, table: &Table) -> superdb_db::tables::Config {
@@ -173,7 +212,7 @@ fn table_config(c: &Core, table: &Table) -> superdb_db::tables::Config {
 }
 
 pub(crate) async fn table_stats(c: Arc<Core>, w: Writer, r: Request) -> Response {
-    let table = tri!(open_table(&c, &r, &w));
+    let table = tri!(open_table(&c, &r, &w).await);
     let id = r.id.clone();
     let res = tri!(
         blocking(&c, &w, &id, move || {
@@ -242,10 +281,9 @@ pub(crate) async fn table_post(c: Arc<Core>, w: Writer, mut r: Request) -> Respo
 
 pub(crate) async fn table_put(c: Arc<Core>, w: Writer, mut r: Request) -> Response {
     let req: api::TablePutRequest = tri!(r.unmarshal(&w).await);
-    let id = tri!(table_id(&c, &r, &w));
-    if let Err(e) = c.root.rename_table(id, &req.name) {
-        return w.error(e.into());
-    }
+    let id = tri!(table_id(&c, &r, &w).await);
+    let cc = c.clone();
+    tri!(lake(&c, &w, &r.id, move || cc.root.rename_table(id, &req.name)).await);
     let res = w.empty(StatusCode::NO_CONTENT);
     publish_event(&c, &w, "table-update", &api::EventTable { table_id: id });
     res
@@ -253,14 +291,21 @@ pub(crate) async fn table_put(c: Arc<Core>, w: Writer, mut r: Request) -> Respon
 
 pub(crate) async fn branch_post(c: Arc<Core>, w: Writer, mut r: Request) -> Response {
     let req: api::BranchPostRequest = tri!(r.unmarshal(&w).await);
-    let table_id = tri!(table_id(&c, &r, &w));
+    let table_id = tri!(table_id(&c, &r, &w).await);
     let Ok(commit) = superdb_db::dbid::parse_id(&req.commit) else {
         return w.error(Error::invalid(format!(
             "invalid commit object: {}",
             req.commit
         )));
     };
-    match c.root.create_branch(table_id, &req.name, commit) {
+    let cc = c.clone();
+    let res = tri!(
+        blocking(&c, &w, &r.id, move || {
+            cc.root.create_branch(table_id, &req.name, commit)
+        })
+        .await
+    );
+    match res {
         Ok(branch) => {
             let res = w.respond(StatusCode::OK, &branch);
             publish_event(
@@ -319,7 +364,7 @@ fn committed(
 }
 
 pub(crate) async fn revert(c: Arc<Core>, w: Writer, r: Request) -> Response {
-    let table_id = tri!(table_id(&c, &r, &w));
+    let table_id = tri!(table_id(&c, &r, &w).await);
     let branch = tri!(r.string_from_path(&w, "branch"));
     let commit = tri!(r.id_from_path(&w, "commit"));
     let message = tri!(r.commit_message(&w));
@@ -337,7 +382,7 @@ pub(crate) async fn revert(c: Arc<Core>, w: Writer, r: Request) -> Response {
 }
 
 pub(crate) async fn branch_merge(c: Arc<Core>, w: Writer, r: Request) -> Response {
-    let table_id = tri!(table_id(&c, &r, &w));
+    let table_id = tri!(table_id(&c, &r, &w).await);
     let parent = tri!(r.string_from_path(&w, "branch"));
     let child = tri!(r.string_from_path(&w, "child"));
     let message = tri!(r.commit_message(&w));
@@ -356,7 +401,7 @@ pub(crate) async fn branch_merge(c: Arc<Core>, w: Writer, r: Request) -> Respons
 }
 
 pub(crate) async fn table_delete(c: Arc<Core>, w: Writer, r: Request) -> Response {
-    let id = tri!(table_id(&c, &r, &w));
+    let id = tri!(table_id(&c, &r, &w).await);
     let root = c.root.clone();
     let res = tri!(blocking(&c, &w, &r.id, move || root.remove_table(id)).await);
     if let Err(e) = res {
@@ -368,11 +413,10 @@ pub(crate) async fn table_delete(c: Arc<Core>, w: Writer, r: Request) -> Respons
 }
 
 pub(crate) async fn branch_delete(c: Arc<Core>, w: Writer, r: Request) -> Response {
-    let table_id = tri!(table_id(&c, &r, &w));
+    let table_id = tri!(table_id(&c, &r, &w).await);
     let branch = tri!(r.string_from_path(&w, "branch"));
-    if let Err(e) = c.root.remove_branch(table_id, &branch) {
-        return w.error(e.into());
-    }
+    let (cc, b) = (c.clone(), branch.clone());
+    tri!(lake(&c, &w, &r.id, move || cc.root.remove_branch(table_id, &b)).await);
     let res = w.empty(StatusCode::NO_CONTENT);
     publish_event(
         &c,
@@ -414,8 +458,9 @@ pub(crate) async fn branch_load(c: Arc<Core>, w: Writer, mut r: Request) -> Resp
         delim = Some(char::from(s.as_bytes()[0]));
     }
     let message = tri!(r.commit_message(&w));
-    let table = tri!(open_table(&c, &r, &w));
-    let branch = tri!(table.open_branch_by_name(&branch_name).map_err(db_err(&w)));
+    let table = tri!(open_table(&c, &r, &w).await);
+    let (t, bn) = (table.clone(), branch_name.clone());
+    let branch = tri!(lake(&c, &w, &r.id, move || t.open_branch_by_name(&bn)).await);
     let body = BodyReader::new(std::mem::take(&mut r.body), c.shutdown.subscribe());
     let rctx = w.rctx().clone();
     let res = tri!(
@@ -489,7 +534,7 @@ pub(crate) async fn compact(c: Arc<Core>, w: Writer, mut r: Request) -> Response
     let req: api::CompactRequest = tri!(r.unmarshal(&w).await);
     let branch_name = tri!(r.string_from_path(&w, "branch"));
     let message = tri!(r.commit_message(&w));
-    let table = tri!(open_table(&c, &r, &w));
+    let table = tri!(open_table(&c, &r, &w).await);
     let (rctx, compiler, cc) = (w.rctx().clone(), c.compiler.clone(), c.clone());
     let bn = branch_name.clone();
     let res = tri!(
@@ -518,8 +563,9 @@ pub(crate) async fn delete(c: Arc<Core>, w: Writer, mut r: Request) -> Response 
     let branch_name = tri!(r.string_from_path(&w, "branch"));
     let message = tri!(r.commit_message(&w));
     let payload: api::DeleteRequest = tri!(r.unmarshal(&w).await);
-    let table = tri!(open_table(&c, &r, &w));
-    let branch = tri!(table.open_branch_by_name(&branch_name).map_err(db_err(&w)));
+    let table = tri!(open_table(&c, &r, &w).await);
+    let (t, bn) = (table.clone(), branch_name.clone());
+    let branch = tri!(lake(&c, &w, &r.id, move || t.open_branch_by_name(&bn)).await);
     let table_id = table.id();
     let (rctx, compiler) = (w.rctx().clone(), c.compiler.clone());
     let res = if !payload.object_ids.is_empty() {

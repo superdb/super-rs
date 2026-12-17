@@ -4100,3 +4100,52 @@ differences.
 - Where: `crates/superdb-service/src/body.rs` (`WarningsReader`); Go's
   `service/handlers.go` (`handleBranchLoad`) and `sbuf.WarningsReader`.
 
+
+## service: Go's JSON results end at a commit from `from t:log`
+
+- What: a `/query` of `from t:log` with JSON or NDJSON output (Accept
+  `application/json` or `application/x-ndjson`) gets only the branch
+  tips from Go.  Go's JSON writer panics on the first commit row
+  ("unsupported id=40", for its `meta` field's super type), and the
+  service's panic handler ends the response there.  SUP and BSUP
+  output have every row in both.  Rust writes the commit rows to JSON
+  too.  This is a Go bug.
+- Where: `crates/superdb-service/src/query.rs`; Go's
+  `sio/jsonio/writer.go`.
+
+## service: load errors from a corrupt gzip body
+
+- What: Go's format detection gives a read error to each format's
+  detector in turn, and each words the error its own way.  So a
+  truncated or corrupt gzip body that is loaded gets "format detection
+  error" followed by a line per format.  A body with a gzip header and
+  bad deflate data gets "no records in request".  Rust's detection
+  stops at the first read error, so both get the gzip reader's
+  "unexpected EOF".  A BSUP body (`Content-Type: application/x-bsup`)
+  that ends inside a frame is "unexpected EOF" in Go and "malformed
+  BSUP: truncated frame" in Rust.  Matching these means changing
+  superdb-sio's shared format detection (its `Track` replays data but
+  not errors), which is left for the owners of that crate.
+- Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`) and
+  `anyio/input.rs` (`Track`); Go's `sio/anyio/reader.go` and
+  `track.go`.
+
+## service: a slow event subscriber is dropped
+
+- What: Go's `publishEvent` starts a goroutine for each event that
+  sends it to every subscriber, so a subscriber that doesn't read
+  holds up every later event's goroutine, and they accumulate without
+  limit.  Rust queues up to 1024 events for each subscriber and drops
+  a subscriber that falls further behind, which ends its `/events`
+  stream and logs "Dropping a slow event subscriber".
+- Where: `crates/superdb-service/src/events.rs` (`publish_event`); Go's
+  `service/core.go`.
+
+## service: a malformed request's 400 has a Date and Content-Length
+
+- What: for a request Go's net/http can't parse, such as a path with a
+  bad percent-escape (`/table/t%2/branch/main`), both answer 400 with
+  "400 Bad Request", `Content-Type: text/plain; charset=utf-8` and
+  `Connection: close`.  Go writes only those headers.  Rust's server
+  (hyper) also adds `Date` and `Content-Length`.
+- Where: `crates/superdb-service/src/server.rs` (`bad_request`).

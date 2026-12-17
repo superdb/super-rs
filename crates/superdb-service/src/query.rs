@@ -98,26 +98,70 @@ pub(crate) async fn handle_query(c: Arc<Core>, w: Writer, mut r: Request) -> Res
     let (start_tx, start_rx) = tokio::sync::oneshot::channel();
     let (body_tx, mut body_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
     let rt = tokio::runtime::Handle::current();
-    let (cc, ww, id) = (c.clone(), w.clone(), r.id.clone());
-    c.spawn_job("super-query", move || {
-        run_query(&cc, &ww, &id, req, ctrl, start_tx, body_tx, &rt);
+    // The query's thread gets the runtime context but not the request's
+    // (w.ctx), which this handler and then the response body hold, so a
+    // client that goes away (dropping them) cancels the query.
+    let job = QueryJob {
+        c: c.clone(),
+        rctx: w.rctx().clone(),
+        logger: w.logger.clone(),
+        format: w.format.clone(),
+        id: r.id.clone(),
+    };
+    c.spawn_thread("super-query", move || {
+        let res = crate::router::catch_panic(|| {
+            run_query(&job, req, ctrl, start_tx, body_tx, &rt);
+        });
+        if let Err(p) = res {
+            crate::router::log_panic(&job.c.logger, &job.id, &p);
+        }
     });
     match start_rx.await {
         Ok(Start::Started) => {}
         Ok(Start::Failed(e)) => return w.error(e),
-        Err(_) => {
-            crate::router::log_panic(&c.logger, &r.id);
-            return w.empty(StatusCode::OK);
-        }
+        // The query's thread panicked (and logged it) or didn't start.
+        Err(_) => return w.empty(StatusCode::OK),
     }
     // Go sets the Content-Type when the results are first written, so a
     // query that writes nothing has none.
-    let first = body_rx.recv().await;
-    let mut res = match first {
-        None => w.empty(StatusCode::OK),
-        Some(first) => {
+    let mut first = match body_rx.recv().await {
+        Some(first) => first,
+        None => {
+            let mut res = w.empty(StatusCode::OK);
+            *res.status_mut() = StatusCode::OK;
+            return res;
+        }
+    };
+    // Go's net/http buffers the first BUFFER_BEFORE_CHUNKING bytes of a
+    // response, so one that ends within them has a Content-Length and
+    // isn't chunked, unless the handler flushes, as Go's query writer
+    // does after each control message (which only BSUP has).
+    let mut ended = false;
+    if !(ctrl && w.format == "bsup") {
+        let mut buf = first.to_vec();
+        while buf.len() <= BUFFER_BEFORE_CHUNKING {
+            match body_rx.recv().await {
+                Some(b) => buf.extend_from_slice(&b),
+                None => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        first = Bytes::from(buf);
+    }
+    let mut res = match ended {
+        true => {
+            let mut res = w.response(StatusCode::OK, Body::from(first));
+            if let Ok(t) = api::format_to_media_type(&w.format) {
+                res.headers_mut()
+                    .insert("content-type", HeaderValue::from_static(t));
+            }
+            res
+        }
+        false => {
             // The stream holds the request's context, so a client that
-            // goes away cancels the query.
+            // goes away (dropping the stream) cancels the query.
             let ctx = w.ctx.clone();
             let rest = futures_util::stream::unfold((body_rx, ctx), |(mut rx, ctx)| async move {
                 rx.recv()
@@ -141,13 +185,19 @@ pub(crate) async fn handle_query(c: Arc<Core>, w: Writer, mut r: Request) -> Res
     res
 }
 
+/// Go's net/http `bufferBeforeChunkingSize`.
+const BUFFER_BEFORE_CHUNKING: usize = 2048;
+
 /// Compiles `ast` as Go's `runtime.CompileQueryForDB`: a script runs as
 /// one (its statements compile as they run); any other query is
 /// analyzed, optimized and built here, so that its compilation errors
-/// stay a list (for the response's `compilation_errors`).
-fn compile(c: &Core, rctx: &Arc<Context>, ast: &AST) -> Result<Box<dyn Query>, Error> {
+/// stay a list (for the response's `compilation_errors`).  The flag says
+/// whether the query may write to the lake: a script's statements may,
+/// and so may a query with a `load`.
+fn compile(c: &Core, rctx: &Arc<Context>, ast: &AST) -> Result<(Box<dyn Query>, bool), Error> {
     if ast.script().is_some() {
-        return c.compiler().new_query(rctx, ast, 0).map_err(Error::from);
+        let q = c.compiler().new_query(rctx, ast, 0).map_err(Error::from)?;
+        return Ok((q, true));
     }
     let env = c.compiler.env().compiler_env();
     let mut main = comp::analyze(ast, &env, false).map_err(|list| {
@@ -160,7 +210,11 @@ fn compile(c: &Core, rctx: &Arc<Context>, ast: &AST) -> Result<Box<dyn Query>, E
     })?;
     comp::optimize(&mut main, &env, superdb_db::exec::default_parallelism())
         .map_err(Error::other)?;
-    Ok(Box::new(c.compiler.build(rctx, &main)?))
+    // Each operator of the DAG's SUP has its kind (Go's DAG marshaling).
+    let writes = main.to_value().map_or(true, |v| {
+        superdb::sup::format_value(&v).contains(r#"kind:"LoadOp""#)
+    });
+    Ok((Box::new(c.compiler.build(rctx, &main)?), writes))
 }
 
 /// Why the writer stopped.
@@ -170,52 +224,63 @@ enum Msg {
     Err(String),
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a query's thread needs of its request.
+struct QueryJob {
+    c: Arc<Core>,
+    rctx: Arc<Context>,
+    logger: crate::Logger,
+    format: String,
+    id: String,
+}
+
 fn run_query(
-    c: &Arc<Core>,
-    w: &Writer,
-    id: &str,
+    job: &QueryJob,
     req: api::QueryRequest,
     ctrl: bool,
     start: tokio::sync::oneshot::Sender<Start>,
     body: tokio::sync::mpsc::Sender<Bytes>,
     rt: &tokio::runtime::Handle,
 ) {
-    let rctx = w.rctx().clone();
-    let (q, mut writer) = match prepare(c, w, &rctx, req, ctrl, body) {
+    let c = &job.c;
+    // Counted as a lake operation while it compiles, and while it runs if
+    // it writes, so shutdown waits for its writes to finish or roll back.
+    let guard = c.job_guard();
+    let (q, writes, mut writer) = match prepare(job, req, ctrl, body) {
         Ok(ready) => ready,
         Err(e) => {
             let _ = start.send(Start::Failed(e.with_kind(Kind::Invalid)));
             return;
         }
     };
-    let status = c.new_query_status(id);
+    if !writes {
+        drop(guard);
+    }
+    let status = c.new_query_status(&job.id);
     let _ = start.send(Start::Started);
-    if let Err(e) = stream(&w.logger, &rctx, q, &mut writer) {
+    if let Err(e) = stream(&job.logger, &job.rctx, q, &mut writer) {
         writer.write_error(&e);
         *status.error.lock().unwrap() = e;
     }
-    c.query_done(id, &status, rt);
+    c.query_done(&job.id, &status, rt);
     let _ = writer.close();
 }
 
 /// Parses and compiles the query and makes the writer of its results.
+/// The flag says whether the query may write to the lake.
 fn prepare(
-    c: &Core,
-    w: &Writer,
-    rctx: &Arc<Context>,
+    job: &QueryJob,
     req: api::QueryRequest,
     ctrl: bool,
     body: tokio::sync::mpsc::Sender<Bytes>,
-) -> Result<(Box<dyn Query>, queryio::Writer<'static>), Error> {
+) -> Result<(Box<dyn Query>, bool, queryio::Writer<'static>), Error> {
     let mut ast = parse(&req.query)?;
     if let Some(args) = &req.args {
         ast.bind_args(args);
     }
-    let q = compile(c, rctx, &ast)?;
-    let writer = queryio::Writer::new(&rctx.sctx, ChanWriter::new(body), &w.format, ctrl)
+    let (q, writes) = compile(&job.c, &job.rctx, &ast)?;
+    let writer = queryio::Writer::new(&job.rctx.sctx, ChanWriter::new(body), &job.format, ctrl)
         .map_err(|e| Error::other(e.to_string()))?;
-    Ok((q, writer))
+    Ok((q, writes, writer))
 }
 
 /// Pulls the query's results on a thread of their own and writes them
@@ -304,4 +369,36 @@ fn stream(
     }
     let _ = puller.join();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which queries count as lake writes, which shutdown waits for (a
+    /// read-only query is only canceled).
+    #[test]
+    fn writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Core::new(crate::Config {
+            root: dir.path().join("lake").display().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        c.root()
+            .create_table("j", Default::default(), 1000, 100, None, false)
+            .unwrap();
+        let rctx = Context::new(superdb::Context::new());
+        let writes = |q: &str| {
+            let ast = parse(q).unwrap();
+            match compile(&c, &rctx, &ast) {
+                Ok((_, w)) => w,
+                Err(e) => panic!("{q}: {e}"),
+            }
+        };
+        assert!(!writes("from j | count()"));
+        assert!(!writes("values 1"));
+        assert!(writes("values {a:1} | load j"));
+        assert!(writes("values 1; create table t (a int64)"));
+    }
 }

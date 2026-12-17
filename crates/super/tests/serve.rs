@@ -128,6 +128,15 @@ struct Response {
     body: Vec<u8>,
 }
 
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// Sends one HTTP/1.1 request on a new connection and reads the whole
 /// response.
 fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
@@ -243,7 +252,9 @@ fn summary(r: &Response) -> String {
     let mut s = format!("{}\n", r.status);
     for (k, v) in &r.headers {
         match k.to_ascii_lowercase().as_str() {
-            "date" | "content-length" | "transfer-encoding" | "x-request-id" | "connection" => {}
+            // A response's length is in its body, but whether it was
+            // chunked is in its Transfer-Encoding.
+            "date" | "content-length" | "x-request-id" => {}
             _ => s += &format!("{k}: {}\n", normalize(v)),
         }
     }
@@ -282,6 +293,23 @@ fn comparison_requests() -> Vec<Req> {
         ("POST", "/table", vec![json], "{name:\"t\"}"),
         ("POST", "/table", vec![json], "{name:\"\"}"),
         ("POST", "/table", vec![json], "garbage"),
+        // Values Go's unmarshaler won't put in the request's fields.
+        ("POST", "/table", vec![json], "{name:\"u\",object_cap:1}"),
+        ("POST", "/table", vec![json], "{name:\"u\",object_cap:-1}"),
+        ("POST", "/table", vec![json], "{name:\"u\",object_cap:1.5}"),
+        ("POST", "/table", vec![json], "{name:{a:1}}"),
+        ("POST", "/table", vec![json], "{name:[1]}"),
+        ("POST", "/table", vec![json], "{name:\"u\",sql:1}"),
+        ("POST", "/table", vec![json], "{name:\"u\",sort_keys:3}"),
+        ("POST", "/table", vec![json], "{name:\"u\",sort_keys:[1]}"),
+        ("POST", "/table", vec![json], "[1,2]"),
+        (
+            "POST",
+            "/table",
+            vec![json, ("Content-Type", "application/json")],
+            "{\"name\":\"u\",\"object_cap\":1}",
+        ),
+        ("POST", "/query", vec![json], "{query:1}"),
         ("GET", "/table", vec![json], ""),
         ("GET", "/table/t", vec![json], ""),
         ("GET", "/table/nope", vec![json], ""),
@@ -400,6 +428,18 @@ fn comparison_requests() -> Vec<Req> {
         ("GET", "/query/status/nope", vec![json], ""),
         (
             "POST",
+            "/table/t/branch/main/compact",
+            vec![json],
+            "{object_ids:1}",
+        ),
+        (
+            "POST",
+            "/table/t/branch/main/compact",
+            vec![json],
+            "{object_ids:[\"x\"]}",
+        ),
+        (
+            "POST",
             "/compile",
             vec![json],
             "{\"query\":\"from t | count()\"}",
@@ -411,6 +451,29 @@ fn comparison_requests() -> Vec<Req> {
             vec![json],
             "{\"query\":\"from t | count()\"}",
         ),
+        // Describe's errors, from the parser and the semantic pass.
+        (
+            "POST",
+            "/query/describe",
+            vec![json],
+            "{\"query\":\"from t |\"}",
+        ),
+        (
+            "POST",
+            "/query/describe",
+            vec![json],
+            "{\"query\":\"from nope\"}",
+        ),
+        (
+            "POST",
+            "/query/describe",
+            vec![json],
+            "{\"query\":\"values x | put y:=nosuchfunc(1)\"}",
+        ),
+        // Bad escapes in the path, but not in the query string.
+        ("GET", "/table/t%2/branch/main", vec![json], ""),
+        ("GET", "/table/t/branch/a%zz", vec![json], ""),
+        ("GET", "/status?a=%zz", vec![], ""),
         // CORS.
         (
             "OPTIONS",
@@ -602,7 +665,7 @@ fn sigterm_stops_idle_server() {
     assert_eq!(stderr, "");
     let log = s.log();
     assert!(
-        log.contains(r#""msg":"Shutting down","reason":"context closed""#),
+        log.contains(r#""msg":"Shutting down","reason":"received terminated signal""#),
         "{log}"
     );
     assert!(log.contains(r#""msg":"Closed""#), "{log}");
@@ -618,7 +681,7 @@ fn sigint_rolls_back_inflight_load() {
         "POST",
         "/table",
         &[("Accept", "application/json")],
-        b"{name:\"t\",object_cap:10}",
+        b"{name:\"t\",object_cap:10::uint64}",
     );
     assert_eq!(created.status, 200, "{created:?}");
     let table_id = {
@@ -652,7 +715,12 @@ fn sigint_rolls_back_inflight_load() {
     let (status, stderr) = s.signal_and_wait(libc::SIGINT);
     // Shutdown ended the load and the event stream rather than wait out
     // its deadline for them (Go's httpd.ShutdownTimeout).
-    assert!(!s.log().contains("deadline exceeded"), "{}", s.log());
+    let log = s.log();
+    assert!(!log.contains("deadline exceeded"), "{log}");
+    assert!(
+        log.contains(r#""reason":"received interrupt signal""#),
+        "{log}"
+    );
     assert!(status.success(), "{status:?} {stderr}");
     assert_eq!(stderr, "");
     // Both connections were ended.
@@ -685,4 +753,177 @@ fn sigint_rolls_back_inflight_load() {
         body.contains(r#""commit":"00000000-0000-0000-0000-000000000000""#),
         "{body}"
     );
+}
+
+/// A server with table j of `n` rows `{a:1}`, so a self-join of j on a
+/// makes n² rows and runs a long time, and the query of that join.
+fn join_server(flags: &[&str], n: usize) -> (Server, &'static str) {
+    let s = Server::start(&rust_super(), flags);
+    let r = s.request("POST", "/table", &[], b"{name:\"j\"}");
+    assert_eq!(r.status, 200, "{r:?}");
+    let rows: String = (0..n).map(|_| "{a:1}\n").collect();
+    let r = s.request("POST", "/table/j/branch/main", &[], rows.as_bytes());
+    assert_eq!(r.status, 200, "{r:?}");
+    let q = r#"{"query":"select count(*) as c from j as x join j as y on x.a = y.a"}"#;
+    (s, q)
+}
+
+/// Sends `query` to `/query` on a new connection without waiting for the
+/// response, and waits until the server has started running it.
+fn start_query(s: &Server, query: &str) -> TcpStream {
+    let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    write!(
+        c,
+        "POST /query HTTP/1.1\r\nHost: x\r\nAccept: application/x-sup\r\nContent-Length: {}\r\n\r\n{query}",
+        query.len()
+    )
+    .unwrap();
+    let start = Instant::now();
+    while !s.log().contains(r#""msg":"Running Query""#) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the query didn't start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    c
+}
+
+/// SIGTERM cancels a running query rather than wait for it (Go cancels
+/// its request contexts), and its client gets an empty 200, as from Go.
+#[test]
+fn sigterm_cancels_a_running_query() {
+    let (mut s, q) = join_server(&["-log.level=debug"], 60_000);
+    let mut c = start_query(&s, q);
+    let (status, stderr) = s.signal_and_wait(libc::SIGTERM);
+    assert!(status.success(), "{status:?} {stderr}");
+    let log = s.log();
+    assert!(!log.contains("deadline exceeded"), "{log}");
+    assert!(
+        log.contains(r#""msg":"Error from query","request_id""#)
+            && log.contains(r#""error":"context canceled""#),
+        "{log}"
+    );
+    let mut buf = Vec::new();
+    c.read_to_end(&mut buf).unwrap();
+    let res = parse_response(&buf);
+    assert_eq!(res.status, 200, "{res:?}");
+    assert!(res.body.is_empty(), "{res:?}");
+}
+
+/// A client that goes away while its query is quiet (no results yet)
+/// cancels the query, as Go's request context does.
+#[test]
+fn client_disconnect_cancels_a_quiet_query() {
+    let (s, q) = join_server(&["-log.level=debug"], 60_000);
+    let c = start_query(&s, q);
+    drop(c);
+    let start = Instant::now();
+    while !s.log().contains(r#""error":"context canceled""#) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the query wasn't canceled: {}",
+            s.log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The responses in `buf`, a connection's whole output.
+fn parse_responses(mut buf: &[u8]) -> Vec<Response> {
+    let mut out = Vec::new();
+    while !buf.is_empty() {
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = std::str::from_utf8(&buf[..end])
+            .unwrap()
+            .to_ascii_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .map_or(0, |n| n.trim().parse().unwrap());
+        out.push(parse_response(&buf[..end + len]));
+        buf = &buf[end + len..];
+    }
+    out
+}
+
+/// A body request's first value is about all the service reads of it,
+/// as in Go, so a huge (here, never finished) body doesn't hold up the
+/// response, and
+/// the connection closes after it since the rest is too much to drain.
+#[test]
+fn unmarshal_reads_only_the_first_value() {
+    let s = Server::start(&rust_super(), &[]);
+    let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    // The first value, then a megabyte of others, and then the body
+    // stalls with most of it unsent.  (A body that stalls right after
+    // the first value gets no response from Go either: its reader reads
+    // ahead.)
+    write!(
+        c,
+        "POST /query HTTP/1.1\r\nHost: x\r\nAccept: application/x-sup\r\nContent-Length: 200000000\r\n\r\n{{query:\"values 1\"}}\n"
+    )
+    .unwrap();
+    c.write_all(&b"{x:1}\n".repeat(1 << 18)).unwrap();
+    let mut buf = Vec::new();
+    c.read_to_end(&mut buf)
+        .expect("a response before the body ends");
+    let res = parse_response(&buf);
+    assert_eq!(res.status, 200, "{res:?}");
+    assert_eq!(res.body, b"1\n", "{res:?}");
+    assert_eq!(res.header("connection"), Some("close"), "{res:?}");
+}
+
+/// Go's net/http keeps a connection after a request whose unread body it
+/// could discard (at most 256 KiB), and otherwise says `Connection:
+/// close` and closes it.
+#[test]
+fn unread_bodies_and_keep_alive() {
+    let s = Server::start(&rust_super(), &[]);
+    let exchange = |reqs: &[u8]| -> Vec<Response> {
+        let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        c.write_all(reqs).unwrap();
+        let mut buf = Vec::new();
+        c.read_to_end(&mut buf).unwrap();
+        parse_responses(&buf)
+    };
+    let get = |path: &str, body: &[u8], last: bool| -> Vec<u8> {
+        let close = if last { "Connection: close\r\n" } else { "" };
+        let mut r = format!(
+            "GET {path} HTTP/1.1\r\nHost: x\r\n{close}Content-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        r.extend_from_slice(body);
+        r
+    };
+    let small = vec![b'x'; 1 << 10];
+    let big = vec![b'x'; 300 << 10];
+    for path in ["/auth/method", "/status"] {
+        // A small unread body is drained: both requests are answered.
+        let res = exchange(&[get(path, &small, false), get(path, b"", true)].concat());
+        assert_eq!(res.len(), 2, "{path} {res:?}");
+        assert_eq!(res[0].header("connection"), None, "{path} {res:?}");
+        // A big one ends the connection after its response, which says so.
+        let res = exchange(&[get(path, &big, false), get(path, b"", true)].concat());
+        assert_eq!(res.len(), 1, "{path} {res:?}");
+        assert_eq!(res[0].status, 200, "{path} {res:?}");
+        assert_eq!(res[0].header("connection"), Some("close"), "{path} {res:?}");
+    }
+    // A chunked body is drained up to the limit.
+    let chunked = |n: usize| -> Vec<u8> {
+        let mut r =
+            b"GET /auth/method HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        r.extend(format!("{n:x}\r\n").bytes());
+        r.extend(vec![b'x'; n]);
+        r.extend(b"\r\n0\r\n\r\n");
+        r
+    };
+    let res = exchange(&[chunked(1 << 10), get("/status", b"", true)].concat());
+    assert_eq!(res.len(), 2, "{res:?}");
+    let res = exchange(&[chunked(300 << 10), get("/status", b"", true)].concat());
+    assert_eq!(res.len(), 1, "{res:?}");
+    assert_eq!(res[0].header("connection"), Some("close"), "{res:?}");
 }

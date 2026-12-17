@@ -103,7 +103,7 @@ pub struct Core {
     root_content: Vec<u8>,
     version: String,
     running_queries: Mutex<HashMap<String, Arc<query::QueryStatus>>>,
-    subscriptions: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<events::Event>>>,
+    subscriptions: Mutex<Vec<tokio::sync::mpsc::Sender<events::Event>>>,
     /// The contexts of the requests in progress, canceled at shutdown.
     contexts: Mutex<HashMap<u64, Weak<Context>>>,
     next_context: AtomicU64,
@@ -245,8 +245,10 @@ impl Core {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    /// Waits until no thread started by [`Core::run_blocking`] or a query
-    /// is running.
+    /// Waits until no lake operation is running: no thread started by
+    /// [`Core::run_blocking`] and no query that writes (see
+    /// [`Core::job_guard`]).  Read-only queries aren't waited for: shutdown
+    /// cancels them, and they have nothing to roll back.
     pub fn wait_jobs(&self) {
         let (n, cv) = &*self.jobs;
         let mut n = n.lock().unwrap();
@@ -255,45 +257,61 @@ impl Core {
         }
     }
 
-    /// The number of lake operations and queries running.
+    /// The number of lake operations running.
     pub fn running_jobs(&self) -> usize {
         *self.jobs.0.lock().unwrap()
     }
 
-    /// Starts `f` on a thread of its own, counted until it returns.
+    /// Counts a lake operation until the returned guard drops, so that
+    /// [`Core::wait_jobs`] waits for it.
+    pub(crate) fn job_guard(&self) -> JobGuard {
+        *self.jobs.0.lock().unwrap() += 1;
+        JobGuard(self.jobs.clone())
+    }
+
+    /// Starts `f` on a thread of its own, counted as a lake operation
+    /// until it returns.
     pub(crate) fn spawn_job(&self, name: &str, f: impl FnOnce() + Send + 'static) {
-        let jobs = self.jobs.clone();
-        *jobs.0.lock().unwrap() += 1;
-        let guard = JobGuard(jobs.clone());
+        let guard = self.job_guard();
+        self.spawn_thread(name, move || {
+            let _guard = guard;
+            f()
+        });
+    }
+
+    /// Starts `f` on a thread of its own, uncounted.
+    pub(crate) fn spawn_thread(&self, name: &str, f: impl FnOnce() + Send + 'static) {
         let res = std::thread::Builder::new()
             .name(name.into())
             .stack_size(STACK_SIZE)
-            .spawn(move || {
-                let _guard = guard;
-                f()
-            });
+            .spawn(f);
         if res.is_err() {
-            // The guard was dropped with the closure, so the count is
-            // right; the caller sees its result channel closed.
+            // A guard the closure held was dropped with it, so the count
+            // is right; the caller sees its result channel closed.
             self.logger.error("Cannot start a thread", &[]);
         }
     }
 
     /// Runs `f` on a thread of its own (never in a tokio task) and returns
-    /// its result, or `None` if it panicked.
+    /// its result, or its panic.
     pub(crate) async fn run_blocking<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
+    ) -> Result<T, router::Panic> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.spawn_job("super-service", move || {
-            let _ = tx.send(f());
+            let _ = tx.send(router::catch_panic(f));
         });
-        rx.await.ok()
+        rx.await.unwrap_or_else(|_| {
+            Err(router::Panic {
+                value: "cannot start a thread".into(),
+                stack: String::new(),
+            })
+        })
     }
 }
 
-struct JobGuard(Arc<(Mutex<usize>, Condvar)>);
+pub(crate) struct JobGuard(Arc<(Mutex<usize>, Condvar)>);
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
@@ -307,7 +325,7 @@ impl Drop for JobGuard {
 pub(crate) struct RequestContext {
     ctx: Arc<Context>,
     id: u64,
-    core: Weak<Core>,
+    pub(crate) core: Weak<Core>,
 }
 
 impl RequestContext {
