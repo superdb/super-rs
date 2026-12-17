@@ -1858,8 +1858,9 @@ differences.
   `super -s -c 'values {k:[NaN]}, {k:[0./0.]}, {k:[NaN]} | count() by k'`
   gives two `[NaN]` groups.  The port normalizes NaNs at every depth
   (and renormalizes sets and maps after), giving one group of 3.
-- Where: `normalize` in `crates/superdb-runtime/src/vhash.rs`; Go's
-  `vector/vhash`.  Not yet fixed in Go.
+- Where: `ScodeKey` and `normalize` in
+  `crates/superdb-runtime/src/vhash/scode.rs`; Go's `vector/vhash`
+  (`scode.go`).  Not yet fixed in Go.
 
 ## aggregate: union of more than 1 GiB of values (Go bug)
 
