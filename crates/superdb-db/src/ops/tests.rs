@@ -159,3 +159,83 @@ fn scan_of_many_overlapping_objects() {
     let open = mock.max_open_readers();
     assert!(open <= 10, "{open} objects open at once");
 }
+
+/// Merging a big object with small ones spread across its range costs
+/// little more than merging it with one small object before its range
+/// (where nothing is left to open): deciding when to open the small ones
+/// costs nothing per value.  (Comparing decoded values per row made the
+/// first 30 times the second; opening the small objects and splitting
+/// vectors around them makes it about twice.)
+#[test]
+fn merge_cost_is_not_per_value() {
+    let engine: Arc<dyn Engine> = Arc::new(crate::storage::MockEngine::new());
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let keys = vec![SortKey::new(Which::Asc, vec!["k".to_string()])];
+    let table = root
+        .create_table("t", keys, 100_000_000, 20_000, None, false)
+        .unwrap();
+    let load = |vals: &[String]| {
+        let rctx = Context::new(superdb::Context::new());
+        let vals: Vec<Value> = vals
+            .iter()
+            .map(|s| superdb::sup::parse_value(&rctx.sctx, s).unwrap())
+            .collect();
+        let mut p = VecPuller::new(from_values(&rctx.sctx, &vals).into_iter().collect());
+        table
+            .open_branch_by_name("main")
+            .unwrap()
+            .load(&rctx, &mut p, "", "", "")
+            .unwrap();
+    };
+    let n = 200_000;
+    load(
+        &(0..n)
+            .map(|i| format!("{{k:{}}}", 2 * i))
+            .collect::<Vec<_>>(),
+    );
+    load(&["{k:-1}".to_string()]);
+    for i in 1..=20 {
+        load(&[format!("{{k:{}}}", 2 * n * i / 20 - 1)]);
+    }
+    let tip = table.lookup_branch_by_name("main").unwrap().commit;
+    let mut objects = crate::commits::to_objects(&table.snapshot(tip).unwrap().select_all());
+    crate::data::lister_order(&mut objects, Some(Which::Asc));
+    let first: Vec<_> = objects
+        .iter()
+        .filter(|o| o.count == n as u64 || o.min == Value::Int64(-1))
+        .cloned()
+        .collect();
+    assert_eq!(first.len(), 2);
+    let scan = |objects: &[crate::data::Object]| {
+        let rctx = Context::new(superdb::Context::new());
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let mut s = super::scanner::new_objects_scanner(
+                    &rctx,
+                    &table,
+                    objects,
+                    &Default::default(),
+                    None,
+                )
+                .unwrap();
+                let mut count = 0;
+                while let Some(vec) = s.pull(false).unwrap() {
+                    count += vec.len();
+                }
+                assert_eq!(
+                    count as usize,
+                    objects.iter().map(|o| o.count as usize).sum::<usize>()
+                );
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let before = scan(&first);
+    let spread = scan(&objects);
+    assert!(
+        spread < before * 5,
+        "with objects to open: {spread:?}; with none: {before:?}"
+    );
+}

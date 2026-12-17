@@ -8,21 +8,24 @@
 //! the order of their first keys (in the table's order), an object when
 //! its first key comes before the next value of the open ones (or, for
 //! ties, when it would take the tie or the table has more than one sort
-//! key), and each is closed at its end.  The order of the output is that
+//! key), and each is closed at its end.  An object whose first key is null
+//! is opened at the start: the writer records a missing key as null, and
+//! missing sorts before null (and before records and arrays).  First keys
+//! are compared with the merge's own comparator, evaluated once for all
+//! the objects, so deciding to open allocates nothing per value.  The order of the output is that
 //! of Go's merge: by the sort keys and then by the object's position.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use superdb::Value;
+use superdb_dag::{Nulls, Which};
 use superdb_runtime::context::Context;
 use superdb_runtime::error::Result;
-use superdb_runtime::expr::BoxEval;
-use superdb_runtime::expr::sortcmp::{Comparator, SortKeys};
+use superdb_runtime::expr::sortcmp::{Comparator, SortExpr, SortKeys};
+use superdb_runtime::expr::{BoxEval, This};
 use superdb_runtime::vio::{BoxPuller, Puller};
-use superdb_vector::{Any, Dynamic, pick, stitch_vec, to_value};
-
-use crate::extent::ValueCompare;
+use superdb_vector::{Any, Dynamic, from_values, pick, stitch_vec};
 
 /// The most values in a vector the merge returns.
 const MAX_TAGS: usize = 2048;
@@ -41,23 +44,34 @@ pub(crate) struct Source {
 pub(crate) struct PrimaryKey {
     /// Evaluates the key of each value.
     pub eval: BoxEval,
-    /// Compares keys in the table's order.
-    pub cmp: ValueCompare,
+    /// The key's order and where its nulls go, as in the merge's
+    /// comparator.
+    pub order: Which,
+    pub nulls: Nulls,
     /// The table has other sort keys, so an object whose first key equals
     /// the next value's may hold a value that comes before it.
     pub more: bool,
 }
 
+/// The primary key's comparator on key values (rather than on the
+/// values they're the keys of), and the objects' first keys in it.
+struct Firsts {
+    pk: PrimaryKey,
+    cmp: Comparator,
+    keys: SortKeys,
+}
+
 struct Parent {
     tag: u32,
-    first: Option<Value>,
+    /// The object's first key is null, so it may start with missing keys.
+    null_first: bool,
     open: Option<Open>,
     puller: Option<BoxPuller>,
     vec: Option<Any>,
     keys: Option<SortKeys>,
-    /// The primary key of each value of `vec`, evaluated while objects
-    /// remain to be opened.
-    primary: Option<Any>,
+    /// The primary key of each value of `vec` in [`Firsts::cmp`],
+    /// evaluated while objects remain to be opened.
+    primary: Option<SortKeys>,
     off: u32,
     last_off: u32,
 }
@@ -65,7 +79,7 @@ struct Parent {
 /// Merges objects on the table's sort key on the caller's thread.
 pub(crate) struct ObjectMerge {
     cmp: Comparator,
-    primary: Option<PrimaryKey>,
+    firsts: Option<Firsts>,
     parents: Vec<Parent>,
     /// The indexes of the parents not yet opened, in the order to open
     /// them, last first.
@@ -77,17 +91,27 @@ pub(crate) struct ObjectMerge {
 
 impl ObjectMerge {
     pub(crate) fn new(
-        _rctx: &Arc<Context>,
+        rctx: &Arc<Context>,
         sources: Vec<Source>,
         cmp: Comparator,
         primary: Option<PrimaryKey>,
     ) -> ObjectMerge {
+        let firsts: Option<Vec<Value>> = sources.iter().map(|s| s.first.clone()).collect();
+        let firsts = primary.zip(firsts).and_then(|(pk, firsts)| {
+            let vec = from_values(&rctx.sctx, &firsts)?;
+            let mut cmp = Comparator::new(
+                rctx,
+                vec![SortExpr::new(Box::new(This), pk.order, pk.nulls)],
+            );
+            let keys = cmp.eval(&vec);
+            Some(Firsts { pk, cmp, keys })
+        });
         let parents: Vec<Parent> = sources
             .into_iter()
             .enumerate()
             .map(|(tag, s)| Parent {
                 tag: tag as u32,
-                first: s.first,
+                null_first: s.first == Some(Value::Null),
                 open: Some(s.open),
                 puller: None,
                 vec: None,
@@ -98,18 +122,21 @@ impl ObjectMerge {
             })
             .collect();
         let mut unopened: Vec<usize> = (0..parents.len()).collect();
-        if let Some(p) = &primary {
+        if let Some(f) = &firsts {
+            // Null first keys first, then in the comparator's order.
             // Stable, so objects with equal first keys open in position
             // order.
-            unopened.sort_by(|&a, &b| match (&parents[a].first, &parents[b].first) {
-                (Some(a), Some(b)) => p.cmp.compare(a, b),
-                _ => Ordering::Equal,
+            unopened.sort_by(|&a, &b| {
+                parents[b]
+                    .null_first
+                    .cmp(&parents[a].null_first)
+                    .then_with(|| f.cmp.compare(&f.keys, a as u32, &f.keys, b as u32))
             });
         }
         unopened.reverse();
         ObjectMerge {
             cmp,
-            primary,
+            firsts,
             parents,
             unopened,
             heap: Vec::new(),
@@ -119,34 +146,35 @@ impl ObjectMerge {
 
     /// Whether the next unopened object must be opened before the value at
     /// the top of the heap is taken.
-    fn must_open(&mut self) -> Result<bool> {
+    fn must_open(&mut self) -> bool {
         let Some(&next) = self.unopened.last() else {
-            return Ok(false);
+            return false;
         };
         let Some(&top) = self.heap.first() else {
-            return Ok(true);
+            return true;
         };
-        let Some(pk) = &mut self.primary else {
-            return Ok(false);
+        let Some(f) = &mut self.firsts else {
+            return false;
         };
-        let Some(first) = self.parents[next].first.clone() else {
-            return Ok(true);
-        };
+        if self.parents[next].null_first {
+            return true;
+        }
         let p = &mut self.parents[top];
         if p.primary.is_none() {
-            p.primary = Some(pk.eval.eval(p.vec.as_ref().expect("in heap")));
+            let keys = f.pk.eval.eval(p.vec.as_ref().expect("in heap"));
+            p.primary = Some(f.cmp.eval(&keys));
         }
-        let key = to_value(p.primary.as_ref().expect("evaluated"), p.off)?;
-        Ok(match pk.cmp.compare(&first, &key) {
+        let primary = p.primary.as_ref().expect("evaluated");
+        match f.cmp.compare(&f.keys, next as u32, primary, p.off) {
             Ordering::Less => true,
-            Ordering::Equal => pk.more || self.parents[next].tag < self.parents[top].tag,
+            Ordering::Equal => f.pk.more || self.parents[next].tag < self.parents[top].tag,
             Ordering::Greater => false,
-        })
+        }
     }
 
     /// Opens the objects whose values may come next.
     fn open_needed(&mut self) -> Result<()> {
-        while self.must_open()? {
+        while self.must_open() {
             let i = self.unopened.pop().expect("an unopened object");
             let open = self.parents[i].open.take().expect("not opened");
             self.parents[i].puller = Some(open()?);

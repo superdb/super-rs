@@ -663,9 +663,32 @@ fn sorted_merges_match_go() {
         g.load("d", &s);
         g.load("m", &m);
     }
+    // Objects whose first keys are null or missing (which the writer
+    // records as null), one per load, among others: missing sorts
+    // before null and between records and arrays.
+    for t in ["n", "x"] {
+        g.db(&["create", "-q", "-orderby", "k:asc", t]);
+    }
+    g.load("n", "{k:null,o:1} {k:null,o:11}");
+    g.load("n", "{x:1,o:2} {x:2,o:3}");
+    for data in [
+        "{k:1} {k:\"b\"}",
+        "{k:1.5} {k:\"a\"}",
+        "{k:2::uint8} {k:{r:1}}",
+        "{k:[1]} {k:null}",
+        "{x:1}",
+    ] {
+        g.load("x", data);
+    }
     let root = g.root();
     let mut bad = Vec::new();
     for q in [
+        "from n",
+        "from n | head 1",
+        "from n | tail 1",
+        "from x",
+        "from x | head 3",
+        "from x | tail 3",
         "from a",
         "from d",
         "from m",

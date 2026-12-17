@@ -22,10 +22,9 @@ use superdb_runtime::vio::{BoxPuller, Puller};
 use superdb_vector::Any;
 
 use crate::data::{Object, Partition};
-use crate::extent::ValueCompare;
 use crate::storage;
 use crate::table::Table;
-use crate::writer::{new_sort_key_expr, sort_comparator};
+use crate::writer::{new_sort_key_expr, nulls_max, sort_comparator};
 use superdb_dag::Which;
 
 use super::lister::one_value;
@@ -173,7 +172,8 @@ pub(crate) fn new_objects_scanner(
     let keys = &table.config.sort_keys;
     let primary = keys.first().map(|k| PrimaryKey {
         eval: new_sort_key_expr(rctx, &k.path),
-        cmp: ValueCompare::nulls_max(k.order),
+        order: k.order,
+        nulls: nulls_max(k.order),
         more: keys.len() > 1,
     });
     let order = keys.first().map(|k| k.order);
