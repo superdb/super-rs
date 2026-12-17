@@ -114,6 +114,19 @@ macro_rules! step {
     };
 }
 
+/// A step that runs `manage -q -config c.yaml` on the YAML `$y`.
+macro_rules! config {
+    ($y:expr) => {
+        Step {
+            args: |_, dir| {
+                std::fs::write(dir.join("c.yaml"), format!("{}\n", $y)).unwrap();
+                args(&["manage", "-q", "-config", "c.yaml"])
+            },
+            stdin: None,
+        }
+    };
+}
+
 fn script() -> Vec<Step> {
     vec![
         step!("create", "-orderby", "x:desc", "-objectcap", "3", "t"),
@@ -166,6 +179,25 @@ fn script() -> Vec<Step> {
         // branch still holds"), so drop the branch first.
         step!("branch", "-d", "-use", "t", "dev"),
         step!("vacate", "-dryrun", "-use", "t"),
+        // A timestamp (a time of day once parsed as the timestamp), and
+        // the prompt's time, which has no fraction.
+        step!("vacate", "-dryrun", "-use", "t", "2024-01-01T00:00:00.5Z"),
+        step!(
+            "vacate",
+            "-dryrun",
+            "-use",
+            "t",
+            "2024-01-01T00:00:00+01:00"
+        ),
+        step!(
+            "vacate",
+            "-dryrun",
+            "-use",
+            "t",
+            "2024-01-01T0:00:00,1234567891Z"
+        ),
+        step!("vacate", "-use", "t", "2024-01-01T00:00:00.5Z" ; Some("n\n")),
+        step!("vacate", "-f", "-use", "t", "2024-01-01T00:00:00Z"),
         step!("vacuum", "-dryrun", "-use", "t"),
         step!("vacuum", "-f", "-use", "t"),
         step!("manage", "-q"),
@@ -186,6 +218,43 @@ fn script() -> Vec<Step> {
         step!("rename", "nope", "x"),
         step!("drop", "-f", "nope"),
         step!("ls"),
+        step!("vacate", "-dryrun", "-use", "t", ""),
+        step!("vacate", "-dryrun", "-use", "t", "2024-01-01"),
+        step!("vacate", "-dryrun", "-use", "t", "2024-13-01T00:00:00Z"),
+        step!("vacate", "-dryrun", "-use", "t", "2024-02-30T00:00:00Z"),
+        step!("vacate", "-dryrun", "-use", "t", "2024-01-01T24:00:00Z"),
+        step!("vacate", "-dryrun", "-use", "t", "2024-01-01T00:00:00Zx"),
+        step!(
+            "vacate",
+            "-dryrun",
+            "-use",
+            "t",
+            "2024-01-01T00:00:00+25:00"
+        ),
+        step!("vacate", "-dryrun", "-use", "t", "2024-01-01T00:00:00+0100"),
+        step!("vacate", "-dryrun", "-use", "t", "\u{e9}"),
+        step!("manage", "-q", "-interval", "2d"),
+        step!("manage", "-q", "-interval", "1e3s"),
+        step!("manage", "-q", "-interval", "1h2m3.5s"),
+        config!("interval: 60"),
+        config!("interval: -60"),
+        config!("interval: 1.5"),
+        config!("interval: true"),
+        config!("interval: [1]"),
+        config!("interval: 2d"),
+        config!("interval: \"60\""),
+        config!("interval: 1h\ntables: [{table: t, branch: main}]"),
+        config!("- a"),
+        config!("x"),
+        config!("tables: x"),
+        config!("tables: [x]"),
+        config!("tables: [{table: [1]}]"),
+        config!("foo: 1"),
+        config!("tables:\n  - table: t\n    other: 1"),
+        config!("interval: 1m\ninterval: 2m"),
+        // Help shows Go's defaults: "auto" and "1m0s".
+        step!("load", "-h"),
+        step!("manage", "-h"),
     ]
 }
 
@@ -282,9 +351,13 @@ fn match_uuid(b: &[u8]) -> Option<usize> {
     None
 }
 
-/// An RFC 3339 time in UTC: 2026-01-02T03:04:05[.nnn]Z.
+/// An RFC 3339 time in UTC: 2026-01-02T03:04:05[.nnn]Z.  Times in 2024
+/// are the script's own (e.g., in vacate's prompt), so they stay.
 fn match_time(b: &[u8]) -> Option<usize> {
     if b.len() < 20 || b[4] != b'-' || b[10] != b'T' || !b[..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if b.starts_with(b"2024-") {
         return None;
     }
     let mut i = 19;
@@ -358,6 +431,7 @@ fn shared_lakes() {
 #[test]
 fn twin_lakes() {
     let Some(go) = go() else { return };
+    let mut diffs = Diffs::default();
     let gdir = tempfile::tempdir().unwrap();
     let rdir = tempfile::tempdir().unwrap();
     let (gdir, rdir) = (gdir.path(), rdir.path());
@@ -374,7 +448,12 @@ fn twin_lakes() {
         // branches listed in a varying order").
         let listing = ga[0] == "ls" || (ga[0] == "branch" && ga.len() == 3);
         let masked = |o: &Out| {
-            let mut stdout = mask(&o.stdout);
+            // Help shows the HOME directory.
+            let unhome = |s: &str| {
+                s.replace(&*gdir.to_string_lossy(), "D")
+                    .replace(&*rdir.to_string_lossy(), "D")
+            };
+            let mut stdout = mask(&unhome(&o.stdout));
             if listing {
                 let mut lines: Vec<&str> = stdout.lines().collect();
                 lines.sort();
@@ -383,15 +462,126 @@ fn twin_lakes() {
             Out {
                 ok: o.ok,
                 stdout,
-                stderr: mask(&o.stderr),
+                stderr: config_error(&ga, mask(&o.stderr)),
             }
         };
-        let (gm, rm) = (masked(&g), masked(&r));
-        assert_eq!(gm, rm, "Go's output (left) and Rust's for {ga:?}");
-        assert_eq!(
+        diffs.check(
+            masked(&g),
+            masked(&r),
+            format!("Go's output (left) and Rust's for {ga:?}"),
+        );
+        diffs.check(
             view(&go, gdir),
             view(&go, rdir),
-            "Go's view of Go's lake (left) and of Rust's after {ga:?}"
+            format!("Go's view of Go's lake (left) and of Rust's after {ga:?}"),
+        );
+    }
+    diffs.finish();
+}
+
+/// For a `-config` step, just the first line of an error: Go's YAML
+/// errors go on with an excerpt of the file Rust's leave out
+/// (port/DIVERGENCES.md, "super db manage: YAML errors").
+fn config_error(args: &[String], stderr: String) -> String {
+    if args.iter().any(|a| a == "-config") {
+        return stderr.lines().next().unwrap_or("").to_string();
+    }
+    stderr
+}
+
+/// Runs `bin db args` in `dir` with HOME `dir/home` and no attached
+/// database, with `dir` in the output as "D".
+fn bare(bin: &str, dir: &Path, a: &[&str]) -> Out {
+    let out = Command::new(bin)
+        .arg("db")
+        .args(a)
+        .current_dir(dir)
+        .env("HOME", dir.join("home"))
+        .env("SUPERDB_USER", "test")
+        .env_remove("SUPER_HEAD_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let d = dir.to_string_lossy();
+    let fix = |b: &[u8]| String::from_utf8_lossy(b).replace(&*d, "D");
+    Out {
+        ok: out.status.success(),
+        stdout: fix(&out.stdout),
+        stderr: fix(&out.stderr),
+    }
+}
+
+/// The attach and head state files and init's errors, as Go's: each
+/// case runs in a new directory for each binary, and the outputs and the
+/// files left in HOME must match.
+#[test]
+fn state_files() {
+    let Some(go) = go() else { return };
+    let mut diffs = Diffs::default();
+    type Setup = fn(&Path);
+    let cases: &[(Setup, &[&[&str]])] = &[
+        // A database under a file.
+        (
+            |d| std::fs::write(d.join("f"), "").unwrap(),
+            &[&["init", "f/x"], &["init", "f/x/y"], &["init", "f"]],
+        ),
+        // .super_attach is a directory: reading it fails.
+        (
+            |d| std::fs::create_dir_all(d.join("home/.super_attach")).unwrap(),
+            &[&["ls"]],
+        ),
+        // .super_head is an empty directory: attach removes it.
+        (
+            |d| std::fs::create_dir_all(d.join("home/.super_head")).unwrap(),
+            &[&["init", "-q", "lake"], &["attach", "lake"]],
+        ),
+        // .super_head is a directory that isn't empty.
+        (
+            |d| std::fs::create_dir_all(d.join("home/.super_head/x")).unwrap(),
+            &[&["init", "-q", "lake"], &["attach", "lake"]],
+        ),
+    ];
+    for (setup, cmds) in cases {
+        let mut results = Vec::new();
+        for bin in [go.as_str(), RUST] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            std::fs::create_dir_all(dir.join("home")).unwrap();
+            setup(dir);
+            let outs: Vec<Out> = cmds.iter().map(|a| bare(bin, dir, a)).collect();
+            let mut home: Vec<String> = std::fs::read_dir(dir.join("home"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            home.sort();
+            results.push((outs, home));
+        }
+        let rust = results.pop().unwrap();
+        let go = results.pop().unwrap();
+        diffs.check(go, rust, format!("Go (left) and Rust for {cmds:?}"));
+    }
+    diffs.finish();
+}
+
+/// The mismatches of a test, reported together at its end so that one
+/// doesn't hide the others.
+#[derive(Default)]
+struct Diffs(Vec<String>);
+
+impl Diffs {
+    fn check<T: PartialEq + std::fmt::Debug>(&mut self, left: T, right: T, what: String) {
+        if left != right {
+            self.0
+                .push(format!("{what}\n  left: {left:?}\n right: {right:?}"));
+        }
+    }
+
+    fn finish(self) {
+        assert!(
+            self.0.is_empty(),
+            "{} mismatches:\n{}",
+            self.0.len(),
+            self.0.join("\n")
         );
     }
 }
@@ -452,6 +642,7 @@ fn remote_twins() {
     // The script through Go's client and through Rust's, each against a
     // Go service of its own: outputs and errors must match.
     let Some(go) = go() else { return };
+    let mut diffs = Diffs::default();
     let gdir = tempfile::tempdir().unwrap();
     let rdir = tempfile::tempdir().unwrap();
     let (gdir, rdir) = (gdir.path(), rdir.path());
@@ -471,7 +662,12 @@ fn remote_twins() {
         }
         let listing = ga[0] == "ls" || (ga[0] == "branch" && ga.len() == 3);
         let masked = |o: &Out| {
-            let mut stdout = mask(&o.stdout);
+            // Help shows the HOME directory.
+            let unhome = |s: &str| {
+                s.replace(&*gdir.to_string_lossy(), "D")
+                    .replace(&*rdir.to_string_lossy(), "D")
+            };
+            let mut stdout = mask(&unhome(&o.stdout));
             if listing {
                 let mut lines: Vec<&str> = stdout.lines().collect();
                 lines.sort();
@@ -480,18 +676,19 @@ fn remote_twins() {
             Out {
                 ok: o.ok,
                 stdout,
-                stderr: mask(&o.stderr).replace(&rsvc.url, &gsvc.url),
+                stderr: config_error(&ga, mask(&o.stderr).replace(&rsvc.url, &gsvc.url)),
             }
         };
-        assert_eq!(
+        diffs.check(
             masked(&g),
             masked(&r),
-            "Go's output (left) and Rust's for {ga:?}"
+            format!("Go's output (left) and Rust's for {ga:?}"),
         );
-        assert_eq!(
+        diffs.check(
             view(&go, gdir),
             view(&go, rdir),
-            "Go's view of the lakes after {ga:?}"
+            format!("Go's view of the lakes after {ga:?}"),
         );
     }
+    diffs.finish();
 }

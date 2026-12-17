@@ -280,12 +280,19 @@ fn state_path(file: &str) -> PathBuf {
 }
 
 fn read_state(file: &str) -> Result<String, String> {
+    use std::io::Read;
     let path = state_path(file);
-    match std::fs::read(&path) {
-        Ok(b) => Ok(String::from_utf8_lossy(&b).trim().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(crate::goerr::path_error("open", &path, &e)),
-    }
+    // Go's os.ReadFile: an error opening says "open", one reading (e.g.,
+    // of a directory) says "read".
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(crate::goerr::path_error("open", &path, &e)),
+    };
+    let mut b = Vec::new();
+    f.read_to_end(&mut b)
+        .map_err(|e| crate::goerr::path_error("read", &path, &e))?;
+    Ok(String::from_utf8_lossy(&b).trim().to_string())
 }
 
 fn write_state(file: &str, s: &str) -> Result<(), String> {
@@ -301,11 +308,21 @@ fn write_state(file: &str, s: &str) -> Result<(), String> {
 
 fn remove_state(file: &str) -> Result<(), String> {
     let path = state_path(file);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(crate::goerr::path_error("remove", &path, &e)),
+    // Go's os.Remove: unlink, then rmdir (so an empty directory goes
+    // too), with rmdir's error unless the path isn't a directory.
+    let e = match std::fs::remove_file(&path) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let e = match std::fs::remove_dir(&path) {
+        Ok(()) => return Ok(()),
+        Err(e1) if e1.raw_os_error() == Some(libc::ENOTDIR) => e,
+        Err(e1) => e1,
+    };
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return Ok(());
     }
+    Err(crate::goerr::path_error("remove", &path, &e))
 }
 
 /// Go's `WriteHead`.

@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use superdb::Value;
 use superdb_compiler::srcfiles::plain;
 use superdb_dag::{Nulls, Uuid, Which};
 use superdb_db::data::Object;
@@ -86,28 +85,14 @@ struct DurationValue(Rc<std::cell::Cell<i64>>);
 
 impl FlagValue for DurationValue {
     fn set(&mut self, s: &str) -> Result<(), String> {
-        self.0.set(parse_duration(s)?);
+        // Go's flag.Duration hides ParseDuration's error.
+        self.0
+            .set(crate::gotime::parse_duration(s).map_err(|_| "parse error")?);
         Ok(())
     }
     fn string(&self) -> String {
-        format_duration(self.0.get())
+        crate::gotime::format_duration(self.0.get())
     }
-}
-
-/// Go's `time.ParseDuration`.
-fn parse_duration(s: &str) -> Result<i64, String> {
-    match superdb::sup::parse_primitive("duration", s) {
-        Ok(Value::Duration(d)) => Ok(d),
-        _ => Err(format!(
-            "time: invalid duration {}",
-            superdb_sio::go_quote(s.as_bytes())
-        )),
-    }
-}
-
-/// Go's `time.Duration.String`.
-fn format_duration(d: i64) -> String {
-    superdb::sup::format_value(&Value::Duration(d))
 }
 
 impl Sub for Manage {
@@ -176,61 +161,246 @@ impl Sub for Manage {
     }
 }
 
-/// Parses a YAML configuration (Go's yaml.Unmarshal with
-/// `DisallowUnknownField`) into `c`.
+/// A YAML node and where it starts, for errors that say where, as Go's
+/// goccy/go-yaml does.
+enum Node {
+    Scalar(String, yaml_rust2::scanner::TScalarStyle, Mark),
+    Seq(Vec<Node>, Mark),
+    Map(Vec<(Node, Node)>, Mark),
+}
+
+/// A line and column, both from 1.
+#[derive(Clone, Copy)]
+struct Mark(usize, usize);
+
+impl std::fmt::Display for Mark {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "[{}:{}]", self.0, self.1)
+    }
+}
+
+impl Node {
+    fn mark(&self) -> Mark {
+        match self {
+            Node::Scalar(_, _, m) | Node::Seq(_, m) | Node::Map(_, m) => *m,
+        }
+    }
+
+    /// The plain scalar's YAML value (a quoted one is a string).
+    fn resolve(&self) -> Option<yaml_rust2::Yaml> {
+        use yaml_rust2::{Yaml, scanner::TScalarStyle};
+        match self {
+            Node::Scalar(s, TScalarStyle::Plain, _) => Some(Yaml::from_str(s)),
+            Node::Scalar(s, _, _) => Some(Yaml::String(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// The text of a scalar for a string field ("" for null).
+    fn string(&self) -> Result<String, String> {
+        match self.resolve() {
+            Some(yaml_rust2::Yaml::Null) => Ok(String::new()),
+            Some(_) => match self {
+                Node::Scalar(s, _, _) => Ok(s.clone()),
+                _ => unreachable!(),
+            },
+            None => Err(format!(
+                "{} cannot unmarshal {} into Go struct field Config.Tables of type string",
+                self.mark(),
+                self.go_type()
+            )),
+        }
+    }
+
+    /// The Go type goccy/go-yaml decodes the node into.
+    fn go_type(&self) -> &'static str {
+        use yaml_rust2::Yaml;
+        match (self, self.resolve()) {
+            (Node::Seq(..), _) => "[]interface {}",
+            (Node::Map(..), _) => "map[string]interface {}",
+            (_, Some(Yaml::Integer(n))) if n < 0 => "int64",
+            (_, Some(Yaml::Integer(_))) => "uint64",
+            (_, Some(Yaml::Real(_))) => "float64",
+            (_, Some(Yaml::Boolean(_))) => "bool",
+            _ => "string",
+        }
+    }
+
+    /// The node's kind in goccy/go-yaml's "X was used where Y is
+    /// expected".
+    fn kind(&self) -> &'static str {
+        match self {
+            Node::Seq(..) => "sequence",
+            Node::Map(..) => "mapping",
+            Node::Scalar(..) => "string",
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self.resolve(), Some(yaml_rust2::Yaml::Null))
+    }
+
+    /// The entries of a mapping, after checking that no key repeats (Go's
+    /// "mapping key ... already defined").
+    fn entries(&self) -> Result<Vec<(String, &Node, &Node)>, String> {
+        let Node::Map(entries, _) = self else {
+            return Err(format!(
+                "{} {} was used where mapping is expected",
+                self.mark(),
+                self.kind()
+            ));
+        };
+        let mut out: Vec<(String, &Node, &Node)> = Vec::new();
+        for (k, v) in entries {
+            let key = match k {
+                Node::Scalar(s, _, _) => s.clone(),
+                _ => return Err(format!("{} unsupported map key", k.mark())),
+            };
+            if let Some((_, prev, _)) = out.iter().find(|(name, _, _)| *name == key) {
+                return Err(format!(
+                    "{} mapping key {} already defined at {}",
+                    k.mark(),
+                    superdb_sio::go_quote(key.as_bytes()),
+                    prev.mark()
+                ));
+            }
+            out.push((key, k, v));
+        }
+        Ok(out)
+    }
+}
+
+/// Builds the [`Node`] tree of the first document from the parser's
+/// events.
+#[derive(Default)]
+struct Builder {
+    stack: Vec<Node>,
+    keys: Vec<Option<Node>>,
+    root: Option<Node>,
+}
+
+impl Builder {
+    fn push(&mut self, node: Node) {
+        match self.stack.last_mut() {
+            Some(Node::Seq(items, _)) => items.push(node),
+            Some(Node::Map(entries, _)) => {
+                let key = self.keys.last_mut().expect("a key slot per mapping");
+                match key.take() {
+                    Some(k) => entries.push((k, node)),
+                    None => *key = Some(node),
+                }
+            }
+            _ => {
+                if self.root.is_none() {
+                    self.root = Some(node);
+                }
+            }
+        }
+    }
+}
+
+impl yaml_rust2::parser::MarkedEventReceiver for Builder {
+    fn on_event(&mut self, ev: yaml_rust2::Event, m: yaml_rust2::scanner::Marker) {
+        use yaml_rust2::Event;
+        let mark = Mark(m.line(), m.col() + 1);
+        match ev {
+            Event::Scalar(s, style, _, _) => self.push(Node::Scalar(s, style, mark)),
+            Event::Alias(_) => self.push(Node::Scalar(
+                String::new(),
+                yaml_rust2::scanner::TScalarStyle::Plain,
+                mark,
+            )),
+            Event::SequenceStart(..) => self.stack.push(Node::Seq(Vec::new(), mark)),
+            Event::MappingStart(..) => {
+                self.stack.push(Node::Map(Vec::new(), mark));
+                self.keys.push(None);
+            }
+            Event::SequenceEnd | Event::MappingEnd => {
+                if let Some(node) = self.stack.pop() {
+                    if matches!(node, Node::Map(..)) {
+                        self.keys.pop();
+                    }
+                    self.push(node);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a YAML configuration into `c` as Go's goccy/go-yaml
+/// `Unmarshal` with `DisallowUnknownField` does, with its error texts
+/// (less the source excerpt Go adds).
 fn parse_config(text: &str, c: &mut Config) -> Result<(), String> {
-    use yaml_rust2::{Yaml, YamlLoader};
-    let docs = YamlLoader::load_from_str(text).map_err(|e| e.to_string())?;
-    let Some(doc) = docs.first() else {
+    let mut b = Builder::default();
+    yaml_rust2::parser::Parser::new_from_str(text)
+        .load(&mut b, false)
+        .map_err(|e| {
+            let m = e.marker();
+            format!("{} {}", Mark(m.line(), m.col() + 1), e.info())
+        })?;
+    let Some(root) = b.root else {
         return Ok(());
     };
-    let Yaml::Hash(h) = doc else {
-        if matches!(doc, Yaml::Null) {
-            return Ok(());
-        }
-        return Err("config must be a mapping".into());
-    };
-    let scalar = |v: &Yaml| -> Result<String, String> {
-        match v {
-            Yaml::String(s) | Yaml::Real(s) => Ok(s.clone()),
-            Yaml::Integer(n) => Ok(n.to_string()),
-            Yaml::Boolean(b) => Ok(b.to_string()),
-            Yaml::Null => Ok(String::new()),
-            _ => Err("expected a scalar".into()),
-        }
-    };
-    for (k, v) in h {
-        let key = scalar(k)?;
+    if root.is_null() {
+        return Ok(());
+    }
+    for (key, k, v) in root.entries()? {
         match key.as_str() {
-            "interval" => match v {
-                Yaml::Integer(n) => c.interval.set(*n),
-                Yaml::Null => {}
-                v => c.interval.set(parse_duration(&scalar(v)?)?),
-            },
+            "interval" => {
+                if v.is_null() {
+                    continue;
+                }
+                match (v, v.resolve()) {
+                    (Node::Scalar(s, ..), Some(yaml_rust2::Yaml::String(_))) => {
+                        c.interval.set(crate::gotime::parse_duration(s)?)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{} cannot unmarshal {} into Go struct field Config.Interval of type time.Duration",
+                            v.mark(),
+                            v.go_type()
+                        ));
+                    }
+                }
+            }
             "tables" => {
                 c.tables.clear();
-                let Yaml::Array(a) = v else {
-                    if matches!(v, Yaml::Null) {
-                        continue;
-                    }
-                    return Err("tables must be a sequence".into());
+                if v.is_null() {
+                    continue;
+                }
+                let Node::Seq(items, _) = v else {
+                    return Err(format!(
+                        "{} {} was used where sequence is expected",
+                        v.mark(),
+                        v.kind()
+                    ));
                 };
-                for t in a {
-                    let Yaml::Hash(th) = t else {
-                        return Err("a table must be a mapping".into());
-                    };
+                for t in items {
                     let mut tc = TableConfig::default();
-                    for (k, v) in th {
-                        match scalar(k)?.as_str() {
-                            "table" => tc.table = scalar(v)?,
-                            "branch" => tc.branch = scalar(v)?,
-                            f => return Err(format!("unknown field \"{f}\"")),
+                    for (key, k, v) in t.entries()? {
+                        match key.as_str() {
+                            "table" => tc.table = v.string()?,
+                            "branch" => tc.branch = v.string()?,
+                            f => {
+                                return Err(format!(
+                                    "{} unknown field {}",
+                                    k.mark(),
+                                    superdb_sio::go_quote(f.as_bytes())
+                                ));
+                            }
                         }
                     }
                     c.tables.push(tc);
                 }
             }
-            f => return Err(format!("unknown field \"{f}\"")),
+            f => {
+                return Err(format!(
+                    "{} unknown field {}",
+                    k.mark(),
+                    superdb_sio::go_quote(f.as_bytes())
+                ));
+            }
         }
     }
     Ok(())

@@ -4081,3 +4081,26 @@ differences.
 - Why: the HTTP client's error text; the request and the cause are the
   same.
 - Where: `crates/superdb-client/src/client.rs`.
+
+## super db manage: YAML errors
+
+- What: Rust's errors for a bad `-config` file have Go's
+  goccy/go-yaml messages and `[line:col]` positions (`cannot unmarshal
+  uint64 into Go struct field Config.Interval of type time.Duration`,
+  `sequence was used where mapping is expected`, `unknown field`,
+  `mapping key ... already defined at ...`), with these differences:
+  - Go follows the message with an excerpt of the file around the
+    error; Rust doesn't.
+  - Syntax errors come from a different parser, so their text differs
+    (e.g., for `a: [` Go says `[1:4] sequence end token ']' not found`
+    and Rust `[2:1] while parsing a node, did not find expected node
+    content`).
+  - With several unknown keys at the top level, Go names the second
+    (for `a1: 1` then `a2: 2`, `[2:1] unknown field "a2"`); Rust names
+    the first.
+  - Columns count a tab as one, where Go's can be off by one after
+    a tab.
+- Why: goccy/go-yaml's excerpts and parser messages aren't worth
+  porting for a config file of two fields.
+- Where: `crates/super/src/db/manage.rs` (`parse_config`).  Checked
+  (first line only) by `twin_lakes` in `crates/super/tests/db_cross.rs`.

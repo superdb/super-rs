@@ -41,7 +41,7 @@ impl Sub for Load {
     fn new(fs: &mut FlagSet) -> Load {
         let mut commit = CommitFlags::default();
         commit.set_flags(fs);
-        let mut input = inputflags::Flags::default();
+        let mut input = inputflags::Flags::with_default_format("auto");
         input.set_flags(fs);
         let mut table = TableFlags::default();
         table.set_flags(fs);
@@ -91,9 +91,6 @@ impl Load {
     fn env(&self) -> Environment {
         let mut env = Environment::new();
         env.reader_opts = self.input.reader_opts();
-        if env.reader_opts.format.is_empty() {
-            env.reader_opts.format = "auto".into();
-        }
         env.stream_stdin = true;
         env
     }

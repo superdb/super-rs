@@ -682,15 +682,43 @@ impl Sub for Init {
             [p] if !p.trim_end_matches('/').is_empty() => p.trim_end_matches('/'),
             _ => return Err("init requires one argument: the path to the database root".into()),
         };
-        let u = Uri::parse(path)?.to_string();
+        let uri = Uri::parse(path)?;
+        let u = uri.to_string();
         if is_remote(&u) {
             return Err("init command not valid on remote database".into());
+        }
+        if let Uri::File(p) = &uri {
+            check_not_under_file(p)?;
         }
         superdb_db::api::create_local_db(&u, &superdb_db::exec::new_compiler_for_db)
             .map_err(err)?;
         say(d.flags.quiet(), format!("database created: {u}"));
         Ok(())
     }
+}
+
+/// Fails as Go's `os.MkdirAll` would (`mkdir f: not a directory`) if
+/// `path` or one of its ancestors is a file.  Go's init gets that error
+/// making the database's directories; Rust's would fail first reading the
+/// magic file under the file, with a less useful error.
+fn check_not_under_file(path: &std::path::Path) -> Result<(), String> {
+    for a in path.ancestors() {
+        match std::fs::metadata(a) {
+            Ok(m) if m.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(crate::goerr::path_error(
+                    "mkdir",
+                    a,
+                    &std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                ));
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+            Err(_) => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 // ---- log ----------------------------------------------------------------
@@ -1078,7 +1106,7 @@ impl Sub for Vacate {
         let db = d.flags.open()?;
         let at = self.table.head()?;
         let ts = match args.first() {
-            Some(s) => parse_rfc3339_nano(s)?,
+            Some(s) => crate::gotime::parse_rfc3339_nano(s)?,
             None => {
                 superdb_db::api::get_commit(&*db, &at.table, &at.branch)
                     .map_err(err)?
@@ -1091,7 +1119,7 @@ impl Sub for Vacate {
             if !self.force.get() {
                 confirm(&format!(
                     "Are you sure you want to vacate history order than {}? There is no going back... [y|n]",
-                    format_ts(ts)
+                    superdb_client::dbio::format_rfc3339(ts)
                 ))?;
             }
         }
@@ -1104,23 +1132,6 @@ impl Sub for Vacate {
         );
         Ok(())
     }
-}
-
-/// Go's `nano.ParseRFC3339Nano`.
-fn parse_rfc3339_nano(s: &str) -> Result<i64, String> {
-    match superdb::sup::parse_primitive("time", s) {
-        Ok(superdb::Value::Timestamp(t)) => Ok(t),
-        _ => Err(format!(
-            "parsing time {} as \"2006-01-02T15:04:05.999999999Z07:00\": cannot parse {} as \"2006\"",
-            superdb_sio::go_quote(s.as_bytes()),
-            superdb_sio::go_quote(s.as_bytes())
-        )),
-    }
-}
-
-/// Go's `nano.Ts.String`: RFC 3339 with nanoseconds, in UTC.
-fn format_ts(ts: i64) -> String {
-    superdb::sup::format_value(&superdb::Value::Timestamp(ts))
 }
 
 // ---- vacuum -------------------------------------------------------------

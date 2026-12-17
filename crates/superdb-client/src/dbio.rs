@@ -360,7 +360,7 @@ pub fn abbrev_bytes(v: i64) -> String {
 }
 
 /// Go's `nano.Ts.String`: RFC 3339 in UTC without fractional seconds.
-fn format_rfc3339(ts: i64) -> String {
+pub fn format_rfc3339(ts: i64) -> String {
     let secs = ts.div_euclid(1_000_000_000) * 1_000_000_000;
     superdb::sup::format_value(&Value::Timestamp(secs))
 }
