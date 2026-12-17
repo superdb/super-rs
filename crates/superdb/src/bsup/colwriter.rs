@@ -467,6 +467,221 @@ impl Column {
     }
 }
 
+/// True if `ty` has a named type inside a named type of the same name
+/// (a type that refers to itself), whose values' vectors nest as deep as
+/// the values do.
+pub(crate) fn is_recursive(ty: &Type) -> bool {
+    fn check<'a>(ty: &'a Type, seen: &mut Vec<&'a str>) -> bool {
+        crate::stack::grow(|| match ty {
+            Type::Primitive(_) | Type::Enum(_) | Type::Decimal(..) => false,
+            Type::Record(fields) => fields.iter().any(|f| check(&f.ty, seen)),
+            Type::Array(t) | Type::Set(t) | Type::Error(t) | Type::Option(t) | Type::Super(t) => {
+                check(t, seen)
+            }
+            Type::Map(kv) => check(&kv.0, seen) || check(&kv.1, seen),
+            Type::Union(types) => types.iter().any(|t| check(t, seen)),
+            Type::Ref(r) => check(&r.1, seen),
+            Type::Named(n) => {
+                if seen.contains(&n.name()) {
+                    return true;
+                }
+                seen.push(n.name());
+                let r = check(n.inner(), seen);
+                seen.pop();
+                r
+            }
+        })
+    }
+    check(ty, &mut Vec::new())
+}
+
+/// A column of a column frame under construction, to which a BSUP
+/// writer's caller appends values in bulk (see
+/// [`Writer::write_columns`](super::Writer::write_columns)): either by
+/// taking the column apart with [`ColumnRef::parts`], or one value at a
+/// time with [`ColumnRef::append_value`].  Appending the parts of values
+/// is equivalent to appending the values, and leaves the column as
+/// appending the values would.
+pub struct ColumnRef<'a>(pub(crate) &'a mut Column);
+
+/// The parts of a column (see [`ColumnRef`]).  The caller appends the
+/// parts of each value, in order, as [`ColumnRef::append_value`] would:
+///
+/// * integers, durations and timestamps as 64 bits;
+/// * floats as `f64` (`float32` values rounded to `f32` first; `float16`
+///   values are appended as values);
+/// * strings, bytes, UUIDs and IP addresses as the bytes of their bodies;
+/// * a record by incrementing its length and appending each field;
+/// * an array, or a set or map whose values have at most one element or
+///   entry each (larger ones are sorted, so are appended as values), by
+///   its length and its elements or entries;
+/// * a union value by its tag (its type's index in the union type) and
+///   its value to that member's column;
+/// * an enum value by its index;
+/// * an error, or a value of a named type, by its value;
+/// * an option value by its tag (`0` for a value, `1` for none), counting
+///   the nones, and appending a value to `inner`.
+///
+/// A column is taken apart only to append at least one value to it (the
+/// column of a named type is made when its first value arrives).
+#[allow(missing_docs)]
+pub enum ColumnParts<'a> {
+    Ints(&'a mut Vec<u64>),
+    Floats(&'a mut Vec<f64>),
+    Bools(&'a mut Vec<bool>),
+    Bytes(BytesColumn<'a>),
+    /// Values of `null`, `missing` or `none`: their count.
+    Unit(&'a mut usize),
+    Record {
+        len: &'a mut usize,
+        fields: Vec<ColumnRef<'a>>,
+    },
+    List {
+        set: bool,
+        lens: ListLens<'a>,
+        elems: ColumnRef<'a>,
+    },
+    Map {
+        lens: ListLens<'a>,
+        keys: ColumnRef<'a>,
+        vals: ColumnRef<'a>,
+    },
+    Union {
+        tags: &'a mut Vec<u32>,
+        members: Vec<ColumnRef<'a>>,
+    },
+    Enum(&'a mut Vec<u64>),
+    Error(ColumnRef<'a>),
+    Named(ColumnRef<'a>),
+    Option {
+        tags: &'a mut Vec<u32>,
+        nones: &'a mut usize,
+        inner: ColumnRef<'a>,
+    },
+    /// A column whose values are appended as values: those of `float16`,
+    /// networks, type values, and ref, super and decimal types.
+    Values(ColumnRef<'a>),
+}
+
+/// The bytes of a column of strings, bytes, UUIDs or IP addresses (see
+/// [`ColumnParts`]).
+pub struct BytesColumn<'a> {
+    bytes: &'a mut Vec<u8>,
+    offsets: &'a mut Vec<u32>,
+}
+
+impl BytesColumn<'_> {
+    /// Appends a value's bytes.
+    pub fn push(&mut self, b: &[u8]) -> Result<()> {
+        self.bytes.extend_from_slice(b);
+        self.offsets.push(offset(self.bytes.len())?);
+        Ok(())
+    }
+
+    /// Appends the values of a table of bytes: the bytes of value `k` are
+    /// `bytes[offsets[k] - offsets[0]..offsets[k + 1] - offsets[0]]`.
+    pub fn extend(&mut self, offsets: &[u32], bytes: &[u8]) -> Result<()> {
+        let Some(&first) = offsets.first() else {
+            return Ok(());
+        };
+        let base = self.bytes.len();
+        offset(base + bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        self.offsets.extend(
+            offsets[1..]
+                .iter()
+                .map(|&o| (base + (o - first) as usize) as u32),
+        );
+        Ok(())
+    }
+}
+
+/// The lengths of the values of a column of arrays, sets or maps (see
+/// [`ColumnParts`]).
+pub struct ListLens<'a>(&'a mut Vec<u32>);
+
+impl ListLens<'_> {
+    /// Appends the length of a value.
+    pub fn push(&mut self, n: usize) -> Result<()> {
+        let end = self.0.last().copied().unwrap_or(0) as usize + n;
+        self.0.push(offset(end)?);
+        Ok(())
+    }
+}
+
+impl<'a> ColumnRef<'a> {
+    /// Appends `v`, whose type is the column's.  `types` is the one the
+    /// caller of [`Writer::write_columns`](super::Writer::write_columns)
+    /// is given.
+    pub fn append_value(&mut self, v: &Value, types: &mut TypeDefsEncoder) -> Result<()> {
+        self.0.append(v, types)
+    }
+
+    /// Returns a shorter-lived reference to the column.
+    pub fn reborrow(&mut self) -> ColumnRef<'_> {
+        ColumnRef(self.0)
+    }
+
+    /// Takes the column apart to append the parts of values to it.
+    pub fn parts(self) -> ColumnParts<'a> {
+        match self.0 {
+            Column::Ints { vals, .. } => ColumnParts::Ints(vals),
+            Column::Floats {
+                ty: Primitive::Float16,
+                ..
+            } => ColumnParts::Values(ColumnRef(self.0)),
+            Column::Floats { vals, .. } => ColumnParts::Floats(vals),
+            Column::Bools(vals) => ColumnParts::Bools(vals),
+            Column::Bytes {
+                ty: Primitive::Net, ..
+            } => ColumnParts::Values(ColumnRef(self.0)),
+            Column::Bytes { bytes, offsets, .. } => {
+                ColumnParts::Bytes(BytesColumn { bytes, offsets })
+            }
+            Column::Unit(n) => ColumnParts::Unit(n),
+            Column::Record { len, fields } => ColumnParts::Record {
+                len,
+                fields: fields.iter_mut().map(ColumnRef).collect(),
+            },
+            Column::List {
+                set,
+                offsets,
+                elems,
+            } => ColumnParts::List {
+                set: *set,
+                lens: ListLens(offsets),
+                elems: ColumnRef(elems),
+            },
+            Column::Map {
+                offsets,
+                keys,
+                vals,
+            } => ColumnParts::Map {
+                lens: ListLens(offsets),
+                keys: ColumnRef(keys),
+                vals: ColumnRef(vals),
+            },
+            Column::Union { tags, members, .. } => ColumnParts::Union {
+                tags,
+                members: members.iter_mut().map(ColumnRef).collect(),
+            },
+            Column::Enum(vals) => ColumnParts::Enum(vals),
+            Column::Error(inner) => ColumnParts::Error(ColumnRef(inner)),
+            Column::Named { named, inner } => ColumnParts::Named(ColumnRef(
+                inner.get_or_insert_with(|| Box::new(Column::new(named.inner()))),
+            )),
+            Column::Option { tags, nones, inner } => ColumnParts::Option {
+                tags,
+                nones,
+                inner: ColumnRef(inner),
+            },
+            col @ (Column::Types(_) | Column::Ref { .. } | Column::Super { .. }) => {
+                ColumnParts::Values(ColumnRef(col))
+            }
+        }
+    }
+}
+
 /// Returns the encoding of `v` in a row: its body after the body's length.
 fn row(v: &Value) -> Result<Vec<u8>> {
     let mut body = Vec::new();

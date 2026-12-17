@@ -22,6 +22,7 @@ mod apply;
 mod array;
 pub mod bitvec;
 mod bool;
+pub mod bsupwrite;
 mod bytes;
 mod combine;
 mod constant;

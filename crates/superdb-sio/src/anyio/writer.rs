@@ -175,6 +175,20 @@ impl<W: Write> Writer for BsupWriter<W> {
         Ok(())
     }
 
+    fn write_vector(&mut self, vec: &superdb_vector::Any) -> Result<(), Error> {
+        let Some(w) = &mut self.writer else {
+            return Err(Error::new("write after close"));
+        };
+        if vec.is_empty() {
+            return Ok(());
+        }
+        superdb_vector::bsupwrite::write_vector(w, vec)?;
+        if w.frame_len() >= self.frame_cap {
+            w.end_frame()?;
+        }
+        Ok(())
+    }
+
     fn close(&mut self) -> Result<(), Error> {
         if let Some(w) = self.writer.take() {
             w.finish()?.flush()?;

@@ -122,6 +122,13 @@ pub trait Writer {
         Ok(())
     }
 
+    /// Writes the values of a vector (Go's `Push`), as `write_batch`
+    /// writes them.  Writers that can write vectors faster than values
+    /// (BSUP's) do so.
+    fn write_vector(&mut self, vec: &superdb_vector::Any) -> Result<(), Error> {
+        self.write_batch(&superdb_vector::to_values(vec)?)
+    }
+
     /// Flushes what the writer buffers and ends the output (Go's
     /// `Close`).  It must be called once, after the last write.
     fn close(&mut self) -> Result<(), Error>;
@@ -140,6 +147,10 @@ impl<W: Writer + ?Sized> Writer for Box<W> {
 
     fn write_batch(&mut self, vals: &[Value]) -> Result<(), Error> {
         (**self).write_batch(vals)
+    }
+
+    fn write_vector(&mut self, vec: &superdb_vector::Any) -> Result<(), Error> {
+        (**self).write_vector(vec)
     }
 
     fn close(&mut self) -> Result<(), Error> {

@@ -17,6 +17,7 @@ mod reader;
 mod writer;
 mod zonemap;
 
+pub use colwriter::{BytesColumn, ColumnParts, ColumnRef, ListLens};
 pub use frame::{
     is_complex_id, new_zone_map_frame, typedef, ColFrame, ColumnHeader, Frame, FrameIter, Header,
     LocatorReader, OffsetsSeekable, ReadAt, RowFrame, RowHeader, Section, SeekReadAt, Seekable,

@@ -23,6 +23,10 @@ pub trait Output {
         }
         Ok(())
     }
+    /// Writes the values of a vector.
+    fn write_vector(&mut self, vec: &superdb_vector::Any) -> Result<(), String> {
+        self.write_batch(&superdb_vector::to_values(vec).map_err(|e| e.to_string())?)
+    }
     /// Flushes and ends the output.  Called once, after the last write.
     fn close(&mut self) -> Result<(), String>;
 }
@@ -44,6 +48,10 @@ impl Output for WriterOutput {
 
     fn write_batch(&mut self, vals: &[Value]) -> Result<(), String> {
         self.writer.write_batch(vals).map_err(sio_err)
+    }
+
+    fn write_vector(&mut self, vec: &superdb_vector::Any) -> Result<(), String> {
+        self.writer.write_vector(vec).map_err(sio_err)
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -79,6 +87,10 @@ impl Output for FlushingOutput {
 
     fn write_batch(&mut self, vals: &[Value]) -> Result<(), String> {
         self.inner.write_batch(vals)
+    }
+
+    fn write_vector(&mut self, vec: &superdb_vector::Any) -> Result<(), String> {
+        self.inner.write_vector(vec)
     }
 
     fn close(&mut self) -> Result<(), String> {

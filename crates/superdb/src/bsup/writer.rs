@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use super::colwriter::{encode_column_frame, has_vector_encoding, stats, vector_depth, Column};
+use super::colwriter::{
+    encode_column_frame, has_vector_encoding, is_recursive, stats, vector_depth, Column, ColumnRef,
+};
 use super::zonemap::ZoneMaps;
 use super::{
     version_bytes, COLUMN_HEADER_SIZE, COLUMN_MAGIC, CONTROL_MAGIC, ROW_HEADER_SIZE, ROW_MAGIC,
@@ -202,6 +204,95 @@ impl<W: Write> Writer<W> {
             return Err(err);
         }
         c.tags.push(slot as u32);
+        Ok(true)
+    }
+
+    /// Writes a batch of values given by their columns, for a caller that
+    /// holds values in columns already (vectors) and can append them to
+    /// the columns of a column frame faster than it can make values.  The
+    /// value at `k` in the batch has type `types[tags[k] as usize]`, and
+    /// `fill(i, column, types)` appends the values of type `types[i]`, in
+    /// order, to `column` (see [`ColumnRef`]), with `types` the table to
+    /// pass to [`ColumnRef::append_value`].  `types` may be of any context.
+    ///
+    /// The result is as if each value were written with
+    /// [`Writer::write_value`], except that the frame ends only after the
+    /// batch if that brings it to `frame_values` values, and that
+    /// `frame_bytes` isn't checked.  It returns `Ok(false)`, having written
+    /// nothing, if the values can't be written this way: the writer isn't
+    /// writing column frames, a type has no vector encoding, refers to
+    /// itself or nests too deep.  The caller then writes the values with
+    /// `write_value`.
+    pub fn write_columns(
+        &mut self,
+        types: &[Type],
+        tags: &[u32],
+        mut fill: impl FnMut(usize, ColumnRef<'_>, &mut TypeDefsEncoder) -> Result<()>,
+    ) -> Result<bool> {
+        if self.columns.failed {
+            return Err(Error::msg("BSUP writer failed in a column frame"));
+        }
+        if !self.opts.column_frames {
+            return Ok(false);
+        }
+        let mut tys = Vec::with_capacity(types.len());
+        for t in types {
+            let ty = self.sctx.translate_type(t)?;
+            // The vector of a part of a value is one deeper than the part,
+            // and a dict vector has a vector of its values (see gather).
+            if !has_vector_encoding(&ty)
+                || is_recursive(&ty)
+                || vector_depth(&ty) + 2 > crate::MAX_DEPTH
+            {
+                return Ok(false);
+            }
+            tys.push(ty);
+        }
+        if tags.is_empty() {
+            return Ok(true);
+        }
+        if self.rows && (self.count > 0 || self.size > 0) {
+            self.end_super_frame()?;
+        }
+        self.rows = false;
+        // The columns of the types, in the order their first values
+        // arrive, as write_value makes them.
+        let mut slots = vec![usize::MAX; tys.len()];
+        let mut order = Vec::new();
+        let c = &mut self.columns;
+        for &tag in tags {
+            let i = tag as usize;
+            if slots[i] != usize::MAX {
+                continue;
+            }
+            let ty = &tys[i];
+            let slot = match c.index.get(ty) {
+                Some(&slot) => slot,
+                None => {
+                    c.roots.push((ty.clone(), Column::new(ty)));
+                    c.index.insert(ty.clone(), c.roots.len() - 1);
+                    c.roots.len() - 1
+                }
+            };
+            slots[i] = slot;
+            order.push(i);
+        }
+        for &i in &order {
+            if let Err(err) = fill(i, ColumnRef(&mut c.roots[slots[i]].1), &mut c.types) {
+                c.failed = true;
+                return Err(err);
+            }
+        }
+        c.tags
+            .extend(tags.iter().map(|&t| slots[t as usize] as u32));
+        for &i in &order {
+            self.frame_fuser.fuse(&tys[i])?;
+            self.super_fuser.fuse(&tys[i])?;
+        }
+        self.count += tags.len();
+        if self.count >= self.opts.frame_values {
+            self.end_frame()?;
+        }
         Ok(true)
     }
 
