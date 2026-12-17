@@ -177,22 +177,7 @@ impl Resolve for Shared {
 impl QueryOps {
     /// Go's `compileTableArgs`.
     fn table_args(&self, b: &mut Builder, f: &str, call: &dag::CallExpr) -> RtResult<TableArgs> {
-        if call.args.len() != 4 {
-            return Err(RtError::new(format!(
-                "internal error: {f} requires table, ref, commit, and value arguments"
-            )));
-        }
-        let mut vals = Vec::with_capacity(3);
-        for arg in &call.args[..3] {
-            match &b.eval_at_compile_time_expr(Some(arg))? {
-                superdb::Value::String(s) => vals.push(s.clone()),
-                _ => {
-                    return Err(RtError::new(format!(
-                        "internal error: {f} table arguments must be strings"
-                    )));
-                }
-            }
-        }
+        let vals = b.table_arg_strings(f, call)?;
         let table_id = parse_uuid(&vals[0])?;
         let commit = parse_uuid(&vals[2])?;
         let table = self.0.lookup_table(table_id)?;

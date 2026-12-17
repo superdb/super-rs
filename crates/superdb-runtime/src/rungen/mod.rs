@@ -706,6 +706,29 @@ impl Builder {
             })
     }
 
+    /// The first part of Go's `compileTableArgs` for the call `f`
+    /// (get or put): its table, ref and commit arguments, which must be
+    /// strings known at compile time.
+    pub fn table_arg_strings(&mut self, f: &str, call: &dag::CallExpr) -> Result<[String; 3]> {
+        if call.args.len() != 4 {
+            return Err(Error::new(format!(
+                "internal error: {f} requires table, ref, commit, and value arguments"
+            )));
+        }
+        let mut vals: [String; 3] = Default::default();
+        for (val, arg) in vals.iter_mut().zip(&call.args) {
+            match &self.eval_at_compile_time_expr(Some(arg))? {
+                superdb::Value::String(s) => *val = s.clone(),
+                _ => {
+                    return Err(Error::new(format!(
+                        "internal error: {f} table arguments must be strings"
+                    )));
+                }
+            }
+        }
+        Ok(vals)
+    }
+
     /// Go's `compileVamCall`.
     fn compile_call(&mut self, call: &dag::CallExpr) -> Result<BoxEval> {
         let is_udf = self.defs.is_func(&call.tag);
@@ -718,6 +741,11 @@ impl Builder {
             return Ok(Box::new(crate::expr::deref::Deref::new(
                 &self.rctx, resolve, arg,
             )));
+        }
+        if !is_udf && matches!(call.tag.as_str(), "get" | "put") && self.env.db.is_none() {
+            // Go checks the table arguments before it finds no database.
+            self.table_arg_strings(&call.tag, call)?;
+            return Err(no_database());
         }
         if !is_udf && matches!(call.tag.as_str(), "get" | "put" | "deref") {
             let db = self.db()?;
