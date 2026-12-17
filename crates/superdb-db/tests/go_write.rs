@@ -1283,6 +1283,22 @@ fn mixed_vectors(n: usize, uniform: bool) -> String {
 
 /// A BSUP file of column frames of 700 values each, made by Go from the
 /// SUP `sup`.
+/// Values whose keys are named: a constant `c`, a few strings `d`, and
+/// ports `p`, `q` and `r.a`, which Go's column writer makes const and dict
+/// vectors in 700-value frames.
+fn named_keys(n: usize) -> String {
+    let mut out = String::from("type port=uint16\ntype nm=string\n");
+    for k in 0..n {
+        out += &format!(
+            "{{c:\"a\"::nm,d:\"v{}\"::nm,p:80::port,q:{}::port,r:{{a:{}::port}}}}\n",
+            k % 3,
+            k % 5,
+            k % 7
+        );
+    }
+    out
+}
+
 fn bsup_file(go: &Go, name: &str, sup: &str) -> PathBuf {
     let file = go.tmp.path().join(format!("{name}.bsup"));
     let src = go.tmp.path().join(format!("{name}.sup"));
@@ -1319,6 +1335,7 @@ fn vector_loads() {
     let (g, r) = (go.lake("g"), go.lake("r"));
     let mixed = bsup_file(&go, "mixed", &mixed_vectors(5000, false));
     let uniform = bsup_file(&go, "uniform", &mixed_vectors(5000, true));
+    let named = bsup_file(&go, "named", &named_keys(5000));
     type TableSpec<'a> = (&'a str, &'a [(&'a str, Which)], u64, u64, &'a Path);
     let tables: &[TableSpec] = &[
         ("x", &[("x", Which::Asc)], 1800, 300, &mixed),
@@ -1338,6 +1355,13 @@ fn vector_loads() {
         ("nasc", &[("n", Which::Asc)], 100_000, 500, &uniform),
         ("sasc", &[("s", Which::Asc)], 1200, 700, &uniform),
         ("qasc", &[("q", Which::Asc)], 1300, 700, &uniform),
+        // Named keys read as const and dict vectors keep their names in
+        // object min/max, as Go's comparator path keeps them.
+        ("nc", &[("c", Which::Asc)], 1900, 500, &named),
+        ("nd", &[("d", Which::Asc)], 1900, 500, &named),
+        ("np", &[("p", Which::Desc)], 100_000, 500, &named),
+        ("nq", &[("q", Which::Desc)], 1300, 500, &named),
+        ("nr", &[("r.a", Which::Asc)], 1300, 500, &named),
     ];
     let db = r.local(no_pred());
     for (t, keys, oc, fc, file) in tables {

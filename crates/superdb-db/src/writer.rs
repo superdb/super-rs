@@ -446,15 +446,21 @@ fn fast_sort_type(t: &Type) -> bool {
     )
 }
 
-/// The type of the values of `vec` if it isn't a dynamic, as the vector
-/// Go builds of values of one type isn't.
+/// The type of the values of `vec` if Go's `fastSortWithKey` would sort
+/// it natively and drop its name: it unwraps only named vectors (and
+/// refs, which Rust doesn't have).  Const, dict, view and dynamic key
+/// vectors take Go's comparator path, which keeps a named key's name in
+/// object min/max.
 fn flat_type(vec: &Any) -> Option<Type> {
     match vec {
-        Any::Const(v) => flat_type(&v.any),
-        Any::Dict(v) => flat_type(&v.any),
-        Any::View(v) => flat_type(&v.any),
+        Any::Named(n) => flat_type(&n.any).map(|_| vec.typ()),
         Any::NoRip(v) => flat_type(&v.any),
-        Any::Dynamic(_) | Any::Labeled(_) | Any::Control(_) => None,
+        Any::Const(_)
+        | Any::Dict(_)
+        | Any::View(_)
+        | Any::Dynamic(_)
+        | Any::Labeled(_)
+        | Any::Control(_) => None,
         vec => Some(vec.typ()),
     }
 }
