@@ -2724,7 +2724,9 @@ differences.
   `echo '{s:"ſ"}' | super -s -c 'search *ſ*' -` gives nothing.  Rust's
   `reglob` copies the bytes, giving `^.*ſ.*$`, which matches.
 - Where: `crates/superdb-compiler/src/semantic/functions.rs`
-  (`reglob`); Go's `pkg/reglob/reglob.go`.  Pinned by `go_bugs_fixed`
+  (`reglob`), used for `search` globs and for table globs with a
+  database attached (`from logs*`, `semantic/op.rs`); Go's
+  `pkg/reglob/reglob.go`.  Pinned by `go_bugs_fixed`
   in `crates/superdb-runtime/tests/search.rs`, which compiles the query
   with the Rust compiler.  Not yet fixed in Go.
 
@@ -3506,9 +3508,9 @@ differences.
   `<id>: delete of a non-existent data object: write conflict`, and
   `main` stays broken.  Rust's `diff` (which merge runs on the
   patches `patch_of_path` gives) fails with `delete conflict: <id>`, so
-  the merge, when P4-3b ports it, will fail with Go's wrapping, `error
-  merging "child" into "main": delete conflict: <id>`, and leave `main`
-  as it was.
+  the merge fails with Go's wrapping, `error merging "child" into
+  "main": delete conflict: <id>`, and leaves `main` as it was
+  (`merge_delete_conflict` in crates/superdb-db/tests/go_write.rs).
 - Why: Go's `commits.Diff` checks that the parent patch's view has each
   object the child deletes, but a patch's view (`Patch.Lookup`) still
   has the objects the patch deletes from its base, so the check never
@@ -3519,9 +3521,9 @@ differences.
   "parent branch deletes object that child branch adds", formats the
   ID with `%d` (a list of bytes); Rust prints the UUID.  It can't
   happen in either.
-- Where: `crates/superdb-db/src/commits/patch.rs` (`diff`); Go's
-  `db/commits/patch.go` and `db/branch.go` (`merge`).  Merge itself
-  comes in P4-3b.
+- Where: `crates/superdb-db/src/commits/patch.rs` (`diff`) and
+  `crates/superdb-db/src/branch.rs` (`merge_into`); Go's
+  `db/commits/patch.go` and `db/branch.go` (`mergeInto`).
 
 ## db commits: snapshots and commit objects list data objects in ID order
 
@@ -3584,7 +3586,8 @@ differences.
   patches the snapshot at the parent (its base), so the revert of D
   adds the object back.
 - Where: `crates/superdb-db/src/commits/store.rs` (`patch_of_commit`);
-  Go's `db/commits/store.go`.  Revert itself comes in P4-3b.
+  Go's `db/commits/store.go`.  Tested in
+  `crates/superdb-db/tests/go_write.rs` (`branch_merge_revert`).
 
 ## db patches: an object deleted and added back (Go bug, fixed in Rust)
 
@@ -3613,10 +3616,12 @@ differences.
 - What: `super db delete -use t1 X X` commits two deletes of X, after
   which every read of the branch fails with `X: delete of a
   non-existent data object: write conflict`.  Rust's `new_deletes`
-  (Go's `NewDeletesObject`) deletes each ID once, so the delete
-  command, when P4-3b ports it, deletes X once.
+  (Go's `NewDeletesObject`) deletes each ID once, and `Branch::delete`
+  drops repeated IDs first, so the delete command deletes X once and
+  its message lists X once.
 - Where: `crates/superdb-db/src/commits/object.rs` (`new_deletes`);
-  Go's `db/commits/object.go`.
+  Go's `db/commits/object.go`; `crates/superdb-db/src/branch.rs`
+  (`delete`).
 
 ## db: an empty superdb.bsup panics (Go bug, fixed in Rust)
 
@@ -3789,3 +3794,200 @@ differences.
 - Why: a gap in the port's vectors, not a choice; it goes away when
   ref vectors are ported.
 - Where: `crates/superdb-vector/src/loader.rs` (`Shadow::Ref`).
+
+## db: `from :branches` fails while a table is dropped (Go bug, fixed in Rust)
+
+- What: Go's `Root.BatchifyBranches` lists the tables, then opens each
+  one and reads its branches.  It means to skip a table dropped in
+  between ("We could have race here because a table got deleted"), but
+  it checks for `tables.ErrNotFound`, which neither opening a dropped
+  table's stores nor reading a cached table's branches returns (they
+  fail with "<lake>/<table-id>/branches: no such journal" or a missing
+  file).  So the query fails.  Repro: make 200 tables, then drop them
+  one by one while running `super db -c 'from :branches | count()'` 60
+  times; 29 of the 60 queries failed with "no such journal".
+- Fix: when a table can't be opened or its branches can't be read, the
+  Rust `Root` reads the tables journal again and skips the table if it's
+  gone (and drops it from the table cache); otherwise the error stands.
+- Where: `crates/superdb-db/src/root.rs` (`batchify_branches_of`),
+  test `root::tests::branches_of_removed_table`; Go's `db/root.go`
+  (`BatchifyBranches`).
+
+## db init: a bad magic file makes init wipe the tables journal (Go bug, fixed in Rust)
+
+- What: Go's `db.Create` takes any failure of `loadConfig` for "no
+  lake", including a corrupt or empty `superdb.bsup` or an unsupported
+  version.  It then creates the tables journal, which rewrites
+  `tables/HEAD` to 0, and only then does writing the magic file fail
+  ("file exists").  Every table is lost, even after the magic file is
+  restored.  Repro: `super db init $L`, `super db create t`, overwrite
+  `$L/superdb.bsup` with `{magic:"SUPERDB",version:7}`; `super db init
+  $L` exits 1 with "file exists" and `tables/HEAD` is 0; restore the
+  magic file and `super db ls` is empty.
+- Fix: the Rust `Root::create` reads the magic file first: a good one
+  is "database already exists", a bad one is its own error (as `open`
+  gives), and only a missing one goes on to create the lake.
+- Where: `crates/superdb-db/src/root.rs` (`create`), test
+  `root::tests::create_over_bad_magic`; Go's `db/root.go` (`Create`).
+
+## compiler: tables a glob or regexp matches are in name order
+
+- What: with a database attached, `from logs*` and `from /^logs/` scan
+  the tables they match in a fork, one path per table.  Go lists the
+  tables from its journal store's Go map, so the fork's paths (and
+  `describe`'s sources) come in an order that varies from run to run,
+  which changes the DAG, the order of output from the paths, and the
+  service's `/query/describe` results.  Rust lists them by name.
+- Why: deterministic DAGs.  Any order is one Go could give.
+- Where: `crates/superdb-compiler/src/semantic/op.rs` (`match_tables`)
+  over `superdb_db::Root::list_tables`; Go's
+  `compiler/semantic/op.go` (`matchTables`) and `db/journal/store.go`
+  (`Store.All`).  `crates/superdb-compiler/tests/dag_db.rs` sorts the
+  paths before comparing with Go and checks Rust's order.
+
+## describe: an aggregation key that isn't a field (Go bug, fixed in Rust)
+
+- What: `super db compile -describe 'from t | count() by n:=len(s)'`
+  (and the service's `/query/describe`) panics in Go
+  ("interface conversion: dag.Expr is *dag.CallExpr, not
+  *dag.ThisExpr"): `describeOpAggs` asserts that each key's expression
+  is a field.  Rust reports the field the key is put in (`["n"]`); a
+  key that's a field is still reported as that field (`by k:=v1` gives
+  `["v1"]`, as in Go).
+- Why: a valid query must not crash the describe endpoint.
+- Where: `crates/superdb-compiler/src/describe.rs` (`describe_op_aggs`);
+  Go's `compiler/describe/analyze.go`.  Pinned in
+  `crates/superdb-compiler/tests/dag_db.rs` (`GO_PANICS`).
+
+## describe: a query that ends in a switch (Go bug, fixed in Rust)
+
+- What: `super db compile -describe 'from t | switch ts case 1 (pass)
+  case 2 (pass)'` (and `/query/describe`) panics in Go ("index out of
+  range [0] with length 0", analyze.go:84).  Each case of a switch ends
+  in an output, but `collectOutputs` walks only forks and scatters
+  (`optimizer.Walk`), so it finds fewer outputs than `SortKeys` gives
+  sort keys.  Rust describes a switch as a fork of its cases: one
+  channel per output, with its sort and aggregation keys, and an error
+  instead of a panic if outputs and keys ever disagree.  Five corpus
+  queries end in a switch (runtime/ztests/op/switch-chained.yaml,
+  switch-error.yaml, switch-expr-equal.yaml, switch-null.yaml,
+  book/src/super-sql/operators/output.md).
+- Why: a valid query must not crash the describe endpoint.
+- Where: `crates/superdb-compiler/src/describe.rs`
+  (`switches_to_forks`); Go's `compiler/describe/analyze.go`.  Tested
+  by `describe::tests::switch_outputs` and pinned in
+  `crates/superdb-compiler/tests/dag_db.rs` (`GO_PANICS`).
+
+## describe: repeated output names clear the wrong channel (Go bug, fixed in Rust)
+
+- What: when two outputs share a name, describe merges them into one
+  channel with no sort or aggregation keys.  Go remembers each name's
+  index among the outputs and uses it as an index among the channels,
+  which are fewer once a repeat is skipped, so it clears another
+  channel or panics.  `fork (values 1 | output a) (values 2 | output a)
+  (values 3 | output b) (values 4 | output b)` panics; with
+  `... (values {x:3} | count() by x | output b) (values {y:4} | count()
+  by y | output c) (values {z:5} | count() by z | output b)` Go gives
+  b the keys `[["x"]]` and c none.  Rust clears b and keeps c's
+  `[["y"]]`.
+- Why: describe must report each channel's keys.
+- Where: `crates/superdb-compiler/src/describe.rs` (`analyze_dag`); Go's
+  `compiler/describe/analyze.go`.  Tested by
+  `describe::tests::repeated_outputs` and pinned in
+  `crates/superdb-compiler/tests/dag_db.rs` (`GO_PANICS`).
+
+## db delete-where: fails whenever another writer moves the tip during the delete (Go bug, fixed in Rust)
+
+- What: a delete-where whose commit loses the race for the branch tip to
+  another writer (so the commit loop tries again) fails with `invalid
+  delete where query: must be a single filter operation`.  With three
+  loaders running into the same branch, it failed 4 times in 4:
+
+      for k in $(seq 30); do echo "{x:1,k:$k}" | super db load -q -use t -; done
+      for j in 1 2 3; do (for k in $(seq 40); do echo "{x:2}" | super db load -q -use t -; done) & done
+      sleep 0.3
+      super db delete -q -use t -where 'x==1'
+
+- Why: Go's `Branch.DeleteWhere` passes its parsed AST to
+  `NewDeleteQuery` on each try, and `NewDeleteQuery` prepends a Delete
+  op to the AST in place (`ConvertToDeleteWhere`), so the second try sees
+  three ops and rejects the query.  Rust's `Compiler::new_delete_query`
+  borrows the AST, so the compiler converts a copy and each try compiles
+  the same query.
+- Where: `crates/superdb-db/src/compiler.rs`, `branch.rs`
+  (`delete_where`); Go's `db/branch.go` and `compiler/compiler.go`.
+
+## db commit messages: "..." after each object past the tenth (Go bug, fixed in Rust)
+
+- What: the messages of deletes, delete-wheres and compactions list the
+  first eleven data objects, then `  ...`, but Go goes on listing the
+  rest, each followed by `  ...`.  After loading 13 one-value objects:
+
+      super db delete -q -use t $(super db -f line -c 'from t:objects | values id')
+      super db -f line -c 'from t:log | message.is_ok() | head 1 | values message'
+
+  Go lists all 13 objects with `...` after the 11th, 12th and 13th.
+  Rust stops after the first `...`, as Go's load messages do.
+- Why: Go's `printObjects` doesn't `break` after writing `...`, as the
+  loop in `loadMessage` does.
+- Where: `crates/superdb-db/src/branch.rs` (`print_objects`); Go's
+  `db/branch.go`.
+
+## db writes: objects of a failed or retried write stay in storage (Go bug, fixed in Rust)
+
+- What: a load, delete-where or compaction writes its data objects
+  before it commits them.  When it then fails (a value that can't be
+  cast to the table's type, a failing pre-commit hook, a cancellation,
+  a failed commit), Go leaves the objects it wrote in the table's
+  `data` directory, and each retry of a delete-where's commit writes a
+  new set of objects and leaves the last try's.  No commit refers to
+  them, so vacuum never finds them.  With input long enough to span
+  several vectors:
+
+      super db create -q -type '{x:int64}' -objectcap 1 t
+      seq 1 200000 | sed 's/.*/{x:&}/' > big.sup
+      echo '{x:"a"}' >> big.sup
+      super db load -use t big.sup
+      find $LAKE -path '*/data/*' -type f | wc -l
+
+  The load fails on the last value and 2000 objects remain.  Rust
+  deletes the objects of a write that fails, and those of each try of a
+  delete-where before the next (best effort: an error deleting them is
+  ignored).
+- Where: `crates/superdb-db/src/branch.rs` (`load_with_pre_commit`,
+  `delete_where`, `compact`), `table.rs` (`remove_uncommitted`); Go's
+  `db/branch.go`.
+
+## db vacuum: deletes objects another branch still holds (Go bug, fixed in Rust)
+
+- What: vacuum deletes the objects that commits before a branch's tip
+  added and that the tip's snapshot doesn't hold, even if another
+  branch's tip holds them, so that branch loses its data:
+
+      super db create -q vc
+      echo '{x:1}' | super db load -q -use vc -
+      super db branch -use vc -q child
+      super db delete -use vc -q <the object's id>
+      super db vacuum -use vc -f
+      super db -c 'from vc@child'
+
+  Go fails with `file does not exist`.  Rust keeps every object in the
+  snapshot of any branch's tip of the table.
+- Where: `crates/superdb-db/src/table.rs` (`vacuum`); Go's
+  `db/table.go`.
+
+## db SQL tables: a nullable column of a named union type loses its name (Go bug, fixed in Rust)
+
+- What: a SQL table's nullable column has a union type with null, which
+  Go's cast strips from the loaded values.  For a column whose type is
+  a named union, Go's denull rips through the name too, so the values
+  get the union's member types:
+
+      super db -c 'type u = int64|string; create table t (x u, z u not null)'
+      echo '{x:1,z:2}' | super db load -q -use t -
+      super db -c 'from t | values typeof(this)'
+
+  Go gives `<{x:int64,z:u}>`, though it keeps `u` for the NOT NULL
+  column z.  Rust gives `<{x:u,z:u}>`: the column's type is u.
+- Where: `crates/superdb-db/src/cast.rs` (`denull`); Go's
+  `db/cast.go`.
