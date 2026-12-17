@@ -461,10 +461,13 @@ pub fn to_value(vec: &Any, slot: u32) -> superdb::Result<superdb::Value> {
 /// [`decode_value`](crate::types::decode_value).
 pub fn to_values(vec: &Any) -> superdb::Result<Vec<superdb::Value>> {
     let mut b = Builder::new();
+    // The context only holds the types of type values decoded, so one
+    // serves the whole vector.
+    let sctx = crate::types::Context::new();
     (0..vec.len())
         .map(|slot| {
             let (typ, body) = value_at(&mut b, vec, slot);
-            crate::types::decode_value(&typ, body)
+            superdb::Value::decode(&sctx, &typ, body)
         })
         .collect()
 }

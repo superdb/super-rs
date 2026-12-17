@@ -327,6 +327,23 @@ fn is_complex_kind(v: &Value) -> bool {
 
 /// Go's `sup.FormatPrimitive`: the SUP of a primitive value without a type
 /// decorator.
+/// Appends [`format_primitive`] of an integer or bool `v` to `s`: its
+/// digits or name, which are its SUP without a decorator.
+pub(crate) fn push_int_or_bool(s: &mut String, v: &Value) {
+    match v {
+        Value::Uint8(x) => superdb::sup::push_uint(s, u64::from(*x)),
+        Value::Uint16(x) => superdb::sup::push_uint(s, u64::from(*x)),
+        Value::Uint32(x) => superdb::sup::push_uint(s, u64::from(*x)),
+        Value::Uint64(x) => superdb::sup::push_uint(s, *x),
+        Value::Int8(x) => superdb::sup::push_int(s, i64::from(*x)),
+        Value::Int16(x) => superdb::sup::push_int(s, i64::from(*x)),
+        Value::Int32(x) => superdb::sup::push_int(s, i64::from(*x)),
+        Value::Int64(x) => superdb::sup::push_int(s, *x),
+        Value::Bool(x) => s.push_str(if *x { "true" } else { "false" }),
+        v => s.push_str(&format_primitive(v)),
+    }
+}
+
 pub(crate) fn format_primitive(v: &Value) -> String {
     let s = superdb::sup::format_value(v);
     let name = match v {
