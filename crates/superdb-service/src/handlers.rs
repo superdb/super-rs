@@ -461,14 +461,16 @@ pub(crate) async fn branch_load(c: Arc<Core>, w: Writer, mut r: Request) -> Resp
     let table = tri!(open_table(&c, &r, &w).await);
     let (t, bn) = (table.clone(), branch_name.clone());
     let branch = tri!(lake(&c, &w, &r.id, move || t.open_branch_by_name(&bn)).await);
-    let body = BodyReader::new(std::mem::take(&mut r.body), c.shutdown.subscribe());
+    let (body, task) = BodyReader::new(std::mem::take(&mut r.body), c.shutdown.subscribe());
     let rctx = w.rctx().clone();
-    let res = tri!(
-        blocking(&c, &w, &r.id, move || load(
-            &rctx, &branch, body, &format, delim, &message
-        ))
-        .await
-    );
+    let res = blocking(&c, &w, &r.id, move || {
+        load(&rctx, &branch, body, &format, delim, &message)
+    })
+    .await;
+    // The load has dropped the body's reader; the server gets back what's
+    // left of the body once the forwarding task ends (see BodyReader).
+    task.done().await;
+    let res = tri!(res);
     match res {
         Ok((commit, warnings)) => {
             let res = w.respond(StatusCode::OK, &api::CommitResponse { commit, warnings });

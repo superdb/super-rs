@@ -25,9 +25,17 @@ impl BodyReader {
     /// (never a clean end, which would commit a partial load), so a
     /// write in progress rolls back rather than wait for a client that
     /// may never send the rest.
-    pub fn new(body: Body, mut shutdown: tokio::sync::watch::Receiver<bool>) -> BodyReader {
+    ///
+    /// The task ends, dropping the body, when the reader is dropped, and
+    /// the [`BodyTask`] says when it has: await it before responding, so
+    /// that the server sees the unread body and can drain it, or close
+    /// the connection after the response (see `server::Unread`).
+    pub fn new(
+        body: Body,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> (BodyReader, BodyTask) {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut s = body.into_data_stream();
             loop {
                 let chunk = tokio::select! {
@@ -36,6 +44,9 @@ impl BodyReader {
                         None => return,
                     },
                     _ = shutdown.wait_for(|v| *v) => Err(io::Error::other("context canceled")),
+                    // The reader is gone, so the rest of the body is
+                    // the server's.
+                    _ = tx.closed() => return,
                 };
                 let failed = chunk.is_err();
                 if tx.send(chunk).await.is_err() || failed {
@@ -43,10 +54,22 @@ impl BodyReader {
                 }
             }
         });
-        BodyReader {
+        let reader = BodyReader {
             rx,
             chunk: Bytes::new(),
-        }
+        };
+        (reader, BodyTask(task))
+    }
+}
+
+/// The task that forwards a [`BodyReader`]'s body.
+pub(crate) struct BodyTask(tokio::task::JoinHandle<()>);
+
+impl BodyTask {
+    /// Waits for the task to end, which it does once the body ends or
+    /// its reader is dropped.
+    pub async fn done(self) {
+        let _ = self.0.await;
     }
 }
 

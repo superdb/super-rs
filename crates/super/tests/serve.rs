@@ -31,6 +31,8 @@ fn go_super() -> Option<PathBuf> {
 struct Server {
     child: Child,
     port: u16,
+    /// Which server this is ("go" or "rust"), for messages.
+    name: &'static str,
     tmp: tempfile::TempDir,
 }
 
@@ -73,7 +75,13 @@ impl Server {
             );
             std::thread::sleep(Duration::from_millis(20));
         };
-        Server { child, port, tmp }
+        let name = if bin == rust_super() { "rust" } else { "go" };
+        Server {
+            child,
+            port,
+            name,
+            tmp,
+        }
     }
 
     fn url(&self) -> String {
@@ -109,6 +117,7 @@ impl Server {
 
     fn request(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
         request(self.port, method, path, headers, body)
+            .unwrap_or_else(|e| panic!("{} server: {e}", self.name))
     }
 }
 
@@ -139,8 +148,16 @@ impl Response {
 
 /// Sends one HTTP/1.1 request on a new connection and reads the whole
 /// response.
-fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Response, String> {
+    let what = || format!("{method} {path} (port {port})");
+    let mut s = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("{}: connecting: {e}", what()))?;
     let mut req =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     for (k, v) in headers {
@@ -150,11 +167,28 @@ fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: 
         req += &format!("Content-Length: {}\r\n", body.len());
     }
     req += "\r\n";
-    s.write_all(req.as_bytes()).unwrap();
-    s.write_all(body).unwrap();
+    // The head and body go in one write, as curl's and Go's clients send
+    // a small request.  Go's server answers some requests (e.g., a load
+    // with a bad SuperDB-Commit header or an unknown branch) before it
+    // reads their bodies, and with "Connection: close" it closes without
+    // reading them (net/http's body.Close skips the drain when the
+    // connection is closing).  A body that arrives after that close draws
+    // a RST, which on a busy machine can reach the client before the
+    // response does, and the read fails with ECONNRESET.
+    let mut msg = req.into_bytes();
+    msg.extend_from_slice(body);
+    s.write_all(&msg)
+        .map_err(|e| format!("{}: writing the request: {e}", what()))?;
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).unwrap();
-    parse_response(&buf)
+    s.read_to_end(&mut buf).map_err(|e| {
+        format!(
+            "{}: reading the response, after {} bytes: {e}\n{}",
+            what(),
+            buf.len(),
+            String::from_utf8_lossy(&buf)
+        )
+    })?;
+    Ok(parse_response(&buf))
 }
 
 fn parse_response(buf: &[u8]) -> Response {
@@ -989,4 +1023,29 @@ fn response_survives_close_with_unread_input() {
     assert_eq!(res.header("connection"), Some("close"));
     assert_eq!(res.body.len(), 1500 * 1500 * "{a:1}\n".len());
     writer.join().unwrap();
+}
+
+/// A body that stalls after its first value, which is all a `/query`
+/// reads of it, gets its response, with `Connection: close` (too much is
+/// left to drain), and the connection closes.  The body's reader is
+/// gone by the response, so the server, not the task that fed the
+/// reader, has what's left of the body, even though no more of it comes.
+#[test]
+fn stalled_body_after_first_value_closes() {
+    let s = Server::start(&rust_super(), &[]);
+    let c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let writer = send_partial_body(
+        &c,
+        "POST /query HTTP/1.1\r\nHost: x\r\nAccept: application/x-sup\r\n",
+        b"{query:\"values 1\"}\n{x:1}\n".to_vec(),
+    );
+    writer.join().unwrap();
+    let mut buf = Vec::new();
+    (&c).read_to_end(&mut buf)
+        .expect("the response and the connection's end");
+    let res = parse_response(&buf);
+    assert_eq!(res.status, 200, "{res:?}");
+    assert_eq!(res.body, b"1\n", "{res:?}");
+    assert_eq!(res.header("connection"), Some("close"), "{res:?}");
 }
