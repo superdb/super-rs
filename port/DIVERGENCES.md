@@ -4042,3 +4042,42 @@ differences.
   column z.  Rust gives `<{x:u,z:u}>`: the column's type is u.
 - Where: `crates/superdb-db/src/cast.rs` (`denull`); Go's
   `db/cast.go`.
+
+## super db load: no progress display
+
+- What: on a terminal, Go's `super db load` shows a line of bytes read
+  and values loaded while it loads.  Rust's shows nothing (it never did
+  when stderr isn't a terminal, which is the case the tests see).
+- Why: not ported; the display is cosmetic.
+- Where: `crates/super/src/db/load.rs`; Go's `cmd/super/db/load` and
+  `cli/inputflags`' display.
+
+## super db load: inputs that fail to open are skipped, a signal ends a load at once
+
+- What: as in Go, an input that can't be opened prints `path: error`
+  and the load goes on with the others.  A SIGINT or SIGTERM ends a
+  load at once, even one blocked on reading a pipe or detecting an
+  input's format, and nothing is committed.  Go also cancels, but it
+  prints `path: context canceled`, where Rust is quiet (see "super:
+  SIGINT and SIGTERM end super quietly").
+- Where: `crates/super/src/db/load.rs` (`Cancelable`).  Checked by
+  `load_interrupted` and `load_from_blocked_pipe` in
+  `crates/super/tests/db_signals.rs`.
+
+## super db manage: -log.filemode rotate appends
+
+- What: Go's `-log.filemode rotate` writes the log through lumberjack,
+  which rotates and compresses it at 5 MB.  Rust's appends to the file
+  and never rotates it.
+- Why: not ported; the service (P4-8) owns the logger and may port
+  rotation.
+- Where: `crates/super/src/db/logger.rs`; Go's `service/logger/file.go`.
+
+## client: the text of a connection error
+
+- What: when the service can't be reached, Go says
+  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`
+  and Rust says `Post "http://localhost:1/query?ctrl=T": connection refused`.
+- Why: the HTTP client's error text; the request and the cause are the
+  same.
+- Where: `crates/superdb-client/src/client.rs`.

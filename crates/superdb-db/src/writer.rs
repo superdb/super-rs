@@ -307,8 +307,12 @@ fn write_column_frames(
             w.end_frame().map_err(sup_error)?;
         }
     }
+    // Go records the size of the super frame without its footer (what
+    // ColumnWriter.WriteSuperFrame returns) as the object's size.
+    w.end_frame().map_err(sup_error)?;
+    let size = w.get_ref().n;
     let counter = w.finish().map_err(sup_error)?;
-    Ok((counter.w, counter.n, fuser.fused_type()))
+    Ok((counter.w, size, fuser.fused_type()))
 }
 
 /// Counts the bytes written through it.
