@@ -122,6 +122,10 @@ impl Writer for NullWriter {
         Ok(())
     }
 
+    fn write_vector(&mut self, _: &superdb_vector::Any) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn close(&mut self) -> Result<(), Error> {
         Ok(())
     }
