@@ -22,7 +22,7 @@ mod apply;
 mod array;
 pub mod bitvec;
 mod bool;
-pub mod bsupwrite;
+pub mod bsup;
 mod bytes;
 mod combine;
 mod constant;
@@ -62,6 +62,7 @@ mod uint;
 mod union;
 mod uuid;
 mod valuebuilder;
+pub mod vbuild;
 pub mod vcache;
 mod view;
 

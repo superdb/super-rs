@@ -198,8 +198,15 @@ fn write(
 
 fn check(sctx: &Context, name: &str, batches: &[Any]) {
     for (format, opts) in formats() {
-        let want = write(sctx, &opts, batches, false);
-        let got = write(sctx, &opts, batches, true);
+        let mut want = write(sctx, &opts, batches, false);
+        let mut got = write(sctx, &opts, batches, true);
+        if format.starts_with("bsup") {
+            // The column writer encodes the vectors it's handed, so BSUP
+            // is compared by its values (tests/bsup_go.rs checks its
+            // bytes against Go's).
+            want = want.and_then(|b| read_bsup(&b));
+            got = got.and_then(|b| read_bsup(&b));
+        }
         assert!(
             got == want,
             "{name} as {format}: vectors wrote\n{}\nvalues wrote\n{}",
@@ -207,6 +214,16 @@ fn check(sctx: &Context, name: &str, batches: &[Any]) {
             show(&want)
         );
     }
+}
+
+/// The values of BSUP `b` as SUP lines.
+fn read_bsup(b: &[u8]) -> Result<Vec<u8>, String> {
+    let mut r = superdb::bsup::Reader::new(b);
+    let mut out = Vec::new();
+    while let Some(v) = r.next_value().map_err(|e| e.to_string())? {
+        out.extend_from_slice(format!("{v}\n").as_bytes());
+    }
+    Ok(out)
 }
 
 fn show(r: &Result<Vec<u8>, String>) -> String {

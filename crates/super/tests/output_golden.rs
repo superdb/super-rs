@@ -3,7 +3,11 @@
 //! flat records for CSV), written by `super -f <format>` with each
 //! writer's flags, in queries that hand the writer vectors of different
 //! shapes.  The golden files were written by `super` before the output
-//! path was reworked to write vectors, so they pin its output.
+//! path was reworked to write vectors, so they pin its output.  BSUP
+//! output is compared by its values (as `super -i bsup -s` reads them),
+//! since the column writer, a port of Go's, encodes the vectors it's
+//! handed, whose shapes may differ from those Go's runtime hands its
+//! writer (tests/bsup_go.rs checks the bytes against Go's).
 //!
 //! To rewrite them with another binary (e.g., main's, to check a change
 //! of the output path against), set `OUTPUT_GOLDEN_SUPER` to it:
@@ -71,6 +75,14 @@ fn run(bin: &Path, args: &[&str], input: &Path) -> Vec<u8> {
     b
 }
 
+/// The values of BSUP `b` as `bin -i bsup -s` writes them.
+fn read_bsup(bin: &Path, b: &[u8]) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("out.bsup");
+    std::fs::write(&file, b).unwrap();
+    run(bin, &["-i", "bsup", "-s"], &file)
+}
+
 #[test]
 fn golden() {
     let update = std::env::var_os("OUTPUT_GOLDEN_SUPER").map(PathBuf::from);
@@ -96,7 +108,12 @@ fn golden() {
                 }
                 let want =
                     std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-                if got != want {
+                let same = if fname.starts_with("bsup") {
+                    read_bsup(&bin, &got) == read_bsup(&bin, &want)
+                } else {
+                    got == want
+                };
+                if !same {
                     failed.push(format!(
                         "{}: super {} {}",
                         file.display(),
