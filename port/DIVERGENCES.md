@@ -3705,3 +3705,38 @@ differences.
 - Where: `crates/superdb-db/src/journal/store.rs` (`load`, `try_load`,
   `load_base`); Go's `db/journal/store.go` (`load`, `loadBase`).
 
+
+## BSUP loader: projecting into an option keeps the old type (Go bug, fixed in Rust)
+
+- What: when a projection changes the type inside an option (`x.a` of
+  `x?:{a:int64,b:int64}`), Go's loader (`Option.project` in
+  `bsup/loader/option.go`) builds the option vector with the option
+  type as written in the file rather than the option of the projected
+  type, so the vector's type says `{a,b}` while its values are `{a}`.
+  - `printf '{x?:{a:1,b:2}}\n{x?:none::{a:int64,b:int64}}\n' |
+    super -i sup -f bsup -o opt.bsup -`, then
+    `super dev vector project -f sup opt.bsup x.a` panics with "bad
+    uvarint: 0" in the SUP formatter, and with `-f bsup` the output
+    can't be read back ("record field "b" has length 0 but the record
+    has length 1").
+  - Queries don't show it today because nothing downstream of a scan
+    reads the option's type for these values, but any operator that
+    does (sort, aggregation keys, output) would see the wrong type.
+- Why: the option's type must be that of its projected values.  Rust
+  looks up the option of the loaded vector's type and returns
+  `{x?:{a:1}}`, `{x?:none::{a:int64}}`.
+- Where: `crates/superdb-vector/src/loader.rs` (the `Shadow::Option`
+  case of the loader); tested by the `divergent` test in
+  `crates/superdb-vector/tests/loader_diff.rs`.  Not fixed in Go.
+
+## BSUP loader: ref vectors unsupported
+
+- What: the Rust vector crate has no ref vector yet, so loading a
+  column frame with a ref type fails with "not yet supported by the
+  Rust runtime: vectors of ref types (the BSUP loader)" where Go loads
+  it.  (Before the loader, the runtime panicked on these values in
+  its value builder.)  A projection that leaves out the ref fields,
+  like `count()`, still works.
+- Why: a gap in the port's vectors, not a choice; it goes away when
+  ref vectors are ported.
+- Where: `crates/superdb-vector/src/loader.rs` (`Shadow::Ref`).
