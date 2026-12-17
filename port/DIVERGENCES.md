@@ -2922,11 +2922,15 @@ differences.
 
 - What: `super` optimizes a query with parallelism 1, so its DAG has no
   scatter.  Go uses the number of CPUs (`runtime.GOMAXPROCS`).
-  `super compile -P n` still parallelizes as Go does.
+  `super compile -P n` still parallelizes as Go does.  The same goes
+  for queries against a database (the default parallelism of
+  `Compiler::new_query`) and for delete-where, whose deleter Go
+  replicates once per CPU and Rust once.
 - Why: the Rust runtime has no scatter operator yet.  Query results are
   the same, except for the order of values where Go's own order varies
   from run to run.
-- Where: `crates/super/src/query.rs` (`PARALLELISM`).
+- Where: `crates/super/src/query.rs` and `crates/superdb-db/src/exec/mod.rs`
+  (`PARALLELISM`).
 
 ## super: -color applies only to JSON output
 
