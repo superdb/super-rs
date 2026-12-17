@@ -4042,3 +4042,21 @@ differences.
   column z.  Rust gives `<{x:u,z:u}>`: the column's type is u.
 - Where: `crates/superdb-db/src/cast.rs` (`denull`); Go's
   `db/cast.go`.
+
+## BSUP column frames: the order of a frame's vectors varies from run to run (Go bug, fixed in Rust)
+
+- What: when the vectors pushed into one column frame include the same
+  type more than once (e.g. a type that ends one batch and starts the
+  next, with another type between), Go's `MergeSameTypesInDynamic`
+  merges them by iterating a Go map, so the order of the frame's
+  vectors, and so its tags and locators, changes from run to run:
+
+      super -f bsup -framecap 100000 -o a.bsup <a file of mixed types>
+
+  written twice can give different bytes, though both read back as the
+  same values.  Rust keeps the vectors in the order their types first
+  appear, which is Go's order whenever it doesn't merge, so Rust's
+  output is deterministic and is Go's bytes for every input where Go's
+  is.
+- Where: `crates/superdb-vector/src/vbuild.rs`
+  (`merge_same_types_in_dynamic`); Go's `vector/vbuild/merge.go`.
