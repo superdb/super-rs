@@ -268,10 +268,15 @@ fn read_object(table: &Table, o: &superdb_db::data::Object) -> Vec<Value> {
 struct Results {
     puller: VecPuller,
     deleted: Vec<Uuid>,
+    /// Canceled by pull(true), as a runtime query cancels its context.
+    ctx: Arc<Context>,
 }
 
 impl Puller for Results {
     fn pull(&mut self, done: bool) -> superdb_runtime::Result<Option<Any>> {
+        if done {
+            self.ctx.cancel();
+        }
         self.puller.pull(done)
     }
 }
@@ -303,7 +308,11 @@ impl Compiler for ScanCompiler {
         _: &AST,
         head: &Committish,
     ) -> superdb_db::Result<Box<dyn DeleteQuery>> {
-        let table = self.root.open_table(self.root.table_id(&head.table)?)?;
+        let id = match parse_id(&head.table) {
+            Ok(id) => id,
+            Err(_) => self.root.table_id(&head.table)?,
+        };
+        let table = self.root.open_table(id)?;
         let commit = parse_id(&head.branch)?;
         let mut objects = superdb_db::commits::to_objects(&table.snapshot(commit)?.select_all());
         sort_objects(&mut objects, table.order());
@@ -319,6 +328,7 @@ impl Compiler for ScanCompiler {
         Ok(Box::new(Results {
             puller: puller(rctx, &keep),
             deleted,
+            ctx: rctx.clone(),
         }))
     }
 
@@ -1121,4 +1131,76 @@ fn delete_where_races_go_loads() {
         vec![rounds.to_string()]
     );
     assert_eq!(l.lines("from t | w==\"go\" | count()"), vec!["30"]);
+}
+
+#[test]
+fn vacuum_keeps_objects_of_other_branches() {
+    let Some(bin) = go_super() else { return };
+    let go = Go::new(bin);
+    let (g, r) = (go.lake("g"), go.lake("r"));
+    let db = r.local(no_pred());
+    let ctx = rctx();
+    for lake in [&g, &r] {
+        lake.db(&["create", "-q", "vc"]);
+    }
+    g.load("vc", "{x:1}\n");
+    let id = db.table_id(&ctx, "vc").unwrap();
+    let tip = rust_load(&db, "vc", "main", "{x:1}\n", &dm());
+    g.db(&["branch", "-use", "vc", "-q", "child"]);
+    db.create_branch(&ctx, id, "child", tip).unwrap();
+    let go_obj = &g.lines("from vc:objects | values id")[0];
+    let rs_obj = parse_id(&r.lines("from vc:objects | values id")[0]).unwrap();
+    g.db(&["delete", "-use", "vc", "-q", go_obj]);
+    db.delete(&ctx, id, "main", &[rs_obj], &dm()).unwrap();
+    // Go deletes the object the child still holds (port/DIVERGENCES.md).
+    g.db(&["vacuum", "-use", "vc", "-f"]);
+    let e = g.db_err(&["-c", "from vc@child"]);
+    assert!(e.contains("file does not exist"), "{e}");
+    // Rust keeps it.
+    assert!(db.vacuum(&ctx, "vc", "main", true).unwrap().is_empty());
+    assert!(db.vacuum(&ctx, "vc", "main", false).unwrap().is_empty());
+    assert_eq!(r.lines("from vc@child"), ["{x:1}"]);
+    // Once no branch holds it, it goes.
+    db.remove_branch(&ctx, id, "child").unwrap();
+    assert_eq!(db.vacuum(&ctx, "vc", "main", false).unwrap(), [rs_obj]);
+    assert_eq!(
+        r.db(&["vacuum", "-use", "vc", "-dryrun"]).trim_end(),
+        "would vacuum 0 objects"
+    );
+}
+
+#[test]
+fn sql_named_union_columns() {
+    let Some(bin) = go_super() else { return };
+    let go = Go::new(bin);
+    let (g, r) = (go.lake("g"), go.lake("r"));
+    for lake in [&g, &r] {
+        lake.db(&[
+            "-c",
+            "type u = int64|string; create table t (x u, z u not null)",
+        ]);
+    }
+    let db = r.local(no_pred());
+    let data = "{x:1,z:2}\n{x:\"s\",z:\"q\"}\n{z:1}\n";
+    g.load("t", data);
+    rust_load(&db, "t", "main", data, &dm());
+    let q = "from t | values {v:this,t:typeof(this)}";
+    // The nullable column x has type u, as the NOT NULL column z keeps it;
+    // Go's denull rips the name off x (port/DIVERGENCES.md).
+    assert_eq!(
+        r.lines(q),
+        [
+            "{v:{x:1::u,z:2::u},t:<{x:u,z:u}>}",
+            "{v:{x:\"s\"::u,z:\"q\"::u},t:<{x:u,z:u}>}",
+            "{v:{x:null,z:1::u},t:<{x:null,z:u}>}",
+        ]
+    );
+    assert_eq!(
+        g.lines(q),
+        [
+            "{v:{x:1,z:2::u},t:<{x:int64,z:u}>}",
+            "{v:{x:\"s\",z:\"q\"::u},t:<{x:string,z:u}>}",
+            "{v:{x:null,z:1::u},t:<{x:null,z:u}>}",
+        ]
+    );
 }

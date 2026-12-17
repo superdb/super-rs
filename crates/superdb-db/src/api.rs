@@ -15,7 +15,7 @@ use superdb_vector::{Any, to_values};
 use crate::branch::Branch;
 use crate::commits::Commit;
 use crate::commits::sup_error;
-use crate::compiler::{Compiler, Query};
+use crate::compiler::{ChildContext, Compiler, Query};
 use crate::database::{CommitMessage, Database, Progress, QueryResults, Ts};
 use crate::dbid::parse_id;
 use crate::error::{Error, Result};
@@ -91,17 +91,21 @@ impl Local {
 
 /// A query's results as [`QueryResults`] (Go's `nopCloser`: closing does
 /// nothing).
-struct Results(Box<dyn Query>);
+struct Results {
+    query: Box<dyn Query>,
+    /// The query's context, canceled when the results are dropped.
+    _ctx: ChildContext,
+}
 
 impl Puller for Results {
     fn pull(&mut self, done: bool) -> superdb_runtime::Result<Option<Any>> {
-        self.0.pull(done)
+        self.query.pull(done)
     }
 }
 
 impl QueryResults for Results {
     fn progress(&self) -> Progress {
-        self.0.progress()
+        self.query.progress()
     }
     fn close(self: Box<Self>) -> Result<()> {
         Ok(())
@@ -123,8 +127,14 @@ impl Database for Local {
         if let Some(args) = args {
             ast.bind_args(args);
         }
-        let q = self.compiler.new_query(ctx, &ast, 0)?;
-        Ok(Box::new(Results(q)))
+        // Go's CompileQueryForDB makes a context for the query, so its
+        // pull(true) doesn't cancel the caller's.
+        let qctx = ChildContext::new(ctx);
+        let q = self.compiler.new_query(qctx.ctx(), &ast, 0)?;
+        Ok(Box::new(Results {
+            query: q,
+            _ctx: qctx,
+        }))
     }
 
     fn table_id(&self, _ctx: &Arc<Context>, name: &str) -> Result<Uuid> {

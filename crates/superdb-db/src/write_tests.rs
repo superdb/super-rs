@@ -319,3 +319,422 @@ fn empty_branch_writes() {
         ErrorKind::TableExists
     );
 }
+
+/// The number of data object files in the lake.
+fn data_files(mock: &MockEngine) -> usize {
+    mock.keys().iter().filter(|k| k.contains("/data/")).count()
+}
+
+/// The values of data object `o`.
+fn read_object(table: &Table, o: &crate::data::Object) -> Vec<Value> {
+    let mut b = Vec::new();
+    std::io::Read::read_to_end(&mut table.open_object(o).unwrap(), &mut b).unwrap();
+    let mut r = superdb::bsup::Reader::new(&b[..]);
+    let mut vals = Vec::new();
+    while let Some(v) = r.next_value().unwrap() {
+        vals.push(v);
+    }
+    vals
+}
+
+/// The values of the branch's tip.
+fn values(table: &Table, branch: &str) -> Vec<String> {
+    let tip = table.lookup_branch_by_name(branch).unwrap().commit;
+    let mut objects = crate::commits::to_objects(&table.snapshot(tip).unwrap().select_all());
+    crate::data::sort_objects(&mut objects, table.order());
+    objects
+        .iter()
+        .flat_map(|o| read_object(table, o))
+        .map(|v| superdb::sup::format_value(&v))
+        .collect()
+}
+
+/// A query's results, which cancel the query's context on pull(true), as
+/// the runtime's queries do.
+struct Results {
+    puller: VecPuller,
+    deleted: Vec<Uuid>,
+    ctx: Arc<Context>,
+}
+
+impl superdb_runtime::vio::Puller for Results {
+    fn pull(&mut self, done: bool) -> superdb_runtime::Result<Option<superdb_vector::Any>> {
+        if done {
+            self.ctx.cancel();
+        }
+        self.puller.pull(done)
+    }
+}
+
+impl crate::compiler::Query for Results {
+    fn progress(&self) -> crate::database::Progress {
+        Default::default()
+    }
+}
+
+impl crate::compiler::DeleteQuery for Results {
+    fn deletion_set(&self) -> Vec<Uuid> {
+        self.deleted.clone()
+    }
+}
+
+/// A stand-in for the query compiler: a delete query deletes the values
+/// with a field `del`, whatever its filter; an object scanner pulls the
+/// objects' values in object order; a query pulls nothing.
+struct TestCompiler {
+    root: Arc<Root>,
+    /// Called as each delete query is made.
+    on_delete: std::sync::Mutex<Box<dyn FnMut() + Send>>,
+}
+
+impl TestCompiler {
+    fn new(root: &Arc<Root>) -> TestCompiler {
+        TestCompiler {
+            root: root.clone(),
+            on_delete: std::sync::Mutex::new(Box::new(|| {})),
+        }
+    }
+}
+
+fn vec_puller(rctx: &Context, vals: &[Value]) -> VecPuller {
+    VecPuller::new(from_values(&rctx.sctx, vals).into_iter().collect())
+}
+
+impl crate::compiler::Compiler for TestCompiler {
+    fn new_query(
+        &self,
+        rctx: &Arc<Context>,
+        _: &superdb_compiler::parser::AST,
+        _: usize,
+    ) -> crate::Result<Box<dyn crate::compiler::Query>> {
+        Ok(Box::new(Results {
+            puller: VecPuller::new(vec![]),
+            deleted: vec![],
+            ctx: rctx.clone(),
+        }))
+    }
+
+    fn new_delete_query(
+        &self,
+        rctx: &Arc<Context>,
+        _: &superdb_compiler::parser::AST,
+        head: &crate::dbid::Committish,
+    ) -> crate::Result<Box<dyn crate::compiler::DeleteQuery>> {
+        (self.on_delete.lock().unwrap())();
+        let table = self.root.open_table(crate::dbid::parse_id(&head.table)?)?;
+        let commit = crate::dbid::parse_id(&head.branch)?;
+        let objects = crate::commits::to_objects(&table.snapshot(commit)?.select_all());
+        let (mut keep, mut deleted) = (Vec::new(), Vec::new());
+        for o in &objects {
+            let vals = read_object(&table, o);
+            if vals.iter().any(|v| v.field("del").is_some()) {
+                deleted.push(o.id);
+                keep.extend(vals.into_iter().filter(|v| v.field("del").is_none()));
+            }
+        }
+        Ok(Box::new(Results {
+            puller: vec_puller(rctx, &keep),
+            deleted,
+            ctx: rctx.clone(),
+        }))
+    }
+
+    fn new_object_scanner(
+        &self,
+        rctx: &Arc<Context>,
+        table: Uuid,
+        objects: &[crate::commits::DataObject],
+    ) -> crate::Result<superdb_runtime::vio::BoxPuller> {
+        let table = self.root.open_table(table)?;
+        let mut objects = crate::commits::to_objects(objects);
+        crate::data::sort_objects(&mut objects, table.order());
+        let vals: Vec<Value> = objects
+            .iter()
+            .flat_map(|o| read_object(&table, o))
+            .collect();
+        Ok(Box::new(vec_puller(rctx, &vals)))
+    }
+}
+
+fn ast() -> superdb_compiler::parser::AST {
+    superdb_compiler::parser::parse_files(&superdb_compiler::srcfiles::plain("del")).unwrap()
+}
+
+fn shared_lake() -> (MockEngine, Arc<Root>) {
+    let (mock, root) = lake();
+    (mock, Arc::new(root))
+}
+
+/// The runtime's queries cancel their context on pull(true), so the
+/// delete query runs in a context of its own: the writer and the commit
+/// in the caller's must survive it.
+#[test]
+fn delete_where_query_cancels_only_itself() {
+    let (mock, root) = shared_lake();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    branch
+        .load(
+            &rctx,
+            &mut puller(&rctx, &["{x:1,del:true}", "{x:2}"]),
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+    let c = TestCompiler::new(&root);
+    let branch = table.open_branch_by_name("main").unwrap();
+    branch.delete_where(&rctx, &c, &ast(), "", "", "").unwrap();
+    assert!(rctx.err().is_ok());
+    assert_eq!(values(&table, "main"), ["{x:2}"]);
+    // The new object and the replaced one, which vacuum removes.
+    assert_eq!(data_files(&mock), 2);
+}
+
+/// A consumer's pull(true) on query results cancels the query, not the
+/// caller's context (Go's CompileQueryForDB makes a context per query).
+#[test]
+fn query_results_cancel_only_the_query() {
+    use crate::database::Database;
+    let (_, root) = shared_lake();
+    let db = crate::api::Local::from_root(root, &|r| Arc::new(TestCompiler::new(r)));
+    let ctx = Context::new(Sctx::new());
+    let mut r = db
+        .query(&ctx, &superdb_compiler::srcfiles::plain("values 1"))
+        .unwrap();
+    let _ = r.pull(true);
+    assert!(ctx.err().is_ok());
+}
+
+/// Each retry of a delete-where writes its objects anew; those of the
+/// earlier attempts are removed (Go leaves them, port/DIVERGENCES.md).
+#[test]
+fn delete_where_retries_leave_no_orphans() {
+    let (mock, root) = shared_lake();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let rctx = Context::new(Sctx::new());
+    table
+        .open_branch_by_name("main")
+        .unwrap()
+        .load(
+            &rctx,
+            &mut puller(&rctx, &["{x:1,del:true}", "{x:2}"]),
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+    let c = TestCompiler::new(&root);
+    // Move the tip under the first three attempts.
+    let (racer, mut n) = (root.clone(), 0);
+    *c.on_delete.lock().unwrap() = Box::new(move || {
+        if n < 3 {
+            n += 1;
+            let rctx = Context::new(Sctx::new());
+            let t = racer.open_table(racer.table_id("t").unwrap()).unwrap();
+            let v = format!("{{x:{}}}", 10 + n);
+            t.open_branch_by_name("main")
+                .unwrap()
+                .load(&rctx, &mut puller(&rctx, &[&v]), "", "", "")
+                .unwrap();
+        }
+    });
+    let id = table
+        .open_branch_by_name("main")
+        .unwrap()
+        .delete_where(&rctx, &c, &ast(), "", "", "")
+        .unwrap();
+    let commit = table.commits().get(id).unwrap();
+    let crate::commits::Action::Commit(cm) = &commit.actions[0] else {
+        panic!("no commit action")
+    };
+    assert_eq!(cm.retries, 3);
+    assert_eq!(
+        values(&table, "main"),
+        ["{x:2}", "{x:11}", "{x:12}", "{x:13}"]
+    );
+    // Main's objects plus the replaced one, which vacuum removes.
+    assert_eq!(data_files(&mock), 5);
+}
+
+/// The objects a load writes before it fails are removed (Go leaves
+/// them, port/DIVERGENCES.md).
+#[test]
+fn failed_loads_leave_no_files() {
+    let (mock, root) = shared_lake();
+    let typ = superdb::sup::parse_type(&Sctx::new(), "{x:int64}").unwrap();
+    let table = root
+        .create_table("t", key(Which::Asc, &["x"]), 1, 2, Some(&typ), false)
+        .unwrap();
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    // One vector per value, so the writer cuts an object (object cap 1)
+    // before the failure.
+    let vecs = |vals: &[&str]| {
+        let vecs: Vec<_> = vals
+            .iter()
+            .map(|s| from_values(&rctx.sctx, &[parse(&rctx.sctx, s)]).unwrap())
+            .collect();
+        VecPuller::new(vecs)
+    };
+    // A value that can't be cast to the table's type.
+    let e = branch
+        .load(
+            &rctx,
+            &mut vecs(&["{x:1}", "{x:2}", "{x:\"a\"}"]),
+            "",
+            "",
+            "",
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("cannot be cast"), "{e}");
+    assert_eq!(data_files(&mock), 0);
+    // A failing pre-commit hook.
+    let mut hook = || Err(crate::Error::other("no"));
+    branch
+        .load_with_pre_commit(
+            &rctx,
+            &mut vecs(&["{x:1}", "{x:2}"]),
+            "",
+            "",
+            "",
+            Some(&mut hook),
+        )
+        .unwrap_err();
+    assert_eq!(data_files(&mock), 0);
+    // A cancellation midway.
+    struct CancelAfter(VecPuller, Arc<Context>, usize);
+    impl superdb_runtime::vio::Puller for CancelAfter {
+        fn pull(&mut self, done: bool) -> superdb_runtime::Result<Option<superdb_vector::Any>> {
+            if self.2 == 0 {
+                self.1.cancel();
+            }
+            self.2 = self.2.saturating_sub(1);
+            self.0.pull(done)
+        }
+    }
+    let mut r = CancelAfter(vecs(&["{x:1}", "{x:2}", "{x:3}"]), rctx.clone(), 2);
+    let e = branch.load(&rctx, &mut r, "", "", "").unwrap_err();
+    assert_eq!(e.to_string(), "context canceled");
+    assert_eq!(data_files(&mock), 0);
+}
+
+/// The objects of a compaction whose commit fails are removed.
+#[test]
+fn failed_compact_leaves_no_files() {
+    let (mock, root) = shared_lake();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    for v in ["{x:1}", "{x:2}"] {
+        branch
+            .load(&rctx, &mut puller(&rctx, &[v]), "", "", "")
+            .unwrap();
+    }
+    let ids: Vec<Uuid> = objects_of(&table).iter().map(|o| o.id).collect();
+    mock.fail_when(|op, uri| {
+        (op == crate::storage::Op::Put && uri.to_string().contains("/commits/"))
+            .then(|| crate::Error::other("no commits"))
+    });
+    let c = TestCompiler::new(&root);
+    let branch = table.open_branch_by_name("main").unwrap();
+    branch.compact(&rctx, &c, &ids, "", "", "").unwrap_err();
+    assert_eq!(data_files(&mock), 2);
+}
+
+fn objects_of(table: &Table) -> Vec<crate::data::Object> {
+    let tip = table.lookup_branch_by_name("main").unwrap().commit;
+    let mut objects = crate::commits::to_objects(&table.snapshot(tip).unwrap().select_all());
+    crate::data::sort_objects(&mut objects, table.order());
+    objects
+}
+
+fn message(table: &Table, commit: Uuid) -> String {
+    let o = table.commits().get(commit).unwrap();
+    let crate::commits::Action::Commit(c) = &o.actions[0] else {
+        panic!("no commit action")
+    };
+    c.message.clone()
+}
+
+/// Go's compact ignores a repeated object ID.
+#[test]
+fn compact_ignores_repeated_ids() {
+    let (_, root) = shared_lake();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let rctx = Context::new(Sctx::new());
+    for v in ["{x:1}", "{x:2}"] {
+        table
+            .open_branch_by_name("main")
+            .unwrap()
+            .load(&rctx, &mut puller(&rctx, &[v]), "", "", "")
+            .unwrap();
+    }
+    let ids: Vec<Uuid> = objects_of(&table).iter().map(|o| o.id).collect();
+    let c = TestCompiler::new(&root);
+    let compact = |ids: &[Uuid]| {
+        table
+            .open_branch_by_name("main")
+            .unwrap()
+            .compact(&rctx, &c, ids, "", "", "")
+            .unwrap()
+    };
+    compact(&[ids[0], ids[0], ids[1]]);
+    assert_eq!(objects(&table).len(), 1);
+    assert_eq!(values(&table, "main"), ["{x:1}", "{x:2}"]);
+    let id = objects_of(&table)[0].id;
+    let commit = compact(&[id, id]);
+    assert!(message(&table, commit).starts_with("compacted 1 object\n"));
+    assert_eq!(values(&table, "main"), ["{x:1}", "{x:2}"]);
+}
+
+/// Deleting an object twice in one command deletes it once, and the
+/// commit message says so.
+#[test]
+fn delete_repeated_id_once() {
+    let (_, root) = shared_lake();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let rctx = Context::new(Sctx::new());
+    let branch = table.open_branch_by_name("main").unwrap();
+    branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap();
+    let id = objects_of(&table)[0].id;
+    let commit = table
+        .open_branch_by_name("main")
+        .unwrap()
+        .delete(&rctx, &[id, id], "", "")
+        .unwrap();
+    let m = message(&table, commit);
+    assert!(m.starts_with("deleted 1 data object\n\n"), "{m}");
+    assert_eq!(m.matches(&id.to_string()).count(), 1, "{m}");
+}
+
+/// Vacuum keeps the objects another branch's tip holds (Go deletes them,
+/// port/DIVERGENCES.md).
+#[test]
+fn vacuum_keeps_objects_of_other_branches() {
+    let (_, root) = shared_lake();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let rctx = Context::new(Sctx::new());
+    table
+        .open_branch_by_name("main")
+        .unwrap()
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap();
+    let tip = table.lookup_branch_by_name("main").unwrap().commit;
+    root.create_branch(table.id(), "child", tip).unwrap();
+    let id = objects_of(&table)[0].id;
+    let tip = table
+        .open_branch_by_name("main")
+        .unwrap()
+        .delete(&rctx, &[id], "", "")
+        .unwrap();
+    assert_eq!(table.vacuum(tip, true).unwrap(), Vec::<Uuid>::new());
+    assert_eq!(table.vacuum(tip, false).unwrap(), Vec::<Uuid>::new());
+    assert_eq!(values(&table, "child"), ["{x:1}"]);
+    // Once the child lets go of it, vacuum deletes it.
+    root.remove_branch(table.id(), "child").unwrap();
+    assert_eq!(table.vacuum(tip, false).unwrap(), vec![id]);
+}

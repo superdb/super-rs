@@ -3584,7 +3584,8 @@ differences.
   patches the snapshot at the parent (its base), so the revert of D
   adds the object back.
 - Where: `crates/superdb-db/src/commits/store.rs` (`patch_of_commit`);
-  Go's `db/commits/store.go`.  Revert itself comes in P4-3b.
+  Go's `db/commits/store.go`.  Tested in
+  `crates/superdb-db/tests/go_write.rs` (`branch_merge_revert`).
 
 ## db patches: an object deleted and added back (Go bug, fixed in Rust)
 
@@ -3613,10 +3614,12 @@ differences.
 - What: `super db delete -use t1 X X` commits two deletes of X, after
   which every read of the branch fails with `X: delete of a
   non-existent data object: write conflict`.  Rust's `new_deletes`
-  (Go's `NewDeletesObject`) deletes each ID once, so the delete
-  command, when P4-3b ports it, deletes X once.
+  (Go's `NewDeletesObject`) deletes each ID once, and `Branch::delete`
+  drops repeated IDs first, so the delete command deletes X once and
+  its message lists X once.
 - Where: `crates/superdb-db/src/commits/object.rs` (`new_deletes`);
-  Go's `db/commits/object.go`.
+  Go's `db/commits/object.go`; `crates/superdb-db/src/branch.rs`
+  (`delete`).
 
 ## db: an empty superdb.bsup panics (Go bug, fixed in Rust)
 
@@ -3741,15 +3744,16 @@ differences.
 - Where: `crates/superdb-db/src/root.rs` (`create`), test
   `root::tests::create_over_bad_magic`; Go's `db/root.go` (`Create`).
 
-## db delete-where: fails whenever its commit is retried (Go bug, fixed in Rust)
+## db delete-where: fails whenever another writer moves the tip during the delete (Go bug, fixed in Rust)
 
 - What: a delete-where whose commit loses the race for the branch tip to
   another writer (so the commit loop tries again) fails with `invalid
-  delete where query: must be a single filter operation`.  With loads
-  running into the same branch, it fails every time:
+  delete where query: must be a single filter operation`.  With three
+  loaders running into the same branch, it failed 4 times in 4:
 
       for k in $(seq 30); do echo "{x:1,k:$k}" | super db load -q -use t -; done
-      (for k in $(seq 200); do echo "{x:2}" | super db load -q -use t -; done) &
+      for j in 1 2 3; do (for k in $(seq 40); do echo "{x:2}" | super db load -q -use t -; done) & done
+      sleep 0.3
       super db delete -q -use t -where 'x==1'
 
 - Why: Go's `Branch.DeleteWhere` passes its parsed AST to
@@ -3776,3 +3780,62 @@ differences.
   loop in `loadMessage` does.
 - Where: `crates/superdb-db/src/branch.rs` (`print_objects`); Go's
   `db/branch.go`.
+
+## db writes: objects of a failed or retried write stay in storage (Go bug, fixed in Rust)
+
+- What: a load, delete-where or compaction writes its data objects
+  before it commits them.  When it then fails (a value that can't be
+  cast to the table's type, a failing pre-commit hook, a cancellation,
+  a failed commit), Go leaves the objects it wrote in the table's
+  `data` directory, and each retry of a delete-where's commit writes a
+  new set of objects and leaves the last try's.  No commit refers to
+  them, so vacuum never finds them.  With input long enough to span
+  several vectors:
+
+      super db create -q -type '{x:int64}' -objectcap 1 t
+      seq 1 200000 | sed 's/.*/{x:&}/' > big.sup
+      echo '{x:"a"}' >> big.sup
+      super db load -use t big.sup
+      find $LAKE -path '*/data/*' -type f | wc -l
+
+  The load fails on the last value and 2000 objects remain.  Rust
+  deletes the objects of a write that fails, and those of each try of a
+  delete-where before the next (best effort: an error deleting them is
+  ignored).
+- Where: `crates/superdb-db/src/branch.rs` (`load_with_pre_commit`,
+  `delete_where`, `compact`), `table.rs` (`remove_uncommitted`); Go's
+  `db/branch.go`.
+
+## db vacuum: deletes objects another branch still holds (Go bug, fixed in Rust)
+
+- What: vacuum deletes the objects that commits before a branch's tip
+  added and that the tip's snapshot doesn't hold, even if another
+  branch's tip holds them, so that branch loses its data:
+
+      super db create -q vc
+      echo '{x:1}' | super db load -q -use vc -
+      super db branch -use vc -q child
+      super db delete -use vc -q <the object's id>
+      super db vacuum -use vc -f
+      super db -c 'from vc@child'
+
+  Go fails with `file does not exist`.  Rust keeps every object in the
+  snapshot of any branch's tip of the table.
+- Where: `crates/superdb-db/src/table.rs` (`vacuum`); Go's
+  `db/table.go`.
+
+## db SQL tables: a nullable column of a named union type loses its name (Go bug, fixed in Rust)
+
+- What: a SQL table's nullable column has a union type with null, which
+  Go's cast strips from the loaded values.  For a column whose type is
+  a named union, Go's denull rips through the name too, so the values
+  get the union's member types:
+
+      super db -c 'type u = int64|string; create table t (x u, z u not null)'
+      echo '{x:1,z:2}' | super db load -q -use t -
+      super db -c 'from t | values typeof(this)'
+
+  Go gives `<{x:int64,z:u}>`, though it keeps `u` for the NOT NULL
+  column z.  Rust gives `<{x:u,z:u}>`: the column's type is u.
+- Where: `crates/superdb-db/src/cast.rs` (`denull`); Go's
+  `db/cast.go`.

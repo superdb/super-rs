@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# Cancellation of a query's context with its caller's (ChildContext).
+crossbeam-channel = "0.5"
 # Go's errno names, for the file engine's errors.
 libc = "0.2"
 superdb = { path = "../superdb" }

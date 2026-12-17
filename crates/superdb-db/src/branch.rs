@@ -19,7 +19,7 @@ use superdb_runtime::vio::{self, Puller};
 use crate::branches;
 use crate::cast::CastPuller;
 use crate::commits::{self, DataObject, Object, Patch, Snapshot, View, Writeable, diff};
-use crate::compiler::Compiler;
+use crate::compiler::{ChildContext, Compiler};
 use crate::data;
 use crate::dbid::Committish;
 use crate::error::{Error, ErrorKind, Result};
@@ -94,22 +94,48 @@ impl Branch {
         pre_commit: Option<&mut dyn FnMut() -> Result<()>>,
     ) -> Result<Uuid> {
         let mut w = Writer::new(rctx, &self.table);
+        let r = self.write_load(rctx, r, &mut w);
+        let objects = w.into_objects();
+        // Go leaves the objects of a failed load in storage, where nothing
+        // refers to them (port/DIVERGENCES.md); here they're removed.
+        let r =
+            r.and_then(|()| self.commit_load(rctx, &objects, author, message, meta, pre_commit));
+        if r.is_err() {
+            self.table.remove_uncommitted(&objects);
+        }
+        r
+    }
+
+    /// Writes the values `r` pulls with `w`, cast to the table's type if
+    /// it has one.
+    fn write_load(&self, rctx: &Arc<Context>, r: &mut dyn Puller, w: &mut Writer) -> Result<()> {
         match self.table.type_constraint(&rctx.sctx)? {
             // Nothing is committed unless every value can be cast to the
             // table's type.
             Some(typ) => {
                 let mut cast = CastPuller::new(rctx, r, typ, self.table.config.sql);
-                vio::copy(&mut w, &mut cast)?;
+                vio::copy(w, &mut cast)?;
             }
-            None => vio::copy(&mut w, r)?,
+            None => vio::copy(w, r)?,
         }
-        w.close()?;
-        let objects = w.into_objects();
+        w.close()
+    }
+
+    /// Commits the data objects of a load.
+    fn commit_load(
+        &self,
+        rctx: &Arc<Context>,
+        objects: &[data::Object],
+        author: &str,
+        message: &str,
+        meta: &str,
+        pre_commit: Option<&mut dyn FnMut() -> Result<()>>,
+    ) -> Result<Uuid> {
         if objects.is_empty() {
             return Err(commits::empty_transaction());
         }
         let message = if message.is_empty() {
-            load_message(&objects)
+            load_message(objects)
         } else {
             message.to_string()
         };
@@ -126,7 +152,7 @@ impl Branch {
                 author,
                 &message,
                 meta.clone(),
-                &objects,
+                objects,
             ))
         })
     }
@@ -139,6 +165,8 @@ impl Branch {
         author: &str,
         message: &str,
     ) -> Result<Uuid> {
+        // A repeated ID deletes its object once.
+        let ids = &dedup(ids);
         self.commit_loop(rctx, |parent, retries| {
             let snap = self.snapshot_or_empty(parent.commit)?;
             let objects = ids
@@ -179,29 +207,40 @@ impl Branch {
         meta: &str,
     ) -> Result<Uuid> {
         let meta = load_meta(meta)?;
-        self.commit_loop(rctx, |parent, retries| {
+        // The objects of the latest attempt.  Go leaves those of a failed
+        // or retried attempt in storage, where nothing refers to them
+        // (port/DIVERGENCES.md); here they're removed.
+        let mut written: Vec<data::Object> = Vec::new();
+        let r = self.commit_loop(rctx, |parent, retries| {
+            self.table.remove_uncommitted(&std::mem::take(&mut written));
+            // Go's Committish names the table, which a rename could change
+            // under this; its ID can't change.
             let head = Committish {
-                table: self.table.name().to_string(),
+                table: self.table.id().to_string(),
                 branch: parent.commit.to_string(),
             };
-            let mut query = c.new_delete_query(rctx, ast, &head)?;
+            // The query runs in its own context, as its pull(true)
+            // cancels it; the writer and commit run in the caller's.
+            let qctx = ChildContext::new(rctx);
+            let mut query = c.new_delete_query(qctx.ctx(), ast, &head)?;
             let mut w = Writer::new(rctx, &self.table);
-            let r = vio::copy(&mut w, &mut query);
+            let r = vio::copy(&mut w, &mut query).map_err(Error::from);
             // Go's deferred query.Pull(true).
             let _ = query.pull(true);
+            let r = r.and_then(|()| w.close());
+            written = w.into_objects();
             r?;
-            w.close()?;
+            let added = &written;
             let base = self.snapshot_or_empty(parent.commit)?;
             let deleted = query.deletion_set();
             if deleted.is_empty() {
                 return Err(commits::empty_transaction());
             }
-            let added = w.into_objects();
             let mut patch = Patch::new(base.clone());
             for id in &deleted {
                 patch.delete_object(*id)?;
             }
-            for o in &added {
+            for o in added {
                 patch.add_data_object(DataObject::new(o.clone()))?;
             }
             let message = if message.is_empty() {
@@ -209,12 +248,16 @@ impl Branch {
                     .iter()
                     .map(|id| base.lookup(*id))
                     .collect::<Result<Vec<_>>>()?;
-                delete_where_message(&deleted, &added)
+                delete_where_message(&deleted, added)
             } else {
                 message.to_string()
             };
             Ok(patch.new_commit_object(parent.commit, retries, author, &message, meta.clone()))
-        })
+        });
+        if r.is_err() {
+            self.table.remove_uncommitted(&written);
+        }
+        r
     }
 
     /// Go's `Revert`: undoes commit `commit` with a new commit on the
@@ -267,6 +310,8 @@ impl Branch {
         if ids.len() < 2 {
             return Err(Error::other("compact: two or more source objects required"));
         }
+        // Go ignores a repeated ID (after counting it above).
+        let ids = &dedup(ids);
         let meta = load_meta(meta)?;
         let base = self.snapshot_or_empty(self.commit())?;
         let mut compact = Snapshot::new();
@@ -276,26 +321,51 @@ impl Branch {
         // Scan the objects and write them back to the table, which gives
         // them new IDs.
         let original = compact.select_all();
-        let mut q = c.new_object_scanner(rctx, self.table.id(), &original)?;
+        // As Go, the scanner runs in its own context.
+        let qctx = ChildContext::new(rctx);
+        let mut q = c.new_object_scanner(qctx.ctx(), self.table.id(), &original)?;
         // The scanner merges the objects in sort order, so a sorted writer
         // writes objects that don't overlap.
         let mut w = Writer::new_sorted(rctx, &self.table);
-        if let Err(e) = vio::copy(&mut w, &mut q) {
-            let _ = q.pull(true);
-            return Err(e.into());
-        }
-        w.close()?;
+        let r = match vio::copy(&mut w, &mut q) {
+            Ok(()) => w.close(),
+            Err(e) => {
+                let _ = q.pull(true);
+                Err(e.into())
+            }
+        };
         let rollup = w.into_objects();
+        // Go leaves the objects of a failed compaction in storage, where
+        // nothing refers to them (port/DIVERGENCES.md); here they're
+        // removed.
+        let r =
+            r.and_then(|()| self.commit_compact(rctx, &original, &rollup, author, message, &meta));
+        if r.is_err() {
+            self.table.remove_uncommitted(&rollup);
+        }
+        r
+    }
+
+    /// Commits a compaction of the objects `original` into `rollup`.
+    fn commit_compact(
+        &self,
+        rctx: &Arc<Context>,
+        original: &[Arc<data::Object>],
+        rollup: &[data::Object],
+        author: &str,
+        message: &str,
+        meta: &Value,
+    ) -> Result<Uuid> {
         if rollup.is_empty() {
             return Err(Error::other("compact: one or more rollup objects required"));
         }
         self.commit_loop(rctx, |parent, retries| {
             let base = self.snapshot_or_empty(parent.commit)?;
             let mut patch = Patch::new(base);
-            for o in &rollup {
+            for o in rollup {
                 patch.add_data_object(DataObject::new(o.clone()))?;
             }
-            for o in &original {
+            for o in original {
                 patch.delete_object(o.id)?;
             }
             let message = if message.is_empty() {
@@ -456,6 +526,12 @@ fn common_ancestor(a: &[Uuid], b: &[Uuid]) -> Uuid {
         .find(|id| set.contains(id))
         .copied()
         .unwrap_or_default()
+}
+
+/// `ids` without repeats, in order of first appearance.
+fn dedup(ids: &[Uuid]) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
 }
 
 /// Go's `loadMessage`.

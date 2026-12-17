@@ -328,9 +328,22 @@ impl Table {
     /// Go deletes the objects in parallel, so the order of the IDs it
     /// returns varies; here they're in the order of the commits back from
     /// `commit`.
+    ///
+    /// Go also deletes objects that another branch's tip still holds
+    /// (port/DIVERGENCES.md); here an object in the snapshot of any
+    /// branch's tip is kept.
     pub fn vacuum(&self, commit: Uuid, dryrun: bool) -> Result<Vec<Uuid>> {
+        let mut live = Vec::new();
+        for b in self.list_branches()? {
+            if b.commit != Uuid::default() {
+                live.push(self.commits.snapshot(b.commit)?);
+            }
+        }
         let mut vacuumed = Vec::new();
         for o in self.commits.vacuumable(commit)? {
+            if live.iter().any(|s| s.exists(o.id)) {
+                continue;
+            }
             let uri = data::uri(&self.data_path, o.id);
             if dryrun {
                 if self.engine.exists(&uri)? {
@@ -345,6 +358,15 @@ impl Table {
             }
         }
         Ok(vacuumed)
+    }
+
+    /// Deletes the files of data objects that were written but never
+    /// committed, ignoring errors: the cleanup of a failed or retried
+    /// write.
+    pub(crate) fn remove_uncommitted(&self, objects: &[data::Object]) {
+        for o in objects {
+            let _ = self.engine.delete(&o.uri(&self.data_path));
+        }
     }
 
     /// Go's `OpenObject`: a reader of the BSUP data of `object`.

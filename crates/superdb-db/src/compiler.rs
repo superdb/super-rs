@@ -72,3 +72,41 @@ pub trait Compiler: Send + Sync {
         objects: &[DataObject],
     ) -> Result<BoxPuller>;
 }
+
+/// A context for one query, as Go's `runtime.NewContext(ctx, sctx)` makes
+/// from its caller's context: it shares the caller's types, the caller's
+/// cancellation reaches it, but canceling it (as a query's `pull(true)`
+/// does) leaves the caller's context alone.  Dropping it cancels it.
+pub struct ChildContext {
+    ctx: Arc<Context>,
+}
+
+impl ChildContext {
+    pub fn new(parent: &Arc<Context>) -> ChildContext {
+        let ctx = Context::new(parent.sctx.clone());
+        if parent.err().is_err() {
+            ctx.cancel();
+            return ChildContext { ctx };
+        }
+        let (parent, child) = (parent.clone(), ctx.clone());
+        // Waits for either context to be canceled; the drop of this
+        // ChildContext ends the wait.
+        std::thread::spawn(move || {
+            crossbeam_channel::select! {
+                recv(parent.done()) -> _ => child.cancel(),
+                recv(child.done()) -> _ => {}
+            }
+        });
+        ChildContext { ctx }
+    }
+
+    pub fn ctx(&self) -> &Arc<Context> {
+        &self.ctx
+    }
+}
+
+impl Drop for ChildContext {
+    fn drop(&mut self) {
+        self.ctx.cancel();
+    }
+}
