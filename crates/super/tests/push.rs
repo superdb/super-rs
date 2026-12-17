@@ -15,7 +15,7 @@ use superdb_vector::loader::FrameLoader;
 use superdb_vector::projection::Projection;
 use superdb_vector::{Any, Const, from_values, pick, to_values};
 
-const CORPUS: &str = include_str!("data/output_corpus.sup");
+const CORPUS: &str = include_str!("../../superdb-sio/tests/data/output_corpus.sup");
 
 fn parse(sctx: &Context, text: &str) -> Vec<Value> {
     let mut r = superdb::sup::Reader::new(sctx, text.as_bytes());
@@ -173,10 +173,14 @@ fn write(
     vectors: bool,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut w = anyio::new_writer(sctx, &mut out, opts).map_err(|e| e.to_string())?;
+    let opts = WriterOpts {
+        defuse: vectors.then(superdb_runtime::expr::writer_defuse),
+        ..opts.clone()
+    };
+    let mut w = anyio::new_writer(sctx, &mut out, &opts).map_err(|e| e.to_string())?;
     for b in batches {
         let res = if vectors {
-            w.write_vector(b)
+            w.push(b)
         } else {
             match to_values(b) {
                 Ok(vals) => w.write_batch(&vals),

@@ -131,9 +131,8 @@ fn copy_mux(q: &mut Query, out: &mut dyn Output) -> Result<(), String> {
             continue;
         };
         match label {
-            "main" => out.write_vector(vec)?,
+            "main" => out.push(vec)?,
             "debug" => {
-                let vals = superdb_vector::to_values(vec).map_err(|e| e.to_string())?;
                 // Go writes debug values with a plain supio writer, which
                 // doesn't defuse them as the main output's writer does.
                 // (Rust's SUP formatter defuses unless it's superfused.)
@@ -146,9 +145,7 @@ fn copy_mux(q: &mut Query, out: &mut dyn Output) -> Result<(), String> {
                         },
                     ))
                 });
-                for v in &vals {
-                    w.write(v).map_err(|e| e.to_string())?;
-                }
+                w.push(vec).map_err(|e| e.to_string())?;
             }
             _ => {}
         }

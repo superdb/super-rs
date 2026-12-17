@@ -1,8 +1,11 @@
 //! Writers by format name (Go's `sio/anyio/writer.go`).
 
+use std::fmt;
 use std::io::Write;
+use std::sync::Arc;
 
 use superdb::{Context, Value};
+use superdb_vector::Any;
 
 use crate::{Error, Writer, csvio, jsonio, lineio, supio, zeekio};
 
@@ -20,6 +23,25 @@ pub struct WriterOpts {
     pub csv: csvio::WriterOpts,
     pub json: jsonio::WriterOpts,
     pub sup: supio::WriterOpts,
+    /// Makes the vector defuser of writers of formats that can't show
+    /// values of super types (see [`NewDefuse`]).  Without one, they
+    /// defuse each value as they write it.
+    pub defuse: Option<NewDefuse>,
+}
+
+/// Go's `expr.NewSuperDefuse` for [`new_writer`], which can't call it
+/// here, as it lives in superdb-runtime: a function that returns a
+/// defuser of vectors whose new types are created in the given context.
+#[derive(Clone)]
+pub struct NewDefuse(pub Arc<dyn Fn(&Context) -> VectorDefuse + Send + Sync>);
+
+/// A defuser of vectors (Go's `expr.Evaluator` from `NewSuperDefuse`).
+pub type VectorDefuse = Box<dyn FnMut(&Any) -> Any + Send>;
+
+impl fmt::Debug for NewDefuse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NewDefuse")
+    }
 }
 
 impl Default for WriterOpts {
@@ -34,6 +56,7 @@ impl Default for WriterOpts {
                 pretty: 2,
                 superfused: false,
             },
+            defuse: None,
         }
     }
 }
@@ -42,8 +65,10 @@ impl Default for WriterOpts {
 pub type BoxWriter<'w> = Box<dyn Writer + Send + 'w>;
 
 /// Go's `anyio.NewWriter`: a writer of `opts.format` to `w`.  Writers of
-/// formats that can't show values of super types get defused values (see
-/// `superdb::Value::defuse`), whose new types are created in `sctx`.
+/// formats that can't show values of super types get defused vectors (see
+/// [`WriterOpts::defuse`]) or values (see `superdb::Value::defuse`), whose
+/// new types are created in `sctx`, which must be the type context of the
+/// vectors written.
 pub fn new_writer<'w, W: Write + Send + 'w>(
     sctx: &Context,
     w: W,
@@ -52,6 +77,7 @@ pub fn new_writer<'w, W: Write + Send + 'w>(
     let defused = |w: BoxWriter<'w>| -> BoxWriter<'w> {
         Box::new(Defuser {
             sctx: sctx.clone(),
+            defuse: opts.defuse.as_ref().map(|f| (f.0)(sctx)),
             writer: w,
         })
     };
@@ -83,9 +109,11 @@ pub fn new_writer<'w, W: Write + Send + 'w>(
     })
 }
 
-/// Go's `defuser`: defuses each value before writing it.
+/// Go's `defuser`: defuses each vector before pushing it (or, without a
+/// vector defuser, each value before writing it).
 struct Defuser<'w> {
     sctx: Context,
+    defuse: Option<VectorDefuse>,
     writer: BoxWriter<'w>,
 }
 
@@ -95,6 +123,13 @@ impl Writer for Defuser<'_> {
             return self.writer.write(&val.defuse(&self.sctx)?);
         }
         self.writer.write(val)
+    }
+
+    fn push(&mut self, vec: &Any) -> Result<(), Error> {
+        match &mut self.defuse {
+            Some(defuse) => self.writer.push(&defuse(vec)),
+            None => crate::write_vec(self, vec),
+        }
     }
 
     fn close(&mut self) -> Result<(), Error> {
@@ -122,7 +157,7 @@ impl Writer for NullWriter {
         Ok(())
     }
 
-    fn write_vector(&mut self, _: &superdb_vector::Any) -> Result<(), Error> {
+    fn push(&mut self, _: &Any) -> Result<(), Error> {
         Ok(())
     }
 
@@ -179,7 +214,7 @@ impl<W: Write> Writer for BsupWriter<W> {
         Ok(())
     }
 
-    fn write_vector(&mut self, vec: &superdb_vector::Any) -> Result<(), Error> {
+    fn push(&mut self, vec: &Any) -> Result<(), Error> {
         let Some(w) = &mut self.writer else {
             return Err(Error::new("write after close"));
         };
