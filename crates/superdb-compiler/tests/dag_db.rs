@@ -428,11 +428,36 @@ const QUERIES: &[(&str, bool)] = &[
     ("from 'table-ts' | x > 1 and y <= 1.0", false),
     ("from 'table-ts' | x=='hello' or x!=1.0", false),
     ("from table", false),
+    // Go's describe panics on these (port/DIVERGENCES.md).
+    ("from asc | switch ts case 1 (pass) case 2 (pass)", false),
+    (
+        "from asc | switch ts case 1 (count() by x | output a) case 2 (sort ts desc | output b)",
+        false,
+    ),
+    (
+        "fork (values 1 | output a) (values 2 | output a) (values 3 | output b) (values 4 | output b)",
+        false,
+    ),
 ];
 
 /// Queries on which Go panics and Rust doesn't (port/DIVERGENCES.md),
 /// with their modes and a part of Rust's value.
 const GO_PANICS: &[(&str, &str, &str)] = &[
+    (
+        "Describe",
+        "from asc | switch ts case 1 (count() by x | output a) case 2 (sort ts desc | output b)",
+        "{name:\"a\",aggregation_keys:[[\"x\"]],sort:[]::[{order:string,path:[string]}]},{name:\"b\",aggregation_keys:[]::[[string]],sort:[{order:\"desc\",path:[\"ts\"]}]}",
+    ),
+    (
+        "Describe",
+        "from asc | switch ts case 1 (pass) case 2 (pass)",
+        "channels:[{name:\"main\",aggregation_keys:[]::[[string]],sort:[]",
+    ),
+    (
+        "Describe",
+        "fork (values 1 | output a) (values 2 | output a) (values 3 | output b) (values 4 | output b)",
+        "{name:\"b\",aggregation_keys:[]::[[string]],sort:[]",
+    ),
     (
         "Describe",
         "from tests | union(s) by n:=len(s)",

@@ -21,6 +21,10 @@ impl Uuid {
             return None;
         }
         let hex: Vec<u8> = b.iter().copied().filter(|&c| c != b'-').collect();
+        // from_str_radix would take a sign.
+        if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
         let mut out = [0u8; 16];
         for (i, pair) in hex.chunks(2).enumerate() {
             let s = std::str::from_utf8(pair).ok()?;
@@ -132,5 +136,32 @@ mod tests {
         assert_eq!(Uuid::parse(s).unwrap().to_string(), s);
         assert_eq!(Uuid::parse("123e4567e89b12d3a456426614174000xxxx"), None);
         assert_eq!(Uuid::parse("123e4567-e89b-12d3-a456-42661417400g"), None);
+        assert_eq!(Uuid::parse("+23e4567-e89b-12d3-a456-426614174000"), None);
+    }
+
+    #[test]
+    fn parse_id_forms() {
+        let s = "123e4567-e89b-12d3-a456-426614174000";
+        let id = Uuid::parse(s);
+        assert!(id.is_some());
+        for form in [
+            s.to_string(),
+            s.to_uppercase(),
+            format!("urn:uuid:{s}"),
+            format!("{{{s}}}"),
+            s.replace('-', ""),
+            format!("0x{}", s.replace('-', "")),
+        ] {
+            assert_eq!(Uuid::parse_id(&form), id, "{form}");
+        }
+        for bad in [
+            "",
+            "t1",
+            "0x+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1",
+            "+23e4567-e89b-12d3-a456-426614174000",
+            "123e4567-e89b-12d3-a456-42661417400g",
+        ] {
+            assert_eq!(Uuid::parse_id(bad), None, "{bad}");
+        }
     }
 }

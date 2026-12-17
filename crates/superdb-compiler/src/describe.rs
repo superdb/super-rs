@@ -47,14 +47,25 @@ pub fn analyze(ast: &AST, env: &Environment) -> Result<Info, String> {
 
 /// Go's `describe.AnalyzeDAG`.
 pub fn analyze_dag(main: &dag::Main, env: &Environment) -> Result<Info, String> {
-    let entry = &main.body;
     let mut info = Info {
-        sources: describe_sources(env, &main.materialized_defs, &entry[0])?,
+        sources: describe_sources(env, &main.materialized_defs, &main.body[0])?,
         channels: Vec::new(),
     };
+    // Each case of a switch ends in an output, as each path of a fork
+    // does, so switches are described as forks.  (Go walks only forks and
+    // scatters for outputs and panics on a query that ends in a switch.)
+    let entry = &switches_to_forks(&main.body);
     let sort_keys = Optimizer::new(env).sort_keys(entry)?;
     let agg_keys = describe_aggs(entry, vec![None]);
     let outputs = collect_outputs(entry);
+    if outputs.len() != sort_keys.len() || agg_keys.len() != sort_keys.len() {
+        return Err(format!(
+            "internal error: describe found {} outputs, {} sort keys and {} aggregation keys",
+            outputs.len(),
+            sort_keys.len(),
+            agg_keys.len()
+        ));
+    }
     let mut seen = std::collections::HashMap::new();
     for (i, s) in sort_keys.into_iter().enumerate() {
         let name = outputs[i].clone();
@@ -72,9 +83,33 @@ pub fn analyze_dag(main: &dag::Main, env: &Environment) -> Result<Info, String> 
             sort: s,
             aggregation_keys: agg_keys[i].clone().unwrap_or_default(),
         });
-        seen.insert(name, i);
+        // An index into the channels, which skip repeated names (Go
+        // stores i, an index into the outputs, and so clears the wrong
+        // channel or panics).
+        seen.insert(name, info.channels.len() - 1);
     }
     Ok(info)
+}
+
+/// A copy of `seq` with each switch replaced by a fork of its cases.
+fn switches_to_forks(seq: &[Op]) -> Seq {
+    seq.iter()
+        .map(|op| match op {
+            Op::SwitchOp(o) => dag::ForkOp {
+                paths: o.cases.iter().map(|c| switches_to_forks(&c.path)).collect(),
+            }
+            .into(),
+            Op::ForkOp(o) => dag::ForkOp {
+                paths: o.paths.iter().map(|p| switches_to_forks(p)).collect(),
+            }
+            .into(),
+            Op::ScatterOp(o) => dag::ScatterOp {
+                paths: o.paths.iter().map(|p| switches_to_forks(p)).collect(),
+            }
+            .into(),
+            op => op.clone(),
+        })
+        .collect()
 }
 
 fn describe_sources(
@@ -358,5 +393,62 @@ mod tests {
         let ast = parser::parse_text("values 1").unwrap();
         let info = analyze(&ast, &Environment::default()).unwrap();
         assert_eq!(info.sources, vec![Source::Null]);
+    }
+
+    fn channels(q: &str) -> Vec<(String, Vec<Vec<String>>, usize)> {
+        describe(q)
+            .unwrap()
+            .channels
+            .into_iter()
+            .map(|c| (c.name, c.aggregation_keys, c.sort.len()))
+            .collect()
+    }
+
+    fn keys(ks: &[&str]) -> Vec<Vec<String>> {
+        ks.iter().map(|k| vec![k.to_string()]).collect()
+    }
+
+    /// A query ending in a switch has an output at the end of each case
+    /// (Go panics: index out of range).
+    #[test]
+    fn switch_outputs() {
+        assert_eq!(
+            channels("from t | switch ts case 1 (pass) case 2 (pass)"),
+            vec![("main".into(), vec![], 0)]
+        );
+        assert_eq!(
+            channels(
+                "from t | switch ts case 1 (count() by k | output a) case 2 (sort ts desc | output b)"
+            ),
+            vec![("a".into(), keys(&["k"]), 0), ("b".into(), vec![], 1)]
+        );
+        assert_eq!(
+            channels(
+                "values {x:1} | switch case true (output a) case false (count() by x | output b)"
+            ),
+            vec![("a".into(), vec![], 0), ("b".into(), keys(&["x"]), 0)]
+        );
+    }
+
+    /// A repeated output name clears its channel, and the channels after
+    /// it keep theirs (Go clears the wrong one or panics).
+    #[test]
+    fn repeated_outputs() {
+        assert_eq!(
+            channels(
+                "fork (values 1 | output a) (values 2 | output a) (values 3 | output b) (values 4 | output b)"
+            ),
+            vec![("a".into(), vec![], 0), ("b".into(), vec![], 0)]
+        );
+        assert_eq!(
+            channels(
+                "fork (values 1 | output a) (values 2 | output a) (values {x:3} | count() by x | output b) (values {y:4} | count() by y | output c) (values {z:5} | count() by z | output b)"
+            ),
+            vec![
+                ("a".into(), vec![], 0),
+                ("b".into(), vec![], 0),
+                ("c".into(), keys(&["y"]), 0)
+            ]
+        );
     }
 }

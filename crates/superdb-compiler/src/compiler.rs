@@ -51,6 +51,12 @@ pub struct TableInfo {
 /// Go's `db.Root` that `exec.Environment`, the optimizer and `describe`
 /// call.  superdb-db implements it on its `Root`; a remote database could
 /// serve the same lookups.  Errors are Go's messages.
+///
+/// Go passes each lookup the query's `context.Context`.  These methods
+/// take none, since the compiler doesn't depend on the runtime's
+/// `Context`: an [`Environment`] is made for one query, so a catalog that
+/// can block (a remote one) should hold the query's context and check it
+/// for cancellation.
 pub trait Catalog: Send + Sync {
     /// Go's `Root.TableID`: the ID of the table named `name`.
     fn table_id(&self, name: &str) -> Result<Uuid, String>;
@@ -68,7 +74,7 @@ pub trait Catalog: Send + Sync {
         table: Uuid,
         commit: Uuid,
     ) -> Result<Option<superdb::Type>, String>;
-    /// Go's `Root.ListTables`: the names of the tables, in Go's order.
+    /// Go's `Root.ListTables`: the names of the tables, in any order.
     fn list_tables(&self) -> Result<Vec<String>, String>;
 }
 

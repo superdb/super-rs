@@ -524,12 +524,13 @@ impl Translator {
     /// map order; see port/DIVERGENCES.md).
     fn match_tables(&self, pattern: &str, orig: &str, which: &str) -> Result<Vec<String>, String> {
         let re = superdb_regexp::Regexp::compile(pattern).map_err(|e| e.to_string())?;
-        let matches: Vec<String> = self
+        let mut matches: Vec<String> = self
             .env
             .list_tables()?
             .into_iter()
             .filter(|name| re.is_match(name))
             .collect();
+        matches.sort();
         if matches.is_empty() {
             return Err(format!("{orig}: table matching {which} not found"));
         }
