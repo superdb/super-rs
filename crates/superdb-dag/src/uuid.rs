@@ -28,6 +28,52 @@ impl Uuid {
         }
         Some(Uuid(out))
     }
+
+    /// Parses a table or commit ID as Go's `dbid.ParseID` does: a UUID in
+    /// any form Go's `uuid.Parse` takes (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`,
+    /// with `urn:uuid:` in front or in braces, or 32 hex digits), or `0x`
+    /// and 32 hex digits, as SUP prints a UUID's bytes, so one can be
+    /// pasted from BSUP output.
+    pub fn parse_id(s: &str) -> Option<Uuid> {
+        match s.strip_prefix("0x") {
+            Some(hex) if s.len() == 34 => decode_hex(hex),
+            _ => parse_go_uuid(s),
+        }
+        .map(Uuid)
+    }
+}
+
+/// Go 1.27's `uuid.Parse` (`UUID.UnmarshalText`).
+fn parse_go_uuid(s: &str) -> Option<[u8; 16]> {
+    let mut b = s.as_bytes();
+    match b.len() {
+        45 => b = b.strip_prefix(b"urn:uuid:").unwrap_or(b),
+        38 => {
+            b = b.strip_prefix(b"{").unwrap_or(b);
+            b = b.strip_suffix(b"}").unwrap_or(b);
+        }
+        32 => return decode_hex(s),
+        _ => {}
+    }
+    if b.len() != 36 || [8, 13, 18, 23].iter().any(|&i| b[i] != b'-') {
+        return None;
+    }
+    let hex: Vec<u8> = [&b[0..8], &b[9..13], &b[14..18], &b[19..23], &b[24..36]].concat();
+    decode_hex(std::str::from_utf8(&hex).ok()?)
+}
+
+/// 16 bytes from 32 hex digits of either case (Go's `hex.Decode`).
+fn decode_hex(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0u8; 16];
+    for (i, pair) in b.chunks(2).enumerate() {
+        out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
 }
 
 impl fmt::Display for Uuid {

@@ -3740,3 +3740,32 @@ differences.
   gives), and only a missing one goes on to create the lake.
 - Where: `crates/superdb-db/src/root.rs` (`create`), test
   `root::tests::create_over_bad_magic`; Go's `db/root.go` (`Create`).
+
+## compiler: tables a glob or regexp matches are in name order
+
+- What: with a database attached, `from logs*` and `from /^logs/` scan
+  the tables they match in a fork, one path per table.  Go lists the
+  tables from its journal store's Go map, so the fork's paths (and
+  `describe`'s sources) come in an order that varies from run to run,
+  which changes the DAG, the order of output from the paths, and the
+  service's `/query/describe` results.  Rust lists them by name.
+- Why: deterministic DAGs.  Any order is one Go could give.
+- Where: `crates/superdb-compiler/src/semantic/op.rs` (`match_tables`)
+  over `superdb_db::Root::list_tables`; Go's
+  `compiler/semantic/op.go` (`matchTables`) and `db/journal/store.go`
+  (`Store.All`).  `crates/superdb-compiler/tests/dag_db.rs` sorts the
+  paths before comparing with Go and checks Rust's order.
+
+## describe: an aggregation key that isn't a field (Go bug, fixed in Rust)
+
+- What: `super db compile -describe 'from t | count() by n:=len(s)'`
+  (and the service's `/query/describe`) panics in Go
+  ("interface conversion: dag.Expr is *dag.CallExpr, not
+  *dag.ThisExpr"): `describeOpAggs` asserts that each key's expression
+  is a field.  Rust reports the field the key is put in (`["n"]`); a
+  key that's a field is still reported as that field (`by k:=v1` gives
+  `["v1"]`, as in Go).
+- Why: a valid query must not crash the describe endpoint.
+- Where: `crates/superdb-compiler/src/describe.rs` (`describe_op_aggs`);
+  Go's `compiler/describe/analyze.go`.  Pinned in
+  `crates/superdb-compiler/tests/dag_db.rs` (`GO_PANICS`).

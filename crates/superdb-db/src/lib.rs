@@ -22,6 +22,8 @@
 //! * [`root`], [`table`] and [`branch`]: Go's `db.Root`, `db.Table` and
 //!   `db.Branch`, a lake opened on its stores, its tables, and their
 //!   branches.  (P4-3a ported the read side; P4-3b adds the writes.)
+//!   `Root` implements the compiler's `Catalog`, its lookups in an
+//!   attached database.
 //!
 //! The crate is synchronous: no async runtime, so it fits the runtime's
 //! threads and stays usable as a plain library.  Async code lives only in
@@ -29,6 +31,7 @@
 
 pub mod branch;
 pub mod branches;
+mod catalog;
 pub mod commits;
 pub mod data;
 pub mod database;
