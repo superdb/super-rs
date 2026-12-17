@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+# The global allocator (see main.rs).
+mimalloc = { version = "0.1", default-features = false }
 superdb = { path = "../superdb" }
 superdb-compiler = { path = "../superdb-compiler" }
 superdb-dag = { path = "../superdb-dag" }
