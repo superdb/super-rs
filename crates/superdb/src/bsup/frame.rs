@@ -909,7 +909,7 @@ impl RowFrame {
     /// order, whose types are created in `sctx` (the loop of Go's
     /// `RowFrame.Deserialize`, which hands each to a vector builder).  It
     /// stops at the first error from `f`.  The bodies aren't checked: see
-    /// [`RowFrame::checked_bodies`].
+    /// [`Value::check`].
     pub fn read_values<E: From<Error>>(
         &self,
         sctx: &Context,
@@ -940,17 +940,6 @@ impl RowFrame {
             f(ty, c.body()?)?;
         }
         Ok(())
-    }
-
-    /// [`RowFrame::read_values`] with each body checked by
-    /// [`Value::check`] first, so `f` sees only well-formed bodies and the
-    /// frame fails where [`RowFrame::values`] would.
-    pub fn checked_bodies(&self, sctx: &Context, mut f: impl FnMut(&Type, &[u8])) -> Result<()> {
-        self.read_values(sctx, |ty, body| -> Result<()> {
-            Value::check(sctx, ty, body)?;
-            f(ty, body);
-            Ok(())
-        })
     }
 }
 

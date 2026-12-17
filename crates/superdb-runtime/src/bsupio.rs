@@ -22,7 +22,7 @@ use superdb::bsup::{Frame, FrameIter, ReadAt, SeekReadAt, Seekable, Stream};
 use superdb_sio::anyio::{Input, Source};
 use superdb_vector::loader::FrameLoader;
 use superdb_vector::projection::Projection;
-use superdb_vector::{Any, DynamicValueBuilder, Null, pick};
+use superdb_vector::{Any, DynamicValueBuilder, Null, pick, unbuildable};
 
 use crate::context::{Context, unsupported_error};
 use crate::error::{Error, Result};
@@ -151,8 +151,24 @@ impl Reader {
                     // Go's `RowFrame.Deserialize`: each value's body goes
                     // straight into the builder, without making a value.
                     let mut b = DynamicValueBuilder::new();
-                    f.checked_bodies(sctx, |ty, body| b.write(ty, body))
-                        .map_err(bsup_error)?;
+                    // The last type checked by unbuildable, as runs
+                    // of values of one type are common.
+                    let mut checked: Option<superdb::Type> = None;
+                    f.read_values(sctx, |ty, body| -> superdb::Result<()> {
+                        superdb::Value::check(sctx, ty, body)?;
+                        if checked.as_ref() != Some(ty) {
+                            if let Some(m) = unbuildable(ty) {
+                                return Err(superdb::Error::Message(format!(
+                                    "bsup: can't read values of type {ty}: \
+                                     no vector holds {m} there"
+                                )));
+                            }
+                            checked = Some(ty.clone());
+                        }
+                        b.write(ty, body);
+                        Ok(())
+                    })
+                    .map_err(bsup_error)?;
                     match self.filter(b.build(sctx)) {
                         Some(vec) => vec,
                         None => continue,
@@ -369,6 +385,8 @@ type eid=error(id)
             (r#"{b:true,s:"MARKER"}"#, -2, 2),
             // A union tag out of range.
             (r#"{u:1::(int64|string),s:"MARKER"}"#, -4, 7),
+            // A value of type any (ID 41), which no vector holds.
+            (r#""MARKER""#, -2, 41),
         ];
         for (text, off, to) in cases {
             let vals = parse(&src, text);
@@ -426,5 +444,75 @@ type eid=error(id)
             }
         }
         assert!(ok > 100 && bad > 100, "{ok} {bad}");
+    }
+
+    #[test]
+    fn unbuildable_types_fail() {
+        // A typedef table whose union has a member twice is malformed, and
+        // a union with a member of a type that has no values yet can't be
+        // built: both are errors, where the vector builders panicked.  The
+        // union int64|string is typedef 4 (union), 2 members, IDs 8 and 29.
+        let src = superdb::Context::new();
+        let vals = parse(&src, r#"{u:1::(int64|string)}"#);
+        for (to, want) in [(8, "malformed BSUP"), (9, "no vector holds int128")] {
+            let mut bytes = rows(&vals, 1000, usize::MAX);
+            let at = bytes
+                .windows(4)
+                .position(|w| w == [4, 2, 8, 29])
+                .expect("union typedef found");
+            bytes[at + 3] = to;
+            let rctx = Context::new(superdb::Context::new());
+            let err = by_reader(&rctx, &bytes).expect_err("an error");
+            assert!(err.to_string().contains(want), "{to}: {err}");
+        }
+        // An empty array of any, which no vector holds though the value's
+        // body (no elements) is fine.  [int64] is typedef 1 (array) of 8.
+        let vals = parse(&src, "[]::[int64]");
+        let mut bytes = rows(&vals, 1000, usize::MAX);
+        let at = bytes
+            .windows(2)
+            .rposition(|w| w == [1, 8])
+            .expect("array typedef found");
+        bytes[at + 1] = 41;
+        let rctx = Context::new(superdb::Context::new());
+        let err = by_reader(&rctx, &bytes).expect_err("an error");
+        assert!(err.to_string().contains("no vector holds any"), "{err}");
+    }
+
+    #[test]
+    fn corrupt_row_frames_dont_panic() {
+        // Randomly corrupted files of row frames (bytes changed, cut short,
+        // or a type ID pointed elsewhere) are read or fail, never panic.
+        use crate::vhash::tests::Rng;
+        let src = superdb::Context::new();
+        let mut vals = parse(&src, CORPUS);
+        vals.extend(parse(&src, MORE));
+        let files: Vec<Vec<u8>> = [1, 3, 1000]
+            .iter()
+            .map(|&frame| rows(&vals, frame, 5))
+            .collect();
+        let mut rng = Rng(0xd1b54a32d192ed03);
+        let cases = superdb_testutil::scaled(3000, 100_000);
+        for case in 0..cases {
+            let mut bytes = rng.pick(&files).clone();
+            for _ in 0..rng.below(3) + 1 {
+                let at = rng.below(bytes.len());
+                bytes[at] = match rng.below(4) {
+                    // Small values are type IDs, tags and lengths.
+                    0 => rng.below(64) as u8,
+                    1 => bytes[at].wrapping_add(1),
+                    2 => bytes[at].wrapping_sub(1),
+                    _ => rng.next() as u8,
+                };
+            }
+            if rng.below(8) == 0 {
+                bytes.truncate(rng.below(bytes.len()));
+            }
+            let rctx = Context::new(superdb::Context::new());
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = by_reader(&rctx, &bytes);
+            }));
+            assert!(r.is_ok(), "case {case} panicked on {bytes:?}");
+        }
     }
 }

@@ -1488,6 +1488,8 @@ fn decode_primitive(sctx: &Context, p: Primitive, body: &[u8]) -> Result<Value> 
                 "value of type all outside of a super value",
             ))
         }
+        // No value has type any (the vector builders have none for it).
+        P::Any => return Err(Error::malformed("value of type any")),
         _ => Value::Reserved(Type::Primitive(p), body.to_vec()),
     })
 }
