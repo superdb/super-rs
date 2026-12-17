@@ -15,9 +15,11 @@
 //! in order (Go encodes the columns of a frame concurrently).
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 use superdb::{Type, Value};
 use superdb_compiler::optimizer::sortkey::SortKeys;
@@ -293,15 +295,19 @@ impl Pusher for Writer {
     }
 }
 
+/// The most frames picked and encoded at once.  Each holds a copy of
+/// its values while it's encoded, so this bounds the memory of a write.
+const MAX_FRAMES_IN_FLIGHT: usize = 4;
+
 /// Writes the values of `vec` in the order of `index` to `out` as one
 /// super frame of column frames of at most `frame_cap` values each (Go's
 /// `ColumnWriter.WriteSuperFrame` of the vector `Pick(vec, index)`), and
 /// returns `out`, the size of the frames (Go's object size, which doesn't
 /// count the super footer), and the fused type of the values.
 ///
-/// The frames are picked and encoded on as many threads as there are
-/// CPUs, a frame per thread at a time, and written in order, so the bytes
-/// are those of Go's writer.
+/// The frames are picked and encoded on up to MAX_FRAMES_IN_FLIGHT
+/// threads, a frame per thread at a time, and written in order, so the
+/// bytes are those of Go's writer.
 fn write_super_frame(
     out: Box<dyn storage::Writer>,
     vec: &Any,
@@ -320,29 +326,54 @@ fn write_super_frame(
         cap => cap as usize,
     };
     let frames: Vec<&[u32]> = index.chunks(cap).collect();
-    let threads = std::thread::available_parallelism()
+    let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(frames.len())
-        .max(1);
-    for wave in frames.chunks(threads) {
-        let encoded: Vec<superdb::Result<EncodedFrame>> = if wave.len() == 1 {
-            vec![encode_picked(vec, wave[0])]
-        } else {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = wave
-                    .iter()
-                    .map(|&frame| s.spawn(move || encode_picked(vec, frame)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                    .collect()
-            })
-        };
-        for frame in encoded {
-            w.write_encoded(frame.map_err(sup_error)?)
+        .min(MAX_FRAMES_IN_FLIGHT)
+        .min(frames.len());
+    if workers <= 1 {
+        for frame in &frames {
+            w.write_encoded(encode_picked(vec, frame).map_err(sup_error)?)
                 .map_err(sup_error)?;
         }
+    } else {
+        // Each worker takes the next frame, picks and encodes it, and
+        // sends it here, where the frames are written in order.  A worker
+        // holds one frame's values at a time, which bounds the memory.
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| -> Result<()> {
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..workers {
+                let (tx, next, frames) = (tx.clone(), &next, &frames);
+                s.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(frame) = frames.get(i) else { break };
+                        // The writer stopped (on an error): stop too.
+                        if tx.send((i, encode_picked(vec, frame))).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            let mut done = BTreeMap::new();
+            for want in 0..frames.len() {
+                let frame = loop {
+                    if let Some(f) = done.remove(&want) {
+                        break f;
+                    }
+                    // Every worker gone without sending this frame means
+                    // one panicked; the scope then resumes the panic.
+                    let Ok((i, f)) = rx.recv() else {
+                        return Ok(());
+                    };
+                    done.insert(i, f);
+                };
+                w.write_encoded(frame.map_err(sup_error)?)
+                    .map_err(sup_error)?;
+            }
+            Ok(())
+        })?;
     }
     let size = written.get();
     let typ = w.fused_type();
