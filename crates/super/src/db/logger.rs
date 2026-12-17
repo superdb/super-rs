@@ -99,7 +99,6 @@ pub struct LogFlags {
     mode: Rc<RefCell<String>>,
 }
 
-
 impl LogFlags {
     pub fn set_flags(&mut self, fs: &mut FlagSet) {
         self.dev_mode = fs.bool_var(
