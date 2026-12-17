@@ -319,10 +319,11 @@ type eid=error(id)
         Ok(out)
     }
 
-    /// The values of `vecs` with their types, as SUP.
-    fn show(vecs: &[Any]) -> Vec<String> {
-        vecs.iter()
-            .flat_map(|v| to_values(v).unwrap())
+    /// The values of `vec` with their types (Debug shows them).
+    fn show(vec: &Any) -> Vec<String> {
+        to_values(vec)
+            .unwrap()
+            .iter()
             .map(|v| format!("{v:?}"))
             .collect()
     }
@@ -346,7 +347,7 @@ type eid=error(id)
                 for (w, g) in want.iter().zip(&got) {
                     // The same vector shape and types, not only values.
                     assert_eq!(w.kind(), g.kind(), "frame {frame}");
-                    assert_eq!(show(&[w.clone()]), show(&[g.clone()]), "frame {frame}");
+                    assert_eq!(show(w), show(g), "frame {frame}");
                 }
                 n += got.iter().map(|v| v.len() as usize).sum::<usize>();
             }
