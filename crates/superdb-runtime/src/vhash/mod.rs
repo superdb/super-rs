@@ -48,6 +48,13 @@ use key::{BoxKey, new_key};
 /// (Go's `Miss`).  No key has it, since a table holds fewer keys.
 pub const MISS: u32 = u32::MAX;
 
+// When set, a test's lookups on this thread keep only one salt bit and
+// two offset bits of each hash, so keys collide constantly.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WEAK_HASH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 const SALT_MASK: u64 = 0xffff_ffff << 32;
 const KEY_ID_MASK: u64 = (1 << 32) - 1;
 const MIN_SLOTS: usize = 256;
@@ -185,6 +192,12 @@ impl Table {
         h.resize(n, 0);
         for (i, k) in keys.iter_mut().enumerate() {
             k.hash(h, i == 0);
+        }
+        #[cfg(test)]
+        if WEAK_HASH.with(|w| w.get()) {
+            for x in h.iter_mut() {
+                *x &= 0x1_0000_0003;
+            }
         }
         offsets.clear();
         offsets.extend(h.iter().map(|h| h & mask));

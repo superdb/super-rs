@@ -347,16 +347,40 @@ impl FixedKey<Addr> {
 }
 
 impl FixedKey<Prefix> {
+    /// A net is keyed by its address masked to its prefix length, as it's
+    /// encoded, so nets that differ only in host bits are one key.  (A
+    /// vector can hold unmasked addresses, e.g., from a file Go wrote,
+    /// whose casts keep them; see DIVERGENCES.md.)
     pub(super) fn net() -> FixedKey<Prefix> {
         FixedKey::new(
             Type::NET,
-            |vec| match vec {
-                Any::Net(v) => &v.values,
-                _ => bad_vector(vec),
+            converted,
+            |vec, buf| {
+                let Any::Net(v) = vec else { bad_vector(vec) };
+                buf.clear();
+                buf.extend(v.values.iter().map(|&(ip, bits)| (mask(ip, bits), bits)));
+                false
             },
-            borrowed,
             |_, vals, _| Net::new(vals).into(),
         )
+    }
+}
+
+/// Returns `ip` with the bits past the first `bits` cleared.
+fn mask(ip: IpAddr, bits: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(a) => {
+            let m = u32::MAX
+                .checked_shl(32 - u32::from(bits.min(32)))
+                .unwrap_or(0);
+            IpAddr::V4((u32::from(a) & m).into())
+        }
+        IpAddr::V6(a) => {
+            let m = u128::MAX
+                .checked_shl(128 - u32::from(bits.min(128)))
+                .unwrap_or(0);
+            IpAddr::V6((u128::from(a) & m).into())
+        }
     }
 }
 

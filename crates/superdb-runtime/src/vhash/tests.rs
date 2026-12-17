@@ -10,7 +10,7 @@ use superdb_vector::bitvec::Bits;
 use superdb_vector::scode;
 use superdb_vector::types::{Context, Primitive, Type, TypeView, view};
 use superdb_vector::{
-    Any, Bool, Const, Dict, Error, Int, Named, Record, StringVec, View, int_value,
+    Any, Bool, Const, Dict, Error, Int, Named, Net, Record, StringVec, View, int_value,
     new_value_builder,
 };
 
@@ -161,6 +161,59 @@ fn table_bool_keys() {
     let Any::Bool(b) = &keys[0] else { panic!() };
     let got: Vec<bool> = (0..b.bits.len()).map(|i| b.is_set(i)).collect();
     assert_eq!(got, [true, false, true, false]);
+}
+
+/// Nets that differ only in host bits are one key, as their encodings
+/// are, though a vector can hold their addresses unmasked (e.g., from a
+/// file Go wrote).  Go makes them two groups that print the same.
+#[test]
+fn nets_masked() {
+    let ip = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    let v6_net: IpAddr = "2001:db8::".parse().unwrap();
+    let nets: Any = Net::new(vec![
+        (ip(10, 1, 2, 3), 16),
+        (ip(10, 1, 0, 0), 16),
+        (ip(10, 1, 0, 0), 24),
+        (ip(1, 2, 3, 4), 0),
+        (ip(9, 9, 9, 9), 0),
+        (ip(10, 1, 2, 3), 32),
+        (v6, 32),
+        (v6_net, 32),
+        (v6, 128),
+    ])
+    .into();
+    let mut t = Table::new(vec![Type::NET]);
+    let (ids, _) = t.find_or_insert(&[nets]).unwrap();
+    assert_eq!(ids, [0, 0, 1, 2, 2, 3, 4, 4, 5]);
+    let keys = t.keys(&Context::new());
+    let Any::Net(k) = &keys[0] else { panic!() };
+    assert_eq!(k.values[0], (ip(10, 1, 0, 0), 16));
+    assert_eq!(k.values[2], (ip(0, 0, 0, 0), 0));
+}
+
+/// Values that zero an operand of wyhash's multiply still hash apart
+/// (the plain multiply collapses them all to one hash).
+#[test]
+fn hash_zero_operands() {
+    use super::hash::{hash_bytes, hash128};
+    const P1: u64 = 0xe7037ed1a0b428db;
+    const SEED: u64 = 0x2d358dccaa6c78a5;
+    let h: std::collections::HashSet<u64> = (0..1000).map(|lo| hash128(lo, SEED)).collect();
+    assert_eq!(h.len(), 1000);
+    let h: std::collections::HashSet<u64> = (0..1000u64)
+        .map(|x| {
+            // 16 bytes whose first operand, bytes 0..4 and 8..12, is P1,
+            // with x in the rest.
+            let mut b = [0u8; 16];
+            b[0..4].copy_from_slice(&((P1 >> 32) as u32).to_le_bytes());
+            b[8..12].copy_from_slice(&(P1 as u32).to_le_bytes());
+            b[4..8].copy_from_slice(&(x as u32).to_le_bytes());
+            b[12..16].copy_from_slice(&((x >> 32) as u32 ^ 0x55).to_le_bytes());
+            hash_bytes(&b)
+        })
+        .collect();
+    assert_eq!(h.len(), 1000);
 }
 
 /// A NaN other than Go's.
@@ -409,7 +462,48 @@ fn key_types(sctx: &Context) -> Vec<Type> {
         sctx.lookup_type_enum(vec!["x".into(), "y".into(), "z".into()]),
         sctx.lookup_type_error(&Type::STRING),
         sctx.lookup_type_option(&Type::FLOAT64),
+        // Adversarial additions.
+        Type::MISSING,
+        Type::INT8,
+        Type::UINT32,
+        sctx.lookup_type_error(&nested),
+        sctx.lookup_type_named("ne", &sctx.lookup_type_error(&inner))
+            .unwrap(),
+        sctx.lookup_type_error(&named_rec2(sctx)),
+        sctx.lookup_type_union(&[Type::NULL, Type::INT64, named_rec2(sctx)])
+            .unwrap(),
+        sctx.lookup_type_map(&Type::FLOAT64, &Type::STRING),
+        sctx.lookup_type_set(&inner),
+        sctx.lookup_type_option(&nested),
+        sctx.lookup_type_array(&sctx.lookup_type_error(&Type::FLOAT32)),
+        rec(vec![
+            ("m", Type::MISSING),
+            ("t", Type::TYPE),
+            ("e", sctx.lookup_type_error(&Type::FLOAT16)),
+            ("z", rec(vec![])),
+        ]),
+        rec(vec![(
+            "r",
+            rec(vec![(
+                "r",
+                rec(vec![
+                    ("f", Type::FLOAT32),
+                    ("o", sctx.lookup_type_option(&Type::INT64)),
+                ]),
+            )]),
+        )]),
     ]
+}
+
+/// A named record type of a float and a null.
+fn named_rec2(sctx: &Context) -> Type {
+    let r = sctx
+        .lookup_type_record(vec![
+            Field::new("x", Type::FLOAT64),
+            Field::new("y", Type::NULL),
+        ])
+        .unwrap();
+    sctx.lookup_type_named("nr2", &r).unwrap()
 }
 
 /// Returns the body of a random value of type `typ`, from a small domain
@@ -427,6 +521,11 @@ fn gen_body(rng: &mut Rng, sctx: &Context, typ: &Type) -> Vec<u8> {
         TypeView::Primitive(p) => {
             use Primitive as P;
             match p {
+                P::Int64 if rng.below(4) == 0 => {
+                    // Keys that share a salt and home slot.
+                    const SALT: u64 = 0xabcd1234 << 32;
+                    scode::encode_int(unmix(SALT | (rng.below(4) as u64) << 16 | 5) as i64).to_vec()
+                }
                 P::Int8 | P::Int16 | P::Int32 | P::Int64 | P::Duration | P::Timestamp => {
                     scode::encode_int(rng.below(7) as i64 - 3).to_vec()
                 }
@@ -461,7 +560,21 @@ fn gen_body(rng: &mut Rng, sctx: &Context, typ: &Type) -> Vec<u8> {
                 }
                 P::Uuid => scode::encode_uuid(&[rng.below(3) as u8; 16]).to_vec(),
                 P::Type => {
-                    let types = [Type::INT64, Type::STRING, sctx.lookup_type_array(&Type::IP)];
+                    let types = [
+                        Type::INT64,
+                        Type::STRING,
+                        sctx.lookup_type_array(&Type::IP),
+                        sctx.lookup_type_named("nf", &Type::FLOAT64).unwrap(),
+                        sctx.lookup_type_named(
+                            "nrx",
+                            &sctx
+                                .lookup_type_record(vec![Field::new("a", Type::INT64)])
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                        Type::NULL,
+                        sctx.lookup_type_union(&[Type::NULL, Type::INT64]).unwrap(),
+                    ];
                     sctx.lookup_type_value(rng.pick(&types)).unwrap()
                 }
                 P::Null | P::None | P::Missing => Vec::new(),
@@ -557,6 +670,10 @@ fn gen_vec(rng: &mut Rng, sctx: &Context, typ: &Type, n: usize, depth: u32) -> A
             }
             _ => plain(rng, n),
         },
+        4 if typ == &Type::TYPE => {
+            let bodies: Vec<Vec<u8>> = (0..n).map(|_| gen_body(rng, sctx, typ)).collect();
+            vec_of(&Context::new(), typ, &bodies)
+        }
         _ => plain(rng, n),
     }
 }
@@ -565,10 +682,30 @@ fn gen_vec(rng: &mut Rng, sctx: &Context, typ: &Type, n: usize, depth: u32) -> A
 /// same and store the same keys, for random key columns of every kind.
 #[test]
 fn differential() {
+    differential_with(0x9e3779b97f4a7c15, 300, 3000);
+}
+
+/// The differential test with a hash so weak (see `WEAK_HASH`) that keys
+/// collide in salt and home slot constantly and probe in long runs.
+#[test]
+fn differential_weak_hash() {
+    super::WEAK_HASH.with(|w| w.set(true));
+    differential_with(0x1234567, 300, 3000);
+}
+
+/// More trials of the differential test, with another seed.
+#[test]
+fn differential_more() {
+    differential_with(0xdeadbeef1, 3000, 30000);
+}
+
+/// Runs `small` trials of the differential test (`full` at full scale)
+/// from `seed`.
+fn differential_with(seed: u64, small: usize, full: usize) {
     let sctx = Context::new();
     let types = key_types(&sctx);
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    let trials = superdb_testutil::scaled(300, 3000);
+    let mut rng = Rng(seed);
+    let trials = superdb_testutil::scaled(small, full);
     for trial in 0..trials {
         // Each type alone, then random tuples of one to three.
         let key_types: Vec<Type> = if trial < types.len() {
@@ -630,5 +767,47 @@ fn differential() {
         if !t.is_empty() {
             assert_eq!(o.find(&keys).unwrap(), to_oracle, "{}", ctx());
         }
+    }
+}
+
+/// A table of millions of keys (3 * 2^20 at full scale) grows through
+/// many resizes and finds every key, in batches and in one batch.
+#[test]
+fn big_table() {
+    let n: i64 = superdb_testutil::scaled(1 << 18, 3 << 20);
+    let mut tab = Table::new(vec![Type::INT64, Type::STRING]);
+    let mut all = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let m = (n - i).min(5000);
+        let a: Vec<i64> = (i..i + m)
+            .map(|x| x.wrapping_mul(0x9e3779b97f4a7c15u64 as i64))
+            .collect();
+        let s: Vec<String> = (i..i + m).map(|x| format!("s{}", x % 7)).collect();
+        let sr: Vec<&str> = s.iter().map(String::as_str).collect();
+        let (ids, created) = tab.find_or_insert(&[ints(&a), strs(&sr)]).unwrap();
+        assert_eq!(created, m as usize);
+        all.extend(ids);
+        i += m;
+    }
+    assert_eq!(tab.len() as i64, n);
+    // Re-find all in one big batch and with a miss on each row's string.
+    let a: Vec<i64> = (0..n)
+        .map(|x| x.wrapping_mul(0x9e3779b97f4a7c15u64 as i64))
+        .collect();
+    let s: Vec<String> = (0..n).map(|x| format!("s{}", x % 7)).collect();
+    let sr: Vec<&str> = s.iter().map(String::as_str).collect();
+    assert_eq!(tab.find(&[ints(&a), strs(&sr)]).unwrap(), all);
+    let s2: Vec<String> = (0..n).map(|x| format!("s{}", (x + 1) % 7)).collect();
+    let sr2: Vec<&str> = s2.iter().map(String::as_str).collect();
+    assert!(
+        tab.find(&[ints(&a), strs(&sr2)])
+            .unwrap()
+            .iter()
+            .all(|&id| id == MISS)
+    );
+    let keys = tab.keys(&Context::new());
+    for (x, &id) in all.iter().enumerate().step_by(997) {
+        assert_eq!(int_value(&keys[0], id), a[x]);
     }
 }

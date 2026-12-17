@@ -35,11 +35,15 @@ const P2: u64 = 0x8ebc6af09c88c6e3;
 const P3: u64 = 0x589965cc75374cc3;
 const SEED: u64 = 0x2d358dccaa6c78a5;
 
-/// wyhash's multiply-and-fold.
+/// wyhash's multiply-and-fold, in its "condom" form (`WYHASH_CONDOM` 1),
+/// which folds the operands back in: the plain form is 0 whenever an
+/// operand is, so a block equal to a constant it's XORed with (e.g., a
+/// UUID whose high half is [`SEED`]) would wipe out the other operand and
+/// make every such value collide.
 #[inline(always)]
 fn mum(a: u64, b: u64) -> u64 {
     let r = u128::from(a) * u128::from(b);
-    (r as u64) ^ ((r >> 64) as u64)
+    (a ^ r as u64) ^ (b ^ (r >> 64) as u64)
 }
 
 #[inline(always)]

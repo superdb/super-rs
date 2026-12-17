@@ -1862,6 +1862,22 @@ differences.
   `crates/superdb-runtime/src/vhash/scode.rs`; Go's `vector/vhash`
   (`scode.go`).  Not yet fixed in Go.
 
+## aggregate: nets that differ in host bits make different groups (Go bug)
+
+- What: a net vector can hold an address with host bits set (Go's string
+  cast keeps them; see "cast: a string cast to net keeps its unmasked
+  address"), and they survive a trip through BSUP.  Go's group keys
+  (vhash's `comparableKey`) compare `netip.Prefix` values whole, so nets
+  that print the same make different groups:
+  `super -s -c "values '10.1.2.3/16', '10.1.0.0/16', '10.1.2.3/16' | values this::net | count() by n:=this"`
+  gives `{n:10.1.0.0/16,count:2}` and `{n:10.1.0.0/16,count:1}`, and
+  `distinct` passes both.  The port keys a net by its masked address, as
+  it's encoded, giving one group of 3, also for a BSUP file Go wrote
+  with unmasked addresses.
+- Where: `FixedKey::net` in `crates/superdb-runtime/src/vhash/fixed.rs`,
+  pinned by `nets_masked` in `vhash/tests.rs`; Go's
+  `vector/vhash/comparable.go`.  Not yet fixed in Go.
+
 ## aggregate: union of more than 1 GiB of values (Go bug)
 
 - What: when a group's union holds more than 1 GiB of values, Go
