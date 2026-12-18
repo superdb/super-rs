@@ -229,3 +229,65 @@ fn under_string(val: &Value) -> &str {
         _ => unreachable!("value of a string type isn't a string"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_folds() {
+        // Go's OddFoldVariants: the Kelvin sign for k, the long s for s,
+        // and nothing for letters whose variants are all ASCII.
+        assert_eq!(odd_fold_variants("ok"), ["\u{212a}"]);
+        assert_eq!(odd_fold_variants("Ss"), ["\u{17f}"]);
+        assert!(odd_fold_variants("abc").is_empty());
+    }
+
+    #[test]
+    fn searches() {
+        let sctx = superdb::Context::new();
+        let this = || -> dag::Expr { dag::ThisExpr { chain: vec![] }.into() };
+        let prim = |v: &str| -> dag::Expr { dag::PrimitiveExpr { value: v.into() }.into() };
+        let bin = |op: &str, l, r| -> dag::Expr {
+            dag::BinaryExpr {
+                op: op.into(),
+                lhs: Some(l),
+                rhs: Some(r),
+            }
+            .into()
+        };
+        let bufs = |ss: &[&str]| ss.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+        let search = |e: &dag::Expr| compile_search(&sctx, e).unwrap();
+        // x == "abc" and "abc" in this look for abc; a literal that isn't
+        // a string doesn't search.
+        let eq = search(&bin("==", this(), prim("\"abc\""))).unwrap();
+        assert!(eq.eval(&bufs(&["xabcx"])) && !eq.eval(&bufs(&["ab"])));
+        assert!(search(&bin("in", prim("\"abc\""), this())).is_some());
+        assert!(search(&bin("==", this(), prim("1"))).is_none());
+        assert!(search(&bin("in", prim("10.0.0.1"), this())).is_none());
+        // and needs either side; or needs both.
+        let ab = bin("==", this(), prim("\"ab\""));
+        let one = bin("==", this(), prim("1"));
+        assert!(search(&bin("and", ab.clone(), one.clone())).is_some());
+        assert!(search(&bin("or", ab.clone(), one.clone())).is_none());
+        let or = search(&bin("or", ab.clone(), bin("==", this(), prim("\"zz\"")))).unwrap();
+        assert!(or.eval(&bufs(&["zz"])) && !or.eval(&bufs(&["qq"])));
+        // A regexp search of this for a literal, ignoring case if (?i).
+        let re = |p: &str, e| {
+            search(
+                &dag::RegexpSearchExpr {
+                    pattern: p.into(),
+                    expr: Some(e),
+                }
+                .into(),
+            )
+        };
+        assert!(re("foo18", this()).unwrap().eval(&bufs(&["foo18"])));
+        assert!(!re("FOO18", this()).unwrap().eval(&bufs(&["foo18"])));
+        assert!(re("(?i)FOO18", this()).unwrap().eval(&bufs(&["foo18"])));
+        // A k may be the Kelvin sign.
+        assert!(re("(?i)ok", this()).unwrap().eval(&bufs(&["o\u{212a}"])));
+        assert!(re("foo.*", this()).is_none());
+        assert!(re("foo", prim("\"x\"")).is_none());
+    }
+}

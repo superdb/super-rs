@@ -4432,3 +4432,20 @@ differences.
 - Where: `crates/superdb-service/src/mcp/tools.rs` (`CountingPuller`);
   Go's `countingPuller` in `service/mcp/tools.go`; test
   `truncated_load_counts_values_read` in `crates/super/tests/mcp.rs`.
+
+## super db -stats against a service counts the response's frames (Go bug)
+
+- What: Go's client reads a query's response from the service, which is
+  BSUP, with the BSUP vector reader and passes it the progress that the
+  service's `QueryStats` are added to (`api/queryio/client.go`,
+  `NewScanner`).  So `super db -stats` against a service also counts the
+  frames, values and bytes of the response itself.  For
+  `from test | count()` on babble.sup, the local query reports 1 frame
+  and 1000 values, and the same query through a service reports 5
+  frames and 1004 values in Go.  Rust's client counts only the
+  service's `QueryStats`, so the two agree.
+- Why: the stats describe what the query scanned.  Reading the response
+  isn't part of the query.
+- Where: `crates/superdb-client/src/queryio.rs`; Go's
+  `api/queryio/client.go`.  The ztest service/ztests/query-stats.yaml
+  expects Go's numbers, so Rust doesn't pass it.  Not yet fixed in Go.

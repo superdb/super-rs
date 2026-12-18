@@ -1369,6 +1369,65 @@ type eid=error(id)
         Ok(out)
     }
 
+    #[test]
+    fn search_filter_skips_frames() {
+        // Column frames of one value each; the search filter skips the
+        // frames none of whose strings contain its pattern, and the
+        // meter counts what's read and skipped as Go's reader does.
+        let src = superdb::Context::new();
+        let vals = parse(
+            &src,
+            "{s:\"abc\",n:1}\n{s:\"xbcx\",n:2}\n{s:\"zzz\",n:3}\n{n:4}",
+        );
+        let mut w = superdb::bsup::Writer::with_options(
+            Vec::new(),
+            WriterOptions {
+                frame_values: 1,
+                column_frames: true,
+                ..WriterOptions::default()
+            },
+        );
+        for v in &vals {
+            w.write_value(v).unwrap();
+        }
+        let bytes = w.finish().unwrap();
+        for (pattern, want) in [("bc", vec![1, 2]), ("zz", vec![3]), ("qq", vec![])] {
+            let rctx = Context::new(superdb::Context::new());
+            let pushdown = Pushdown {
+                search_filter: Some(Arc::new(
+                    SearchExpr::for_string(pattern.as_bytes()).unwrap(),
+                )),
+                ..Pushdown::default()
+            };
+            let progress = pushdown.progress.clone();
+            let frames = Box::new(Seekable::new(Arc::new(bytes.clone())));
+            let mut r = Reader::from_frames(&rctx, frames, pushdown);
+            let mut got = Vec::new();
+            while let Some(vec) = r.pull(false).unwrap() {
+                for v in to_values(&vec).unwrap() {
+                    let superdb::Value::Record(fields) = &v else {
+                        panic!("not a record")
+                    };
+                    let n = fields.iter().find(|(k, _)| k == "n").unwrap();
+                    got.push(match &n.1 {
+                        superdb::Value::Int64(n) => *n,
+                        _ => panic!("not an int64"),
+                    });
+                }
+            }
+            assert_eq!(got, want, "{pattern}");
+            let p = progress.progress();
+            assert_eq!(p.frames_scanned, 4, "{pattern}");
+            assert_eq!(
+                p.frames_skipped_search_filter,
+                4 - want.len() as i64,
+                "{pattern}"
+            );
+            assert_eq!(p.values_scanned, want.len() as i64, "{pattern}");
+            assert!(p.meta_bytes_loaded > 0 && p.bytes_scanned > p.meta_bytes_loaded);
+        }
+    }
+
     /// The values of `vec` with their types (Debug shows them).
     fn show(vec: &Any) -> Vec<String> {
         to_values(vec)
