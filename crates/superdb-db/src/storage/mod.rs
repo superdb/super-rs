@@ -67,6 +67,16 @@ pub trait Engine: Send + Sync {
     /// [`ErrorKind::NotExist`].
     fn get(&self, uri: &Uri) -> Result<Box<dyn Reader>>;
 
+    /// Reads all of the object at `uri` (see [`get`]).  An engine whose
+    /// [`Engine::get`] costs a request before the first read (S3's stat)
+    /// can do it in one.
+    fn get_all(&self, uri: &Uri) -> Result<Vec<u8>> {
+        let mut r = self.get(uri)?;
+        let mut b = Vec::new();
+        r.read_to_end(&mut b).map_err(io_error)?;
+        Ok(b)
+    }
+
     /// Starts writing the object at `uri`, creating any directories it
     /// needs.  The object appears, replacing any old one, only when the
     /// writer is closed (see [`Writer`]).
@@ -213,10 +223,7 @@ pub trait Writer: Write + Send {
 
 /// Reads the whole object at `uri` (Go's `storage.Get`).
 pub fn get(engine: &dyn Engine, uri: &Uri) -> Result<Vec<u8>> {
-    let mut r = engine.get(uri)?;
-    let mut b = Vec::new();
-    r.read_to_end(&mut b).map_err(io_error)?;
-    Ok(b)
+    engine.get_all(uri)
 }
 
 /// Writes `data` as the object at `uri`, replacing any old one (Go's

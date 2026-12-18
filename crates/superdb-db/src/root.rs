@@ -254,17 +254,16 @@ impl Root {
         let t = self.open_table_config(config.clone()).map_err(undo)?;
         match self.tables.add(config.clone()) {
             Ok(()) => Ok(t),
-            // The entry may have landed: if the tables journal has the
-            // table, it was created; else it's unknown, and its storage
-            // stays.
-            Err(e) if e.kind() == ErrorKind::Uncertain => match self.tables.lookup_by_id(config.id)
-            {
-                Ok(_) => Ok(t),
-                Err(_) => {
-                    self.forget_table(config.id);
-                    Err(e)
-                }
-            },
+            // The entry may have landed though the add failed: if it's
+            // uncertain, or rarely when it's taken (see `Queue::commit_at`
+            // on a lost response, then a move of the tail).  If the
+            // tables journal has this table (its ID is new), it was
+            // created; else, if uncertain, its storage stays.
+            Err(_) if self.tables.lookup_by_id(config.id).is_ok() => Ok(t),
+            Err(e) if e.kind() == ErrorKind::Uncertain => {
+                self.forget_table(config.id);
+                Err(e)
+            }
             Err(e) => {
                 self.forget_table(config.id);
                 Err(undo(e))

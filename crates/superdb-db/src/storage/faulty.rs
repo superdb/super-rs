@@ -7,13 +7,16 @@ use crate::error::{Error, ErrorKind, Result};
 
 type PutHook = dyn Fn(&dyn Engine, &Uri, &[u8]) -> Option<Result<()>> + Send + Sync;
 type GetHook = dyn Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync;
+type WriteHook = dyn Fn(&Uri) -> Option<Error> + Send + Sync;
 
 /// An engine that passes calls to `inner`, except the put-if-not-exists
-/// calls its put hook answers and the gets its get hook fails.
+/// calls its put hook answers, the gets its get hook fails and the
+/// (plain) puts its write hook fails.
 pub(crate) struct Faulty {
     inner: Arc<dyn Engine>,
     put: Box<PutHook>,
     get: Box<GetHook>,
+    write: Box<WriteHook>,
 }
 
 impl Faulty {
@@ -25,6 +28,7 @@ impl Faulty {
             inner,
             put: Box::new(put),
             get: Box::new(|_, _| None),
+            write: Box::new(|_| None),
         }
     }
 
@@ -49,6 +53,15 @@ impl Faulty {
         f: impl Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync + 'static,
     ) -> Faulty {
         self.get = Box::new(f);
+        self
+    }
+
+    /// Fails the plain puts `f` picks.
+    pub(crate) fn failing_writes(
+        mut self,
+        f: impl Fn(&Uri) -> Option<Error> + Send + Sync + 'static,
+    ) -> Faulty {
+        self.write = Box::new(f);
         self
     }
 }
@@ -90,6 +103,9 @@ impl Engine for Faulty {
         self.inner.get(uri)
     }
     fn put(&self, uri: &Uri) -> Result<Box<dyn Writer>> {
+        if let Some(e) = (self.write)(uri) {
+            return Err(e);
+        }
         self.inner.put(uri)
     }
     fn put_if_not_exists(&self, uri: &Uri, data: &[u8]) -> Result<()> {

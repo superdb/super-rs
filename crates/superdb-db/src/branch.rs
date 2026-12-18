@@ -497,23 +497,27 @@ impl Branch {
                     // may have moved the branch past it already), it did;
                     // otherwise it's unknown, and the caller keeps
                     // everything.
-                    let landed = branches
-                        .lookup_by_name(self.name())
-                        .and_then(|c| commits.path(c.commit))
-                        .is_ok_and(|path| path.contains(&object.commit));
-                    return match landed {
-                        true => Ok(object.commit),
-                        false => Err(e),
+                    return match self.landed(object.commit, parent) {
+                        Ok(true) => Ok(object.commit),
+                        _ => Err(e),
                     };
+                }
+                Err(e) if e.kind() == ErrorKind::Constraint => {
+                    // Another writer moved the branch.  Rarely, the move
+                    // is this one's: its entry landed though the journal
+                    // couldn't tell (a lost response, then a move of the
+                    // journal's tail took the entry), and the retry found
+                    // the branch past its parent.
+                    match self.landed(object.commit, parent) {
+                        Ok(true) => return Ok(object.commit),
+                        Ok(false) => commits.remove(&object)?,
+                        Err(_) => return Err(e),
+                    }
                 }
                 Err(e) => {
                     // The branch didn't move, so remove the commit.
-                    let rm = commits.remove(&object);
-                    if e.kind() != ErrorKind::Constraint {
-                        return Err(e);
-                    }
-                    // Another writer moved the branch: try again.
-                    rm?;
+                    let _ = commits.remove(&object);
+                    return Err(e);
                 }
             }
         }
@@ -521,6 +525,25 @@ impl Branch {
             "branch {}: exceeded max update attempts ({MAX_COMMIT_RETRIES}) to branch tip: commit failed",
             superdb_sio::go_quote(self.name().as_bytes())
         )))
+    }
+
+    /// Whether `commit`, made on `parent`, is in the branch's history: on
+    /// the path from its tip back to `parent`, which holds only the
+    /// commits made since (or, if the branch was reset off `parent`, back
+    /// to the first).
+    fn landed(&self, commit: Uuid, parent: Uuid) -> Result<bool> {
+        let tip = self.table.branches().lookup_by_name(self.name())?.commit;
+        if tip == commit {
+            return Ok(true);
+        }
+        if tip == parent {
+            return Ok(false);
+        }
+        Ok(self
+            .table
+            .commits()
+            .path_range(tip, parent)?
+            .contains(&commit))
     }
 
     /// Go's `LookupTags`: the IDs of the data objects `tags` names, where

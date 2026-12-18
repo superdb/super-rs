@@ -109,6 +109,69 @@ fn commit_at_races() {
     assert_eq!(q.read_head().unwrap(), ROUNDS);
 }
 
+/// Stores on one journal insert while another moves the tail to the head
+/// over and over: every insert that succeeds is in the table.  (A writer
+/// whose position a move deleted used to commit where no reader looks.)
+/// Inserts may fail after Go's retries; they mustn't be lost.
+#[test]
+fn store_inserts_while_tail_moves() {
+    const THREADS: usize = 6;
+    const PER: usize = 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine: Arc<dyn Engine> = Arc::new(FileSystem::new());
+    let path = Uri::parse(tmp.path().to_str().unwrap()).unwrap();
+    Store::<Config>::create(engine.clone(), path.clone()).unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mover = {
+        let (engine, path, done) = (engine.clone(), path.clone(), done.clone());
+        std::thread::spawn(move || {
+            let store = Store::<Config>::open(engine, path).unwrap();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(head) = store.journal().read_head()
+                    && head > 1
+                {
+                    let _ = store.move_tail(head);
+                }
+            }
+        })
+    };
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let (engine, path) = (engine.clone(), path.clone());
+            std::thread::spawn(move || {
+                let store = Store::<Config>::open(engine, path).unwrap();
+                let mut landed = Vec::new();
+                let mut gave_up = 0;
+                for i in 0..PER {
+                    let name = format!("b{t}-{i}");
+                    match store.insert(branch(&name, t as u8)) {
+                        Ok(()) => landed.push(name),
+                        Err(e) if e.message().contains("unavailable after") => gave_up += 1,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                (landed, gave_up)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    mover.join().unwrap();
+    let store = Store::<Config>::open(engine, path).unwrap();
+    let have: BTreeSet<String> = names(&store).into_iter().collect();
+    let lost: Vec<_> = results
+        .iter()
+        .flat_map(|(landed, _)| landed)
+        .filter(|n| !have.contains(*n))
+        .collect();
+    let gave_up: usize = results.iter().map(|(_, g)| g).sum();
+    eprintln!("gave_up={gave_up}");
+    assert!(
+        lost.is_empty(),
+        "lost inserts: {lost:?} (gave up on {gave_up})"
+    );
+}
+
 /// Stores on one journal (as in separate processes) insert at once.
 /// Every insert lands exactly once, as an entry of its own.
 #[test]
@@ -764,8 +827,8 @@ fn partial_entry() {
 }
 
 /// Readers never write `HEAD`, even when they find entries past it, and
-/// don't probe past it again while it doesn't change; a committer first
-/// moves a stale `HEAD` up to the entries it found, then to its own.
+/// probe past it again only when `HEAD` or `TAIL` changes; a committer
+/// first moves a stale `HEAD` up to the entries it found, then to its own.
 #[test]
 fn head_writes_and_reads() {
     let mock = MockEngine::new();
@@ -785,12 +848,15 @@ fn head_writes_and_reads() {
     let reader = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
     assert_eq!(names(&reader), ["a", "b"]);
     assert_eq!(head_writes(&mock), before);
-    // The probe isn't repeated while HEAD doesn't change.
+    // While HEAD and TAIL don't change, a read doesn't probe again.
     let n = mock.calls().len();
     assert_eq!(names(&reader), ["a", "b"]);
     assert_eq!(
         mock.calls()[n..],
-        [(storage::Op::Get, "/j/HEAD".to_string())]
+        [
+            (storage::Op::Get, "/j/HEAD".to_string()),
+            (storage::Op::Get, "/j/TAIL".to_string())
+        ]
     );
     // The committer, whose position is past HEAD: HEAD goes to 2 before
     // entry 3 is written, then to 3.
@@ -862,4 +928,126 @@ fn uncertain_tail_lock() {
     store.move_tail(3).unwrap();
     assert_eq!(store.journal().read_tail().unwrap(), (3, 2));
     assert!(!mock.keys().contains(&"/j/TAIL.lock".to_string()));
+}
+
+/// An engine over `inner` on which a writer, about to put entry `at`,
+/// finds that `race` ran first (once).
+fn racing(
+    inner: &Arc<dyn Engine>,
+    at: &'static str,
+    race: impl Fn(&Arc<dyn Engine>) -> Option<Result<(), Error>> + Send + Sync + 'static,
+) -> Arc<dyn Engine> {
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let under = inner.clone();
+    Arc::new(storage::faulty::Faulty::new(
+        inner.clone(),
+        move |_, uri, _| {
+            (uri.to_string() == at && once.swap(false, std::sync::atomic::Ordering::SeqCst))
+                .then(|| race(&under))
+                .flatten()
+        },
+    ))
+}
+
+/// Another store commits entries `from`.. (`n` of them) and moves the
+/// journal's tail to its head, deleting the entries before.
+fn insert_and_move(engine: &Arc<dyn Engine>, from: u8, n: u8) {
+    let other = Store::<Config>::open(engine.clone(), Uri::parse("/j").unwrap()).unwrap();
+    for i in from..from + n {
+        other.insert(branch(&format!("o{i}"), i)).unwrap();
+    }
+    other
+        .move_tail(other.journal().read_head().unwrap())
+        .unwrap();
+}
+
+/// A writer whose position a move of the tail deleted (it loaded, then
+/// another writer committed past it and moved the tail) puts its entry
+/// where no reader looks.  `TAIL`, read after the put, tells: the entry is
+/// removed and the writer commits again after the head (Go's `CommitAt`
+/// loses the change).
+#[test]
+fn commit_below_tail() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    let engine = racing(&inner, "/j/3.bsup", |e| {
+        insert_and_move(e, 3, 3);
+        None
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("c", 9)).unwrap();
+    let fresh = Store::<Config>::open(inner.clone(), dir.clone()).unwrap();
+    assert_eq!(names(&fresh), ["a", "b", "c", "o3", "o4", "o5"]);
+    assert_eq!(entries(&*inner, &dir), [5, 6]);
+}
+
+/// A writer whose position another took, and whose read back of it finds
+/// it gone because a move of the tail deleted it meanwhile, lost the
+/// position: it commits again rather than failing as uncertain.
+#[test]
+fn taken_position_moved_away() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let engine = racing(&inner, "/j/2.bsup", |e| {
+        insert_and_move(e, 2, 2);
+        Some(Err(storage::faulty::exists(
+            &Uri::parse("/j/2.bsup").unwrap(),
+        )))
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("c", 9)).unwrap();
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(names(&fresh), ["a", "c", "o2", "o3"]);
+}
+
+/// A store that loaded at `HEAD` 5 sees the journal move on (entries to
+/// 10, the tail to 9) and then a late write of "5" to `HEAD`: its next
+/// read still finds the entries (the tail's floor) and its insert lands
+/// after them.
+#[test]
+fn head_back_after_tail_moved() {
+    let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(engine.clone(), dir.clone()).unwrap();
+    for i in 1..=5 {
+        store.insert(branch(&format!("a{i}"), i)).unwrap();
+    }
+    assert_eq!(names(&store).len(), 5);
+    let other = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+    for i in 6..=10 {
+        other.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    other.move_tail(9).unwrap();
+    storage::put(&*engine, &dir.join("HEAD"), b"5").unwrap();
+    assert_eq!(names(&store).len(), 10);
+    store.insert(branch("late", 11)).unwrap();
+    let fresh = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+    assert!(names(&fresh).contains(&"late".to_string()));
+    assert_eq!(names(&fresh).len(), 11);
+}
+
+/// A store whose write of `HEAD` fails after its entry landed sees its
+/// own change, as a fresh store does.
+#[test]
+fn head_write_fails_after_commit() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    let engine: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).failing_writes(|u| {
+            (u.to_string() == "/j/HEAD").then(|| Error::other("connection reset"))
+        }),
+    );
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    assert_eq!(names(&store), ["a"]);
+    store.lookup("a").unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    assert_eq!(names(&store), ["a", "b"]);
+    assert_eq!(storage::get(&*inner, &dir.join("HEAD")).unwrap(), b"0");
 }

@@ -47,19 +47,27 @@ pub struct Queue {
     head_path: Uri,
     tail_path: Uri,
     tail_lock_path: Uri,
-    /// The `TAIL` the last probe read, for [`Queue::take_probed_tail`].
-    probed_tail: Arc<Mutex<Option<(Id, Id)>>>,
-    /// What the last probe past `HEAD` found (see [`Queue::read_head`]).
+    /// The last probe, shared by the queue's clones.
     probed: Arc<Mutex<Option<Probed>>>,
 }
 
-/// What [`Queue::read_head`] found past a value of `HEAD`.
-#[derive(Clone, Copy, Debug)]
+/// What a probe found as of a `HEAD` and a `TAIL`.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Probed {
-    /// The position in `HEAD`.
     file: Id,
-    /// The last entry, at or past it.
+    tail: (Id, Id),
     head: Id,
+}
+
+/// What [`Queue::probe`] read: the journal's head, and how it was found.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Head {
+    /// The position in `HEAD`.
+    pub file: Id,
+    /// The last entry: `file`, or past it.
+    pub head: Id,
+    /// `TAIL`, unless the journal has none yet.
+    pub tail: Option<(Id, Id)>,
 }
 
 impl Queue {
@@ -72,7 +80,6 @@ impl Queue {
             tail_lock_path: path.join("TAIL.lock"),
             engine,
             path,
-            probed_tail: Arc::default(),
             probed: Arc::default(),
         }
     }
@@ -109,15 +116,20 @@ impl Queue {
     }
 
     /// The last entry's position (Go's `ReadHead`): the one in `HEAD`, or
-    /// past it if whole entries follow it.
+    /// past it if whole entries follow it.  See [`Queue::probe`].
+    pub fn read_head(&self) -> Result<Id> {
+        Ok(self.probe()?.head)
+    }
+
+    /// Reads `HEAD` and `TAIL` and finds the last entry.
     ///
     /// `HEAD` lags the entries when a writer stops between writing an
     /// entry and `HEAD` (a crash, or a failed write of `HEAD`).  Go reads
     /// `HEAD` only (its `XXX` in `ReadHead` asks for this probe), so a
     /// lagging `HEAD` makes every later commit lose its position forever;
-    /// see port/DIVERGENCES.md.  The probe is in memory only: a reader
-    /// never writes `HEAD` (a late write would move it back), and the
-    /// next commit writes it (see [`Queue::commit_at`]).
+    /// see port/DIVERGENCES.md.  So the entries after it are probed for,
+    /// in memory: a reader never writes `HEAD` (a late write would move it
+    /// back), and the next commit writes it (see [`Queue::commit_at`]).
     ///
     /// An entry past `HEAD` counts only if it reads whole: Go's file
     /// engine writes an entry in place, so a reader can find it empty or
@@ -127,45 +139,50 @@ impl Queue {
     /// an older position after a newer one.  The entries below the tail can
     /// be gone, so the probe starts no lower than the entry before the
     /// tail, which `TAIL` (written under the tail lock, and never a hint)
-    /// gives.
+    /// gives.  A load uses the `TAIL` read here rather than reading it
+    /// again.
     ///
-    /// Probing costs a read of `TAIL`, which a load then takes (see
-    /// [`Queue::take_probed_tail`]) instead of reading it again, and a read
-    /// of the entry after the last.  So the queue (shared by its clones)
-    /// keeps what it found, and probes again only when `HEAD` changes or a
-    /// commit loses its position: otherwise this reads `HEAD` only, as
-    /// Go's does.  Until then, an entry another writer wrote without
-    /// `HEAD` isn't seen, as in Go.
-    pub fn read_head(&self) -> Result<Id> {
+    /// The probe reads the entry after the last, so the queue keeps what
+    /// it found for the `HEAD` and `TAIL` it read, and probes again only
+    /// when either changes or a commit fails: while neither changes, an
+    /// entry another writer wrote without writing `HEAD` stays unseen to
+    /// readers (as in Go, which never sees it), and the next commit here
+    /// finds it.  Each read then costs what Go's does, `HEAD` and `TAIL`.
+    pub(crate) fn probe(&self) -> Result<Head> {
         let file = read_id(&*self.engine, &self.head_path)?.0;
-        if let Some(p) = self.probed()
+        let tail = self.read_tail_if_any()?;
+        if let Some(tail) = tail
+            && let Some(p) = *self.probed.lock().unwrap()
             && p.file == file
+            && p.tail == tail
         {
-            return Ok(p.head);
+            return Ok(Head {
+                file,
+                head: p.head,
+                tail: Some(tail),
+            });
         }
-        let floor = match self.read_tail() {
-            Ok(bounds) => {
-                *self.probed_tail.lock().unwrap() = Some(bounds);
-                bounds.0.saturating_sub(1)
-            }
-            // A journal being made has HEAD before TAIL.
-            Err(e) if e.is_not_exist() => NIL,
-            Err(e) => return Err(e),
-        };
+        let floor = tail.map_or(NIL, |(t, _)| t.saturating_sub(1));
         let mut head = file.max(floor);
         while head < Id::MAX && self.whole_entry(head + 1)? {
             head += 1;
         }
-        self.set_probed(Some(Probed { file, head }));
-        Ok(head)
+        *self.probed.lock().unwrap() = tail.map(|tail| Probed { file, tail, head });
+        Ok(Head { file, head, tail })
     }
 
-    fn probed(&self) -> Option<Probed> {
-        *self.probed.lock().unwrap()
+    /// `TAIL`, or `None` if the journal has none yet (a journal being made
+    /// has `HEAD` before `TAIL`).
+    fn read_tail_if_any(&self) -> Result<Option<(Id, Id)>> {
+        match self.read_tail() {
+            Ok(bounds) => Ok(Some(bounds)),
+            Err(e) if e.is_not_exist() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
-    fn set_probed(&self, p: Option<Probed>) {
-        *self.probed.lock().unwrap() = p;
+    fn forget_probe(&self) {
+        *self.probed.lock().unwrap() = None;
     }
 
     /// Whether entry `id` exists and reads as a whole BSUP stream with a
@@ -178,21 +195,8 @@ impl Queue {
         }
     }
 
-    /// Forgets the last probe, so the next [`Queue::read_head`] probes
-    /// again.
-    fn forget_probe(&self) {
-        self.set_probed(None);
-    }
-
     fn write_head(&self, id: Id) -> Result<()> {
         storage::put(&*self.engine, &self.head_path, id.to_string().as_bytes())
-    }
-
-    /// The `TAIL` that the last [`Queue::read_head`] read to probe, if it
-    /// did, once: a reader that would read `TAIL` next and checks it again
-    /// after reading the entries can take it instead.
-    pub(crate) fn take_probed_tail(&self) -> Option<(Id, Id)> {
-        self.probed_tail.lock().unwrap().take()
     }
 
     /// The tail and base in `TAIL` (Go's `ReadTail`).
@@ -222,15 +226,15 @@ impl Queue {
         Ok((head, tail, base))
     }
 
-    /// Commits `b` after the entry in `HEAD`, returning its position (Go's
+    /// Commits `b` after the last entry, returning its position (Go's
     /// `Commit`).  It fails with [`ErrorKind::Exists`] if another writer
     /// took the position first.
     ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
     pub fn commit(&self, b: &[u8]) -> Result<Id> {
-        let head = self.read_head()?;
-        self.commit_at(head, b)?;
-        Ok(head + 1)
+        let head = self.probe()?;
+        self.commit_after(head.head, head.file, b)?;
+        Ok(head.head + 1)
     }
 
     /// Commits `b`, the BSUP of an entry, at the position after `at`, the
@@ -243,45 +247,95 @@ impl Queue {
     /// Every Rust engine's put-if-not-exists is exclusive, so there's no
     /// fallback.
     ///
-    /// The entry is written with [`storage::put_once`]: a retried write
-    /// that finds an entry holding exactly `b` takes it for its own (see
-    /// [`super::Action::encode_entry`] on when another writer's entry can
-    /// be the same).  A failure that leaves it unknown whether the entry
-    /// landed is [`ErrorKind::Uncertain`]; other errors mean it didn't.
+    /// A put whose response was lost and retried can find the entry its
+    /// first try wrote: an entry holding exactly `b` is taken for this
+    /// writer's own (see [`super::Action::encode_entry`] on when another
+    /// writer's entry can be the same).  A failure that leaves it unknown
+    /// whether the entry landed is [`ErrorKind::Uncertain`]; other errors
+    /// mean it didn't.
     ///
-    /// Only a committer writes `HEAD`.  If `at` is past `HEAD` (entries
-    /// [`Queue::read_head`] found that their writers didn't record), it
-    /// first moves `HEAD` up to `at`, so a Go writer, which commits after
-    /// `HEAD`, can't take those positions; then, once its entry lands, to
-    /// the entry.  The commit has happened once the entry is written, so a
-    /// failed write of `HEAD` is ignored.
+    /// `at` can be stale: a move of the tail can have deleted the entry
+    /// after it, and the put then lands where no reader looks.  The move
+    /// writes `TAIL` before it deletes entries, so `TAIL` read after the
+    /// put tells: an entry below the tail didn't commit, and it's removed
+    /// and reported as [`ErrorKind::Exists`] (Go's `CommitAt` loses the
+    /// commit).  One read more per commit.
     ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
     /// [`ErrorKind::Uncertain`]: crate::ErrorKind::Uncertain
     pub fn commit_at(&self, at: Id, b: &[u8]) -> Result<()> {
+        self.commit_after(at, at, b)
+    }
+
+    /// [`Queue::commit_at`], by a writer that read `file` in `HEAD`.
+    ///
+    /// Only a committer writes `HEAD`.  If `at` is past `file` (entries
+    /// [`Queue::probe`] found that their writers didn't record), it first
+    /// moves `HEAD` up to `at`, so a Go writer, which commits after `HEAD`,
+    /// can't take those positions; then, once its entry lands, to the
+    /// entry.  The commit has happened once the entry is written, so a
+    /// failed write of `HEAD` is ignored.
+    pub(crate) fn commit_after(&self, at: Id, file: Id, b: &[u8]) -> Result<()> {
         let next = at.checked_add(1).ok_or_else(|| {
             Error::other(format!(
                 "{}: corrupt journal: no position after {at}",
                 self.path
             ))
         })?;
-        if let Some(p) = self.probed()
-            && p.head == at
-            && p.file < at
-        {
+        if file < at {
             let _ = self.write_head(at);
         }
-        if let Err(e) = storage::put_once(&*self.engine, &self.uri(next), b) {
-            self.forget_probe();
-            return Err(e);
-        }
-        if self.write_head(next).is_ok() {
-            self.set_probed(Some(Probed {
+        let uri = self.uri(next);
+        let lost = |what: &str| {
+            Error::new(
+                ErrorKind::Exists,
+                format!("{uri}: {what} below the journal's tail"),
+            )
+        };
+        // Whatever happens, the next read probes again.
+        self.forget_probe();
+        let tail = match self.engine.put_if_not_exists(&uri, b) {
+            Ok(()) => match self.read_tail_if_any() {
+                Ok(Some(tail)) if next < tail.0 => {
+                    let _ = self.engine.delete(&uri);
+                    return Err(lost("written"));
+                }
+                Ok(tail) => tail,
+                Err(e) => return Err(uncertain(&uri, e)),
+            },
+            Err(e) if e.is_exists() => match storage::get(&*self.engine, &uri) {
+                Ok(found) if found == b => None,
+                Ok(_) => return Err(e),
+                // Gone: if the tail has passed it, a move folded it into
+                // the base and deleted it.  Whether it was this writer's
+                // can't be told (a lost response, then a move), and the
+                // caller retries, as for another writer's: see
+                // `Branch::commit_loop` on how a branch tells.
+                Err(r) if r.is_not_exist() => {
+                    return match self.below_tail(next) {
+                        Ok(true) => Err(lost("taken and moved")),
+                        _ => Err(uncertain(&uri, r)),
+                    };
+                }
+                Err(r) => return Err(uncertain(&uri, r)),
+            },
+            Err(e) => return Err(e),
+        };
+        if self.write_head(next).is_ok()
+            && let Some(tail) = tail
+        {
+            *self.probed.lock().unwrap() = Some(Probed {
                 file: next,
+                tail,
                 head: next,
-            }));
+            });
         }
         Ok(())
+    }
+
+    /// Whether `TAIL` has passed entry `id`.
+    fn below_tail(&self, id: Id) -> Result<bool> {
+        Ok(self.read_tail_if_any()?.is_some_and(|(tail, _)| id < tail))
     }
 
     /// A reader of the entries from `tail` to `head`, concatenated (Go's
@@ -480,6 +534,14 @@ fn jitter(n: u64) -> u64 {
         .subsec_nanos() as u64;
     // Mix the clock's low bits so consecutive calls differ.
     nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15) % n.max(1)
+}
+
+/// The error of a commit whose entry may or may not have landed at `uri`.
+fn uncertain(uri: &Uri, e: Error) -> Error {
+    Error::new(
+        ErrorKind::Uncertain,
+        format!("{uri}: write outcome unknown: {e}"),
+    )
 }
 
 #[cfg(test)]

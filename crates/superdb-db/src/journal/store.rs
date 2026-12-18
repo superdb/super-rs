@@ -172,7 +172,9 @@ struct State<E> {
 const MAX_LOAD_RETRIES: usize = 100;
 
 /// The table loaded and the position it's as of.
-type Loaded<E> = (Arc<BTreeMap<String, E>>, Id);
+/// A loaded table, the position it's as of, and the position that was in
+/// `HEAD` (see [`super::Queue::commit_after`]).
+type Loaded<E> = (Arc<BTreeMap<String, E>>, Id, Id);
 
 /// A key-to-entry table kept as a journal (Go's `journal.Store`): each
 /// change is an entry of [`Action`]s, and the table is the result of
@@ -281,12 +283,12 @@ impl<E: Entry> Store<E> {
 
     /// One try of [`Store::load`]: `None` if the tail moved while it read.
     fn try_load(&self) -> Result<Option<Loaded<E>>> {
-        let head = self.journal.read_head()?;
-        let probed_tail = self.journal.take_probed_tail();
+        let probe = self.journal.probe()?;
+        let head = probe.head;
         {
             let s = self.state.read().unwrap();
             if head == s.at {
-                return Ok(Some((s.table.clone(), s.at)));
+                return Ok(Some((s.table.clone(), s.at, probe.file)));
             }
         }
         let replay = |table: &mut BTreeMap<String, E>, next: Id| {
@@ -309,7 +311,7 @@ impl<E: Entry> Store<E> {
         let (table, at) = match from_snapshot {
             Some(t) => t,
             None => {
-                let bounds = match probed_tail {
+                let bounds = match probe.tail {
                     Some(b) => b,
                     None => self.journal.read_tail()?,
                 };
@@ -341,7 +343,7 @@ impl<E: Entry> Store<E> {
         if head.saturating_sub(at) > 10 {
             let _ = self.put_snapshot(head, &table);
         }
-        Ok(Some((table, head)))
+        Ok(Some((table, head, probe.file)))
     }
 
     /// Reads `snap.bsup`: its position, then the table's entries (Go's
@@ -497,9 +499,9 @@ impl<E: Entry> Store<E> {
             // reads the position back from the store's state, where
             // another thread's commit can have reset it to 0; see
             // port/DIVERGENCES.md.)
-            let (table, at) = self.load()?;
+            let (table, at, file) = self.load()?;
             check(&table)?;
-            match self.journal.commit_at(at, &b) {
+            match self.journal.commit_after(at, file, &b) {
                 Ok(()) => {
                     // Lookups load again after a change.
                     self.state.write().unwrap().loaded = None;

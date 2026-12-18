@@ -739,14 +739,6 @@ fn vacuum_keeps_objects_of_other_branches() {
     assert_eq!(table.vacuum(tip, false).unwrap(), vec![id]);
 }
 
-/// Whether `uri` names a journal entry, `N.bsup`.
-fn is_entry(uri: &Uri) -> bool {
-    let s = uri.to_string();
-    let name = s.rsplit('/').next().unwrap();
-    name.strip_suffix(".bsup")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-}
-
 /// A lake whose every put-if-not-exists lands but reports
 /// [`ErrorKind::Exists`], as the S3 client's retry of a put whose response
 /// was lost does: the lake, its table and loads are made once each.
@@ -777,28 +769,18 @@ fn lost_put_responses() {
 #[test]
 fn uncertain_branch_move() {
     let mock = MockEngine::new();
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let fail = armed.clone();
+    let entry = |u: &Uri| u.to_string().ends_with("/branches/2.bsup");
     let engine: Arc<dyn Engine> = Arc::new(
-        crate::storage::faulty::Faulty::losing(Arc::new(mock.clone()), |u| {
-            u.to_string().ends_with("/branches/2.bsup")
-        })
-        .failing_gets(move |_, u| {
-            (is_entry(u)
-                && u.to_string().ends_with("/branches/2.bsup")
-                && fail.swap(false, std::sync::atomic::Ordering::SeqCst))
-            .then(|| crate::Error::other("connection reset"))
-        }),
+        crate::storage::faulty::Faulty::losing(Arc::new(mock.clone()), entry)
+            .failing_gets(crate::storage::faulty::fail_reads(1, entry)),
     );
     let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
     let table = create(&root, key(Which::Asc, &["x"]), 10);
     let branch = table.open_branch_by_name("main").unwrap();
     let rctx = Context::new(Sctx::new());
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let commit = branch
         .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
         .unwrap();
-    assert!(!armed.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(table.lookup_branch_by_name("main").unwrap().commit, commit);
     assert_eq!(values(&table, "main"), ["{x:1}"]);
 }
@@ -886,4 +868,106 @@ fn uncertain_branch_move_past() {
     let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
     let table = root.open_table(root.table_id("t").unwrap()).unwrap();
     assert_eq!(values(&table, "main"), ["{x:1}", "{x:2}"]);
+}
+
+/// A load whose branch entry lands though its response is lost, after
+/// which another process loads on top and moves the branches journal's
+/// tail past both entries, can't tell from the journal that its entry was
+/// its own (the read back finds it gone below the tail), so it retries;
+/// the branch's history then shows its commit, which it keeps: the load
+/// succeeded, once.
+#[test]
+fn lost_response_then_tail_move() {
+    let mock = MockEngine::new();
+    let other = mock.clone();
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let engine: Arc<dyn Engine> = Arc::new(crate::storage::faulty::Faulty::new(
+        Arc::new(mock.clone()),
+        move |e, uri, data| {
+            (uri.to_string().ends_with("/branches/2.bsup")
+                && once.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| {
+                e.put_if_not_exists(uri, data)?;
+                let root =
+                    Root::open(Arc::new(other.clone()), Uri::parse("/lake").unwrap()).unwrap();
+                let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+                let branch = table.open_branch_by_name("main").unwrap();
+                let rctx = Context::new(Sctx::new());
+                branch
+                    .load(&rctx, &mut puller(&rctx, &["{x:2}"]), "", "", "")
+                    .unwrap();
+                table.branches().truncate_history(3).unwrap();
+                Err(crate::storage::faulty::exists(uri))
+            })
+        },
+    ));
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap();
+    let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    assert_eq!(values(&table, "main"), ["{x:1}", "{x:2}"]);
+}
+
+/// The check of an uncertain branch move reads only the commits made
+/// since the load's parent, not the branch's whole history (one request
+/// per commit on S3).
+#[test]
+fn uncertain_branch_move_reads_new_commits_only() {
+    let mock = MockEngine::new();
+    {
+        let root = Root::create(Arc::new(mock.clone()), Uri::parse("/lake").unwrap()).unwrap();
+        let table = create(&root, key(Which::Asc, &["x"]), 10);
+        let branch = table.open_branch_by_name("main").unwrap();
+        let rctx = Context::new(Sctx::new());
+        for i in 0..20 {
+            branch
+                .load(
+                    &rctx,
+                    &mut puller(&rctx, &[&format!("{{x:{i}}}")]),
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+        }
+    }
+    let entry = |u: &Uri| u.to_string().ends_with("/branches/22.bsup");
+    let other = mock.clone();
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::new(Arc::new(mock.clone()), move |e, uri, data| {
+            entry(uri).then(|| {
+                e.put_if_not_exists(uri, data)?;
+                let root =
+                    Root::open(Arc::new(other.clone()), Uri::parse("/lake").unwrap()).unwrap();
+                let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+                let branch = table.open_branch_by_name("main").unwrap();
+                let rctx = Context::new(Sctx::new());
+                branch
+                    .load(&rctx, &mut puller(&rctx, &["{x:99}"]), "", "", "")
+                    .unwrap();
+                Err(crate::storage::faulty::exists(uri))
+            })
+        })
+        .failing_gets(crate::storage::faulty::fail_reads(1, entry)),
+    );
+    let root = Root::open(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    let n = mock.calls().len();
+    branch
+        .load(&rctx, &mut puller(&rctx, &["{x:100}"]), "", "", "")
+        .unwrap();
+    let commit_reads = mock.calls()[n..]
+        .iter()
+        .filter(|(op, u)| {
+            *op == crate::storage::Op::Get && u.contains("/commits/") && !u.contains(".snap.")
+        })
+        .count();
+    assert!(commit_reads <= 4, "{commit_reads} commit objects read");
 }

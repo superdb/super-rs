@@ -75,6 +75,10 @@ impl Engine for Router {
         self.lookup(uri)?.get(uri)
     }
 
+    fn get_all(&self, uri: &Uri) -> Result<Vec<u8>> {
+        self.lookup(uri)?.get_all(uri)
+    }
+
     fn put(&self, uri: &Uri) -> Result<Box<dyn Writer>> {
         self.lookup(uri)?.put(uri)
     }

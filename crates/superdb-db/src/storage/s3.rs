@@ -399,6 +399,33 @@ impl Engine for S3Engine {
         }))
     }
 
+    /// One GET, where [`S3Engine::get`] stats first.  A body that breaks
+    /// is read again through [`S3Engine::get`], which resumes it.
+    fn get_all(&self, uri: &Uri) -> Result<Vec<u8>> {
+        let (store, path) = self.locate(uri, "HeadObject")?;
+        let got = run(async move {
+            match store.get(&path).await {
+                Ok(r) => Ok(r.bytes().await.ok()),
+                Err(e) => Err(e),
+            }
+        })
+        .map_err(|e| match e {
+            // As from get's stat, where there's no body to name a
+            // missing bucket.
+            object_store::Error::NotFound { .. } => Error::not_exist(),
+            e => s3_error(e),
+        })?;
+        match got {
+            Some(b) => Ok(b.to_vec()),
+            None => {
+                let mut r = self.get(uri)?;
+                let mut b = Vec::new();
+                r.read_to_end(&mut b).map_err(super::io_error)?;
+                Ok(b)
+            }
+        }
+    }
+
     fn put(&self, uri: &Uri) -> Result<Box<dyn Writer>> {
         let (store, path) = self.locate(uri, "PutObject")?;
         Ok(Box::new(S3Writer {

@@ -3165,15 +3165,22 @@ differences.
   upload completes), so engines agree.  Go reads the Rust engine's files
   as its own (`crates/superdb-db/tests/go_storage.rs`).
   `put_if_not_exists` (a journal entry, the lake's magic file, the tail
-  lock) writes a temporary file in the same directory and hard-links it
-  into place (EEXIST means taken), where Go creates the target with
-  `O_EXCL` and then writes it.  In Go, a reader sees the entry empty or
+  lock) writes a temporary file in the same directory and renames it
+  into place with a rename that fails if the target exists
+  (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
+  macOS; where the file system lacks it, a hard link), EEXIST meaning
+  taken, where Go creates the target with `O_EXCL` and then writes it.  In Go, a reader sees the entry empty or
   partial until the write finishes, and a crash mid-write leaves it so;
   Rust journal readers took such an entry as committed and wrote after
   it, losing commits (74 of 1500 runs of `concurrent_commits_all_land`).
-  Neither fsyncs, as Go doesn't.  Linking needs a file system with hard
-  links.  Test `put_if_not_exists_appears_whole` (and
-  `journal::tests::partial_entry` for Go's partial entries).
+  Neither fsyncs, as Go doesn't.  On a file system with neither (exFAT,
+  FAT, some network file systems: EINVAL, ENOTSUP, EPERM, EXDEV or
+  ENOSYS) it falls back to Go's `O_EXCL` write, with Go's window; the
+  journal's probe skips an entry that's empty or doesn't parse (a
+  linked or renamed one had made `db init` fail on exFAT with
+  "operation not supported").  Tests `put_if_not_exists_appears_whole`,
+  `put_if_not_exists_fallbacks` (and `journal::tests::partial_entry`
+  for Go's partial entries).
 - Where: `crates/superdb-db/src/storage/{mod,file,replace}.rs`; Go's
   `pkg/storage/file.go` and `db/journal/queue.go` (`writeID`).
 
@@ -4394,6 +4401,27 @@ differences.
 - Where: `crates/superdb-db/src/storage/s3.rs`; Go's `pkg/storage/s3.go`
   and `pkg/s3io`.
 
+## db: a commit can land below the tail and be lost (Go bug fixed in Rust)
+
+- What: a writer commits at the position after the entry its state is
+  as of.  If, meanwhile, other writers commit past that position and a
+  move of the tail (`vacate`, Go's `TruncateHistory`) folds it into the
+  base and deletes it, the position is free again: the writer's
+  put-if-not-exists succeeds, and its entry sits below the tail, where
+  no reader looks.  Go's `CommitAt` reports success and the change is
+  lost.  Stress (`store_inserts_while_tail_moves`: 6 stores inserting
+  40 each while another moves the tail to the head in a loop, two runs
+  at once): lost inserts in 5 of 100 runs on Go's design (origin/main,
+  macOS), 51 (macOS) and 87 (Linux) of 100 with 788ac87's probe cache,
+  none after.
+- Why: a move writes `TAIL` before it deletes entries, so Rust reads
+  `TAIL` after a successful put: an entry below the tail didn't commit,
+  and it's removed and the writer retries, as for a taken position.
+  One read more per commit.
+- Where: `crates/superdb-db/src/journal/queue.rs` (`commit_after`);
+  tests `journal::tests::{commit_below_tail,
+  store_inserts_while_tail_moves}`; Go's `db/journal/queue.go`.
+
 ## db: a journal entry whose write outcome was lost, or whose HEAD wasn't written
 
 - What: a journal writes entry N with a put-if-not-exists and then
@@ -4426,15 +4454,21 @@ differences.
   an extra field is a second definition of the type, and Go fails on
   the lake ("type ID 48 not in typedefs table"; the db_cross test
   `shared_lakes` caught this).
-  - A read back that fails, or finds the entry gone (a move of the
-    tail can fold it into a base first), leaves the outcome unknown:
-    the error says "write outcome unknown", and nothing is undone.  A
-    load, delete or compact then checks whether its commit is in its
-    branch's history (another writer may already have committed past
-    it): if so, it succeeded; else it fails and keeps its data and
-    commit objects (Go's `commit` removes them on any error).  A table
-    create looks for its table in the tables journal, and else fails
-    and keeps the table's storage.  Only a put that may have landed
+  - A read back that fails, or finds the entry gone while the tail
+    hasn't passed it, leaves the outcome unknown: the error says
+    "write outcome unknown", and nothing is undone.  (Gone with the
+    tail past it, a move folded the entry into the base: it's taken
+    as another writer's, and the writer retries.)  A load, delete or
+    compact then checks whether its commit is in its branch's history
+    since its parent (another writer may already have committed past
+    it; the walk reads only the commits made since): if so, it
+    succeeded; else it fails and keeps its data and commit objects
+    (Go's `commit` removes them on any error).  The same check runs
+    before a retry removes the commit object, for the rare entry that
+    was its own after all (a lost response, then a move of the tail).
+    A table create that fails looks for its table in the tables
+    journal: found, it was created; else, if uncertain, it fails and
+    keeps the table's storage.  Only a put that may have landed
     (on S3, a lost connection, a timeout or a 5xx after object_store's
     retries) is uncertain; a refusal (403, a bad request, on files any
     error) fails as it does in Go.
@@ -4453,10 +4487,13 @@ differences.
     half written) isn't there yet, so the probe stops before it and a
     writer retries until it's whole or gives up after 10 tries, as in
     Go (`: > branches/3.bsup` then `db load` fails; with 2813a1d it
-    committed at 4).  A store keeps what it probed and reads `HEAD` only
-    (as Go) until `HEAD` changes or a commit loses its position, so a
-    command makes one more request per journal than Go's (`db load`
-    38 against 36, `count()` 74 against 72, on S3).
+    committed at 4).  Every read reads `HEAD` and `TAIL`; the probe
+    past `HEAD` is done again only when either changes or a commit
+    here fails (keying it on `HEAD` alone let a late write of an old
+    `HEAD` hide entries and the floor).  A small read on S3 is one
+    GET (Rust's reads stat first, as Go's do), so a command makes
+    fewer requests than before the probe (`db load` 30 against 36,
+    `count()` after it 74 against 83).
   - What Go writers see: a stale `HEAD` stays stale until a Rust
     process commits to that journal (readers no longer repair it).
     Until then Go writers behave as Go does with a stale `HEAD`: on
@@ -4475,16 +4512,19 @@ differences.
     `load_during_move_tail` caught it while Rust's readers wrote
     `HEAD`).  Test `head_behind_tail`.
 - Where: `crates/superdb-db/src/storage/mod.rs` (`put_once`),
-  `storage/s3.rs` (`put_if_not_exists`), `journal/queue.rs`
+  `storage/s3.rs` (`put_if_not_exists`, `get_all`), `journal/queue.rs`
   (`commit_at`, `read_head`, `lock_tail`), `journal/store.rs`,
   `branch.rs` (`commit_loop`), `root.rs` (`create_table`), `magic.rs`;
   tests `journal::tests::{lost_responses, stale_head,
   head_behind_tail, same_change_from_another_writer,
   lost_tail_lock_response, uncertain_commit, partial_entry,
   head_writes_and_reads, definite_put_error, read_back_finds_nothing,
-  uncertain_tail_lock}`, `write_tests::{lost_put_responses,
-  uncertain_branch_move, uncertain_branch_move_keeps_data,
-  uncertain_branch_move_past, uncertain_table_create}`,
+  uncertain_tail_lock, taken_position_moved_away,
+  head_back_after_tail_moved, head_write_fails_after_commit}`,
+  `write_tests::{lost_put_responses, uncertain_branch_move,
+  uncertain_branch_move_keeps_data, uncertain_branch_move_past,
+  uncertain_table_create, lost_response_then_tail_move,
+  uncertain_branch_move_reads_new_commits_only}`,
   `s3_tests::{lost_journal_responses, stale_journal_head,
   journal_head_behind_tail, put_if_not_exists_errors}`; Go's
   `db/journal/queue.go`, `db/root.go`, `db/branch.go`.
