@@ -65,6 +65,9 @@ pub struct Stream<R> {
     done: bool,
     /// The size of the last batch, which the next is likely near.
     last_size: usize,
+    /// Tables of batches that were used and given back (see
+    /// [`Stream::recycle`]), for the next batches.
+    spares: Vec<BytesTable>,
 }
 
 impl<R: Read> Stream<R> {
@@ -77,9 +80,28 @@ impl<R: Read> Stream<R> {
             byte_cap,
             done: false,
             last_size: 0,
+            spares: Vec::new(),
+        }
+    }
+
+    /// Gives back the table of a batch that was used, so a later batch
+    /// reuses its memory.  A reader whose batches are used on other
+    /// threads gives them back to the thread that reads, which saves
+    /// allocating and freeing a buffer of up to the byte cap a batch:
+    /// across threads, the allocator holds freed memory for a while, and
+    /// that was much of the memory the reader used.
+    pub fn recycle(&mut self, mut table: BytesTable) {
+        if self.spares.len() < MAX_SPARES {
+            table.bytes.clear();
+            table.offsets.clear();
+            table.offsets.push(0);
+            self.spares.push(table);
         }
     }
 }
+
+/// The most tables [`Stream::recycle`] keeps.
+const MAX_SPARES: usize = 8;
 
 impl<R: Read> Iterator for Stream<R> {
     type Item = Batch;
@@ -93,7 +115,14 @@ impl<R: Read> Iterator for Stream<R> {
         // Room for a little more than the last batch saves growing the
         // table (and copying it) as it fills.
         let cap = (self.last_size + self.last_size / 8).min(self.byte_cap + self.byte_cap / 8);
-        let batch = read_batch(&mut self.r, self.input_cap, self.byte_cap, cap);
+        let table = match self.spares.pop() {
+            Some(mut t) => {
+                t.bytes.reserve(cap);
+                t
+            }
+            None => BytesTable::with_capacity(cap),
+        };
+        let batch = read_batch(&mut self.r, self.input_cap, self.byte_cap, table);
         if let Some(b) = &batch {
             self.last_size = b.table.bytes.len();
         }
@@ -107,14 +136,14 @@ impl<R: Read> Iterator for Stream<R> {
 /// Reads values from `r` until the batch holds `input_cap` values or at
 /// least `byte_cap` bytes, whichever comes first, or until an error.  A
 /// batch always holds at least one value or an error so a value larger
-/// than `byte_cap` is still read.
+/// than `byte_cap` is still read.  The values go in `table`, which is
+/// empty.
 fn read_batch<R: Read>(
     r: &mut ValReader<R>,
     input_cap: usize,
     byte_cap: usize,
-    reserve: usize,
+    mut table: BytesTable,
 ) -> Option<Batch> {
-    let mut table = BytesTable::with_capacity(reserve);
     let start = r.position_line();
     let mut err = None;
     for _ in 0..input_cap {

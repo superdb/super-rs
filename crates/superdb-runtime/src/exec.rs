@@ -176,6 +176,7 @@ impl Environment {
                 input,
                 opts.input_cap,
                 &opts.json,
+                &pushdown.projection,
             ))),
         }
     }

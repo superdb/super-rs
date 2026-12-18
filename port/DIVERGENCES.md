@@ -663,27 +663,27 @@ differences.
   Go to return only the values before the error's batch.  Not yet
   fixed in Go.
 
-## jsonio: vectors have each value's own type, and batches are parsed in parallel in order
+## jsonio: batches are parsed in parallel and delivered in input order
 
-- What: Go's JSON reader (`jsonvec`) fuses each batch into vectors of
-  super types with per-value subtypes, which queries and writers defuse;
-  its scanners parse batches on several goroutines and take them in
-  whatever order they finish.  The Rust runtime builds each batch into
-  the vectors of its values' own types (a dynamic of a vector per type,
-  as a `DynamicValueBuilder` builds them), on up to 4 threads, and
-  delivers the batches in input order.  Values, types and output are
-  the same, and the order is the input's, as with one reader.  BSUP
-  output differs from Go's byte for byte (it did before: Go writes the
-  fused types), and a query that needs no field of the values still
-  pays for building them, which Go's fused vectors make cheap on inputs
-  whose values have many types (e.g. `count()` of a million records of
-  half a million types: Go 0.3 s, Rust about 2 s on 4 threads).
-- Why: the runtime and the value reader take each value with its own
-  type, and in-order delivery keeps results the same from run to run.
-- Where: `crates/superdb-sio/src/jsonio/vector.rs` (`VectorBuilder`)
-  and `crates/superdb-runtime/src/jsonio.rs`; Go's
-  `sio/jsonio/jsonvec` and `sio/jsonio/reader.go`.  The vector
-  builder's tests check it against the value reader.
+- What: Go's JSON reader parses batches on several goroutines and takes
+  them in whatever order they finish.  The Rust runtime parses them on
+  up to 4 threads too, with the same fused vectors (`jsonvec`, ported:
+  super vectors with per-value subtypes, and projection pushdown that
+  skips the values of keys a query doesn't use), but delivers the
+  batches in input order, so the order is the input's, as with one
+  reader.  Values, types, and `-f sup`, JSON and BSUP output (with
+  `-superfused` too) are the same as Go's.  As in Go, with a projection
+  the values of keys that aren't projected aren't checked further than
+  splitting the input checks them: `{"a":1,"b":{"\x":1}}` or
+  `{"a":1,"b":1,"b":2}` gives `1` for `values a`, where the value
+  reader (and main before this port) reports an invalid escape or a
+  duplicate field.
+- Why: in-order delivery keeps results the same from run to run.
+- Where: `crates/superdb-sio/src/jsonio/vector.rs` (`VectorBuilder`),
+  `crates/superdb-sio/src/sonic/visitor.rs` (`skip_container_fast`) and
+  `crates/superdb-runtime/src/jsonio.rs`; Go's `sio/jsonio/jsonvec`
+  and `sio/jsonio/reader.go`.  The vector builder's tests check it
+  against the value reader, with and without projections.
 
 ## jsonio: invalid UTF-8 in strings becomes U+FFFD when read
 

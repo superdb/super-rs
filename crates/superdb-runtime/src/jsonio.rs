@@ -28,9 +28,11 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use superdb_sio::anyio::{Input, Source};
 use superdb_sio::jsonio::{
-    Batch, DEFAULT_BYTE_CAP, DEFAULT_INPUT_CAP, MapPaths, ReaderOpts, Stream, VectorBuilder,
+    Batch, BytesTable, DEFAULT_BYTE_CAP, DEFAULT_INPUT_CAP, MapPaths, ReaderOpts, Stream,
+    VectorBuilder,
 };
 use superdb_vector::Any;
+use superdb_vector::projection::Projection;
 
 use crate::context::{Context, canceled};
 use crate::error::{Error, Result};
@@ -66,6 +68,8 @@ struct Opts {
     input_cap: usize,
     byte_cap: usize,
     maps: bool,
+    /// The data to build (see [`VectorBuilder::with_projection`]).
+    projection: Projection,
     /// The most parsing threads, and the budget of bytes in flight.
     max_workers: usize,
     budget: u64,
@@ -74,7 +78,13 @@ struct Opts {
 impl Reader {
     /// A reader of `input` (after any byte order mark) in batches of
     /// `input_cap` values (zero is the default) with `opts`.
-    pub fn new(rctx: &Arc<Context>, input: Input, input_cap: usize, opts: &ReaderOpts) -> Reader {
+    pub fn new(
+        rctx: &Arc<Context>,
+        input: Input,
+        input_cap: usize,
+        opts: &ReaderOpts,
+        projection: &Projection,
+    ) -> Reader {
         let opts = Opts {
             input_cap: if input_cap == 0 {
                 DEFAULT_INPUT_CAP
@@ -87,6 +97,7 @@ impl Reader {
                 opts.input_cap_bytes
             },
             maps: opts.maps,
+            projection: projection.clone(),
             max_workers: max_workers(),
             budget: BUDGET,
         };
@@ -135,6 +146,7 @@ impl Reader {
             max,
             opts.budget,
             opts.maps,
+            opts.projection.clone(),
         )?);
         Ok(())
     }
@@ -179,7 +191,7 @@ impl Puller for Reader {
                     else {
                         unreachable!()
                     };
-                    let mut b = VectorBuilder::new(&self.rctx.sctx);
+                    let mut b = VectorBuilder::with_projection(&self.rctx.sctx, &opts.projection);
                     let mut maps = opts.maps.then(MapPaths::default);
                     let built = b.build(&batch, maps.as_mut());
                     return self.outcome(built);
@@ -221,6 +233,8 @@ const BUDGET: u64 = 64 * 1024 * 1024;
 /// A batch's place in input order: the receiver of its outcome, and its
 /// size.
 type Slot = (Receiver<Outcome>, u64);
+/// Makes the builder of a parsing thread.
+type NewBuilder = Arc<dyn Fn() -> VectorBuilder + Send + Sync>;
 /// A batch for a parsing thread, with the sender of its outcome.
 type Work = (Batch, Sender<Outcome>);
 
@@ -246,7 +260,10 @@ struct Concurrent {
     /// faster while it lives.
     _stop: Sender<()>,
     stop_rx: Receiver<()>,
-    sctx: superdb::Context,
+    /// The tables of parsed batches, given back to the reading thread
+    /// for reuse (see [`Stream::recycle`]).
+    spare: Sender<BytesTable>,
+    builder: NewBuilder,
     maps: bool,
     workers: usize,
     max: usize,
@@ -260,6 +277,7 @@ impl Concurrent {
         max: usize,
         budget: u64,
         maps: bool,
+        projection: Projection,
     ) -> Result<Concurrent> {
         // A batch is read only while fewer than max + 1 are queued for the
         // puller, and their bytes are within the budget.
@@ -267,13 +285,18 @@ impl Concurrent {
         let (work_tx, work) = unbounded::<Work>();
         let (taken, taken_rx) = unbounded::<u64>();
         let (stop, stop_rx) = bounded::<()>(0);
+        let (spare, spare_rx) = unbounded::<BytesTable>();
         let mut c = Concurrent {
             order,
             taken,
             work,
             _stop: stop,
             stop_rx,
-            sctx: rctx.sctx.clone(),
+            spare,
+            builder: {
+                let sctx = rctx.sctx.clone();
+                Arc::new(move || VectorBuilder::with_projection(&sctx, &projection))
+            },
             maps,
             workers: 0,
             max,
@@ -281,7 +304,7 @@ impl Concurrent {
         c.add_worker()?;
         spawn(
             "json reader",
-            Box::new(move || read(stream, seed, order_tx, work_tx, taken_rx, budget)),
+            Box::new(move || read(stream, seed, order_tx, work_tx, taken_rx, spare_rx, budget)),
         )?;
         // The threads aren't joined (see the module's comment).
         Ok(c)
@@ -290,11 +313,12 @@ impl Concurrent {
     fn add_worker(&mut self) -> Result<()> {
         let work = self.work.clone();
         let stop = self.stop_rx.clone();
-        let sctx = self.sctx.clone();
+        let spare = self.spare.clone();
+        let builder = self.builder.clone();
         let maps = self.maps;
         spawn(
             "json parser",
-            Box::new(move || parse(sctx, work, stop, maps)),
+            Box::new(move || parse(builder, work, spare, stop, maps)),
         )?;
         self.workers += 1;
         Ok(())
@@ -341,6 +365,7 @@ fn read(
     order: Sender<Slot>,
     work: Sender<Work>,
     taken: Receiver<u64>,
+    spares: Receiver<BytesTable>,
     budget: u64,
 ) {
     let mut seed = seed.into_iter();
@@ -353,6 +378,9 @@ fn read(
                 Ok(size) => charged -= size,
                 Err(_) => return,
             }
+        }
+        for table in spares.try_iter() {
+            stream.recycle(table);
         }
         let next = match seed.next() {
             Some(batch) => Ok(Some(batch)),
@@ -383,16 +411,23 @@ fn read(
 
 /// A parsing thread: builds the batches it takes until the reading thread
 /// ends, then waits for the reader to stop.
-fn parse(sctx: superdb::Context, work: Receiver<Work>, stop: Receiver<()>, maps: bool) {
-    let mut b = VectorBuilder::new(&sctx);
+fn parse(
+    builder: NewBuilder,
+    work: Receiver<Work>,
+    spare: Sender<BytesTable>,
+    stop: Receiver<()>,
+    maps: bool,
+) {
+    let mut b = builder();
     let mut paths = maps.then(MapPaths::default);
     for (batch, tx) in work.iter() {
         let outcome = catch_unwind(AssertUnwindSafe(|| b.build(&batch, paths.as_mut())));
         if outcome.is_err() {
             // The builder may be in any state.
-            b = VectorBuilder::new(&sctx);
+            b = builder();
         }
-        drop(batch);
+        // The reading thread may be gone.
+        let _ = spare.send(batch.table);
         // The puller may be gone.
         let _ = tx.send(outcome);
     }
@@ -417,7 +452,7 @@ mod tests {
             max: usize,
             budget: u64,
         ) -> Reader {
-            let mut r = Reader::new(rctx, input, input_cap, opts);
+            let mut r = Reader::new(rctx, input, input_cap, opts, &Projection::all());
             let State::Start(_, o) = &mut r.state else {
                 unreachable!()
             };
@@ -591,7 +626,13 @@ mod tests {
             // until its buffer is full, as Go's does.
             let (pr, w) = pipe(100_000);
             let rctx = Context::new(superdb::Context::new());
-            let mut r = Reader::new(&rctx, Input::from_reader(pr), 2, &ReaderOpts::default());
+            let mut r = Reader::new(
+                &rctx,
+                Input::from_reader(pr),
+                2,
+                &ReaderOpts::default(),
+                &Projection::all(),
+            );
             let first = promptly("the first batch", move || {
                 let v = r.pull(false).unwrap().unwrap();
                 (r, v.len())
@@ -617,7 +658,13 @@ mod tests {
     fn cancel_wakes_a_blocked_pull() {
         let (pr, w) = pipe(1);
         let rctx = Context::new(superdb::Context::new());
-        let mut r = Reader::new(&rctx, Input::from_reader(pr), 2, &ReaderOpts::default());
+        let mut r = Reader::new(
+            &rctx,
+            Input::from_reader(pr),
+            2,
+            &ReaderOpts::default(),
+            &Projection::all(),
+        );
         let rctx2 = rctx.clone();
         let canceler = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
