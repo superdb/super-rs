@@ -1,7 +1,7 @@
 //! The query tool's include files (Go's `include.go`).
 
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use superdb_compiler::srcfiles::Input;
 
@@ -208,59 +208,116 @@ fn read_in_root(dir: &Path, name: &str) -> std::io::Result<String> {
     Ok(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-/// Resolves `name` in `root`, a canonical directory, following symbolic
-/// links one component at a time as Go's `os.Root` does: a link's target
-/// is resolved relative to the link's directory, and any step outside
-/// `root` fails.
+/// Resolves `name` in `root`, a canonical directory, as Go's `os.Root`
+/// does (`doInRoot` in Go's `os/root_openat.go`): components are walked
+/// in order, each but the last must be a directory, a symbolic link is
+/// replaced by its target (an absolute target escapes), a ".." restarts
+/// the walk from the root with the components it removes deleted, and a
+/// path ending in a slash must name a directory.  It returns the path of
+/// the last component, which is not a symbolic link.
 fn resolve_in_root(root: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let escapes = || std::io::Error::other("path escapes from parent");
-    // The components still to resolve, last first.
-    let mut todo: Vec<String> = name.split('/').rev().map(str::to_string).collect();
-    // The resolved path below root.
-    let mut cur: Vec<String> = Vec::new();
-    let mut links = 0;
-    while let Some(part) = todo.pop() {
-        match part.as_str() {
-            "" | "." => continue,
-            ".." => {
-                if cur.pop().is_none() {
-                    return Err(escapes());
-                }
-                continue;
-            }
-            _ => {}
+    const MAX_STEPS: usize = 255;
+    const MAX_RESTARTS: usize = 8;
+    // Go's rootMaxSymlinks.
+    const MAX_SYMLINKS: usize = 8;
+    let not_dir = || std::io::Error::from_raw_os_error(libc::ENOTDIR);
+    let (mut parts, mut ends_in_slash) = split_path_in_root(name, &[], &[])?;
+    let (mut i, mut steps, mut restarts, mut symlinks) = (0, 0, 0, 0);
+    loop {
+        steps += 1;
+        if steps > MAX_STEPS && restarts > MAX_RESTARTS {
+            return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
         }
-        let mut path = root.to_path_buf();
-        path.extend(&cur);
-        path.push(&part);
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            links += 1;
-            if links > 255 {
-                return Err(std::io::Error::other("too many levels of symbolic links"));
+        if parts[i] == ".." {
+            // Delete the components the ".." components remove and start
+            // over from the root.
+            restarts += 1;
+            let mut end = i + 1;
+            while end < parts.len() && parts[end] == ".." {
+                end += 1;
             }
-            let target = std::fs::read_link(&path)?;
-            if target.is_absolute() {
-                // An absolute target is within root only if it names a
-                // path under root.
-                let rel = target.strip_prefix(root).map_err(|_| escapes())?;
-                cur.clear();
-                for c in rel.components().rev() {
-                    if let Component::Normal(c) = c {
-                        todo.push(c.to_string_lossy().into_owned());
-                    }
-                }
-            } else {
-                let t = target.to_string_lossy().into_owned();
-                todo.extend(t.split('/').rev().map(str::to_string));
+            let count = end - i;
+            if count > i {
+                return Err(escapes());
             }
+            parts.drain(i - count..end);
+            if parts.is_empty() {
+                parts.push(".".into());
+            }
+            i = 0;
             continue;
         }
-        cur.push(part);
+        let mut path = root.to_path_buf();
+        path.extend(&parts[..=i]);
+        let last = i == parts.len() - 1;
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            symlinks += 1;
+            if symlinks > MAX_SYMLINKS {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let target = std::fs::read_link(&path)?;
+            let target = target.to_string_lossy();
+            let (newparts, new_ends_in_slash) =
+                split_path_in_root(&target, &parts[..i], &parts[i + 1..])?;
+            if last && new_ends_in_slash {
+                ends_in_slash = true;
+            }
+            // Go restarts from the root if a component already walked
+            // changed; walking from the root again by path is the same.
+            if newparts.len() < i || parts[..i] != newparts[..i] {
+                i = 0;
+            }
+            parts = newparts;
+            continue;
+        }
+        if last {
+            if ends_in_slash && !meta.is_dir() {
+                return Err(not_dir());
+            }
+            return Ok(path);
+        }
+        if !meta.is_dir() {
+            return Err(not_dir());
+        }
+        i += 1;
     }
-    let mut path = root.to_path_buf();
-    path.extend(&cur);
-    Ok(path)
+}
+
+/// Go's `errPathEscapes`.
+fn escapes() -> std::io::Error {
+    std::io::Error::other("path escapes from parent")
+}
+
+/// Go's `splitPathInRoot` (Unix): the components of `s` between `prefix`
+/// and `suffix`, with "." components removed except at the end (and
+/// there too if a suffix follows), and whether `s` ends in a slash.  An
+/// absolute `s` escapes the root.
+fn split_path_in_root(
+    s: &str,
+    prefix: &[String],
+    suffix: &[String],
+) -> std::io::Result<(Vec<String>, bool)> {
+    if s.is_empty() {
+        return Err(std::io::Error::other("empty path"));
+    }
+    if s.starts_with('/') {
+        return Err(escapes());
+    }
+    let mut parts = prefix.to_vec();
+    let comps: Vec<&str> = s.split('/').filter(|c| !c.is_empty()).collect();
+    let ends_in_slash = s.ends_with('/');
+    for (k, c) in comps.iter().enumerate() {
+        if *c == "." && k + 1 < comps.len() {
+            continue;
+        }
+        parts.push(c.to_string());
+    }
+    if !suffix.is_empty() && parts.last().is_some_and(|p| p == ".") {
+        parts.pop();
+    }
+    parts.extend_from_slice(suffix);
+    Ok((parts, ends_in_slash))
 }
 
 /// Go's `CheckIncludeDir`: an error if `dir`, an include directory (see

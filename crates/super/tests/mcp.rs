@@ -57,6 +57,16 @@ impl Files {
         std::fs::write(inc.join("load.spq"), "op ld(): ( load t )\n").unwrap();
         std::os::unix::fs::symlink(p.join("data.sup"), inc.join("escape.spq")).unwrap();
         std::os::unix::fs::symlink("a.spq", inc.join("alias.spq")).unwrap();
+        // Absolute links inside the include directory, which Go's os.Root
+        // rejects, relative links, a loop and a dangling link.
+        std::os::unix::fs::symlink(inc.join("a.spq"), inc.join("abs.spq")).unwrap();
+        std::os::unix::fs::symlink(inc.join("sub"), inc.join("absdir")).unwrap();
+        std::os::unix::fs::symlink("../a.spq", inc.join("sub/up.spq")).unwrap();
+        std::os::unix::fs::symlink("sub", inc.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink("sub/", inc.join("dirslash")).unwrap();
+        std::os::unix::fs::symlink("loop.spq", inc.join("loop.spq")).unwrap();
+        std::os::unix::fs::symlink("nope.spq", inc.join("dangling.spq")).unwrap();
+        std::os::unix::fs::symlink("../../a.spq", inc.join("sub/out.spq")).unwrap();
         Files { dir }
     }
 
@@ -396,6 +406,102 @@ fn include_messages() -> Vec<String> {
         ("query", r#"{"query":"values 1","include":{"a":1}}"#),
         ("query", r#"{"query":"values 1","include":null}"#),
         ("query", r#"{"query":"values 1","include":7}"#),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","a.spq/"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","a.spq/."]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","a.spq//"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","a.spq/.."]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","a.spq/../a.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/."]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/./b.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub//b.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","./a.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/../a.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/b.spq/.."]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","abs.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","absdir/b.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/up.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","dirlink/b.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","dirlink/"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","dirslash"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","dirslash/b.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","loop.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","dangling.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/out.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","sub/nope/x.spq"]}"#,
+        ),
+        (
+            "query",
+            r#"{"query":"values inc(x)","include":["a.spq","a.spq/x"]}"#,
+        ),
     ];
     for (k, (name, args)) in calls.iter().enumerate() {
         m.push(call(100 + k as u32, name, args));
@@ -633,9 +739,16 @@ impl Drop for Server {
     }
 }
 
+/// Go's net/http `bufferBeforeChunkingSize`: a handler's response that's
+/// longer is sent chunked, and a shorter one with a Content-Length.
+const BUFFER_BEFORE_CHUNKING: usize = 2048;
+
 /// Sends one HTTP/1.1 request on a new connection and returns the
 /// response's status line, the headers compared (Content-Type, Allow,
-/// X-Content-Type-Options, Transfer-Encoding) and its body, unchunked.
+/// X-Content-Type-Options) and its body, unchunked.  Whether the body
+/// was chunked depends on its length, which depends on the server's
+/// version (in an initialize result), so it isn't compared between
+/// servers: it's checked against net/http's rule here instead.
 fn request(port: u16, method: &str, headers: &[(&str, &str)], body: &[u8]) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut req =
@@ -657,17 +770,20 @@ fn request(port: u16, method: &str, headers: &[(&str, &str)], body: &[u8]) -> St
     let mut lines = head.split("\r\n");
     let mut out = format!("{}\n", lines.next().unwrap());
     let mut chunked = false;
+    let mut content_length = None;
     for l in lines {
         let (k, v) = l.split_once(':').unwrap();
         let (k, v) = (k.to_ascii_lowercase(), v.trim());
-        if k == "transfer-encoding" && v == "chunked" {
-            chunked = true;
-        }
-        if matches!(
-            k.as_str(),
-            "content-type" | "allow" | "x-content-type-options" | "transfer-encoding"
-        ) {
-            out += &format!("{k}: {v}\n");
+        match k.as_str() {
+            "transfer-encoding" => {
+                assert_eq!(v, "chunked");
+                chunked = true;
+            }
+            "content-length" => content_length = Some(v.parse::<usize>().unwrap()),
+            "content-type" | "allow" | "x-content-type-options" => {
+                out += &format!("{k}: {v}\n");
+            }
+            _ => {}
         }
     }
     let mut body = buf[end + 4..].to_vec();
@@ -684,6 +800,17 @@ fn request(port: u16, method: &str, headers: &[(&str, &str)], body: &[u8]) -> St
             rest = &rest[i + 2 + n + 2..];
         }
         body = un;
+    }
+    // net/http's rule, for both servers: a body longer than its buffer
+    // is chunked, any other has its length.
+    assert_eq!(
+        chunked,
+        body.len() > BUFFER_BEFORE_CHUNKING,
+        "port {port}: {method} with a body of {} bytes: chunked {chunked}",
+        body.len()
+    );
+    if !chunked {
+        assert_eq!(content_length, Some(body.len()), "port {port}: {method}");
     }
     out.push('\n');
     out.push_str(&String::from_utf8_lossy(&body));
@@ -979,4 +1106,142 @@ fn cancel_pending_call() {
     assert!(lines[2].contains(r#"\"values\": 1"#), "{}", lines[2]);
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+/// A cancel of a request ID that two pending tool calls share cancels the
+/// later call (whose entry replaced the earlier one's), and the earlier
+/// call still responds: each call reads its own canceled flag, as Go's
+/// does.  Checked against Go too when `$SUPER` is set.
+#[test]
+fn cancel_with_duplicate_ids() {
+    let mut bins = vec![rust_super()];
+    bins.extend(go_super());
+    for bin in &bins {
+        let lines = duplicate_id_cancel(bin);
+        let mut ids: Vec<&str> = lines
+            .iter()
+            .map(|l| &l[..l.find(",\"result\"").unwrap()])
+            .collect();
+        // The create_table and ping responses may come in either order.
+        ids[..2].sort();
+        assert_eq!(
+            ids,
+            [
+                r#"{"jsonrpc":"2.0","id":0"#,
+                r#"{"jsonrpc":"2.0","id":9"#,
+                r#"{"jsonrpc":"2.0","id":1"#
+            ],
+            "{}: {lines:?}",
+            bin.display()
+        );
+        // The response is the load's, which committed.
+        assert!(
+            lines[2].contains(r#"\"values\": 1"#),
+            "{}: {}",
+            bin.display(),
+            lines[2]
+        );
+    }
+}
+
+/// Runs `bin db mcp` with a load from a FIFO and a query sharing request
+/// ID 1, then a cancel of ID 1, and returns its responses.
+fn duplicate_id_cancel(bin: &Path) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let lake = tmp.path().join("lake");
+    let st = Command::new(bin)
+        .args(["db", "init", "-q"])
+        .arg(&lake)
+        .env("HOME", tmp.path())
+        .env_remove("SUPER_DB")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let fifo = tmp.path().join("fifo");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(3) with a valid path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let mut child = Command::new(bin)
+        .args(["db", "mcp"])
+        .arg(&lake)
+        .env("HOME", tmp.path())
+        .env_remove("SUPER_DB")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let msgs = [
+        call(0, "create_table", r#"{"table":"t"}"#),
+        call(
+            1,
+            "load",
+            &format!(
+                r#"{{"table":"t","format":"line","path":{}}}"#,
+                q(&fifo.display().to_string())
+            ),
+        ),
+        call(1, "query", r#"{"query":"values 3"}"#),
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#.into(),
+        r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#.into(),
+    ];
+    // One write, as in the report that found the bug.
+    let mut input = msgs.join("\n");
+    input.push('\n');
+    stdin.write_all(input.as_bytes()).unwrap();
+    // The ping's response shows the cancel has been handled (messages
+    // are read in order) while the load blocks on the FIFO.
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+        assert!(
+            !line.is_empty(),
+            "{}: no ping response: {lines:?}",
+            bin.display()
+        );
+        let done = line.starts_with(r#"{"jsonrpc":"2.0","id":9,"#);
+        lines.push(line);
+        if done {
+            break;
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .unwrap()
+        .write_all(b"done\n")
+        .unwrap();
+    drop(stdin);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    lines.extend(rest.lines().map(|l| format!("{l}\n")));
+    assert!(child.wait().unwrap().success());
+    lines
+}
+
+/// A load of truncated data reports the values read before the error
+/// (Go reports only the values of the reader's batches before the one
+/// that failed; see port/DIVERGENCES.md).
+#[test]
+fn truncated_load_counts_values_read() {
+    let msgs = [
+        call(1, "create_table", r#"{"table":"t"}"#),
+        call(2, "load", r#"{"table":"t","data":"{a:1}\n{a:2}\n{a:"}"#),
+        call(3, "load", r#"{"table":"t","data":"{\"a\":1}\n{\"a\":"}"#),
+        call(4, "query", r#"{"query":"from t | count()"}"#),
+    ];
+    let (lines, stderr) = run_stdio(&rust_super(), &[], &msgs);
+    assert_eq!(stderr, "");
+    let text = |i: usize| lines[i].split("\"text\":").nth(1).unwrap().to_string();
+    assert!(
+        text(1).starts_with(r#""load: unexpected end of data after 2 values (is the data truncated or not in format \"auto\"?)""#),
+        "{}",
+        lines[1]
+    );
+    assert!(text(2).contains("after 1 value "), "{}", lines[2]);
+    // Nothing was committed.
+    assert!(text(3).starts_with(r#""0""#), "{}", lines[3]);
 }

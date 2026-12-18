@@ -4349,3 +4349,21 @@ differences.
   a string literal) sees U+FFFD in Rust.
 - Why: the Rust compiler takes `&str` source.
 - Where: `crates/superdb-service/src/mcp/include.rs` (`read_in_root`).
+
+## mcp: a truncated load's "after N values" counts the values before the error
+
+- What: the load tool's error for data that ends mid-value ("load:
+  unexpected end of data after N values ...") counts the values read
+  before the error.  For `{a:1}\n{a:2}\n{a:`, Rust says "after 2 values"
+  and Go "after 0 values".  Go counts the values of the batches its
+  reader returned, and its readers drop the batch (up to 100 values or
+  512 KiB) that the error is in, so Go's N is the values of the batches
+  before it.  Nothing is committed in either.
+- Why: it follows from "runtime: a SUP read error discards its batch's
+  earlier values" (and the same for jsonio): Rust's readers return the
+  values before an error, so the counting puller can't tell which of
+  them Go would have dropped without re-creating Go's batch boundaries,
+  which would only make the count less accurate.
+- Where: `crates/superdb-service/src/mcp/tools.rs` (`CountingPuller`);
+  Go's `countingPuller` in `service/mcp/tools.go`; test
+  `truncated_load_counts_values_read` in `crates/super/tests/mcp.rs`.

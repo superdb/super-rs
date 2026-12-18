@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use crossbeam_channel::{bounded, select, unbounded};
 use superdb_runtime::context::Context;
@@ -20,8 +21,10 @@ enum Input {
 /// A pending tool call (Go's `call`).
 struct Call {
     ctx: Arc<Context>,
-    /// Canceled by a notifications/cancelled from the client.
-    canceled: bool,
+    /// Canceled by a notifications/cancelled from the client.  The call
+    /// holds its own flag, as Go's call does, since a later call with the
+    /// same request ID replaces this one in [`Shared::calls`].
+    canceled: Arc<AtomicBool>,
 }
 
 /// The state shared with the worker thread (Go's `stdio`).
@@ -34,6 +37,10 @@ struct Shared {
     out: Mutex<Box<dyn Write + Send>>,
     /// Pending tool calls by request ID.
     calls: Mutex<HashMap<Vec<u8>, Call>>,
+    /// The contexts of all pending tool calls, which a canceled transport
+    /// cancels (Go's child contexts), including calls whose entries in
+    /// `calls` a call with the same ID replaced.
+    live: Mutex<Vec<Weak<Context>>>,
 }
 
 /// The error of a transport whose context was canceled (Go's
@@ -62,6 +69,7 @@ pub fn serve(
         ctx: ctx.clone(),
         out: Mutex::new(Box::new(w)),
         calls: Mutex::new(HashMap::new()),
+        live: Mutex::new(Vec::new()),
     });
     // The reader runs on its own thread so a canceled context ends the
     // transport while a read blocks.  (The thread is left blocked in its
@@ -127,8 +135,10 @@ pub fn serve(
     if result.is_err() {
         // A canceled transport cancels its pending tool calls (Go's
         // child contexts).
-        for c in shared.calls.lock().unwrap().values() {
-            c.ctx.cancel();
+        for c in shared.live.lock().unwrap().iter() {
+            if let Some(ctx) = c.upgrade() {
+                ctx.cancel();
+            }
         }
     }
     // Finish pending tool calls before returning.
@@ -176,11 +186,17 @@ fn enqueue(
     if shared.ctx.err().is_err() {
         ctx.cancel();
     }
+    {
+        let mut live = shared.live.lock().unwrap();
+        live.retain(|c| c.strong_count() > 0);
+        live.push(Arc::downgrade(&ctx));
+    }
+    let canceled = Arc::new(AtomicBool::new(false));
     shared.calls.lock().unwrap().insert(
         id.clone(),
         Call {
             ctx: ctx.clone(),
-            canceled: false,
+            canceled: canceled.clone(),
         },
     );
     let s = shared.clone();
@@ -189,10 +205,12 @@ fn enqueue(
         ctx.cancel();
         let canceled = {
             let mut calls = s.calls.lock().unwrap();
-            // Go deletes the call by its ID, even if a later call with
-            // the same ID replaced it.
-            calls.remove(&id).is_some_and(|c| c.canceled)
+            // Go deletes the entry of the call's ID, even if a later call
+            // with the same ID replaced it, and reads the call's own flag.
+            calls.remove(&id);
+            canceled.load(Ordering::SeqCst)
         };
+        drop(ctx);
         // The spec says not to respond to a canceled request.
         if !canceled && let Some(resp) = resp {
             write(&s, &resp);
@@ -213,8 +231,8 @@ fn cancel(shared: &Shared, params: Option<&[u8]>) {
         return;
     };
     let key = p.raw(0).unwrap_or_default();
-    if let Some(c) = shared.calls.lock().unwrap().get_mut(key) {
-        c.canceled = true;
+    if let Some(c) = shared.calls.lock().unwrap().get(key) {
+        c.canceled.store(true, Ordering::SeqCst);
         c.ctx.cancel();
     }
 }
