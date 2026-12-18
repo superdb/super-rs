@@ -1750,6 +1750,7 @@ service/ztests/load.yaml  62e17ecc
 service/ztests/log.yaml  bbb19c82
 service/ztests/ls-pools.yaml  8109711b
 service/ztests/ls-segments.yaml  7664d7ab
+service/ztests/mcp-auth.yaml  51f62300
 service/ztests/mcp-disabled.yaml  14fccb89
 service/ztests/mcp-include.yaml  02f67ac4
 service/ztests/mcp-readonly.yaml  b7b5712c
