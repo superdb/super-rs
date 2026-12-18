@@ -382,7 +382,7 @@ const CASES: &[Case] = &[
     unsupported("o-http-opaque", &["-s", "-o", "http:x", "a.sup"]),
     unsupported("split-s3", &["-s", "-split", "s3:/b/d", "a.sup"]),
     unsupported("in-s3-rooted", &["-s", "s3:/b/x"]),
-    unsupported("in-http-opaque", &["-s", "http:x"]),
+    case("in-http-opaque", &["-s", "http:x"]),
     case(
         "o-stdio-stderr-opaque",
         &["-s", "-o", "stdio:stderr", "a.sup"],

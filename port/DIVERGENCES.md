@@ -4792,3 +4792,68 @@ differences.
   Go's `bsup/seekable.go`.  Tests: `filtered_super_frames_in_file_order`
   in `crates/superdb-vector/tests/loader.rs`, and
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
+
+## HTTP inputs: the reason phrase of an error status
+
+- What: Go's error for an HTTP input whose response has an error status
+  has the reason phrase the server sent (`404 File not found` from
+  Python's `http.server`); Rust's has the standard one for the code
+  (`404 Not Found`), or the code alone for a code without one.
+- Why: ureq doesn't keep the reason phrase.  The status code is the
+  same.
+- Where: `crates/superdb-runtime/src/http.rs` (`response`); Go's
+  `resp.Status` in `pkg/storage/http.go` and `runtime/exec/environment.go`
+  (`OpenHTTP`).  Repro: `python3 -m http.server` and
+  `super http://127.0.0.1:8000/nosuch`.
+
+## HTTP inputs: the request's User-Agent and connection errors
+
+- What: Rust's requests for HTTP inputs and `from` with HTTP options
+  send ureq's `User-Agent` (`ureq/3.x`) where Go sends
+  `Go-http-client/1.1`.  A request that gets no response fails with the
+  cause in ureq's words, or Go's errno text for a system error:
+  `Get "http://127.0.0.1:1/x": connection refused` where Go says
+  `Get "http://127.0.0.1:1/x": dial tcp 127.0.0.1:1: connect: connection refused`
+  (as in "client: the text of a connection error").
+- Why: the HTTP client.  Every other header Go sends is matched (no
+  `Accept`, `Accept-Encoding: gzip`, `Content-Length: 0` on a POST, PUT
+  or PATCH without a body, basic auth from a URL's user information,
+  `Referer` after a redirect), and redirects follow Go's rules (method,
+  body, sensitive and body headers, 10 requests at most); see the module
+  comment.  `crates/super/tests/robot_http.rs` checks them against Go.
+- Where: `crates/superdb-runtime/src/http.rs`.
+
+## HTTP options: header names in any case
+
+- What: Go sends the headers of `from ... (headers {...})` with their
+  field names as given, so a name that isn't in Go's canonical form
+  (`authorization`, `host`, `content-length`) escapes Go's checks of the
+  canonical one: Go sends `authorization` beside the basic auth of a
+  URL's user information, and sends `host` and `content-length` fields
+  as headers (a second Host header, a wrong length).  Rust compares
+  names without regard to case, so `host`, `content-length`,
+  `transfer-encoding` and `trailer` are dropped as Go drops `Host` and
+  the rest, and an `authorization` field stops basic auth.
+- Why: Go's behavior sends malformed requests; Rust's is what the
+  canonical names do in Go.
+- Where: `crates/superdb-runtime/src/http.rs` (`is_excluded`,
+  `header_value`); Go's `http.Header.Write` and `reqWriteExcludeHeader`.
+
+## HTTP inputs: TLS roots, proxies and cancellation
+
+- What: HTTPS inputs trust the Mozilla roots built into ureq
+  (webpki-roots), not the system's roots or `SSL_CERT_FILE` as Go does.
+  The proxy is chosen as Go chooses it (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `NO_PROXY`, never for loopback hosts; see `http/proxy.rs`), but ureq
+  reaches an http URL through an HTTP proxy with a CONNECT tunnel where
+  Go sends the request to the proxy with the absolute URL, and the
+  errors of a proxy that can't be reached read as ureq's (`connection
+  refused` where Go says `proxyconnect tcp: dial tcp ...`).  A request in
+  flight isn't interrupted when its query is canceled (Go's request has
+  the query's context), so a cancel takes effect when the response
+  arrives.
+- Why: ureq, the client the repo uses (P4-PLAN.md decision 2), as
+  `superdb-client` does.
+- Where: `crates/superdb-runtime/src/http.rs` (`agent`) and
+  `crates/superdb-runtime/src/http/proxy.rs`.  `proxies_match_go` in
+  `crates/super/tests/robot_http.rs` checks the choice against Go.

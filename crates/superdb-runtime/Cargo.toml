@@ -22,6 +22,9 @@ superdb-dag = { path = "../superdb-dag" }
 superdb-regexp = { path = "../superdb-regexp" }
 superdb-sio = { path = "../superdb-sio" }
 superdb-vector = { path = "../superdb-vector" }
+# HTTP and HTTPS inputs (P4-PLAN.md, decision 2: the client the repo
+# already uses; synchronous, no async runtime).
+ureq = "3"
 # The uuid function.
 uuid = { version = "1", features = ["v7"] }
 

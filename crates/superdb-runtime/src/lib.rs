@@ -43,6 +43,7 @@ pub mod context;
 pub mod error;
 pub mod exec;
 pub mod expr;
+pub mod http;
 pub mod op;
 pub mod projection;
 pub mod rungen;

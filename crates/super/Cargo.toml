@@ -38,6 +38,8 @@ yaml-rust2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+# Gzipped responses of the HTTP test server (tests/robot_http.rs).
+flate2 = "1"
 libc = "0.2"
 superdb-testutil = { path = "../superdb-testutil" }
 tempfile = "3"
