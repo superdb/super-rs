@@ -4697,7 +4697,7 @@ differences.
   in zonemap.rs, and `pruning_cases` and `pruning_matches_full_scan` in
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
 
-## optimizer: an unordered scan changes the results of head, tail, uniq and sort (Go bug, fixed in Rust)
+## optimizer: an unordered scan changes the results of head, tail, uniq, distinct and sort (Go bug, fixed in Rust)
 
 - What: a scan whose values the query needs in no particular order is
   "unordered".  When the root vector of a BSUP column frame is dynamic

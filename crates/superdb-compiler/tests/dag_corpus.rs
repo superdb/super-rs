@@ -358,7 +358,7 @@ fn compare(
 
 /// The DIVERGENCES.md section of the scans Rust reads in order and Go
 /// doesn't.
-const UNORDERED: &str = "optimizer: an unordered scan changes the results of head, tail, uniq and sort (Go bug, fixed in Rust)";
+const UNORDERED: &str = "optimizer: an unordered scan changes the results of head, tail, uniq, distinct and sort (Go bug, fixed in Rust)";
 
 /// The tails of the semantic pass's errors for what isn't ported yet: an
 /// expression its local interpreter can't evaluate at compile time.
