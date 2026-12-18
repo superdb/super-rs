@@ -473,3 +473,35 @@ fn cli_interrupt_kills_tests() {
         .collect();
     assert!(left.is_empty(), "temp dirs left behind: {left:?}");
 }
+
+/// Without rustfs, --check counts a pass-listed test that needs S3 as not
+/// run, not as passed, and doesn't fail for it.
+#[test]
+fn cli_check_without_rustfs() {
+    let cli = Cli::with_tree_copy();
+    fs::write(
+        cli.tree.join("ztests/s3.yaml"),
+        "script: |\n  source s3.sh\n  echo ok\ninputs:\n  - name: s3.sh\n    data: \"\"\noutputs:\n  - name: stdout\n    data: |\n      ok\n",
+    )
+    .unwrap();
+    let cases = runner::load(&cli.tree).unwrap();
+    let mut pass = String::new();
+    for id in ["ztests/pass.yaml", "ztests/s3.yaml"] {
+        let case = cases.iter().find(|c| c.id == id).unwrap();
+        pass.push_str(&format!("{id}  {}\n", runner::test_hash(case).unwrap()));
+    }
+    fs::write(cli.pass_list(), pass).unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let out = cli
+        .command(&["--check"])
+        .env("RUSTFS", empty.path().join("none"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("1 tests not run: needs rustfs"), "{stdout}");
+    assert!(
+        stdout.contains("check: 1 pass-listed tests passed; 1 not run"),
+        "{stdout}"
+    );
+}

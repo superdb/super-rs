@@ -3,16 +3,19 @@
 //!
 //! # Configuration
 //!
-//! As Go's, from the environment: `AWS_ACCESS_KEY_ID`,
-//! `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` and
-//! `AWS_ENDPOINT_URL_S3` (a server other than AWS, such as rustfs or
-//! MinIO, addressed path-style), and otherwise the shared AWS files:
+//! From the variables Go's SDK (v1) and `s3io` read, and no others:
+//! `AWS_ACCESS_KEY_ID` (or `AWS_ACCESS_KEY`), `AWS_SECRET_ACCESS_KEY` (or
+//! `AWS_SECRET_KEY`), `AWS_SESSION_TOKEN`, `AWS_REGION` (or
+//! `AWS_DEFAULT_REGION`), `AWS_ENDPOINT_URL_S3` (a server other than AWS,
+//! such as rustfs or MinIO, addressed path-style), the container and web
+//! identity credential variables, and otherwise the shared AWS files:
 //! credentials from `~/.aws/credentials` and the region from
 //! `~/.aws/config` (`AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` and
-//! `AWS_PROFILE` move them), and the instance, container and web identity
-//! credentials that `object_store` gets.  Go's SDK reads a few more
-//! settings from the shared files (SSO, `credential_process`, assumed
-//! roles), which this doesn't (port/DIVERGENCES.md).
+//! `AWS_PROFILE` move them), and then the instance's credentials.  (The
+//! other `AWS_*` variables `object_store` knows, such as
+//! `AWS_ENDPOINT_URL`, are ignored, as Go ignores them.)  Go's SDK reads
+//! a few more settings from the shared files (SSO, `credential_process`,
+//! assumed roles), which this doesn't (port/DIVERGENCES.md).
 //!
 //! # Concurrency
 //!
@@ -33,6 +36,13 @@
 //!   is closed, and leaves the upload open if it never is.
 //! * `list` returns names sorted, as the [`Engine`] trait asks (S3 lists
 //!   keys in order, then common prefixes; Go appends the prefixes last).
+//! * `object_store` can't address every key: keys with an empty, `.` or
+//!   `..` segment (`a//b`, `a/./b`), a trailing `/`, or a control
+//!   character are refused (Go passes any key through).
+//! * A read whose connection fails mid-object resumes from where it got
+//!   to, as Go's does on a connection reset, but only from the same
+//!   version of the object (`If-Match` its ETag): an object replaced
+//!   meanwhile fails the read.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -84,6 +94,8 @@ pub struct S3Config {
     pub access_key: Option<(String, String)>,
     /// `AWS_REGION`.
     pub region: Option<String>,
+    /// How `object_store` retries requests (for tests).
+    pub retry: Option<object_store::RetryConfig>,
 }
 
 impl S3Engine {
@@ -100,8 +112,30 @@ impl S3Engine {
         }
     }
 
-    /// The store for `uri`'s bucket and `uri`'s key in it.
-    fn locate(&self, uri: &Uri) -> Result<(Arc<AmazonS3>, Path)> {
+    /// The store for `uri`'s bucket and the path of the object `uri` names
+    /// in it.  `op` is the S3 operation Go's SDK would name in its error
+    /// for an empty key.
+    fn locate(&self, uri: &Uri, op: &str) -> Result<(Arc<AmazonS3>, Path)> {
+        let (store, key) = self.bucket(uri)?;
+        if key.is_empty() {
+            // Go's SDK refuses the request.
+            return Err(Error::other(format!(
+                "InvalidParameter: 1 validation error(s) found.\n- minimum field size of 1, {op}Input.Key.\n"
+            )));
+        }
+        Ok((store, object_path(uri, &key)?))
+    }
+
+    /// The store for `uri`'s bucket and the path of the prefix `uri`
+    /// names in it, which may be the bucket's root.
+    fn locate_prefix(&self, uri: &Uri) -> Result<(Arc<AmazonS3>, Path)> {
+        let (store, key) = self.bucket(uri)?;
+        Ok((store, object_path(uri, key.trim_end_matches('/'))?))
+    }
+
+    /// The store for `uri`'s bucket and `uri`'s key in it, as Go's
+    /// `parsePath` takes it: the path without its leading slash.
+    fn bucket(&self, uri: &Uri) -> Result<(Arc<AmazonS3>, String)> {
         let Uri::Remote(r) = uri else {
             return Err(Error::other(format!(
                 "{uri}: path is not a valid s3 location"
@@ -127,27 +161,66 @@ impl S3Engine {
                 s
             }
         };
-        Ok((store, key_path(&r.path())))
+        let path = r.path();
+        let key = path.strip_prefix('/').unwrap_or(&path);
+        Ok((store, key.to_string()))
     }
 }
 
-/// The object_store path of an S3 key, given as a URI's path (with a
-/// leading slash).
-fn key_path(path: &str) -> Path {
-    let key = path.trim_matches('/');
-    Path::parse(key).unwrap_or_else(|_| Path::from(key))
+/// The object_store path of the S3 key `key`, which must be one
+/// object_store can address as it is.
+fn object_path(uri: &Uri, key: &str) -> Result<Path> {
+    match Path::parse(key) {
+        Ok(p) if p.as_ref() == key => Ok(p),
+        _ => Err(Error::other(format!(
+            "{uri}: S3 key not supported: a key with an empty, \".\" or \"..\" segment, a trailing \"/\" or a control character"
+        ))),
+    }
 }
 
 /// The builder of the store for `bucket`, from `config`, the environment
 /// and the shared AWS files.
 fn builder(bucket: &str, config: &S3Config) -> AmazonS3Builder {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    // Go's SDK's variables (aws/session/env_config.go, with shared config
+    // enabled as s3io enables it), not object_store's from_env, which
+    // takes every AWS_* variable it knows (AWS_ENDPOINT_URL, AWS_ALLOW_HTTP
+    // and so on).
+    use object_store::aws::AmazonS3ConfigKey as Key;
+    let mut b = AmazonS3Builder::new().with_bucket_name(bucket);
+    for (key, vars) in [
+        (
+            Key::AccessKeyId,
+            &["AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY"][..],
+        ),
+        (
+            Key::SecretAccessKey,
+            &["AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY"],
+        ),
+        (Key::Token, &["AWS_SESSION_TOKEN"]),
+        (Key::Region, &["AWS_REGION", "AWS_DEFAULT_REGION"]),
+        (Key::S3Endpoint, &["AWS_ENDPOINT_URL_S3"]),
+        (
+            Key::ContainerCredentialsRelativeUri,
+            &["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"],
+        ),
+        (
+            Key::ContainerCredentialsFullUri,
+            &["AWS_CONTAINER_CREDENTIALS_FULL_URI"],
+        ),
+        (Key::WebIdentityTokenFile, &["AWS_WEB_IDENTITY_TOKEN_FILE"]),
+        (Key::RoleArn, &["AWS_ROLE_ARN"]),
+        (Key::RoleSessionName, &["AWS_ROLE_SESSION_NAME"]),
+    ] {
+        if let Some(v) = vars.iter().find_map(|v| env(v)) {
+            b = b.with_config(key, v);
+        }
+    }
     let profile = env("AWS_PROFILE")
         .or_else(|| env("AWS_DEFAULT_PROFILE"))
         .unwrap_or_else(|| "default".to_string());
     let home = || std::env::var_os("HOME").map(PathBuf::from);
-    if env("AWS_ACCESS_KEY_ID").is_none() {
+    if env("AWS_ACCESS_KEY_ID").is_none() && env("AWS_ACCESS_KEY").is_none() {
         let file = env("AWS_SHARED_CREDENTIALS_FILE")
             .map(PathBuf::from)
             .or_else(|| home().map(|h| h.join(".aws/credentials")));
@@ -188,6 +261,9 @@ fn builder(bucket: &str, config: &S3Config) -> AmazonS3Builder {
     }
     if let Some(r) = &config.region {
         b = b.with_region(r);
+    }
+    if let Some(r) = &config.retry {
+        b = b.with_retry(r.clone());
     }
     let endpoint = config
         .endpoint
@@ -280,9 +356,19 @@ fn s3_error(e: object_store::Error) -> Error {
         object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
             Error::new(ErrorKind::Exists, "file exists")
         }
+        // The instance's credentials are the last place object_store looks,
+        // as Go's SDK does; failing there is having none.
+        e if e.to_string().contains(IMDS) => Error::other(NO_CREDENTIALS),
         e => Error::other(e.to_string()),
     }
 }
+
+/// The address of the instance metadata service, whose failure in an
+/// error means no credentials were found.
+const IMDS: &str = "169.254.169.254";
+
+/// Go's SDK's error when it finds no credentials.
+const NO_CREDENTIALS: &str = "NoCredentialProviders: no valid providers in chain. Deprecated.\n\tFor verbose messaging see aws.Config.CredentialsChainVerboseErrors";
 
 fn io_err(e: Error) -> io::Error {
     let kind = match e.kind() {
@@ -294,7 +380,7 @@ fn io_err(e: Error) -> io::Error {
 
 impl Engine for S3Engine {
     fn get(&self, uri: &Uri) -> Result<Box<dyn Reader>> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate(uri, "HeadObject")?;
         // Go's NewReader stats the object first, so a missing object fails
         // here rather than on the first read.
         let meta = {
@@ -305,14 +391,16 @@ impl Engine for S3Engine {
             store,
             path,
             size: meta.size,
+            etag: Mutex::new(None),
             pos: 0,
+            resumed_at: None,
             body: None,
             chunk: Bytes::new(),
         }))
     }
 
     fn put(&self, uri: &Uri) -> Result<Box<dyn Writer>> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate(uri, "PutObject")?;
         Ok(Box::new(S3Writer {
             store,
             path,
@@ -324,7 +412,7 @@ impl Engine for S3Engine {
     }
 
     fn put_if_not_exists(&self, uri: &Uri, data: &[u8]) -> Result<()> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate(uri, "PutObject")?;
         let payload = PutPayload::from(Bytes::copy_from_slice(data));
         let opts = PutOptions::from(PutMode::Create);
         run(async move { store.put_opts(&path, payload, opts).await })
@@ -333,7 +421,7 @@ impl Engine for S3Engine {
     }
 
     fn delete(&self, uri: &Uri) -> Result<()> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate(uri, "HeadObject")?;
         run(async move {
             // S3 deletes a missing key without complaint; Go heads it
             // first to report it missing.
@@ -344,13 +432,16 @@ impl Engine for S3Engine {
     }
 
     fn delete_by_prefix(&self, uri: &Uri) -> Result<()> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate_prefix(uri)?;
         run(async move {
             // The key itself, as the file engine removes a file, and then
-            // every key under it.
-            match store.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e),
+            // every key under it (every key in the bucket, at its root, as
+            // Go's).
+            if !path.as_ref().is_empty() {
+                match store.delete(&path).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => return Err(e),
+                }
             }
             let prefix = (!path.as_ref().is_empty()).then_some(&path);
             let locations = store.list(prefix).map(|m| m.map(|m| m.location)).boxed();
@@ -367,7 +458,7 @@ impl Engine for S3Engine {
     }
 
     fn exists(&self, uri: &Uri) -> Result<bool> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate(uri, "HeadObject")?;
         match run(async move { store.head(&path).await }) {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -376,14 +467,14 @@ impl Engine for S3Engine {
     }
 
     fn size(&self, uri: &Uri) -> Result<u64> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate(uri, "HeadObject")?;
         run(async move { store.head(&path).await })
             .map(|m| m.size)
             .map_err(s3_error)
     }
 
     fn list(&self, uri: &Uri) -> Result<Vec<Info>> {
-        let (store, path) = self.locate(uri)?;
+        let (store, path) = self.locate_prefix(uri)?;
         let res = run(async move {
             let prefix = (!path.as_ref().is_empty()).then_some(&path);
             store.list_with_delimiter(prefix).await
@@ -409,49 +500,90 @@ impl Engine for S3Engine {
 
 /// An object open for reading (Go's `s3io.Reader`).  Reads stream the
 /// object from the read position with one request, which a seek ends;
-/// `read_at` makes a ranged request of its own.
+/// `read_at` makes a ranged request of its own.  Once a response has
+/// named the object's version (its ETag), every later request is for that
+/// version (`If-Match`).  (Not `get`'s HEAD's: a small object such as a
+/// journal's `HEAD` is rewritten all the time, and a reader takes the
+/// version its first read finds, as Go's.)
 struct S3Reader {
     store: Arc<AmazonS3>,
     path: Path,
     size: u64,
+    /// The version read, once a response has named it.
+    etag: Mutex<Option<String>>,
     pos: u64,
+    /// The position the streaming request last resumed from, after its
+    /// connection failed.
+    resumed_at: Option<u64>,
     /// The chunks of the streaming request, if one is open.
-    body: Option<crossbeam_channel::Receiver<object_store::Result<Bytes>>>,
+    body: Option<tokio::sync::mpsc::Receiver<Chunk>>,
     /// What's left of the chunk being read.
     chunk: Bytes,
 }
 
+/// What a streaming request delivers.
+enum Chunk {
+    /// The object's ETag, first, if the response has one.
+    Version(String),
+    Data(Bytes),
+    /// The request failed.
+    Refused(object_store::Error),
+    /// The response failed partway (after object_store's own retries).
+    Broken(object_store::Error),
+}
+
 impl S3Reader {
+    fn options(&self, range: GetRange) -> GetOptions {
+        GetOptions {
+            range: Some(range),
+            if_match: self.etag.lock().unwrap().clone(),
+            ..Default::default()
+        }
+    }
+
     /// Starts streaming the object from the read position.  A task pumps
     /// the response into a bounded channel; dropping the channel's
     /// receiver ends the task and the request.
-    fn start(&mut self) -> crossbeam_channel::Receiver<object_store::Result<Bytes>> {
-        let (tx, rx) = crossbeam_channel::bounded(READ_AHEAD);
-        let (store, path, pos) = (self.store.clone(), self.path.clone(), self.pos);
+    fn start(&mut self) -> tokio::sync::mpsc::Receiver<Chunk> {
+        let (tx, rx) = tokio::sync::mpsc::channel(READ_AHEAD);
+        let (store, path) = (self.store.clone(), self.path.clone());
+        let opts = self.options(GetRange::Offset(self.pos));
         runtime().spawn(async move {
-            let opts = GetOptions {
-                range: Some(GetRange::Offset(pos)),
-                ..Default::default()
-            };
             let mut stream = match store.get_opts(&path, opts).await {
-                Ok(r) => r.into_stream(),
+                Ok(r) => {
+                    if let Some(etag) = r.meta.e_tag.clone()
+                        && tx.send(Chunk::Version(etag)).await.is_err()
+                    {
+                        return;
+                    }
+                    r.into_stream()
+                }
                 Err(e) => {
-                    let _ = tx.send(Err(e));
+                    let _ = tx.send(Chunk::Refused(e)).await;
                     return;
                 }
             };
             while let Some(chunk) = stream.next().await {
-                let failed = chunk.is_err();
-                // The channel is bounded, so wait for room off the
-                // runtime's threads.
-                let tx = tx.clone();
-                let sent = tokio::task::spawn_blocking(move || tx.send(chunk).is_ok()).await;
-                if failed || !matches!(sent, Ok(true)) {
+                let (chunk, more) = match chunk {
+                    Ok(b) => (Chunk::Data(b), true),
+                    Err(e) => (Chunk::Broken(e), false),
+                };
+                if tx.send(chunk).await.is_err() || !more {
                     return;
                 }
             }
         });
         rx
+    }
+
+    /// The error of a failed request: a changed object, or the request's.
+    fn refused(&self, e: object_store::Error) -> io::Error {
+        match e {
+            object_store::Error::Precondition { .. } => {
+                io::Error::other(format!("{}: object changed while it was read", self.path))
+            }
+            e => io_err(s3_error(e)),
+        }
     }
 }
 
@@ -467,26 +599,36 @@ impl Read for S3Reader {
             if self.body.is_none() {
                 self.body = Some(self.start());
             }
-            let rx = self.body.as_ref().expect("body was just started");
-            match rx.recv() {
-                Ok(Ok(c)) => self.chunk = c,
-                Ok(Err(e)) => {
-                    self.body = None;
-                    return Err(io_err(s3_error(e)));
+            let rx = self.body.as_mut().expect("body was just started");
+            // Not the receiver's blocking_recv, which panics on a thread
+            // of another runtime (a task of the service).
+            let broken = match futures::executor::block_on(rx.recv()) {
+                Some(Chunk::Version(etag)) => {
+                    *self.etag.lock().unwrap() = Some(etag);
+                    continue;
                 }
-                Err(_) => {
-                    // The response ended before the object did (the object
-                    // shrank or the connection closed): ask again from here.
-                    self.body = None;
-                    if self.pos >= self.size {
-                        return Ok(0);
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!("{}: unexpected end of object", self.path),
-                    ));
+                Some(Chunk::Data(c)) => {
+                    self.chunk = c;
+                    continue;
                 }
+                Some(Chunk::Refused(e)) => {
+                    self.body = None;
+                    return Err(self.refused(e));
+                }
+                Some(Chunk::Broken(e)) => io_err(s3_error(e)),
+                None => io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("{}: unexpected end of object", self.path),
+                ),
+            };
+            // The response ended before the object did.  Ask again from
+            // here, as Go's reader does after a connection reset, unless
+            // the last try made no progress.
+            self.body = None;
+            if self.resumed_at == Some(self.pos) {
+                return Err(broken);
             }
+            self.resumed_at = Some(self.pos);
         }
         let n = buf.len().min(self.chunk.len());
         buf[..n].copy_from_slice(&self.chunk[..n]);
@@ -503,8 +645,16 @@ impl Reader for S3Reader {
         }
         let end = self.size.min(offset + buf.len() as u64);
         let (store, path) = (self.store.clone(), self.path.clone());
-        let b = run(async move { store.get_range(&path, offset..end).await })
-            .map_err(|e| io_err(s3_error(e)))?;
+        let opts = self.options(GetRange::Bounded(offset..end));
+        let (etag, b) = run(async move {
+            let r = store.get_opts(&path, opts).await?;
+            let etag = r.meta.e_tag.clone();
+            Ok::<_, object_store::Error>((etag, r.bytes().await?))
+        })
+        .map_err(|e| self.refused(e))?;
+        if let Some(etag) = etag {
+            self.etag.lock().unwrap().get_or_insert(etag);
+        }
         let n = b.len().min(buf.len());
         buf[..n].copy_from_slice(&b[..n]);
         Ok(n)

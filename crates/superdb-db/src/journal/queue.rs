@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use superdb::Value;
 
 use super::codec;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::storage::{self, Engine, Uri};
 
 /// The extension of the journal's files.
@@ -93,9 +93,38 @@ impl Queue {
         &self.engine
     }
 
-    /// The position in `HEAD` (Go's `ReadHead`).
+    /// The last entry's position (Go's `ReadHead`): the one in `HEAD`, or
+    /// past it if the entries after it exist, in which case `HEAD` is
+    /// rewritten.
+    ///
+    /// `HEAD` lags the entries when a writer stops between writing an
+    /// entry and `HEAD` (a crash, or a failed write of `HEAD`).  Go reads
+    /// `HEAD` only (its `XXX` in `ReadHead` asks for this probe), so a
+    /// lagging `HEAD` makes every later commit lose its position forever;
+    /// see port/DIVERGENCES.md.
+    ///
+    /// `HEAD` can also go back: a writer or reader whose write of it is
+    /// slow can land an older position after a newer one.  The entries
+    /// below the tail can be gone, so the probe starts no lower than the
+    /// entry before the tail, which `TAIL` (written under the tail lock,
+    /// and never a hint) gives.
     pub fn read_head(&self) -> Result<Id> {
-        Ok(read_id(&*self.engine, &self.head_path)?.0)
+        let read = read_id(&*self.engine, &self.head_path)?.0;
+        let floor = match self.read_tail() {
+            Ok((tail, _)) => tail.saturating_sub(1),
+            // A journal being made has HEAD before TAIL.
+            Err(e) if e.is_not_exist() => NIL,
+            Err(e) => return Err(e),
+        };
+        let mut head = read.max(floor);
+        while head < Id::MAX && self.engine.exists(&self.uri(head + 1))? {
+            head += 1;
+        }
+        if head != read {
+            // A hint: the next reader probes again if this fails.
+            let _ = self.write_head(head);
+        }
+        Ok(head)
     }
 
     fn write_head(&self, id: Id) -> Result<()> {
@@ -150,7 +179,17 @@ impl Queue {
     /// Every Rust engine's put-if-not-exists is exclusive, so there's no
     /// fallback.
     ///
+    /// The entry is written with [`storage::put_once`]: a retried write
+    /// that finds an entry holding exactly `b` takes it for its own (see
+    /// [`super::Action::encode_entry`] on when another writer's entry can
+    /// be the same).  An error
+    /// that leaves it unknown whether the entry landed is
+    /// [`ErrorKind::Uncertain`].  Once the entry is written the commit
+    /// has happened, so a failure to write `HEAD`, a hint that
+    /// [`Queue::read_head`] corrects, is ignored.
+    ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
+    /// [`ErrorKind::Uncertain`]: crate::ErrorKind::Uncertain
     pub fn commit_at(&self, at: Id, b: &[u8]) -> Result<()> {
         let next = at.checked_add(1).ok_or_else(|| {
             Error::other(format!(
@@ -158,8 +197,13 @@ impl Queue {
                 self.path
             ))
         })?;
-        self.engine.put_if_not_exists(&self.uri(next), b)?;
-        self.write_head(next)
+        match storage::put_once(&*self.engine, &self.uri(next), b) {
+            Ok(()) => {}
+            Err(e) if e.is_exists() => return Err(e),
+            Err(e) => return Err(Error::new(ErrorKind::Uncertain, e.message())),
+        }
+        let _ = self.write_head(next);
+        Ok(())
     }
 
     /// A reader of the entries from `tail` to `head`, concatenated (Go's
@@ -242,8 +286,13 @@ impl Queue {
     /// [`ErrorKind::Exists`] if another holds it.
     ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
+    ///
+    /// The lock file holds a nonce, where Go's is empty, so that a write
+    /// whose response was lost and retried takes its own lock rather than
+    /// failing and leaving it held forever (see [`storage::put_once`]).
     pub(crate) fn lock_tail(&self) -> Result<()> {
-        self.engine.put_if_not_exists(&self.tail_lock_path, b"")
+        let nonce = uuid::Uuid::now_v7().to_string();
+        storage::put_once(&*self.engine, &self.tail_lock_path, nonce.as_bytes())
     }
 
     /// Releases the tail lock (Go's `deleteTailLockFile`).

@@ -738,3 +738,67 @@ fn vacuum_keeps_objects_of_other_branches() {
     root.remove_branch(table.id(), "child").unwrap();
     assert_eq!(table.vacuum(tip, false).unwrap(), vec![id]);
 }
+
+/// Whether `uri` names a journal entry, `N.bsup`.
+fn is_entry(uri: &Uri) -> bool {
+    let s = uri.to_string();
+    let name = s.rsplit('/').next().unwrap();
+    name.strip_suffix(".bsup")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// A lake whose every put-if-not-exists lands but reports
+/// [`ErrorKind::Exists`], as the S3 client's retry of a put whose response
+/// was lost does: the lake, its table and loads are made once each.
+#[test]
+fn lost_put_responses() {
+    let mock = MockEngine::new();
+    let engine: Arc<dyn Engine> = Arc::new(crate::storage::faulty::Faulty::losing(
+        Arc::new(mock.clone()),
+        |_| true,
+    ));
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    for v in ["{x:1}", "{x:2}"] {
+        branch
+            .load(&rctx, &mut puller(&rctx, &[v]), "", "", "")
+            .unwrap();
+    }
+    assert_eq!(values(&table, "main"), ["{x:1}", "{x:2}"]);
+    let tip = table.lookup_branch_by_name("main").unwrap().commit;
+    assert_eq!(table.commits().path(tip).unwrap().len(), 2);
+}
+
+/// A load whose branch entry lands but whose write's outcome is unknown
+/// (the read back fails) checks the branch: its tip is the load's commit,
+/// so the load succeeded, and its commit object stays.
+#[test]
+fn uncertain_branch_move() {
+    let mock = MockEngine::new();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail = armed.clone();
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::losing(Arc::new(mock.clone()), |u| {
+            u.to_string().ends_with("/branches/2.bsup")
+        })
+        .failing_gets(move |u| {
+            (is_entry(u)
+                && u.to_string().ends_with("/branches/2.bsup")
+                && fail.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| crate::Error::other("connection reset"))
+        }),
+    );
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let commit = branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap();
+    assert!(!armed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(table.lookup_branch_by_name("main").unwrap().commit, commit);
+    assert_eq!(values(&table, "main"), ["{x:1}"]);
+}

@@ -33,6 +33,8 @@
 //!   [`Router::enable`] installs a placeholder for the HTTP schemes,
 //!   which fails every call as not yet supported.
 
+#[cfg(test)]
+pub(crate) mod faulty;
 mod file;
 mod inputs;
 mod mock;
@@ -232,6 +234,34 @@ pub fn put_reader(engine: &dyn Engine, uri: &Uri, r: &mut dyn Read) -> Result<()
 
 /// The [`Error`] of an I/O error from a [`Reader`] or [`Writer`], whose
 /// message is already in Go's words.
+/// Writes `data` as the object at `uri` if no object is there, as
+/// [`Engine::put_if_not_exists`] does, but takes an existing object that
+/// holds exactly `data` for this call's own write.
+///
+/// A put whose response is lost (a dropped connection) is retried by the
+/// S3 client, and the retry finds the object the first try wrote: the
+/// engine then reports [`ErrorKind::Exists`] although the write happened.
+/// Reading the object back tells the two apart, as long as `data` is
+/// unique to the call, or another caller's write of the same `data` may
+/// count as this one's.  An error reading it back leaves the outcome
+/// unknown, which is [`ErrorKind::Uncertain`].
+pub fn put_once(engine: &dyn Engine, uri: &Uri, data: &[u8]) -> Result<()> {
+    let e = match engine.put_if_not_exists(uri, data) {
+        Err(e) if e.is_exists() => e,
+        r => return r,
+    };
+    match get(engine, uri) {
+        Ok(b) if b == data => Ok(()),
+        Ok(_) => Err(e),
+        // Deleted since: whoever wrote it, it's not there now.
+        Err(r) if r.is_not_exist() => Err(e),
+        Err(r) => Err(Error::new(
+            ErrorKind::Uncertain,
+            format!("{uri}: write outcome unknown: {r}"),
+        )),
+    }
+}
+
 pub fn io_error(e: io::Error) -> Error {
     let kind = match e.kind() {
         io::ErrorKind::NotFound => ErrorKind::NotExist,

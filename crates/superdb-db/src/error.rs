@@ -48,6 +48,9 @@ pub enum ErrorKind {
     DatabaseNotExist,
     /// A lake is already at the path (Go's `db.ErrExist`).
     DatabaseExists,
+    /// A write whose outcome is unknown: it may or may not have happened
+    /// (see [`crate::storage::put_once`]).
+    Uncertain,
     /// Any other failure.
     Other,
 }

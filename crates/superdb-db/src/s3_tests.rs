@@ -29,6 +29,7 @@ fn server() -> Option<(Rustfs, Arc<S3Engine>)> {
         endpoint: Some(fs.endpoint()),
         access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
         region: Some(rustfs::REGION.into()),
+        retry: None,
     });
     Some((fs, Arc::new(engine)))
 }
@@ -67,6 +68,13 @@ fn objects_round_trip() {
     // Replacing.
     put(e, &u("a/x"), b"bye").unwrap();
     assert_eq!(get(e, &u("a/x")).unwrap(), b"bye");
+    // Replaced between opening and reading (as a journal's HEAD is): the
+    // read takes the version it finds.
+    let mut r = e.get(&u("a/x")).unwrap();
+    put(e, &u("a/x"), b"BYE").unwrap();
+    let mut b = Vec::new();
+    r.read_to_end(&mut b).unwrap();
+    assert_eq!(b, b"BYE");
     // Delete, and a missing object.
     e.delete(&u("a/x")).unwrap();
     assert_eq!(e.delete(&u("a/x")).unwrap_err().kind(), ErrorKind::NotExist);
@@ -112,6 +120,66 @@ fn list_and_delete_by_prefix() {
     e.delete_by_prefix(&u("d2")).unwrap();
     assert!(!e.exists(&u("d2")).unwrap());
     e.delete_by_prefix(&u("missing")).unwrap();
+    // The bucket's root, as Go's: everything.
+    for root in [format!("s3://{BUCKET}"), format!("s3://{BUCKET}/")] {
+        put(e, &u("r/x"), b"x").unwrap();
+        e.delete_by_prefix(&Uri::parse(&root).unwrap()).unwrap();
+        assert!(e.list(&Uri::parse(&root).unwrap()).unwrap().is_empty());
+    }
+}
+
+/// Keys as Go's SDK takes them, or refused where object_store can't
+/// address them.
+#[test]
+fn keys() {
+    let Some((fs, e)) = server() else { return };
+    let e = &*e;
+    // No key: Go's SDK's validation error.
+    for root in [format!("s3://{BUCKET}"), format!("s3://{BUCKET}/")] {
+        let root = Uri::parse(&root).unwrap();
+        let head = "InvalidParameter: 1 validation error(s) found.\n- minimum field size of 1, HeadObjectInput.Key.\n";
+        let put_ = "InvalidParameter: 1 validation error(s) found.\n- minimum field size of 1, PutObjectInput.Key.\n";
+        assert_eq!(e.get(&root).err().unwrap().to_string(), head);
+        assert_eq!(e.exists(&root).unwrap_err().to_string(), head);
+        assert_eq!(e.delete(&root).unwrap_err().to_string(), head);
+        assert_eq!(e.put(&root).err().unwrap().to_string(), put_);
+        assert_eq!(
+            e.put_if_not_exists(&root, b"").unwrap_err().to_string(),
+            put_
+        );
+    }
+    // Keys object_store would rewrite.
+    for k in ["x//y", "x/./y", "x/../y", "dir/", "a%01b"] {
+        let uri = u(k);
+        let want = format!(
+            "{uri}: S3 key not supported: a key with an empty, \".\" or \"..\" segment, a trailing \"/\" or a control character"
+        );
+        assert_eq!(put(e, &uri, b"x").unwrap_err().to_string(), want, "{k}");
+        assert_eq!(e.get(&uri).err().unwrap().to_string(), want, "{k}");
+    }
+    let listed = e
+        .list(&Uri::parse(&format!("s3://{BUCKET}")).unwrap())
+        .unwrap();
+    assert!(listed.is_empty(), "{listed:?}");
+    // Others pass through as they are.
+    for k in ["a b/c", "é/ü", "x.y/.z", "~!@$&*()+=,;:"] {
+        put(e, &u(k), k.as_bytes()).unwrap();
+        assert_eq!(get(e, &u(k)).unwrap(), k.as_bytes(), "{k}");
+        let body = fs.curl(&[], &format!("{BUCKET}/{}", encode(k))).expect(k);
+        assert_eq!(body, k.as_bytes(), "{k}");
+    }
+}
+
+/// `key` percent-encoded for a URL path, keeping its slashes.
+fn encode(key: &str) -> String {
+    key.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 #[test]
@@ -274,4 +342,96 @@ fn concurrent_commits_to_one_branch_all_land() {
     )
     .unwrap();
     assert_eq!(q.read_head().unwrap() as usize, committed.len() + 1);
+}
+
+/// A journal on S3 whose entry writes land but report
+/// [`ErrorKind::Exists`], as object_store's retry of a conditional put
+/// whose response was lost does.
+#[test]
+fn lost_journal_responses() {
+    let Some((_fs, e)) = server() else { return };
+    journal::tests::check_lost_responses(e, u("lost"));
+}
+
+/// A journal on S3 whose writer stopped between an entry and `HEAD`.
+#[test]
+fn stale_journal_head() {
+    let Some((_fs, e)) = server() else { return };
+    journal::tests::check_stale_head(e, u("stale"));
+}
+
+/// A TCP proxy to `upstream` that cuts each connection once it has
+/// relayed `limit` bytes of responses, as a server resetting long
+/// downloads does.  Its threads last as long as the test's process.
+fn cutting_proxy(upstream: u16, limit: usize) -> u16 {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(mut client) = client else { return };
+            std::thread::spawn(move || {
+                let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                    return;
+                };
+                let (mut c, mut s) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut c, &mut s);
+                    let _ = s.shutdown(Shutdown::Write);
+                });
+                let (mut sent, mut buf) = (0, vec![0; 16 << 10]);
+                while sent < limit {
+                    let n = match server.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n.min(limit - sent),
+                    };
+                    if client.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    port
+}
+
+/// A read whose connection breaks resumes from where it got to (Go's
+/// reader does after a connection reset), here with object_store's own
+/// retries off; and fails if the object was replaced meanwhile.
+#[test]
+fn reads_resume_after_broken_connections() {
+    let Some((fs, e)) = server() else { return };
+    let data = pattern(3 << 20);
+    put(&*e, &u("big"), &data).unwrap();
+    let port = cutting_proxy(fs.port(), 1 << 20);
+    let cut = S3Engine::with_config(S3Config {
+        endpoint: Some(format!("http://127.0.0.1:{port}")),
+        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
+        region: Some(rustfs::REGION.into()),
+        retry: Some(object_store::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(get(&cut, &u("big")).unwrap(), data);
+    // Replaced after the read began: the resumed read fails.
+    let mut r = cut.get(&u("big")).unwrap();
+    let mut first = vec![0; 100_000];
+    r.read_exact(&mut first).unwrap();
+    assert_eq!(first, data[..100_000]);
+    put(&*e, &u("big"), &pattern((3 << 20) + 1)).unwrap();
+    let mut rest = Vec::new();
+    let err = r.read_to_end(&mut rest).unwrap_err();
+    assert_eq!(err.to_string(), "big: object changed while it was read");
+    assert!(rest.len() < data.len(), "{}", rest.len());
+}
+
+/// A journal on S3 whose `HEAD` went back below its tail.
+#[test]
+fn journal_head_behind_tail() {
+    let Some((_fs, e)) = server() else { return };
+    journal::tests::check_head_behind_tail(e, u("behind"));
 }

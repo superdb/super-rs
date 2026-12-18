@@ -16,6 +16,10 @@
 //!   cancellation between objects, so an upload under way finishes and its
 //!   object is removed with the rest of the load; a writer dropped
 //!   mid-upload aborts it, which superdb-db's s3_tests check.)
+//! * SIGINT while `super -o s3://...` or `-split` writes leaves the
+//!   object at the key as it was and no upload open.
+//! * Settings come from Go's variables only, and a missing key or missing
+//!   credentials fail with Go's errors.
 //!
 //! Without rustfs (see `superdb_testutil::rustfs`) the tests pass without
 //! checking anything, and without `$SUPER` the cross-checks do.  Every
@@ -552,4 +556,163 @@ fn load_interrupted() {
         );
     }
     assert!(stopped > 0, "no load was stopped by its signal");
+}
+
+/// SIGINT while `super` writes to S3 leaves the object at the key as it
+/// was and no multipart upload open, for `-o` and `-split`, small (one
+/// put) and large (a multipart upload under way), as Go's does: its
+/// upload fails with the canceled context.  The query reads standard
+/// input, which stays open, so the signal always lands mid-query.
+#[test]
+fn output_interrupted() {
+    use std::io::Write;
+    let Some(s3) = S3::start() else { return };
+    let mut large = String::new();
+    for i in 0..300_000u64 {
+        large.push_str(&format!("{{x:{i},s:\"{:032x}\"}}\n", i * 7919));
+    }
+    for (name, text) in [("small", "{x:1}\n"), ("large", large.as_str())] {
+        for split in [false, true] {
+            let (dir, key) = match split {
+                false => (name.to_string(), name.to_string()),
+                true => (format!("{name}-split"), format!("{name}-split/0.sup")),
+            };
+            s3.fs.put_object(BUCKET, &key, b"old");
+            let url = format!("s3://{BUCKET}/{dir}");
+            let flag = if split { "-split" } else { "-o" };
+            let mut child = s3
+                .cmd(RUST, &["-s", flag, &url, "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Held open until super exits.
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(text.as_bytes()).unwrap();
+            stdin.flush().unwrap();
+            if name == "large" {
+                // Wait for the upload to start.
+                let start = Instant::now();
+                while s3.uploads() == 0 {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(60),
+                        "no upload started"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            signal(&child, libc::SIGINT);
+            let out = child.wait_with_output().unwrap();
+            drop(stdin);
+            let what = format!("{name} {flag}");
+            assert_eq!(out.status.code(), Some(1), "{what}");
+            // Quietly, where Go's prints "context canceled" (see
+            // port/DIVERGENCES.md).
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{what}");
+            assert_eq!(
+                s3.fs.curl(&[], &format!("{BUCKET}/{key}")).unwrap(),
+                b"old",
+                "{what}"
+            );
+            assert_eq!(s3.uploads(), 0, "{what}");
+        }
+    }
+}
+
+/// The S3 settings come from Go's variables only, a missing key and
+/// missing credentials fail as Go's do, and Go's alternate names for the
+/// keys work.
+#[test]
+fn settings_and_errors() {
+    let Some(s3) = S3::start() else { return };
+    s3.fs.put_object(BUCKET, "x", b"1\n");
+    let mut bins = vec![RUST.to_string()];
+    bins.extend(go());
+    let run = |bin: &str, args: &[&str], env: &[(&str, &str)], remove: &[&str]| {
+        let mut c = s3.cmd(bin, args);
+        for k in remove {
+            c.env_remove(k);
+        }
+        c.envs(env.iter().copied());
+        let out = c.output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let x = format!("s3://{BUCKET}/x");
+    let none: &[&str] = &[];
+    for bin in &bins {
+        // Variables Go's SDK doesn't read are ignored.
+        let ignored = [
+            ("AWS_ENDPOINT_URL", "http://127.0.0.1:1"),
+            ("AWS_ENDPOINT", "http://127.0.0.1:1"),
+            ("AWS_ALLOW_HTTP", "false"),
+            ("AWS_BUCKET", "nope"),
+            ("AWS_SKIP_SIGNATURE", "true"),
+            ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "true"),
+        ];
+        assert_eq!(
+            run(bin, &["-s", &x], &ignored, none),
+            ("1\n".into(), "".into()),
+            "{bin}"
+        );
+        // Go's SDK's other names for the keys.
+        let keys = [
+            ("AWS_ACCESS_KEY", superdb_testutil::rustfs::ACCESS_KEY),
+            ("AWS_SECRET_KEY", superdb_testutil::rustfs::SECRET_KEY),
+        ];
+        let remove = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"];
+        assert_eq!(
+            run(bin, &["-s", &x], &keys, &remove),
+            ("1\n".into(), "".into()),
+            "{bin}"
+        );
+    }
+    // The rest must match Go's output, if Go is given, and else these.
+    let no_creds = format!(
+        "{x}: NoCredentialProviders: no valid providers in chain. Deprecated.\n\tFor verbose messaging see aws.Config.CredentialsChainVerboseErrors\n"
+    );
+    let no_key = |op: &str| {
+        format!(
+            "InvalidParameter: 1 validation error(s) found.\n- minimum field size of 1, {op}Input.Key.\n"
+        )
+    };
+    let root = format!("s3://{BUCKET}");
+    let cases: Vec<(Vec<&str>, Vec<&str>, String)> = vec![
+        (
+            vec!["-s", &x],
+            vec![
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "AWS_PROFILE",
+                "AWS_SHARED_CREDENTIALS_FILE",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+            ],
+            no_creds,
+        ),
+        (
+            vec!["-s", &root],
+            vec![],
+            format!("{root}: {}\n", no_key("HeadObject")),
+        ),
+        (
+            vec!["-s", "-o", &root, "-c", "values 1"],
+            vec![],
+            format!("{}\n", no_key("PutObject")),
+        ),
+    ];
+    for (args, remove, want) in &cases {
+        let rust = run(RUST, args, &[], remove);
+        assert_eq!(rust.1, *want, "{args:?}");
+        if let Some(go) = go() {
+            assert_eq!(run(&go, args, &[], remove), rust, "Go and Rust: {args:?}");
+        }
+    }
 }

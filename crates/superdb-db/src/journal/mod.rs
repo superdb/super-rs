@@ -16,4 +16,4 @@ pub use store::{Action, Constraint, Entry, MAX_RETRIES, Store};
 pub(crate) use codec::{from_bsup, to_bsup};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

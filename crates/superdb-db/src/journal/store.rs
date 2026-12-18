@@ -110,6 +110,17 @@ impl<E: Entry> Action<E> {
 
     /// The BSUP of a journal entry of `actions` (Go writes these with
     /// `bsupbytes` in `commit`).
+    ///
+    /// [`super::Queue::commit_at`] takes an entry it finds at its position
+    /// holding exactly these bytes for its own.  Nearly every entry is
+    /// unique: an added or updated config carries a new timestamp, table
+    /// ID or commit ID.  The ones that can repeat (a delete of a key, a
+    /// rename to the same name, a branch reset to the same commit) are the
+    /// same change from the same table, so two writers racing to make one
+    /// both succeed, where in Go the loser retries and fails ("no such
+    /// key").  No nonce is added to make them unique: Go reads a journal's
+    /// entries as one stream, in which `journal.Add` can't take two shapes
+    /// (port/DIVERGENCES.md).
     pub fn encode_entry(actions: &[Action<E>]) -> Result<Vec<u8>> {
         let m = codec::marshaler();
         let vals = actions

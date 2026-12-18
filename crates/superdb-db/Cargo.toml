@@ -28,7 +28,7 @@ uuid = { version = "1", features = ["v7"] }
 # The S3 storage engine (P4-PLAN decision 3), run on an internal tokio
 # runtime so the engine stays synchronous.
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 futures = "0.3"
 bytes = "1"
 

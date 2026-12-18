@@ -82,8 +82,8 @@ struct FlushingOutput {
 }
 
 /// Publishes a stream's output, once it's flushed (Go's `Close` of an
-/// S3 writer, which completes the upload).
-type Finish = Box<dyn FnOnce() -> Result<(), String> + Send>;
+/// S3 writer, which completes the upload), or given false abandons it.
+type Finish = Box<dyn FnOnce(bool) -> Result<(), String> + Send>;
 
 /// An output stream opened by [`open_uri`].
 struct Opened {
@@ -116,12 +116,13 @@ impl RemoteStream {
     fn new(w: Box<dyn superdb_db::storage::Writer>) -> (RemoteStream, Finish) {
         let writer = Arc::new(Mutex::new(Some(w)));
         let shared = writer.clone();
-        let finish: Finish = Box::new(move || {
+        let finish: Finish = Box::new(move |publish| {
             let w = shared.lock().unwrap().take();
             match w {
                 // Go's error from closing an S3 writer has no path.
-                Some(w) => w.close().map_err(|e| e.to_string()),
-                None => Ok(()),
+                Some(w) if publish => w.close().map_err(|e| e.to_string()),
+                // Dropping the writer abandons its upload.
+                _ => Ok(()),
             }
         });
         (RemoteStream { writer }, finish)
@@ -154,14 +155,27 @@ impl Output for FlushingOutput {
     }
 
     fn close(&mut self) -> Result<(), String> {
-        self.inner.close()?;
-        self.stream
-            .flush()
-            .map_err(|e| format!("write: {}", goerr::errno_text(&e)))?;
-        match self.finish.take() {
-            Some(f) => f(),
-            None => Ok(()),
+        let res = self.inner.close().and_then(|()| {
+            self.stream
+                .flush()
+                .map_err(|e| format!("write: {}", goerr::errno_text(&e)))
+        });
+        let Some(f) = self.finish.take() else {
+            return res;
+        };
+        if let Err(e) = res {
+            f(false)?;
+            return Err(e);
         }
+        if crate::signals::signaled() {
+            // A signal canceled the query: abandon the upload, leaving any
+            // object already at the key as it was.  (Go's S3 upload runs
+            // under the canceled context and fails.)  A local file, as
+            // Go's, keeps what was written.
+            f(false)?;
+            return Err("context canceled".to_string());
+        }
+        f(true)
     }
 }
 

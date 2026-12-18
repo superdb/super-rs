@@ -490,6 +490,15 @@ impl Branch {
             let check = |e: &branches::Config| e.commit == parent;
             match branches.update(config, Some(&check)) {
                 Ok(()) => return Ok(object.commit),
+                Err(e) if e.kind() == ErrorKind::Uncertain => {
+                    // The branch's entry may have landed, and then the
+                    // commit object must stay.  If the branch's tip is
+                    // the commit, it did.
+                    return match branches.lookup_by_name(self.name()) {
+                        Ok(c) if c.commit == object.commit => Ok(object.commit),
+                        _ => Err(e),
+                    };
+                }
                 Err(e) => {
                     // The branch didn't move, so remove the commit.
                     let rm = commits.remove(&object);

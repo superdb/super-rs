@@ -6,7 +6,7 @@ use superdb_dag::Uuid;
 
 use super::*;
 use crate::branches::Config;
-use crate::error::ErrorKind;
+use crate::error::{Error, ErrorKind};
 use crate::storage::{self, Engine, FileSystem, MockEngine, Uri};
 
 fn file_queue(dir: &std::path::Path) -> Queue {
@@ -523,4 +523,207 @@ fn corrupt_positions() {
     let fresh = Store::<Config>::open(engine, Uri::parse("/j").unwrap()).unwrap();
     // The snapshot is ignored; the entries give the table.
     assert_eq!(names(&fresh), ["a"]);
+}
+
+/// Whether `uri` names a journal entry, `N.bsup`.
+fn is_entry(uri: &Uri) -> bool {
+    let s = uri.to_string();
+    let name = s.rsplit('/').next().unwrap();
+    name.strip_suffix(".bsup")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// The positions of the entries in the journal directory `dir`.
+fn entries(engine: &dyn Engine, dir: &Uri) -> Vec<Id> {
+    let mut ids: Vec<Id> = engine
+        .list(dir)
+        .unwrap()
+        .iter()
+        .filter_map(|i| i.name.strip_suffix(".bsup")?.parse().ok())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The checks of a store whose every entry write lands but reports
+/// [`ErrorKind::Exists`], as the S3 client's retry of a put whose
+/// response was lost does: each commit succeeds once, at the next
+/// position, and `HEAD` follows.
+pub(crate) fn check_lost_responses(inner: Arc<dyn Engine>, dir: Uri) {
+    let engine: Arc<dyn Engine> =
+        Arc::new(storage::faulty::Faulty::losing(inner.clone(), is_entry));
+    let store = Store::<Config>::create(engine, dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    store.update(branch("a", 3), None).unwrap();
+    store.delete("b", None).unwrap();
+    assert_eq!(names(&store), ["a"]);
+    assert_eq!(store.lookup("a").unwrap().commit, Uuid([3; 16]));
+    assert_eq!(entries(&*inner, &dir), [1, 2, 3, 4]);
+    let head = storage::get(&*inner, &dir.join("HEAD")).unwrap();
+    assert_eq!(head, b"4");
+}
+
+/// The checks of a journal whose writer stopped between an entry and
+/// `HEAD`: readers see the entry, writers commit after it, and `HEAD` is
+/// repaired.
+pub(crate) fn check_stale_head(engine: Arc<dyn Engine>, dir: Uri) {
+    let store = Store::<Config>::create(engine.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    // Entry 2 lands; HEAD stays at 1.
+    let b = Action::encode_entry(&[Action::Add(branch("b", 2))]).unwrap();
+    engine.put_if_not_exists(&dir.join("2.bsup"), &b).unwrap();
+    assert_eq!(storage::get(&*engine, &dir.join("HEAD")).unwrap(), b"1");
+    let store = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+    assert_eq!(names(&store), ["a", "b"]);
+    assert_eq!(storage::get(&*engine, &dir.join("HEAD")).unwrap(), b"2");
+    // Again, with a store that loaded before entry 3 landed.
+    let b = Action::encode_entry(&[Action::Add(branch("c", 3))]).unwrap();
+    engine.put_if_not_exists(&dir.join("3.bsup"), &b).unwrap();
+    store.insert(branch("d", 4)).unwrap();
+    assert_eq!(names(&store), ["a", "b", "c", "d"]);
+    assert_eq!(entries(&*engine, &dir), [1, 2, 3, 4]);
+    assert_eq!(storage::get(&*engine, &dir.join("HEAD")).unwrap(), b"4");
+}
+
+/// The checks of a journal whose `HEAD` went back below its tail (a slow
+/// write of an old position landing after a move of the tail): readers
+/// see every entry, and a writer commits after the last one rather than
+/// writing again a position the move deleted.
+pub(crate) fn check_head_behind_tail(engine: Arc<dyn Engine>, dir: Uri) {
+    let store = Store::<Config>::create(engine.clone(), dir.clone()).unwrap();
+    for i in 0..5 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(5).unwrap();
+    assert_eq!(entries(&*engine, &dir), [5]);
+    storage::put(&*engine, &dir.join("HEAD"), b"2").unwrap();
+    let store = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+    assert_eq!(names(&store), ["b0", "b1", "b2", "b3", "b4"]);
+    storage::put(&*engine, &dir.join("HEAD"), b"2").unwrap();
+    let store = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+    store.insert(branch("b5", 5)).unwrap();
+    assert_eq!(entries(&*engine, &dir), [5, 6]);
+    assert_eq!(names(&store).len(), 6);
+}
+
+#[test]
+fn head_behind_tail() {
+    check_head_behind_tail(Arc::new(MockEngine::new()), Uri::parse("/j").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    check_head_behind_tail(
+        Arc::new(FileSystem::new()),
+        Uri::parse(tmp.path().to_str().unwrap()).unwrap(),
+    );
+}
+
+#[test]
+fn lost_responses() {
+    check_lost_responses(Arc::new(MockEngine::new()), Uri::parse("/j").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    check_lost_responses(
+        Arc::new(FileSystem::new()),
+        Uri::parse(tmp.path().to_str().unwrap()).unwrap(),
+    );
+}
+
+#[test]
+fn stale_head() {
+    check_stale_head(Arc::new(MockEngine::new()), Uri::parse("/j").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    check_stale_head(
+        Arc::new(FileSystem::new()),
+        Uri::parse(tmp.path().to_str().unwrap()).unwrap(),
+    );
+}
+
+/// A writer whose entry write finds its position taken by another
+/// writer's entry loses the position unless the entry is byte for byte
+/// its own: an add of the same branch made separately (its timestamp
+/// differs) is another writer's, so this one sees the key taken; a delete
+/// of the same key is the same change, so both deletes succeed (see
+/// `Action::encode_entry`).
+#[test]
+fn same_change_from_another_writer() {
+    let a = branch("a", 1);
+    let other_a = Config {
+        ts: superdb::Timestamp(a.ts.0 + 1),
+        ..a.clone()
+    };
+    // Each case's racing writer commits its change first.
+    let cases: [(Action<Config>, Option<ErrorKind>); 2] = [
+        (Action::Add(other_a), Some(ErrorKind::KeyExists)),
+        (Action::Delete("a".to_string()), None),
+    ];
+    for (n, (other, kind)) in cases.into_iter().enumerate() {
+        let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let race = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = Action::encode_entry(&[other]).unwrap();
+        let armed = race.clone();
+        let engine: Arc<dyn Engine> = Arc::new(storage::faulty::Faulty::new(
+            inner.clone(),
+            move |e, uri, _| {
+                (is_entry(uri) && armed.swap(false, std::sync::atomic::Ordering::SeqCst)).then(
+                    || {
+                        e.put_if_not_exists(uri, &other)?;
+                        Err(storage::faulty::exists(uri))
+                    },
+                )
+            },
+        ));
+        let dir = Uri::parse("/j").unwrap();
+        let store = Store::<Config>::create(engine, dir.clone()).unwrap();
+        if n == 1 {
+            store.insert(a.clone()).unwrap();
+        }
+        race.store(true, std::sync::atomic::Ordering::SeqCst);
+        let res = match n {
+            0 => store.insert(a.clone()),
+            _ => store.delete("a", None),
+        };
+        assert_eq!(res.err().map(|e| e.kind()), kind);
+        assert_eq!(
+            entries(&*inner, &dir),
+            (1..=n as Id + 1).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A move of the tail whose lock write lands but reports
+/// [`ErrorKind::Exists`] holds the lock, moves the tail and releases it.
+#[test]
+fn lost_tail_lock_response() {
+    let mock = MockEngine::new();
+    let inner: Arc<dyn Engine> = Arc::new(mock.clone());
+    let engine: Arc<dyn Engine> = Arc::new(storage::faulty::Faulty::losing(inner, |u| {
+        u.to_string().ends_with("/TAIL.lock")
+    }));
+    let store = Store::<Config>::create(engine, Uri::parse("/j").unwrap()).unwrap();
+    for i in 0..3 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    assert_eq!(store.journal().read_tail().unwrap(), (3, 2));
+    assert!(!mock.keys().contains(&"/j/TAIL.lock".to_string()));
+    // A lock another holds still stops a move.
+    mock.put_if_not_exists(&Uri::parse("/j/TAIL.lock").unwrap(), b"x")
+        .unwrap();
+    store.insert(branch("b3", 3)).unwrap();
+    assert!(store.move_tail(4).unwrap_err().is_exists());
+}
+
+/// An entry write that reports [`ErrorKind::Exists`] and whose read back
+/// fails leaves the commit's outcome unknown: [`ErrorKind::Uncertain`],
+/// not a retry, which could commit the change twice.
+#[test]
+fn uncertain_commit() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let engine: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::losing(inner.clone(), is_entry)
+            .failing_gets(|u| is_entry(u).then(|| Error::other("connection reset"))),
+    );
+    let store = Store::<Config>::create(engine, Uri::parse("/j").unwrap()).unwrap();
+    let e = store.insert(branch("a", 1)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    assert_eq!(entries(&*inner, &Uri::parse("/j").unwrap()), [1]);
 }

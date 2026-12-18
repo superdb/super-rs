@@ -4333,17 +4333,52 @@ differences.
     `s3io.Writer` publishes whatever it was given when closed and never
     aborts an upload it doesn't finish, so S3 keeps its parts (and bills
     for them) until a lifecycle rule removes them.
-  - Configuration comes from object_store: the `AWS_*` variables Go's SDK
-    reads (and a few more, such as `AWS_ENDPOINT`), instance, container
-    and web identity credentials, and, added here, the access key of
-    `AWS_PROFILE` (or `default`) in `~/.aws/credentials` and its region
-    in `~/.aws/config`.  Go's SDK also reads SSO, `credential_process`
-    and assumed-role settings from those files; Rust doesn't.  Without a
-    region Go fails ("MissingRegion"); Rust uses us-east-1.
-  - Errors other than a missing object ("file does not exist", as Go)
-    and a missing bucket on a write ("NoSuchBucket: The specified bucket
-    does not exist", as Go) are object_store's, not the AWS SDK's, e.g.,
-    "Generic S3 error: ..." for a request S3 refuses.  An S3 URI with no
+  - Configuration comes from the variables Go's SDK reads and no others
+    (`AWS_ACCESS_KEY_ID` or `AWS_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY` or
+    `AWS_SECRET_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` or
+    `AWS_DEFAULT_REGION`, s3io's `AWS_ENDPOINT_URL_S3`, the container and
+    web identity variables), the access key of `AWS_PROFILE` (or
+    `default`) in `~/.aws/credentials` and its region in
+    `~/.aws/config`, and then the instance's credentials, which
+    object_store gets.  Go's SDK also reads SSO, `credential_process`
+    and assumed-role settings from those files and honors
+    `AWS_EC2_METADATA_DISABLED`; Rust doesn't.  Without a region Go fails
+    ("MissingRegion"); Rust uses us-east-1.  Without credentials both
+    fail with Go's "NoCredentialProviders: no valid providers in
+    chain..." (the test `settings_and_errors`), but where no instance
+    metadata service answers, object_store retries it for some seconds
+    first.
+  - Errors other than a missing object ("file does not exist", as Go),
+    a missing bucket on a write ("NoSuchBucket: The specified bucket
+    does not exist", as Go), an empty key (Go's SDK's "InvalidParameter:
+    1 validation error(s) found..."), and missing credentials are
+    object_store's, not the AWS SDK's, e.g., "Generic S3 error: ..." for
+    a request S3 refuses.
+  - object_store can't address every key, and Go passes any key
+    through: a key with an empty, `.` or `..` segment (`s3://b/x//y`,
+    `s3://b/x/./y`), a trailing `/` (`s3://b/dir/` as an object), or a
+    control character is refused with "S3 key not supported: ...".
+    (Before, such keys were rewritten, `x//y` to `x/y` and `x/./y` to
+    `x/%2E/y`.)  As prefixes (listing, deleting a table), a trailing `/`
+    is ignored.
+  - A streaming read whose connection fails resumes from where it got
+    to, as Go's does after a connection reset (object_store's own retry
+    of a broken response gives up after 10 tries or 3 minutes from the
+    request's start, so long reads need this), but only from the version
+    of the object it started on (`If-Match` its ETag): an object
+    replaced meanwhile fails the read with "object changed while it was
+    read", where Go's resumes on the new object's bytes.  The version is
+    the one the reader's first response names (not `get`'s HEAD request,
+    since small objects such as a journal's `HEAD` are rewritten all the
+    time); ranged reads (`read_at`) after that ask for it too.  Test
+    `s3_tests::reads_resume_after_broken_connections`.
+  - SIGINT or SIGTERM while `super -o s3://...` (or `-split`) writes
+    abandons the upload: the object at the key, if any, is left as it
+    was, as Go's upload fails with the canceled context.  (Rust ends
+    quietly where Go prints "context canceled"; see "super: SIGINT and
+    SIGTERM end super quietly".)
+    A local file is truncated and keeps what was written, as Go's.  Test
+    `output_interrupted`.  An S3 URI with no
     bucket (`s3:///x`, `s3:/b/x`, `s3:b`) is "missing bucket name"; Go
     reports the SDK's error, "MissingRegion: could not find region
     configuration" without a region and a validation error ("minimum
@@ -4354,3 +4389,59 @@ differences.
 - Where: `crates/superdb-db/src/storage/s3.rs`; Go's `pkg/storage/s3.go`
   and `pkg/s3io`.
 
+## db: a journal entry whose write outcome was lost, or whose HEAD wasn't written
+
+- What: a journal writes entry N with a put-if-not-exists and then
+  `HEAD`.  Two failures between those leave Go's journal wedged, its
+  table unchangeable until someone edits `HEAD` by hand:
+  - The writer stops (a crash, `kill -9`) after the entry and before
+    `HEAD`, on any engine.  `HEAD` says N-1, so every later writer tries
+    entry N, finds it taken, reloads, reads N-1 from `HEAD` again, and
+    gives up after 10 tries ("config journal unavailable after 10
+    attempts"); readers never see entry N.  Go's `ReadHead` has an
+    `XXX` comment asking for the fix made here.
+  - On S3 (Rust only: Go's S3 journal uses plain puts, see #2686 above):
+    object_store retries a put whose connection dropped before the
+    response, and the retry of the conditional write gets 412 because
+    the first try landed.  The writer took that for losing the race, so
+    its commit was reported failed, `HEAD` was never written, and the
+    journal wedged as above, with the commit invisible.  The same hit
+    `db init` (the lake's magic file: "file exists", exit 1, with the
+    lake made) and the tail lock (`TAIL.lock` left held forever).
+- Why: Rust reads the entry back when its put reports "exists": if it
+  holds exactly what this writer wrote, the write was this writer's,
+  and the commit proceeds.  Nearly every entry is unique (an added or
+  updated config has a new timestamp, table ID or commit ID).  The ones
+  that can repeat byte for byte are a delete of a key, a rename to the
+  same name and a branch reset to the same commit: two writers racing
+  to make one of those make the same change from the same table, so
+  both succeed, where Go's loser retries and fails ("no such key").
+  Adding a nonce to make them unique isn't possible: Go reads a
+  journal's entries as one BSUP stream, in which a `journal.Add` with
+  an extra field is a second definition of the type, and Go fails on
+  the lake ("type ID 48 not in typedefs table"; the db_cross test
+  `shared_lakes` caught this).  The tail lock file holds a nonce (Go's
+  is empty; Go only checks that it exists).  A read back that fails leaves the commit's outcome unknown,
+  and a load then checks whether its branch's tip is its commit (and
+  else keeps its commit object rather than removing it).  Readers probe
+  past `HEAD` for entries N+1, N+2, ... and rewrite `HEAD` when they
+  find any, so a stopped writer's entry is seen and committed after;
+  once its entry is written a commit no longer fails on writing `HEAD`.
+  Concurrent `db init`s of one lake all succeed (Go's, on files, all
+  but one fail with "file exists").
+  The probe starts no lower than the entry before the tail (from
+  `TAIL`): `HEAD` can also go back, when a slow write of an old position
+  lands after newer ones, and below the tail the entries are gone.  In
+  Go, a `HEAD` that went back below the tail makes the next writer
+  write an entry the move deleted, below the tail, and the table loses
+  the entries in between; Rust's readers would also rewrite `HEAD`
+  often enough to make that likely (the test `load_during_move_tail`
+  caught it).  Test `head_behind_tail`.
+- Where: `crates/superdb-db/src/storage/mod.rs` (`put_once`),
+  `journal/queue.rs` (`commit_at`, `read_head`, `lock_tail`),
+  `branch.rs` (`commit_loop`),
+  `magic.rs`; tests `journal::tests::{lost_responses, stale_head,
+  head_behind_tail, same_change_from_another_writer,
+  lost_tail_lock_response, uncertain_commit}`, `write_tests::{lost_put_responses,
+  uncertain_branch_move}`, `s3_tests::{lost_journal_responses,
+  stale_journal_head, journal_head_behind_tail}`; Go's `db/journal/queue.go`, `db/root.go`.

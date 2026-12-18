@@ -325,15 +325,17 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
 
     if args.check {
         let mut bad = Vec::new();
-        let mut checked = 0;
+        let (mut checked, mut not_run) = (0, 0);
         for (case, outcome) in selected.iter().zip(&outcomes) {
             let Some(listed_hash) = pass.hash(&case.id) else {
                 continue;
             };
-            checked += 1;
             let mut why = Vec::new();
             match outcome {
-                Outcome::Pass | Outcome::Unavailable(_) => {}
+                Outcome::Pass => checked += 1,
+                // A test that needs a tool this machine lacks (rustfs)
+                // isn't a failure, but it didn't pass either.
+                Outcome::Unavailable(_) => not_run += 1,
                 Outcome::Fail(_) => why.push("failed".to_string()),
                 Outcome::Skip(reason) => why.push(format!(
                     "skipped by the test ({reason}), so it no longer runs"
@@ -354,8 +356,10 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
                 bad.push(format!("{id}: not a test in the super tree"));
             }
         }
-        if bad.is_empty() {
+        if bad.is_empty() && not_run == 0 {
             println!("check: all {checked} pass-listed tests passed");
+        } else if bad.is_empty() {
+            println!("check: {checked} pass-listed tests passed; {not_run} not run (see above)");
         } else {
             println!("check: {} pass-listed tests are not passing:", bad.len());
             for b in &bad {
