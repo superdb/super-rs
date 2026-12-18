@@ -99,6 +99,13 @@ A nightly job also runs against super's `main` to show drift early.
 * `--diff-ast` / `--diff-dag` compare Rust compiler output with Go's for
   every query in the corpus (the ztests plus the book examples).
 
+**Book examples** (`cargo xtask mdtest`): a port of Go's `mdtest`
+runner, over the `mdtest-*` blocks in the super tree's Markdown files
+(the book), with the same block kinds and semantics.  Every example runs
+with the Rust `super` (or `--super`) first on PATH.  Ids are
+`<file>:<line>`; `port/mdtest.pass` is their pass list, with the same
+`--check` and `--update` as the ztests'.
+
 **Pass list** (`port/ztests.pass`): every test expected to pass.  CI
 fails if one of them fails.  `cargo xtask ztest --update` adds the tests
 that newly pass.  A task's PR includes its additions, which is the

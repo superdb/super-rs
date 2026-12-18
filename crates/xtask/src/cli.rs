@@ -30,6 +30,57 @@ enum Cmd {
     /// Refresh ztests/ and book/ from a Go super tree, and report the
     /// files added, removed and changed.
     ImportTests(crate::import::ImportArgs),
+    /// Run the book's examples (the mdtest blocks in a super tree's
+    /// Markdown files) with a `super` binary.
+    Mdtest(MdtestArgs),
+}
+
+#[derive(Args)]
+struct MdtestArgs {
+    /// Run only tests whose id contains FILTER, or matches it as a glob
+    /// if it has * or ?.  Ids are Markdown file paths relative to the
+    /// super tree, plus :N, the line of the test's block.
+    filters: Vec<String>,
+    /// Root of the super source tree.  [default: $SUPER_SRC, else
+    /// ~/repo/super-pin]
+    #[arg(long, value_name = "DIR")]
+    super_src: Option<PathBuf>,
+    /// The super binary that runs the examples.  Its directory, as given
+    /// (symlinks not resolved), goes first on the examples' PATH, so it
+    /// must hold it as `super`.  [default: build the Rust super with
+    /// `cargo build -p super` and use target/debug/super]
+    #[arg(long = "super", value_name = "PATH")]
+    super_bin: Option<PathBuf>,
+    /// More directories for the examples' PATH, after the super binary's,
+    /// separated by ':'.
+    #[arg(long, value_name = "DIRS")]
+    path: Option<String>,
+    /// Number of Markdown files to run in parallel.  [default: number of
+    /// CPUs]
+    #[arg(short, long)]
+    jobs: Option<usize>,
+    /// Per-test timeout in seconds.
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    /// Exit nonzero only if a pass-listed test fails, has changed since
+    /// it was listed, or (with no filters) no longer exists.  Without
+    /// --check or --update, any failing test makes the exit nonzero.
+    #[arg(long)]
+    check: bool,
+    /// Add tests that pass to the pass list, and refresh the hashes of
+    /// listed tests that changed and pass.  Exits zero even if tests
+    /// fail (unless --check fails).
+    #[arg(long)]
+    update: bool,
+    /// List the selected test ids without running them.
+    #[arg(long)]
+    list: bool,
+    /// Don't print failure details, only failing ids.
+    #[arg(short, long)]
+    quiet: bool,
+    /// The pass list.  [default: port/mdtest.pass]
+    #[arg(long, value_name = "FILE")]
+    pass_list: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -127,6 +178,7 @@ pub fn main() -> ExitCode {
         Cmd::Ztest(args) => ztest(args),
         Cmd::Bench(args) => crate::bench::bench(args).map(|()| ExitCode::SUCCESS),
         Cmd::ImportTests(args) => crate::import::import_tests(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Mdtest(args) => mdtest(args),
     };
     // If a signal interrupted the run, the tests it killed failed, and
     // this thread may get here before the handler's thread exits.  Exit
@@ -152,6 +204,131 @@ fn port_dir() -> PathBuf {
 /// `cargo xtask import-tests`).
 pub fn ztests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ztests")
+}
+
+/// The super tree: `arg`, else $SUPER_SRC, else ~/repo/super-pin.
+fn super_root(arg: Option<PathBuf>) -> Result<PathBuf, String> {
+    let root = match arg {
+        Some(p) => p,
+        None => match std::env::var_os("SUPER_SRC") {
+            Some(p) => p.into(),
+            None => Path::new(&std::env::var("HOME").map_err(|_| "HOME not set")?)
+                .join("repo/super-pin"),
+        },
+    };
+    if !root.is_dir() {
+        return Err(format!("super tree {} is not a directory", root.display()));
+    }
+    Ok(root)
+}
+
+fn mdtest(args: MdtestArgs) -> Result<ExitCode, String> {
+    let root =
+        std::path::absolute(super_root(args.super_src.clone())?).map_err(|e| e.to_string())?;
+    check_pin(&root, &port_dir().join("SUPER_PIN"));
+    let files = crate::mdtest::load(&root).map_err(|e| format!("{}: {}", root.display(), e))?;
+    let all = crate::mdtest::cases(&files, &|_| true);
+    let all_ids: BTreeSet<&str> = all.iter().map(|c| c.id.as_str()).collect();
+    let selected = crate::mdtest::cases(&files, &|id| {
+        args.filters.is_empty() || args.filters.iter().any(|f| runner::matches_filter(f, id))
+    });
+    if args.list {
+        for c in &selected {
+            println!("{}", c.id);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let pass_path = args
+        .pass_list
+        .clone()
+        .unwrap_or_else(|| port_dir().join("mdtest.pass"));
+    let pass = runner::PassList::read(&pass_path)?;
+
+    let super_bin = match &args.super_bin {
+        Some(p) => script_super(p)?,
+        None => script_super(&build_rust_super()?)?,
+    };
+    let mut path = super_bin
+        .parent()
+        .expect("binary has a parent")
+        .display()
+        .to_string();
+    if let Some(p) = &args.path {
+        path.push(':');
+        path.push_str(p);
+    }
+    path.push(':');
+    path.push_str(&std::env::var("PATH").unwrap_or_default());
+    let cfg = crate::mdtest::Config {
+        root: root.clone(),
+        super_bin,
+        path,
+        jobs: args
+            .jobs
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
+        timeout: Duration::from_secs(args.timeout),
+    };
+
+    let start = Instant::now();
+    let total = selected.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let progress = || {
+        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_multiple_of(100) || n == total {
+            eprint!("\r{n}/{total} ");
+            let _ = std::io::stderr().flush();
+        }
+    };
+    let outcomes = crate::mdtest::run_all(&selected, &cfg, &progress);
+    eprintln!();
+    let elapsed = start.elapsed();
+
+    let (mut passed, mut failed) = (0, 0);
+    for (case, outcome) in selected.iter().zip(&outcomes) {
+        match outcome {
+            Outcome::Pass => passed += 1,
+            Outcome::Fail(msg) => {
+                failed += 1;
+                let show = !args.quiet && (!args.check || pass.contains(&case.id));
+                if show {
+                    println!("--- FAIL: {}\n{}\n", case.id, msg.trim_end());
+                } else if !args.check {
+                    println!("--- FAIL: {}", case.id);
+                }
+            }
+            Outcome::Skip(_) | Outcome::SkipListed(_) | Outcome::Unavailable(_) => {
+                unreachable!("mdtest skips nothing")
+            }
+        }
+    }
+    println!(
+        "{passed} passed, {failed} failed, of {total} tests in {:.1}s",
+        elapsed.as_secs_f64()
+    );
+    let mut code = if failed > 0 && !args.check && !args.update {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    let items: Vec<Item> = selected
+        .iter()
+        .zip(&outcomes)
+        .map(|(case, outcome)| Item {
+            id: &case.id,
+            outcome,
+            hash: Some(crate::mdtest::test_hash(case)),
+        })
+        .collect();
+    let lists = Lists {
+        check: args.check,
+        update: args.update,
+        filtered: !args.filters.is_empty(),
+        what: "super tree's Markdown files",
+    };
+    if !check_and_update(&lists, &items, &all_ids, pass, &pass_path)? {
+        code = ExitCode::FAILURE;
+    }
+    Ok(code)
 }
 
 fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
@@ -338,15 +515,67 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
         ExitCode::SUCCESS
     };
 
-    if args.check {
+    let items: Vec<Item> = selected
+        .iter()
+        .zip(&outcomes)
+        .map(|(case, outcome)| Item {
+            id: &case.id,
+            outcome,
+            hash: runner::test_hash(case),
+        })
+        .collect();
+    let lists = Lists {
+        check: args.check,
+        update: args.update,
+        filtered: !args.filters.is_empty(),
+        what: "tree",
+    };
+    if !check_and_update(&lists, &items, &all_ids, pass, &pass_path)? {
+        code = ExitCode::FAILURE;
+    }
+    Ok(code)
+}
+
+/// A test's id, outcome, and content hash (`None` if it didn't load),
+/// for [`check_and_update`].
+struct Item<'a> {
+    id: &'a str,
+    outcome: &'a Outcome,
+    hash: Option<String>,
+}
+
+/// What [`check_and_update`] does.
+struct Lists {
+    check: bool,
+    update: bool,
+    /// Whether filters selected the tests, so a pass-listed id missing
+    /// from them may still exist.
+    filtered: bool,
+    /// What holds the tests, for "not a test in the <what>".
+    what: &'static str,
+}
+
+/// With `--check`, reports pass-listed tests that didn't pass or changed
+/// since they were listed, and returns false if there are any.  With
+/// `--update`, adds passing tests to the pass list and refreshes the
+/// hashes of changed ones that pass.
+fn check_and_update(
+    lists: &Lists,
+    items: &[Item],
+    all_ids: &BTreeSet<&str>,
+    pass: runner::PassList,
+    pass_path: &Path,
+) -> Result<bool, String> {
+    let mut ok = true;
+    if lists.check {
         let mut bad = Vec::new();
         let (mut checked, mut not_run) = (0, 0);
-        for (case, outcome) in selected.iter().zip(&outcomes) {
-            let Some(listed_hash) = pass.hash(&case.id) else {
+        for item in items {
+            let Some(listed_hash) = pass.hash(item.id) else {
                 continue;
             };
             let mut why = Vec::new();
-            match outcome {
+            match item.outcome {
                 Outcome::Pass => checked += 1,
                 // A test that needs a tool this machine lacks (rustfs)
                 // isn't a failure, but it didn't pass either.
@@ -357,18 +586,18 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
                 )),
                 Outcome::SkipListed(_) => unreachable!("not on both lists"),
             }
-            if runner::test_hash(case).as_deref() != Some(listed_hash) {
+            if item.hash.as_deref() != Some(listed_hash) {
                 why.push(
                     "changed since it was pass-listed: re-verify it, then run --update".to_string(),
                 );
             }
             if !why.is_empty() {
-                bad.push(format!("{}: {}", case.id, why.join("; ")));
+                bad.push(format!("{}: {}", item.id, why.join("; ")));
             }
         }
-        if args.filters.is_empty() {
+        if !lists.filtered {
             for id in pass.ids().filter(|id| !all_ids.contains(id)) {
-                bad.push(format!("{id}: not a test in the tree"));
+                bad.push(format!("{id}: not a test in the {}", lists.what));
             }
         }
         if bad.is_empty() && not_run == 0 {
@@ -380,21 +609,21 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
             for b in &bad {
                 println!("  {b}");
             }
-            code = ExitCode::FAILURE;
+            ok = false;
         }
     }
 
-    if args.update {
+    if lists.update {
         let mut new_pass = pass.clone();
         let (mut added, mut refreshed) = (Vec::new(), Vec::new());
-        for (case, outcome) in selected.iter().zip(&outcomes) {
-            if *outcome != Outcome::Pass {
+        for item in items {
+            if *item.outcome != Outcome::Pass {
                 continue;
             }
-            let hash = runner::test_hash(case).expect("a passing test loaded");
-            match new_pass.set(&case.id, &hash) {
-                runner::SetResult::Added => added.push(case.id.as_str()),
-                runner::SetResult::Refreshed => refreshed.push(case.id.as_str()),
+            let hash = item.hash.as_deref().expect("a passing test loaded");
+            match new_pass.set(item.id, hash) {
+                runner::SetResult::Added => added.push(item.id),
+                runner::SetResult::Refreshed => refreshed.push(item.id),
                 runner::SetResult::Unchanged => {}
             }
         }
@@ -402,7 +631,7 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
             println!("update: no new passing tests");
         } else {
             new_pass
-                .write(&pass_path)
+                .write(pass_path)
                 .map_err(|e| format!("{}: {}", pass_path.display(), e))?;
             println!(
                 "update: added {} tests to {}",
@@ -423,7 +652,7 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
             }
         }
     }
-    Ok(code)
+    Ok(ok)
 }
 
 /// Builds the Rust `super` command with cargo (the dev profile, as
