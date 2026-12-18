@@ -47,6 +47,7 @@ pub mod jsonio;
 pub mod op;
 pub mod projection;
 pub mod rungen;
+pub mod search;
 pub mod vhash;
 pub mod vio;
 
