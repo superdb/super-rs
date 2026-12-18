@@ -2937,6 +2937,68 @@ differences.
   Go's own order varies from run to run.
 - Where: `crates/super/src/query.rs` (`PARALLELISM`).
 
+## BSUP reader: frames decoded on several threads for every query, in order
+
+- What: Rust reads a BSUP file with up to `concurrent_readers` threads,
+  which decode frames at once and return their vectors in frame order.
+  Go decodes frames concurrently only on the paths of a scatter, which
+  its optimizer adds where order doesn't matter, and each path gets
+  whichever frame is next, so its frames arrive in any order; other
+  queries (`pass`, `sort`, `head`) read one frame at a time.
+  - Order: results are those of reading the frames one at a time.
+    Names of named types are bound when the query pulls the frame that
+    binds them (a frame that would bind a new name earlier is decoded
+    again then), so in frame order, and in pull order across inputs
+    that share a type context; and the first error in frame order
+    wins.  Go's
+    parallel paths bind names in whatever order they decode frames, so
+    a file that defines a name differently in two frames (`type "id"
+    redefined`, or a column frame losing the name) fails or not from run
+    to run.
+  - Threads: `super` and the files of `super db` queries default to the
+    number of physical cores (Linux: of the process's CPU affinity;
+    macOS: `hw.physicalcpu`), not Go's `GOMAXPROCS` (logical CPUs).
+    Decoding gains no wall time from a core's second hyper-thread and
+    takes more CPU time: on 8 cores with 16 hyper-threads, 16 readers
+    took 50% more CPU than 8 for the same wall time.  Threads start only
+    when the query waits for a frame and every thread is busy, so a
+    query that consumes slowly starts few; a seekable file of one frame
+    is decoded on the query's thread, and starts none.  A pipe or other
+    stream is read by a thread of its own, which a query that stops
+    early (`head 1` of a slow producer, or `tail -f`) doesn't wait for,
+    as Go's reader doesn't.
+  - Memory: the frames read ahead are bounded by number (one more than
+    the threads started, as each of Go's readers holds one decoded
+    frame) and by bytes (`DEFAULT_BUDGET`, 256 MiB, of frames being
+    decoded and vectors not yet taken).  Go bounds them only by number.
+  - Table scans read each data object on one thread, as Go's table
+    scanner does (`tablescanner.go` passes 1): a query's parallelism
+    comes from scanning partitions on parallel paths.
+- Why: Rust queries run with parallelism 1 (see "super: queries run
+  with parallelism 1"), so without this the reader would decode on one
+  thread, at about 3x Go's wall time on row frames.
+- Where: `crates/superdb-runtime/src/bsupio.rs` (`Concurrent`,
+  `decode_in_order`), `superdb::with_declare_check`,
+  `superdb_sio::anyio::default_concurrent_readers`; Go's
+  `sio/bsupio/reader.go`.  Checked by `concurrent_same_as_serial`,
+  `frames_in_flight_are_bounded_by_bytes`,
+  `stopping_doesnt_wait_for_a_stalled_stream`,
+  `readers_sharing_a_context_bind_names_in_pull_order` and the other
+  tests in `bsupio::tests`.
+
+## fork: a failing branch can panic Go's Mux (Go bug)
+
+- What: when one branch of a `fork` fails as another finishes (e.g.
+  `from '/dev/fd/3' | fork (pass) (from '/dev/fd/4')` with no format for
+  the pipe), Go sometimes panics with `sync: WaitGroup is reused before
+  previous Wait has returned` in `runtime.(*Context).Cancel`, called
+  from `op.(*Mux).Pull` (1 run in 40).  Rust returns the error.
+- Why: Go's Mux cancels the query's context, whose WaitGroup another
+  goroutine is still waiting on.
+- Where: Go's `runtime/context.go` and `runtime/op/mux.go`.  Found
+  while checking the BSUP reader (see above); Rust returned the error in
+  40 runs of 40.
+
 ## super: -color applies only to JSON output
 
 - What: `-color` (on by default on a terminal) colors JSON output as in
@@ -4430,3 +4492,72 @@ differences.
   short, are Go's.
 - Where: `crates/superdb-sio/src/arrowio/reader.rs` (`schema_error`,
   `schema_frame`).
+
+## mcp: SIGINT or SIGTERM stops an idle stdio server (Go bug)
+
+- What: Go's `super db mcp` cancels its context on SIGINT, SIGTERM or
+  SIGPIPE, but its read loop checks the context only after it reads a
+  line, so a signal that arrives while the client is idle (standard
+  input open, nothing sent) does nothing until the next line or EOF.
+  Rust's stops immediately: pending tool calls are canceled and
+  finished, and the command exits 1 without a message, as on a signal
+  elsewhere.  A write to a closed standard output (EPIPE) cancels the
+  server the same way (Go's SIGPIPE), rather than killing the process.
+- Why: an agent or a user stopping the server shouldn't have to close
+  its input too.
+- Where: `crates/superdb-service/src/mcp/stdio.rs` (`serve`, which
+  reads standard input on a thread of its own and selects on the lines
+  and the context); `crates/super/src/db/cmds.rs` (`Mcp::run`); test
+  `sigint_stops_idle_stdio_server` in `crates/super/tests/mcp.rs`.  Go's
+  `service/mcp/stdio.go` (`Serve`).
+
+## mcp: the read-only check names the first write in the query (Go bug)
+
+- What: for a query with more than one kind of write (e.g.,
+  `CREATE TABLE a; values 1 | load b`), Go's read-only rejection names
+  one of them, picked by Go's random map iteration order, so the
+  message varies from run to run.  Rust walks the AST depth first in
+  field order and names the first write it finds.
+- Why: the result should be deterministic.
+- Where: `crates/superdb-service/src/mcp/readonly.rs` (`find_write`);
+  Go's `findWrite` in `service/mcp/readonly.go`.
+
+## mcp: format "table" keeps vertical tabs and form feeds in values (Go bug)
+
+- What: Go's `renderTable` escapes newlines, carriage returns and tabs
+  in values before handing them to `text/tabwriter`, but not `\v` or
+  `\f`, which tabwriter treats as a cell terminator and a line break.
+  So `values {a:'x\vy',b:1}` renders as `x  y  1` (a value split into
+  two columns) and a `\f` breaks a row in two.  Rust's table renderer
+  keeps them as characters of the value (JSON-escaped in the result
+  like any control character).
+- Why: the table should show the values as they are.
+- Where: `crates/superdb-service/src/mcp/tools.rs` (`render_table`);
+  Go's `renderTable` in `service/mcp/tools.go`.
+
+## mcp: include files that aren't UTF-8
+
+- What: Go includes a file's bytes as they are; Rust replaces invalid
+  UTF-8 in an include file with U+FFFD before compiling it, since its
+  source text is UTF-8.  A query that depends on such bytes (e.g., in
+  a string literal) sees U+FFFD in Rust.
+- Why: the Rust compiler takes `&str` source.
+- Where: `crates/superdb-service/src/mcp/include.rs` (`read_in_root`).
+
+## mcp: a truncated load's "after N values" counts the values before the error
+
+- What: the load tool's error for data that ends mid-value ("load:
+  unexpected end of data after N values ...") counts the values read
+  before the error.  For `{a:1}\n{a:2}\n{a:`, Rust says "after 2 values"
+  and Go "after 0 values".  Go counts the values of the batches its
+  reader returned, and its readers drop the batch (up to 100 values or
+  512 KiB) that the error is in, so Go's N is the values of the batches
+  before it.  Nothing is committed in either.
+- Why: it follows from "runtime: a SUP read error discards its batch's
+  earlier values" (and the same for jsonio): Rust's readers return the
+  values before an error, so the counting puller can't tell which of
+  them Go would have dropped without re-creating Go's batch boundaries,
+  which would only make the count less accurate.
+- Where: `crates/superdb-service/src/mcp/tools.rs` (`CountingPuller`);
+  Go's `countingPuller` in `service/mcp/tools.go`; test
+  `truncated_load_counts_values_read` in `crates/super/tests/mcp.rs`.
