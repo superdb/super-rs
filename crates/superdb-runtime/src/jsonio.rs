@@ -44,6 +44,8 @@ use crate::vio::Puller;
 type Built = (Option<Any>, Option<superdb_sio::Error>);
 /// A batch's outcome, or the panic of the thread that built it.
 type Outcome = std::thread::Result<Built>;
+/// The outcomes of a group of batches, in order, up to any panic.
+type Outcomes = Vec<Outcome>;
 /// The input as the reading thread reads it.
 type Batches = Stream<Box<dyn std::io::Read + Send>>;
 
@@ -230,13 +232,19 @@ const MAX_WORKERS: usize = 4;
 /// puller (unless one batch is larger).
 const BUDGET: u64 = 64 * 1024 * 1024;
 
-/// A batch's place in input order: the receiver of its outcome, and its
-/// size.
-type Slot = (Receiver<Outcome>, u64);
+/// The most bytes of input, and the most batches, in a group of batches
+/// that a parsing thread takes at once (see [`read`]).
+const GROUP_BYTES: usize = 1 << 20;
+const GROUP_BATCHES: usize = 1024;
+
+/// A group of batches' place in input order: the receiver of their
+/// outcomes, and their size.
+type Slot = (Receiver<Outcomes>, u64);
 /// Makes the builder of a parsing thread.
 type NewBuilder = Arc<dyn Fn() -> VectorBuilder + Send + Sync>;
-/// A batch for a parsing thread, with the sender of its outcome.
-type Work = (Batch, Sender<Outcome>);
+/// A group of batches for a parsing thread, with the sender of their
+/// outcomes.
+type Work = (Vec<Batch>, Sender<Outcomes>);
 
 /// The threads of a reader: one reads the batches and queues each for a
 /// parsing thread and, in input order, a receiver of its outcome for the
@@ -267,6 +275,10 @@ struct Concurrent {
     maps: bool,
     workers: usize,
     max: usize,
+    /// The outcomes of the group of batches being taken, in order.
+    pending: std::collections::VecDeque<Outcome>,
+    /// The groups taken.
+    groups: u64,
 }
 
 impl Concurrent {
@@ -300,6 +312,8 @@ impl Concurrent {
             maps,
             workers: 0,
             max,
+            pending: Default::default(),
+            groups: 0,
         };
         c.add_worker()?;
         spawn(
@@ -327,6 +341,23 @@ impl Concurrent {
     /// The next batch's outcome, in input order, or `None` at the end.
     fn next(&mut self, rctx: &Context) -> Result<Option<Built>> {
         rctx.err()?;
+        if self.pending.is_empty() {
+            let Some(outcomes) = self.next_group(rctx)? else {
+                return Ok(None);
+            };
+            self.pending = outcomes.into();
+            self.groups += 1;
+        }
+        match self.pending.pop_front() {
+            Some(Ok(built)) => Ok(Some(built)),
+            Some(Err(panic)) => resume_unwind(panic),
+            None => Ok(Some((None, None))),
+        }
+    }
+
+    /// The outcomes of the next group of batches, in input order, or `None`
+    /// at the end.
+    fn next_group(&mut self, rctx: &Context) -> Result<Option<Outcomes>> {
         let (slot, size) = select! {
             recv(self.order) -> slot => match slot {
                 Ok(slot) => slot,
@@ -342,10 +373,7 @@ impl Concurrent {
             recv(rctx.done()) -> _ => return Err(canceled()),
         };
         let _ = self.taken.send(size);
-        match outcome {
-            Ok(built) => Ok(Some(built)),
-            Err(panic) => resume_unwind(panic),
-        }
+        Ok(Some(outcome))
     }
 }
 
@@ -359,6 +387,15 @@ fn spawn(name: &str, f: Box<dyn FnOnce() + Send>) -> Result<()> {
 
 /// The reading thread: queues the batches, `seed` first, until the input
 /// ends, a batch ends with an error, or the reader is gone.
+///
+/// Small batches (e.g., with a small `-inputcap`) are queued in groups,
+/// so that each handoff between threads carries enough work: after a
+/// batch, the batches whose values are read already (see
+/// [`Stream::next_buffered`]) go in its group, up to [`GROUP_BYTES`] and
+/// [`GROUP_BATCHES`].  So a group never waits for input, and its first
+/// batch goes no later than it would alone.  Each batch is still built
+/// into a vector of its own, as in Go, where `-inputcap` sets the size of
+/// vectors (and so, e.g., where `super db load` cuts objects).
 fn read(
     mut stream: Batches,
     seed: Vec<Batch>,
@@ -395,15 +432,34 @@ fn read(
             Ok(None) => return,
             Err(panic) => {
                 // The puller re-raises the panic in its turn.
-                let _ = tx.send(Err(panic));
+                let _ = tx.send(vec![Err(panic)]);
                 let _ = order.send((rx, 0));
                 return;
             }
         };
-        let size = batch.table.bytes.len() as u64;
+        let mut bytes = batch.table.bytes.len();
+        let mut last = batch.err.is_some();
+        let mut group = vec![batch];
+        let mut batches = 1;
+        while !last && bytes < GROUP_BYTES && batches < GROUP_BATCHES {
+            // The seed's batches come before the stream's.
+            let next = match seed.next() {
+                Some(batch) => Ok(Some(batch)),
+                None => catch_unwind(AssertUnwindSafe(|| stream.next_buffered())),
+            };
+            let next = match next {
+                Ok(Some(batch)) => batch,
+                // A panic is raised again when the stream is next read.
+                Ok(None) | Err(_) => break,
+            };
+            bytes += next.table.bytes.len();
+            last = next.err.is_some();
+            batches += 1;
+            group.push(next);
+        }
+        let size = bytes as u64;
         charged += size;
-        let last = batch.err.is_some();
-        if order.send((rx, size)).is_err() || work.send((batch, tx)).is_err() || last {
+        if order.send((rx, size)).is_err() || work.send((group, tx)).is_err() || last {
             return;
         }
     }
@@ -420,16 +476,23 @@ fn parse(
 ) {
     let mut b = builder();
     let mut paths = maps.then(MapPaths::default);
-    for (batch, tx) in work.iter() {
-        let outcome = catch_unwind(AssertUnwindSafe(|| b.build(&batch, paths.as_mut())));
-        if outcome.is_err() {
-            // The builder may be in any state.
-            b = builder();
+    for (group, tx) in work.iter() {
+        let mut outcomes = Vec::with_capacity(group.len());
+        for batch in group {
+            let outcome = catch_unwind(AssertUnwindSafe(|| b.build(&batch, paths.as_mut())));
+            let panicked = outcome.is_err();
+            outcomes.push(outcome);
+            // The reading thread may be gone.
+            let _ = spare.send(batch.table);
+            if panicked {
+                // The builder may be in any state, and the puller stops
+                // at the panic.
+                b = builder();
+                break;
+            }
         }
-        // The reading thread may be gone.
-        let _ = spare.send(batch.table);
         // The puller may be gone.
-        let _ = tx.send(outcome);
+        let _ = tx.send(outcomes);
     }
     let _ = stop.recv();
 }
@@ -462,22 +525,27 @@ mod tests {
         }
     }
 
-    /// The vectors (structure and values) and the error, if any.
+    /// The values, each with its type, and the error, if any.  Vectors
+    /// may hold the values of several batches (see [`read`]), so values are
+    /// compared rather than vectors.
     type Read = (Vec<String>, Option<String>);
 
-    fn describe(v: &Any) -> String {
-        format!(
-            "{}\n{}",
-            superdb_vector::format(v),
-            superdb_vector::format_values(v)
-        )
+    fn describe(sctx: &superdb::Context, v: &Any) -> Vec<String> {
+        superdb_vector::to_values(v)
+            .expect("values of a vector")
+            .iter()
+            .map(|v| {
+                let v = v.defuse(sctx).expect("defused value");
+                format!("{v} : {}", v.typ(sctx))
+            })
+            .collect()
     }
 
     fn read_all(r: &mut Reader) -> Read {
         let mut vecs = Vec::new();
         loop {
             match r.pull(false) {
-                Ok(Some(v)) => vecs.push(describe(&v)),
+                Ok(Some(v)) => vecs.extend(describe(&r.rctx.sctx, &v)),
                 Ok(None) => return (vecs, None),
                 Err(e) => {
                     // As with every puller, the input ends after an error.
@@ -502,7 +570,7 @@ mod tests {
         for batch in s {
             let (vec, err) = b.build(&batch, maps.as_mut());
             if let Some(v) = vec {
-                vecs.push(describe(&v));
+                vecs.extend(describe(sctx, &v));
             }
             if let Some(e) = err {
                 return (vecs, Some(sio_error(e).to_string()));
@@ -554,8 +622,50 @@ mod tests {
         out.into_bytes()
     }
 
+    // Small batches go to the parsing threads, and come back, in groups
+    // (see `read`), so that a small -inputcap costs few handoffs between
+    // threads: 20,000 batches of one value take only a few handoffs, and
+    // still make a vector each, with the same values.
+    #[test]
+    fn small_batches_are_grouped() {
+        let data: Vec<u8> = (0..20_000)
+            .flat_map(|i| format!("{{\"a\":{i},\"s\":\"x{i}\"}}\n").into_bytes())
+            .collect();
+        for maps in [false, true] {
+            for stream in [false, true] {
+                let rctx = Context::new(superdb::Context::new());
+                let opts = ReaderOpts {
+                    maps,
+                    ..Default::default()
+                };
+                let want = serial(&rctx.sctx, &data, 1, &opts);
+                let input = if stream {
+                    Input::from_reader(std::io::Cursor::new(data.clone()))
+                } else {
+                    Input::from_bytes(data.clone())
+                };
+                let mut r = Reader::with_limits(&rctx, input, 1, &opts, 4, BUDGET);
+                let mut vecs = 0;
+                let mut got = Vec::new();
+                while let Some(v) = r.pull(false).unwrap() {
+                    vecs += 1;
+                    got.extend(describe(&rctx.sctx, &v));
+                    if let State::Concurrent(c) = &r.state {
+                        assert!(
+                            c.groups <= 100,
+                            "maps {maps} stream {stream}: {} groups",
+                            c.groups
+                        );
+                    }
+                }
+                assert_eq!((got, None), want, "maps {maps} stream {stream}");
+                assert_eq!(vecs, 20_000, "maps {maps} stream {stream}");
+            }
+        }
+    }
+
     // Reading concurrently, from bytes in memory or a stream, gives what
-    // reading serially gives, batch by batch, errors included.
+    // reading serially gives, value by value, errors included.
     #[test]
     fn concurrent_same_as_serial() {
         let cases: u64 = superdb_testutil::scaled(150, 3000);
@@ -638,7 +748,8 @@ mod tests {
                 (r, v.len())
             });
             let (mut r, n) = first;
-            assert_eq!(n, 2);
+            // The first batch, and the batches read with it (see `read`).
+            assert!(n >= 2, "{n} values");
             // The rest of the pipe's lines are read; it's then blocked.
             promptly("stopping", move || {
                 if drop_it {
@@ -710,11 +821,12 @@ mod tests {
             // Give the reading thread time to read ahead as far as it may.
             std::thread::sleep(std::time::Duration::from_millis(300));
             let n = read.load(Ordering::SeqCst);
-            // Batches of about 200 KB: in flight, up to the budget (or max
-            // + 1 batches) and one more read, the one taken, and the read
+            // Batches of about 200 KB, in groups of up to GROUP_BYTES and a
+            // batch: in flight, up to the budget and a group (or max + 1
+            // groups), and one more read, the one taken, and the read
             // buffer of the value reader (512 KiB) ahead of them.
-            let batches = (budget.div_ceil(BATCH)).min(max as u64 + 1) + 2;
-            let bound = batches * (BATCH + 1000) + 512 * 1024;
+            let group = GROUP_BYTES as u64 + BATCH + 1000;
+            let bound = (budget + group).min((max as u64 + 1) * group) + 2 * group + 512 * 1024;
             assert!(
                 n <= bound,
                 "budget {budget} max {max}: read {n} bytes, bound {bound}"

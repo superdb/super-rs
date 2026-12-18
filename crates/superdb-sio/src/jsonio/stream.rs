@@ -103,12 +103,15 @@ impl<R: Read> Stream<R> {
 /// The most tables [`Stream::recycle`] keeps.
 const MAX_SPARES: usize = 8;
 
-impl<R: Read> Iterator for Stream<R> {
-    type Item = Batch;
+impl<R: Read> Stream<R> {
+    /// Like [`next`](Iterator::next), but returns a batch only of the values
+    /// whose bytes are read already, or `None` if the next value's aren't
+    /// (or the input ended), so this never waits for the input.
+    pub fn next_buffered(&mut self) -> Option<Batch> {
+        self.next_batch(false)
+    }
 
-    /// Returns the next batch, or `None` at the end of the input.  After a
-    /// batch with an error, the stream ends.
-    fn next(&mut self) -> Option<Batch> {
+    fn next_batch(&mut self, may_fill: bool) -> Option<Batch> {
         if self.done {
             return None;
         }
@@ -122,14 +125,29 @@ impl<R: Read> Iterator for Stream<R> {
             }
             None => BytesTable::with_capacity(cap),
         };
-        let batch = read_batch(&mut self.r, self.input_cap, self.byte_cap, table);
-        if let Some(b) = &batch {
-            self.last_size = b.table.bytes.len();
-        }
-        if !matches!(batch, Some(Batch { err: None, .. })) {
-            self.done = true;
+        let batch = read_batch(&mut self.r, self.input_cap, self.byte_cap, table, may_fill);
+        match &batch {
+            Some(b) => {
+                self.last_size = b.table.bytes.len();
+                if b.err.is_some() {
+                    self.done = true;
+                }
+            }
+            // Without filling, no value doesn't mean the end.
+            None if may_fill => self.done = true,
+            None => {}
         }
         batch
+    }
+}
+
+impl<R: Read> Iterator for Stream<R> {
+    type Item = Batch;
+
+    /// Returns the next batch, or `None` at the end of the input.  After a
+    /// batch with an error, the stream ends.
+    fn next(&mut self) -> Option<Batch> {
+        self.next_batch(true)
     }
 }
 
@@ -137,17 +155,23 @@ impl<R: Read> Iterator for Stream<R> {
 /// least `byte_cap` bytes, whichever comes first, or until an error.  A
 /// batch always holds at least one value or an error so a value larger
 /// than `byte_cap` is still read.  The values go in `table`, which is
-/// empty.
+/// empty.  Unless `may_fill`, only values in `r`'s buffer are read.
 fn read_batch<R: Read>(
     r: &mut ValReader<R>,
     input_cap: usize,
     byte_cap: usize,
     mut table: BytesTable,
+    may_fill: bool,
 ) -> Option<Batch> {
     let start = r.position_line();
     let mut err = None;
     for _ in 0..input_cap {
-        match r.next() {
+        let next = if may_fill {
+            r.next()
+        } else {
+            r.next_buffered()
+        };
+        match next {
             Ok(Some(b)) => table.append(b),
             Ok(None) => break,
             Err(e) => {

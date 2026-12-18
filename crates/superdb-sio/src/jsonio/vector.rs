@@ -130,9 +130,11 @@ const K_ARRAY: usize = 6;
 const K_MAP: usize = 7;
 const KINDS: usize = 8;
 
-/// The names of keys, as numbers, which last as long as the builder.  A
-/// key's bytes as read and as converted by [`to_string`] are each mapped to
-/// its number: keys are the same name if they're the same when converted.
+/// The names of keys, as numbers, which last from batch to batch (the
+/// tree, which refers to them, lasts for one), until there are more than
+/// [`MAX_NAMES`].  A key's bytes as read and as converted by [`to_string`]
+/// are each mapped to its number: keys are the same name if they're the
+/// same when converted.
 #[derive(Default)]
 struct Names {
     raw: HashMap<Box<[u8]>, u32>,
@@ -140,7 +142,20 @@ struct Names {
     names: Vec<Box<str>>,
 }
 
+/// The most names [`Names`] keeps from batch to batch: on input whose keys
+/// keep changing (e.g., IDs as keys), it would otherwise grow without
+/// bound.
+const MAX_NAMES: usize = 1 << 16;
+
 impl Names {
+    /// Forgets the names if there are more than [`MAX_NAMES`].  Call only
+    /// when no tree refers to them.
+    fn bound(&mut self) {
+        if self.names.len() > MAX_NAMES {
+            *self = Names::default();
+        }
+    }
+
     /// The number of the name of key `raw`.
     fn name(&mut self, raw: &[u8]) -> u32 {
         if let Some(&n) = self.raw.get(raw) {
@@ -919,7 +934,17 @@ impl Visitor for Parse<'_, '_> {
                 .copied()
                 .flatten()
                 .expect("the trie of a projected object");
-            let next = if t.leaf { Some(t) } else { t.children.get(raw) };
+            // A key is looked up as its name, converted as the builder
+            // converts it (invalid UTF-8 as U+FFFD), since the projection's
+            // paths are names.  (Go looks up the key's bytes, so a key with
+            // invalid UTF-8 is never projected; see DIVERGENCES.md.)
+            let next = if t.leaf {
+                Some(t)
+            } else if std::str::from_utf8(raw).is_ok() {
+                t.children.get(raw)
+            } else {
+                t.children.get(to_string(raw).as_bytes())
+            };
             self.tries.push(next);
             self.nop = next.is_none();
             if self.nop {
@@ -1532,13 +1557,28 @@ impl VectorBuilder {
     pub fn build(
         &mut self,
         batch: &Batch,
-        mut maps: Option<&mut MapPaths>,
+        maps: Option<&mut MapPaths>,
     ) -> (Option<Any>, Option<Error>) {
+        self.names.bound();
+        let (n, err) = self.build_tree(batch, maps);
+        let vec = (n > 0).then(|| self.materialize());
+        (vec, err)
+    }
+
+    /// Builds the values of `batch` into the tree, as for
+    /// [`build`](Self::build), and returns how many there are and the
+    /// error after them.
+    fn build_tree(
+        &mut self,
+        batch: &Batch,
+        mut maps: Option<&mut MapPaths>,
+    ) -> (usize, Option<Error>) {
         let table = &batch.table;
         let mut n = table.len();
         let mut err = None;
         loop {
             let mut stats = maps.as_ref().map(|_| Stats::new());
+            self.tree.reset();
             let failed = {
                 let root = maps.as_deref().and_then(|m| m.root.as_ref());
                 self.values(table, n, root, stats.as_mut())
@@ -1560,13 +1600,12 @@ impl VectorBuilder {
                 }
             }
             let err = err.or_else(|| batch.err.as_ref().map(|e| Error::new(e.to_string())));
-            let vec = (n > 0).then(|| self.materialize());
-            return (vec, err);
+            return (n, err);
         }
     }
 
-    /// Builds the first `n` values of `table` into the tree.  Returns the
-    /// index and error of a value that fails.
+    /// Builds the first `n` values of `table` into the tree, after the
+    /// values in it.  Returns the index and error of a value that fails.
     fn values(
         &mut self,
         table: &BytesTable2,
@@ -1574,7 +1613,6 @@ impl VectorBuilder {
         maps: Option<&PathNode>,
         stats: Option<&mut Stats>,
     ) -> Option<(usize, Error)> {
-        self.tree.reset();
         let mut p = Parse {
             tree: &mut self.tree,
             names: &mut self.names,
@@ -2058,6 +2096,7 @@ mod tests {
             &[&["b"], &["c", "a"]],
             &[&["a"], &["a", "c"]],
             &[&["k", "v"], &["s"]],
+            &[&["\u{fffd}"], &["a", "\u{fffd}"]],
         ];
         for _ in 0..2 {
             let p = *rng.pick(paths);
@@ -2101,6 +2140,35 @@ mod tests {
         }
     }
 
+    // On input whose keys keep changing, the names are forgotten once
+    // there are too many, between batches, and the values stay right.
+    #[test]
+    fn names_are_bounded() {
+        let sctx = Context::new();
+        let mut b = VectorBuilder::new(&sctx);
+        let mut most = 0;
+        for i in 0..40 {
+            // One value per batch with 2000 keys of its own.
+            let keys: Vec<String> = (0..2000)
+                .map(|j| format!("\"k{}\":{j}", i * 2000 + j))
+                .collect();
+            let input = format!("{{{}}}", keys.join(","));
+            let mut s = Stream::new(input.as_bytes(), 1 << 20, 1 << 30);
+            let batch = s.next().expect("a batch");
+            let (vec, err) = b.build(&batch, None);
+            assert!(err.is_none());
+            let vals = superdb_vector::to_values(&vec.expect("a vector")).expect("values");
+            let val = vals[0].defuse(&sctx).expect("defused");
+            let superdb::Value::Record(fields) = &val else {
+                panic!("not a record");
+            };
+            assert_eq!(fields.len(), 2000);
+            assert_eq!(fields[1999].0, format!("k{}", i * 2000 + 1999));
+            most = most.max(b.names.names.len());
+        }
+        assert!(most <= MAX_NAMES + 2000, "{most} names");
+    }
+
     #[test]
     fn projections() {
         let cases: u64 = superdb_testutil::scaled(400, 20000);
@@ -2128,6 +2196,17 @@ mod tests {
             got,
             vec![Ok(vec![("{a:1}".to_string(), "{a:int64}".to_string())])]
         );
+        // A key with invalid UTF-8 is projected by its name, as converted.
+        let got = by_vectors_of(
+            &sctx,
+            b"{\"a\xff\":1,\"b\":2}",
+            0,
+            &ReaderOpts::default(),
+            &Projection::new(&[vec!["a\u{fffd}".to_string()]]),
+        );
+        let want = by_values(&sctx, b"{\"a\xff\":1}", 0, &ReaderOpts::default());
+        assert_eq!(got, want);
+        assert_eq!(want[0].as_ref().map(Vec::len), Ok(1));
     }
 
     // The vector builder's vectors, defused, are the values of the value

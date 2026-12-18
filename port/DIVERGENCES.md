@@ -685,6 +685,44 @@ differences.
   and `sio/jsonio/reader.go`.  The vector builder's tests check it
   against the value reader, with and without projections.
 
+## Ripping a super vector gives each value as it is (Go bug)
+
+- What: Go's `vector.Apply` with `RipSupers` replaces a super vector
+  with its fused values (`vector.Fused`), whose type is the fused type,
+  and evaluators then return, index or group by those values or show
+  them in errors.  So on JSON input, whose vectors are fused (super
+  vectors, and records with a super field for a field some values lack),
+  Go gives each value in the fused layout rather than as it is: with
+  `{"c":{"x":1,"y":2}} {"c":{"y":3,"x":4}}`, `values c ?? 1` gives
+  `{x:4,y:3}` for the second; with `{"c":3,"d":1} {"a":1,"c":2}`,
+  `values this[0]` gives `missing` for the second; `aggregate union(c)`
+  and grouping by `c` give records in the fused field order; and errors
+  show `on:` values in that order.  Rust rips a super vector into its
+  values downcast to their own types (its subtypes), and a record with
+  super fields into its defused values, everywhere but field access by
+  name (`dot`), which takes a field from the fused values, as Go does,
+  since the field keeps its own super vector.  JSON input then gives what
+  the same text read as SUP gives.
+- Why: a value's own type is its type; the fused layout is a way of
+  storing values, not a change to them.
+- Where: `rip_super` in `crates/superdb-runtime/src/expr/superdefuse.rs`,
+  used by `apply_all` and `apply_own` in `crates/superdb-runtime/src/expr/mod.rs`
+  (and `apply_ripping` in `crates/superdb-vector/src/apply.rs`);
+  `apply_fused` in `dot.rs`; Go's `vector/apply.go`.  Tested by
+  `crates/super/tests/json_super.rs`.  Not yet fixed in Go.
+
+## jsonio: projection finds keys with invalid UTF-8 by their names (Go bug)
+
+- What: Go's JSON projection builder looks up each key's bytes as read
+  in the projection's paths, which are names, so a key with invalid UTF-8
+  (whose name has U+FFFD in its place) is never projected:
+  `{"a\xff":1,"b":2}` gives `error("no such field \"a\ufffd\"")` for
+  `values this["a\ufffd"]`.  Rust looks up the key's name, converted as
+  the builder converts it, and gives `1`, as the value reader does.
+- Why: the key's name is what the query names.
+- Where: `on_object_key` in `crates/superdb-sio/src/jsonio/vector.rs`;
+  Go's `sio/jsonio/jsonvec` projection builder.  Not yet fixed in Go.
+
 ## jsonio: invalid UTF-8 in strings becomes U+FFFD when read
 
 - What: Go's JSON reader keeps a string's bytes as they are, invalid
