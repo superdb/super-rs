@@ -163,6 +163,8 @@ struct Plan {
     order: Option<Vec<usize>>,
     /// Whether the query needs none of the data.
     empty: bool,
+    /// For `empty`, whether the rows are empty records (not nulls).
+    shells: bool,
 }
 
 impl Plan {
@@ -242,10 +244,17 @@ impl Plan {
     fn next(&self, sctx: &Context, batches: &mut Batches) -> Result<Option<(Any, usize)>, Error> {
         let (arrow, intervals, left, typ) = match batches {
             Batches::Nulls(n) => {
-                return Ok(n
-                    .take()
-                    .filter(|&n| n > 0)
-                    .map(|n| (superdb_vector::Null::new(n).into(), 0)));
+                let Some(n) = n.take().filter(|&n| n > 0) else {
+                    return Ok(None);
+                };
+                if self.shells {
+                    let typ = sctx
+                        .lookup_type_record(Vec::new())
+                        .map_err(|e| Error::new(e.to_string()))?;
+                    let vec = superdb_vector::Record::new(typ, Vec::new(), n);
+                    return Ok(Some((vec.into(), 0)));
+                }
+                return Ok(Some((superdb_vector::Null::new(n).into(), 0)));
             }
             Batches::Rows {
                 arrow,
@@ -452,9 +461,25 @@ impl Reader {
             }
         };
         let (schema, all_intervals) = interval_columns(&meta);
+        // The rows are records, so a guard at the top (see
+        // Projection::resolve_guard) is resolved for their type.  A guard
+        // below the top needs all of the data of its column here.
+        let proj = match projection.guard() {
+            Some(_) => Types {
+                sctx,
+                mapping: Mapping::ParquetSchema,
+            }
+            .record(schema.fields())
+            .ok()
+            .and_then(|typ| projection.resolve_guard(&typ))
+            .unwrap_or_else(Projection::all),
+            None => projection.clone(),
+        };
+        // A guard that needs no data needs the rows to be records.
+        let shells = projection.guard().is_some() && proj.is_empty();
         // Type-only projections aren't supported, so the data for those
         // paths is read.
-        let proj = projection.no_types();
+        let proj = proj.no_types();
         let empty = proj.is_empty();
         let (leaves, roots) = column_mask(&meta, &proj.paths());
         let descr = meta.metadata().file_metadata().schema_descr();
@@ -495,6 +520,7 @@ impl Reader {
                 intervals,
                 order: (!identity).then_some(order),
                 empty,
+                shells,
             }),
             num_row_groups,
             next_row_group: 0,

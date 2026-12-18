@@ -816,12 +816,97 @@ impl FrameLoader {
     /// assertion nodes of `projection` (if any) for `s` first.
     fn project(&self, s: &Shadow, projection: &Projection) -> Result<Any> {
         crate::stack::grow(|| {
+            if let Some(g) = projection.guard() {
+                if let Shadow::Super {
+                    all: false, values, ..
+                } = s
+                {
+                    // The values are projected as for a projection of
+                    // fields (see project_shadow) unless the guard needs
+                    // all of any value of the fused type, which then must
+                    // be defused, so all of the super value is loaded.
+                    if self.fused_needs_all(s, projection)? {
+                        return self.project_shadow(s, &Projection::all());
+                    }
+                    return self.project(values, projection);
+                }
+                match self.guard_needs_all(s, g)? {
+                    Some(true) => return self.project_shadow(s, &Projection::all()),
+                    Some(false) => {
+                        let inner = prune_absent(&g.inner, s, &g.has);
+                        if inner.is_empty() && is_record(s) {
+                            // No field is needed, only that the values are
+                            // records (which an empty projection of a
+                            // record, all of it, doesn't give).
+                            let typ = self.sctx.lookup_type_record(Vec::new())?;
+                            return Ok(Record::new(typ, Vec::new(), s.len()).into());
+                        }
+                        return self.project(s, &inner);
+                    }
+                    // Resolved for each of the values' vectors.
+                    None => {}
+                }
+            }
             if projection.has_asserts() {
                 let resolved = self.resolve_asserts(s, projection)?;
                 return self.project_shadow(s, &resolved);
             }
             self.project_shadow(s, projection)
         })
+    }
+
+    /// Whether guard `g` (see [`crate::projection::Guard`]) needs all of
+    /// the values of `s`, from its shadows where it can (the frame's
+    /// vector types are costly to look up for a wide type).  `None` means
+    /// the values of `s` differ in what they need, so the guard is
+    /// resolved for each of their vectors.  A union or an option that
+    /// needs all of the values of any member needs all of its values (see
+    /// [`Projection::resolve_guard`]).
+    fn guard_needs_all(&self, s: &Shadow, g: &crate::projection::Guard) -> Result<Option<bool>> {
+        crate::stack::grow(|| {
+            let has = |s: &Shadow| g.has.iter().any(|p| may_have(s, p));
+            Ok(match s {
+                Shadow::Dynamic { .. } => None,
+                Shadow::Record { .. } => Some(has(s)),
+                Shadow::Named { values, .. } | Shadow::Ref { values, .. } => {
+                    self.guard_needs_all(values, g)?
+                }
+                Shadow::Union { values, .. } => {
+                    for v in values {
+                        if self.guard_needs_all(v, g)? == Some(true) {
+                            return Ok(Some(true));
+                        }
+                    }
+                    None
+                }
+                // A none is not a record.
+                Shadow::Option { values, .. } => {
+                    if g.non_record || self.guard_needs_all(values, g)? == Some(true) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                Shadow::Super { .. } => Some(true),
+                Shadow::Const { .. } | Shadow::Dict { .. } => {
+                    let typ = self.vector_type(s.type_id())?;
+                    let p = Projection::all().insert_guard(&[], g.non_record, g.has.clone());
+                    Some(p.resolve_guard(&typ).is_none_or(|p| p.is_all()))
+                }
+                _ => Some(g.non_record || has(s)),
+            })
+        })
+    }
+
+    /// Whether the guard of `projection` needs all of any value of the
+    /// fused type of the super vector `s`.
+    fn fused_needs_all(&self, s: &Shadow, projection: &Projection) -> Result<bool> {
+        let typ = self.vector_type(s.type_id())?;
+        let fused = match view(&typ) {
+            TypeView::Super(t) => t.clone(),
+            _ => typ,
+        };
+        Ok(projection.resolve_guard(&fused).is_some_and(|p| p.is_all()))
     }
 
     /// Go's `resolveAsserts`: the projection for `s` of `projection`, which
@@ -1168,9 +1253,10 @@ impl FrameLoader {
             }
             Shadow::Named { name, values, .. } => {
                 let vec = self.project(values, projection)?;
-                if !projection.nodes().is_empty()
-                    && !projection.has_types()
-                    && !projection.has_asserts()
+                if projection.guard().is_some()
+                    || (!projection.nodes().is_empty()
+                        && !projection.has_types()
+                        && !projection.has_asserts())
                 {
                     // The projection may change the underlying type, so the
                     // name doesn't apply.  Don't bind the name to the
@@ -1187,9 +1273,10 @@ impl FrameLoader {
             }
             Shadow::Ref { table, values, .. } => {
                 let vec = self.project(values, projection)?;
-                if !projection.nodes().is_empty()
-                    && !projection.has_types()
-                    && !projection.has_asserts()
+                if projection.guard().is_some()
+                    || (!projection.nodes().is_empty()
+                        && !projection.has_types()
+                        && !projection.has_asserts())
                 {
                     // As for a named type, the projection may change the
                     // key type.
@@ -1273,6 +1360,16 @@ impl FrameLoader {
                     .iter()
                     .map(|v| self.project(v, projection))
                     .collect::<Result<Vec<_>>>()?;
+                if vecs
+                    .iter()
+                    .all(|v| matches!(v, Any::Record(r) if r.fields.is_empty()))
+                {
+                    // Every value is an empty record (see Projection::
+                    // resolve_guard), so their order doesn't matter and the
+                    // tags needn't be read.
+                    let typ = self.sctx.lookup_type_record(Vec::new())?;
+                    return Ok(Record::new(typ, Vec::new(), node.length).into());
+                }
                 let tags = cache.get(|| Ok(Arc::new(self.frame.read_uint32s(tags)?)))?;
                 let lens: Vec<u32> = vecs.iter().map(Any::len).collect();
                 check_tags(&tags, node.length, &lens)?;
@@ -1357,7 +1454,16 @@ impl FrameLoader {
         if has_duplicates(&types) {
             // The projection made some member types the same (e.g., records
             // projected to their common fields), so merge their vectors.
-            if projection.has_types_anywhere() {
+            let plain_guard = projection
+                .guard()
+                .is_some_and(|g| !g.inner.has_types_anywhere() && !g.inner.has_guards());
+            if projection.has_guards() && !plain_guard {
+                // Guards may have resolved to type-only projections for
+                // some members, so load all of the data.
+                for (k, v) in values.iter().enumerate() {
+                    vecs[k] = self.project(v, &Projection::all())?;
+                }
+            } else if projection.has_types_anywhere() {
                 // Type-only vectors have no data to merge, so load the data
                 // of the paths projected for their types.
                 let projection = projection.no_types();
@@ -1579,6 +1685,84 @@ fn has_super(typ: &Type) -> bool {
         TypeView::Map(k, v) => has_super(k) || has_super(v),
         TypeView::Super(_) => true,
         _ => false,
+    })
+}
+
+/// Returns `p` without the nodes of the fields on `paths` that the records
+/// of `s` don't have, which a projection of them would give as missing
+/// fields.  A rename of a field to one of the paths (see
+/// [`Projection::resolve_guard`]) would take such a field for one that's
+/// there.  (A node whose projection becomes empty then loads all of its
+/// field, which is more than is needed.)
+fn prune_absent(p: &Projection, s: &Shadow, paths: &[Vec<String>]) -> Projection {
+    crate::stack::grow(|| {
+        let (names, fields) = match s {
+            Shadow::Record { names, fields, .. } => (names, fields),
+            Shadow::Named { values, .. } => return prune_absent(p, values, paths),
+            _ => return p.clone(),
+        };
+        if paths.is_empty() || p.nodes().is_empty() {
+            return p.clone();
+        }
+        let mut nodes = Vec::with_capacity(p.len());
+        for n in p.nodes() {
+            let tails: Vec<Vec<String>> = paths
+                .iter()
+                .filter(|path| !n.types && !n.assert && path.first() == Some(&n.name))
+                .map(|path| path[1..].to_vec())
+                .collect();
+            if tails.is_empty() {
+                nodes.push(n.clone());
+                continue;
+            }
+            let Some(k) = names.iter().position(|name| *name == n.name) else {
+                // The field isn't there.
+                continue;
+            };
+            let mut n = n.clone();
+            if tails.iter().all(|t| !t.is_empty()) {
+                n.proj = prune_absent(&n.proj, &fields[k], &tails);
+            }
+            nodes.push(n);
+        }
+        Projection::of(nodes)
+    })
+}
+
+/// True if the values of `s` are records.
+fn is_record(s: &Shadow) -> bool {
+    match s {
+        Shadow::Record { .. } => true,
+        Shadow::Named { values, .. } => is_record(values),
+        _ => false,
+    }
+}
+
+/// True if the values of `s` may have the field at `path` (see
+/// [`Projection::resolve_guard`]), from the names of its records.  A map,
+/// a super vector, a const or a dict may.
+fn may_have(s: &Shadow, path: &[String]) -> bool {
+    crate::stack::grow(|| {
+        let Some((first, rest)) = path.split_first() else {
+            return true;
+        };
+        match s {
+            Shadow::Record { names, fields, .. } => names
+                .iter()
+                .position(|n| n == first)
+                .is_some_and(|k| may_have(&fields[k], rest)),
+            Shadow::Named { values, .. }
+            | Shadow::Ref { values, .. }
+            | Shadow::Option { values, .. } => may_have(values, path),
+            Shadow::Union { values, .. } | Shadow::Dynamic { values, .. } => {
+                values.iter().any(|v| may_have(v, path))
+            }
+            Shadow::Map { .. }
+            | Shadow::Super { .. }
+            | Shadow::Const { .. }
+            | Shadow::Dict { .. } => true,
+            _ => false,
+        }
     })
 }
 

@@ -1212,6 +1212,76 @@ differences.
   `projection_tree.rs`; `sort_projections` in
   `crates/superdb-compiler/tests/dag_corpus.rs`.
 
+## optimizer: put and rename over projected scans (Go bug, fixed in Rust)
+
+- What: put wraps a value that isn't a record in an error, and rename
+  wraps a record whose field it renames to is already there, but Go's
+  demand analysis asks the scan only for the fields the rest of the
+  query needs.
+  - On BSUP, `put x:=1 | values x` gives
+    `error({message:"put: not a record",on:null})` for every record:
+    with no field needed the reader gives nulls.  `{"t":0,"q":1}` and
+    `[{"y":"s"}]` through `put t:=1 | count() by t` give one error
+    group of count 2.
+  - On JSON and SUP input (whose Go readers project into arrays), the
+    error is `on:[{}]` where it should be `on:[{y:"s"}]`.
+  - `put t:=typeof(this) | count() by t` over BSUP with an array
+    panics ("data of type-only vector ... bad demand analysis").
+  - `rename x:=t | values x` over `{t:1,x:2}` in BSUP gives `1`, not
+    the duplicate-field error, as `x` isn't loaded.  So does a rename
+    to a nested path (`rename a.y:=a.x`).
+  - `put y.y:=1 | values typeof(y)` over `{y:map{"x":2}}` in BSUP puts
+    into a new record, not into the map, which isn't loaded.
+- Why: Rust's demand has a guard (`Demand::Guarded`), which Go doesn't:
+  the scan loads all of a value that isn't a record (for put, and for
+  each value a put's path goes through), or all of a record that may
+  have a path a rename renames to, and otherwise only what the query
+  needs.
+  - The guard's paths are rewritten through the puts and renames
+    upstream of it.
+  - Where a record lacks a guard's path, the projection's nodes for it
+    are dropped, so the loader doesn't give it as a missing field.
+  - The DAG carries the guards in `Pushdown::guard_projection`, which
+    isn't marshaled, so the DAG and `-C` output are Go's.
+  - A guarded projection is `Projection::is_all` to code that doesn't
+    resolve guards, so such a reader loads the value whole: slower but
+    correct.  The BSUP loader resolves guards from its shadows (and a
+    union or option that needs all of a member's values loads all of
+    its own).  The Parquet reader resolves them for its rows' record
+    type.
+  - Records that need no field come out as empty records, as cheap as
+    the nulls they replace.
+- The JSON reader on the branch `claude/json-vec-input-6669eb` (in
+  review) takes projections.  Until it resolves guards it loads all of
+  a guarded value, i.e., every value of a query with a put.  Whichever
+  of that branch and this change lands second must wire guards into
+  it: at the top, build a value that isn't an object whole, and resolve
+  rename's paths (or load all).
+- Where: `crates/superdb-compiler/src/optimizer/demand.rs` (`Guarded`,
+  `map_has`, and `guard_paths`) and `demand_analysis.rs` (the `PutOp`
+  and `RenameOp` cases, `put_guards` and `rename_guards`);
+  `crates/superdb-vector/src/projection.rs` (`Guard`,
+  `insert_guard` and `resolve_guard`); `crates/superdb-vector/src/loader.rs`
+  (`project`, `guard_needs_all` and `prune_absent`);
+  `crates/superdb-sio/src/parquetio/reader.rs` (`Reader::open`).
+  Tested by `crates/super/tests/put_demand.rs`, which compares each
+  query over BSUP, Parquet, SUP and JSON with the query through
+  `values this`, on fixed cases and on random puts and renames.  Not
+  fixed in Go.
+
+## optimizer: putting a field loses the type of its record (Go bug, fixed in Rust)
+
+- What: Go's `demand.Delete` drops a field whose demand becomes
+  types-only, even where its parent needs keys, where that means the
+  field isn't needed.  So `put a.z:=t | values typeof(a)` doesn't load
+  `a`, and over `{t:5,a:{x:1}}` in BSUP gives `<{z:int64}>` where it
+  should be `<{x:int64,z:int64}>`.
+- Why: a types-only field is dropped only where its parent needs types,
+  which imply it.
+- Where: `delete` in `crates/superdb-compiler/src/optimizer/demand.rs`;
+  tested by `put_and_rename_over_mixed_values` in
+  `crates/super/tests/put_demand.rs`.  Not fixed in Go.
+
 ## compiler and runtime: regexps are parsed by a port of Go's `regexp/syntax`
 
 - What: patterns are parsed as Go 1.27's

@@ -664,12 +664,15 @@ impl Builder {
                 type_projection: a.type_projection.clone(),
             });
         }
-        let projection = Projection::maybe(
+        let mut projection = Projection::maybe(
             p.has_projection,
             &p.projection,
             &p.type_projection,
             Projection::unflatten_asserts(&asserts),
         );
+        for g in &p.guard_projection {
+            projection = projection.insert_guard(&g.path, g.non_record, g.has.clone());
+        }
         // Go's concurrent pullers each compile the filter; here each of
         // the readers' threads may evaluate one at once.
         let readers = self.env.reader_opts.concurrent_readers.max(1);
