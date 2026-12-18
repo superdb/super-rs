@@ -16,6 +16,9 @@ pub struct Reader {
     reader: StreamReader<BufReader<Box<dyn Read + Send>>>,
     /// The type of the stream's records (Go's `topLevelType`).
     typ: Type,
+    /// The error that ended the stream: later reads give it again rather
+    /// than resume a reader that may be inconsistent (after a panic).
+    failed: Option<Error>,
 }
 
 /// An error of arrow-rs.
@@ -99,8 +102,10 @@ impl Reader {
     /// Go's `arrowio.NewReader`: reads the stream's schema.
     pub fn new(sctx: &Context, r: Box<dyn Read + Send>) -> Result<Reader, Error> {
         let r: Box<dyn Read + Send> = Box::new(framed(r).map_err(Error::new)?);
-        let reader =
-            StreamReader::try_new_buffered(r, None).map_err(|e| Error::new(schema_error(e)))?;
+        // arrow-rs can panic on corrupt input.
+        let reader = crate::catch_panic(|| StreamReader::try_new_buffered(r, None))
+            .map_err(|msg| Error::new(format!("arrow/ipc: {msg}")))?
+            .map_err(|e| Error::new(schema_error(e)))?;
         let types = Types {
             sctx,
             mapping: Mapping::Arrows,
@@ -110,12 +115,30 @@ impl Reader {
             sctx: sctx.clone(),
             reader,
             typ,
+            failed: None,
         })
     }
 }
 
 impl VecReader for Reader {
     fn read_vec(&mut self) -> Result<Option<Any>, Error> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        let r = self.next_vec();
+        if let Err(e) = &r {
+            self.failed = Some(e.clone());
+        }
+        r
+    }
+
+    fn schema_type(&self) -> Option<Type> {
+        Some(self.typ.clone())
+    }
+}
+
+impl Reader {
+    fn next_vec(&mut self) -> Result<Option<Any>, Error> {
         loop {
             // arrow-rs can panic on corrupt input.
             let next = crate::catch_panic(|| self.reader.next())
@@ -132,15 +155,8 @@ impl VecReader for Reader {
                 sctx: &self.sctx,
                 mapping: Mapping::Arrows,
             };
-            // A batch arrow-rs accepted may still be inconsistent.
-            return crate::catch_panic(|| b.batch(&batch, &self.typ))
-                .map_err(|msg| Error::new(format!("arrow/ipc: {msg}")))?
-                .map(Some);
+            return b.batch(&batch, &self.typ).map(Some);
         }
-    }
-
-    fn schema_type(&self) -> Option<Type> {
-        Some(self.typ.clone())
     }
 }
 

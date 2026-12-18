@@ -254,47 +254,46 @@ impl Plan {
                 typ,
             } => (arrow, intervals, left, typ),
         };
-        guarded(|| {
-            loop {
-                let (batch, rows) = match arrow {
-                    Some(r) => match r.next() {
-                        None => return Ok(None),
-                        Some(b) => {
-                            let b = b.map_err(|e| Error::new(e.to_string()))?;
-                            let n = b.num_rows();
-                            (Some(b), n)
-                        }
-                    },
-                    None => (None, (*left).min(BATCH_SIZE)),
-                };
-                if rows == 0 {
-                    if batch.is_none() {
-                        return Ok(None);
+        loop {
+            let (batch, rows) = match arrow {
+                // arrow-rs can panic on corrupt input.
+                Some(r) => match guarded(|| Ok(r.next()))? {
+                    None => return Ok(None),
+                    Some(b) => {
+                        let b = b.map_err(|e| Error::new(e.to_string()))?;
+                        let n = b.num_rows();
+                        (Some(b), n)
                     }
-                    continue;
+                },
+                None => (None, (*left).min(BATCH_SIZE)),
+            };
+            if rows == 0 {
+                if batch.is_none() {
+                    return Ok(None);
                 }
-                *left = left.saturating_sub(rows);
-                let batch = self.assemble(batch, intervals, rows)?;
-                let bytes = batch.get_array_memory_size();
-                let t = match typ {
-                    Some(t) => t.clone(),
-                    None => {
-                        let types = Types {
-                            sctx,
-                            mapping: Mapping::Parquet,
-                        };
-                        let t = types.record(batch.schema().fields())?;
-                        *typ = Some(t.clone());
-                        t
-                    }
-                };
-                let builder = VecBuilder {
-                    sctx,
-                    mapping: Mapping::Parquet,
-                };
-                return Ok(Some((builder.batch(&batch, &t)?, bytes)));
+                continue;
             }
-        })
+            *left = left.saturating_sub(rows);
+            let batch = self.assemble(batch, intervals, rows)?;
+            let bytes = batch.get_array_memory_size();
+            let t = match typ {
+                Some(t) => t.clone(),
+                None => {
+                    let types = Types {
+                        sctx,
+                        mapping: Mapping::Parquet,
+                    };
+                    let t = types.record(batch.schema().fields())?;
+                    *typ = Some(t.clone());
+                    t
+                }
+            };
+            let builder = VecBuilder {
+                sctx,
+                mapping: Mapping::Parquet,
+            };
+            return Ok(Some((builder.batch(&batch, &t)?, bytes)));
+        }
     }
 
     /// The batch of `rows` rows of the fields read: those arrow-rs read, in
@@ -347,14 +346,16 @@ fn read_interval(
     let mut values = Vec::with_capacity(rows);
     let mut got = 0;
     while got < rows {
-        let (records, _, _) = r
-            .read_records(
+        // parquet can panic on corrupt input.
+        let (records, _, _) = guarded(|| {
+            r.read_records(
                 rows - got,
                 field.is_nullable().then_some(&mut defs),
                 None,
                 &mut values,
             )
-            .map_err(parquet_error)?;
+            .map_err(parquet_error)
+        })?;
         if records == 0 {
             return Err(Error::new("parquet: INTERVAL column ended early"));
         }
@@ -391,7 +392,8 @@ pub struct Reader {
     current: Option<Batches>,
     concurrent: usize,
     pipeline: Option<Pipeline>,
-    failed: bool,
+    /// The error that ended the input, which later reads give again.
+    failed: Option<Error>,
 }
 
 impl Reader {
@@ -426,8 +428,14 @@ impl Reader {
             }
         };
         let source = Shared(src);
-        // As pqarrow does by default, the types are the Parquet schema's,
-        // not those of a stored Arrow schema.
+        // The types are the Parquet schema's, never those of an Arrow
+        // schema a writer stored in the file.  This is not what pqarrow
+        // does: it applies parts of a stored schema by default
+        // (applyOriginalStorageMetadata), and Go then fails on some of
+        // the types it restores (large binaries and lists, dictionaries,
+        // durations, fixed-size lists of size 0, extension types on the
+        // wrong storage), all of which Rust reads.  See DIVERGENCES
+        // "Parquet reader: a stored Arrow schema".
         let opts = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
         let meta = match guarded(|| ArrowReaderMetadata::load(&source, opts).map_err(parquet_error))
         {
@@ -493,7 +501,7 @@ impl Reader {
             current: None,
             concurrent: concurrent.max(1),
             pipeline: None,
-            failed: false,
+            failed: None,
         })
     }
 
@@ -564,8 +572,8 @@ fn column_mask(meta: &ArrowReaderMetadata, paths: &[Vec<String>]) -> (Vec<usize>
 
 impl VecReader for Reader {
     fn read_vec(&mut self) -> Result<Option<Any>, Error> {
-        if self.failed {
-            return Ok(None);
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
         }
         // pqarrow reads no columns of a file that has none (whatever its
         // rows).
@@ -578,8 +586,9 @@ impl VecReader for Reader {
             .num_columns()
             == 0
         {
-            self.failed = true;
-            return Err(Error::new("no leaf column readers matched col indices"));
+            let e = Error::new("no leaf column readers matched col indices");
+            self.failed = Some(e.clone());
+            return Err(e);
         }
         let r = if self.concurrent > 1 && self.num_row_groups > 1 {
             let (sctx, plan, n, k) = (&self.sctx, &self.plan, self.num_row_groups, self.concurrent);
@@ -589,8 +598,8 @@ impl VecReader for Reader {
         } else {
             self.next_serial()
         };
-        if r.is_err() {
-            self.failed = true;
+        if let Err(e) = &r {
+            self.failed = Some(e.clone());
         }
         r
     }
@@ -648,6 +657,8 @@ struct Group {
     done: bool,
     /// [`Plan::row_group_bytes`].
     bytes: usize,
+    /// The panic of the thread that read it, which ends it.
+    panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
 struct State {
@@ -727,6 +738,10 @@ impl Pipeline {
                 }
                 if g.done {
                     let g = st.groups.remove(&deliver).unwrap();
+                    if let Some(panic) = g.panic {
+                        drop(st);
+                        std::panic::resume_unwind(panic);
+                    }
                     st.in_flight -= g.bytes;
                     st.deliver += 1;
                     cv.notify_all();
@@ -771,14 +786,17 @@ fn worker(sctx: &Context, plan: &Plan, shared: &(Mutex<State>, Condvar)) {
             );
             rg
         };
-        // A panic outside the calls `guarded` covers is this row group's
-        // failure too, so the reader never waits for it.
-        let read = crate::catch_panic(|| read_group(sctx, plan, shared, rg));
+        // A panic outside the library calls `guarded` covers is a bug of
+        // ours: the panic hook reports it as usual, and the reader
+        // resumes it when it reaches this row group (as the BSUP reader
+        // does), so it never waits for the row group.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_group(sctx, plan, shared, rg)
+        }));
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(msg) = read {
+        if let Err(panic) = read {
             if let Some(g) = st.groups.get_mut(&rg) {
-                g.batches
-                    .push_back((Err(Error::new(format!("parquet: {msg}"))), 0));
+                g.panic = Some(panic);
             }
             st.failed = Some(st.failed.map_or(rg, |f| f.min(rg)));
         }

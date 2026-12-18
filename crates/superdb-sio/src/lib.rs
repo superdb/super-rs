@@ -253,15 +253,17 @@ thread_local! {
 }
 
 /// Runs `f`, a call into a library (arrow-rs, parquet) that can panic on
-/// corrupt input, giving its panic's message as an error.  The panic hook
-/// doesn't print the panics it catches (on this thread; others print as
-/// before).
+/// corrupt input, giving its panic's message as an error.  Only calls into
+/// those libraries belong here, so a panic of our own isn't taken for
+/// corrupt input.  The panic hook doesn't print the panics it catches
+/// unless RUST_BACKTRACE is set (on this thread; others print as before).
 pub(crate) fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let prev = std::panic::take_hook();
+        let verbose = std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0");
         std::panic::set_hook(Box::new(move |info| {
-            if !CATCHING.with(|c| c.get()) {
+            if verbose || !CATCHING.with(|c| c.get()) {
                 prev(info);
             }
         }));

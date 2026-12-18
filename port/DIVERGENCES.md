@@ -4491,18 +4491,44 @@ differences.
 - Where: `crates/superdb-sio/src/parquetio/reader.rs`
   (`interval_columns`, `read_interval`).
 
-## Parquet reader: a LargeList in a stored Arrow schema
+## Parquet reader: a stored Arrow schema
 
-- What: Rust takes a Parquet file's types from its Parquet schema, never
-  from the Arrow schema a writer may store in it (as pqarrow does by
-  default for most types).  pqarrow does restore some types from the
-  stored schema, including LargeList, which Go then rejects
-  (`unimplemented Parquet type "large_list"`); Rust reads it as an
-  array.
-- Why: the stored schema otherwise changes types away from Go's
-  (timestamps for int64s, failures on string_view or decimal32), and an
-  error is no better than the array.
+- What: Rust takes a Parquet file's types from its Parquet schema only,
+  never from an Arrow schema a writer stored in the file (ARROW:schema,
+  which arrow-rs and pyarrow write).  pqarrow applies parts of a stored
+  schema by default (`applyOriginalStorageMetadata`), and Go then fails
+  on files Rust reads:
+  - a large binary: `unimplemented Parquet type "large_binary"`
+    (Rust: bytes);
+  - a large list: `unimplemented Parquet type "large_list"` (Rust: an
+    array);
+  - a dictionary: `unimplemented Parquet type "dictionary"` (Rust: its
+    values);
+  - a duration: `no support for reading columns of type: duration`
+    (Rust: int64);
+  - a fixed-size list of size 0: `arrow/ipc: unknown error while
+    reading: arrow: invalid size` (Rust: empty arrays);
+  - an `arrow.uuid` extension on storage other than 16-byte binary
+    (int32, say): `invalid storage type for UUIDType: int32` (Rust: the
+    storage type's values).
+  Types the stored schema would change without failing in Go
+  (Timestamp(s), Time32(s), Date64, uuid on 16 bytes, string_view,
+  binary_view, decimal32/64) read as in Go.
+- Why: reading these is better than failing, and taking only the
+  Parquet schema keeps every other type as Go's.
 - Where: `crates/superdb-sio/src/parquetio/reader.rs` (`Reader::open`).
+
+## Arrow reader: a uuid extension on the wrong storage
+
+- What: for an Arrow IPC field marked `arrow.uuid` whose storage isn't
+  16-byte fixed-size binary (int32, say), Go fails reading the schema
+  (`arrow/ipc: could not decode schema from message schema: ...:
+  invalid storage type for UUIDType: int32`); Rust reads the storage
+  type's values.  A size-0 fixed-size list in an Arrow stream fails in
+  Rust as in Go.
+- Why: arrow-rs ignores an extension that doesn't fit its storage, and
+  the values are readable.
+- Where: `crates/superdb-sio/src/arrowio/types.rs`.
 
 ## Parquet and Arrow readers: corrupt input
 
