@@ -5,9 +5,11 @@
 //! | Rust module | Go source |
 //! |-------------|-----------|
 //! | [`anyio`]   | `sio/anyio` |
+//! | [`arrowio`] | `sio/arrowio` |
 //! | [`csvio`]   | `sio/csvio`, Go's `encoding/csv` |
 //! | [`jsonio`]  | `sio/jsonio` |
 //! | [`lineio`]  | `sio/lineio` |
+//! | [`parquetio`] | `sio/parquetio` |
 //! | [`supio`]   | `sio/supio` |
 //! | [`zeekio`]  | `sio/zeekio` |
 //! | `flatten`   | `runtime/sam/expr/flatten.go` |
@@ -22,11 +24,13 @@
 use std::fmt;
 
 pub mod anyio;
+pub mod arrowio;
 pub mod csvio;
 mod flatten;
 pub mod goerr;
 pub mod jsonio;
 pub mod lineio;
+pub mod parquetio;
 pub mod sonic;
 pub mod supio;
 pub mod uri;
@@ -107,6 +111,69 @@ pub trait Reader {
     /// Returns the next value, or `None` at the end of the input.  After an
     /// error, the reader shouldn't be read again.
     fn read(&mut self) -> Result<Option<Value>, Error>;
+
+    /// The type of the input's values, if its format knows it from the
+    /// input's schema (Go's `sio.Typer`, for Parquet and Arrow), in the
+    /// reader's context.
+    fn schema_type(&self) -> Option<superdb::Type> {
+        None
+    }
+}
+
+/// A [`Reader`] of the values of a [`VecReader`]'s vectors.
+pub struct VecValues<R: VecReader> {
+    reader: R,
+    vals: std::collections::VecDeque<Value>,
+}
+
+impl<R: VecReader> VecValues<R> {
+    /// Returns a reader of the values of `reader`'s vectors.
+    pub fn new(reader: R) -> VecValues<R> {
+        VecValues {
+            reader,
+            vals: Default::default(),
+        }
+    }
+}
+
+impl<R: VecReader> Reader for VecValues<R> {
+    fn read(&mut self) -> Result<Option<Value>, Error> {
+        while self.vals.is_empty() {
+            match self.reader.read_vec()? {
+                None => return Ok(None),
+                Some(vec) => self.vals.extend(superdb_vector::to_values(&vec)?),
+            }
+        }
+        Ok(self.vals.pop_front())
+    }
+
+    fn schema_type(&self) -> Option<superdb::Type> {
+        self.reader.schema_type()
+    }
+}
+
+impl<R: VecReader + ?Sized> VecReader for Box<R> {
+    fn read_vec(&mut self) -> Result<Option<superdb_vector::Any>, Error> {
+        (**self).read_vec()
+    }
+
+    fn schema_type(&self) -> Option<superdb::Type> {
+        (**self).schema_type()
+    }
+}
+
+/// A reader of vectors: the Parquet and Arrow readers, which, as Go's
+/// Parquet reader does, build vectors from Arrow arrays rather than
+/// values.
+pub trait VecReader: Send {
+    /// Returns the next vector, or `None` at the end of the input.
+    fn read_vec(&mut self) -> Result<Option<superdb_vector::Any>, Error>;
+
+    /// The type of the input's values, if its format knows it (Go's
+    /// `sio.Typer`), in the reader's context.
+    fn schema_type(&self) -> Option<superdb::Type> {
+        None
+    }
 }
 
 /// A writer of values (Go's `sio.WriteCloser`).
@@ -154,6 +221,10 @@ pub fn write_vec<W: Writer + ?Sized>(w: &mut W, vec: &superdb_vector::Any) -> Re
 impl<R: Reader + ?Sized> Reader for Box<R> {
     fn read(&mut self) -> Result<Option<Value>, Error> {
         (**self).read()
+    }
+
+    fn schema_type(&self) -> Option<superdb::Type> {
+        (**self).schema_type()
     }
 }
 
