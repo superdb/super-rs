@@ -1961,6 +1961,14 @@ differences.
   - Records, arrays, sets and maps go through Go's structural match
     first, so `{a:"1.2.3.4"}::({a:int64}|{a:ip})` still picks
     `{a:int64}` and gives a nested error.
+  - With the strict option, as when a value is inserted into a table,
+    a record, array, set or map fits only a member of one of those
+    types, never a primitive member such as string.  Otherwise a value
+    the table's type rejects would get in as its SUP text: the book's
+    create-super-table.md inserts `{a:1,b:2}` into a super table of
+    type `{a:int64}|string` and shows the error "value {a:1,b:2}
+    cannot be cast to table type string|{a:int64}", as Go gives.
+    (`union_best_fit_strict` in `cast/tests.rs`.)
 - Why: Steve's ruling, per the book.  The cast is per value, so a
   column of strings cast to `int64|ip` gives a union of both.
 - Where: `ComplexCaster::to_union_fit` in
