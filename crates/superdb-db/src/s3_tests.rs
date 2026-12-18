@@ -424,6 +424,31 @@ fn lost_response_retried() {
     assert_eq!(get(&lossy, &u("once")).unwrap(), b"data");
 }
 
+/// An object stored with `Content-Encoding: gzip` reads as its stored
+/// bytes, as Go's: the client doesn't ask for or decode compression.
+#[test]
+fn gzip_encoded_objects_read_as_stored() {
+    let Some((fs, e)) = server() else { return };
+    // gzip of "{x:1}\n".
+    let gz: &[u8] = &[
+        0x1f, 0x8b, 0x8, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x3, 0xab, 0xae, 0xb0, 0x32, 0xac, 0xe5,
+        0x2, 0x0, 0x68, 0x8e, 0xfe, 0xd9, 0x6, 0x0, 0x0, 0x0,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("gz");
+    std::fs::write(&f, gz).unwrap();
+    fs.curl(
+        &["-T", f.to_str().unwrap(), "-H", "Content-Encoding: gzip"],
+        &format!("{BUCKET}/gz"),
+    )
+    .unwrap();
+    assert_eq!(get(&*e, &u("gz")).unwrap(), gz);
+    let mut all = Vec::new();
+    e.get(&u("gz")).unwrap().read_to_end(&mut all).unwrap();
+    assert_eq!(all, gz);
+    assert_eq!(e.size(&u("gz")).unwrap(), gz.len() as u64);
+}
+
 /// A read whose connection breaks resumes from where it got to (Go's
 /// reader does after a connection reset), here with object_store's own
 /// retries off; and fails if the object was replaced meanwhile.

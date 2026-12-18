@@ -20,6 +20,8 @@ use object_store::client::{
 };
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
 
+use super::s3_proxy::Proxies;
+
 /// How much of a response body a blocking read hands over at once.
 const CHUNK: usize = 64 * 1024;
 
@@ -45,35 +47,61 @@ impl HttpConnector for Connector {
             store: "S3",
             source: Box::new(e),
         };
-        let proxy = match get(ClientConfigKey::ProxyUrl) {
-            Some(url) => Some(ureq::Proxy::new(&url).map_err(generic)?),
-            None => ureq::Proxy::try_from_env(),
+        // Go's choice of proxy (by the request's scheme, never for
+        // loopback, NO_PROXY); object_store's proxy_url, if set, is the
+        // proxy for both schemes, with proxy_excludes as NO_PROXY.
+        let proxies = match get(ClientConfigKey::ProxyUrl) {
+            Some(url) => Proxies::new(
+                Some(url.clone()),
+                Some(url),
+                &get(ClientConfigKey::ProxyExcludes).unwrap_or_default(),
+            ),
+            None => Proxies::from_env(),
         };
         let tls = TlsConfig::builder()
             .root_certs(roots())
             .disable_verification(flag(ClientConfigKey::AllowInvalidCertificates))
             .build();
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .https_only(!flag(ClientConfigKey::AllowHttp))
-            .timeout_global(duration(ClientConfigKey::Timeout)?)
-            .timeout_connect(duration(ClientConfigKey::ConnectTimeout)?)
-            .proxy(proxy)
-            .tls_config(tls)
-            // object_store follows no redirects of its own and S3 sends
-            // none a client should follow (reqwest's default, 10, is the
-            // same here).
-            .max_idle_connections(256)
-            .max_idle_connections_per_host(64)
-            .build()
-            .new_agent();
-        Ok(HttpClient::new(Client(agent)))
+        let timeout = duration(ClientConfigKey::Timeout)?;
+        let connect_timeout = duration(ClientConfigKey::ConnectTimeout)?;
+        let https_only = !flag(ClientConfigKey::AllowHttp);
+        let agent = |proxy: Option<ureq::Proxy>| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .https_only(https_only)
+                .timeout_global(timeout)
+                .timeout_connect(connect_timeout)
+                .tls_config(tls.clone())
+                .proxy(proxy)
+                // object_store follows no redirects of its own and S3
+                // sends none a client should follow (reqwest's default,
+                // 10, is the same here).
+                .max_idle_connections(256)
+                .max_idle_connections_per_host(64)
+                .build()
+                .new_agent()
+        };
+        let mut agents = std::collections::HashMap::new();
+        for p in proxies.all() {
+            let proxy = ureq::Proxy::new(p).map_err(generic)?;
+            agents.insert(p.to_string(), agent(Some(proxy)));
+        }
+        Ok(HttpClient::new(Client {
+            direct: agent(None),
+            proxies,
+            agents,
+        }))
     }
 }
 
-/// An HTTP client for object_store.
+/// An HTTP client for object_store: an agent with no proxy, and one for
+/// each proxy.
 #[derive(Debug)]
-struct Client(ureq::Agent);
+struct Client {
+    direct: ureq::Agent,
+    proxies: Proxies,
+    agents: std::collections::HashMap<String, ureq::Agent>,
+}
 
 #[async_trait::async_trait]
 impl HttpService for Client {
@@ -87,7 +115,10 @@ impl HttpService for Client {
                 .map_err(|e| HttpError::new(HttpErrorKind::InvalidRequest, e))?
                 .to_bytes(),
         };
-        let agent = self.0.clone();
+        let agent = match self.proxies.for_uri(&parts.uri) {
+            Some(p) => self.agents[p].clone(),
+            None => self.direct.clone(),
+        };
         let (head_tx, head_rx) = tokio::sync::oneshot::channel();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, HttpError>>(4);
         tokio::task::spawn_blocking(move || {
@@ -149,6 +180,10 @@ fn error(e: ureq::Error) -> HttpError {
         // or incomplete message, which reqwest reports as a failed
         // request, retried even when the request isn't idempotent (a
         // conditional put is then retried, and its precondition tells).
+        // A lookup that failed for now (EAI_AGAIN) is a failed connect,
+        // retried, as reqwest's.  (Other lookup errors, a name that
+        // doesn't exist, aren't.)
+        ureq::Error::Io(e) if lookup_failed_for_now(e) => HttpErrorKind::Connect,
         ureq::Error::Io(e) => match io_kind(e) {
             HttpErrorKind::Interrupted => HttpErrorKind::Request,
             kind => kind,
@@ -170,6 +205,16 @@ fn io_error(e: std::io::Error) -> HttpError {
         _ => io_kind(&e),
     };
     HttpError::new(kind, e)
+}
+
+/// Whether `e` is getaddrinfo's EAI_AGAIN, which Rust's lookup reports
+/// only in its message ("failed to lookup address information:
+/// Temporary failure in name resolution", gai_strerror's text on Linux
+/// and macOS).
+fn lookup_failed_for_now(e: &std::io::Error) -> bool {
+    e.to_string()
+        .to_ascii_lowercase()
+        .contains("temporary failure in name resolution")
 }
 
 fn io_kind(e: &std::io::Error) -> HttpErrorKind {
@@ -273,6 +318,24 @@ mod tests {
             RootCerts::Specific(c) => Some(c.len()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn lookup_errors() {
+        let kind =
+            |msg: &str| error(ureq::Error::Io(std::io::Error::other(msg.to_string()))).kind();
+        assert_eq!(
+            kind("failed to lookup address information: Temporary failure in name resolution"),
+            HttpErrorKind::Connect
+        );
+        assert_eq!(
+            kind("failed to lookup address information: Name or service not known"),
+            HttpErrorKind::Unknown
+        );
+        assert_eq!(
+            error(ureq::Error::HostNotFound).kind(),
+            HttpErrorKind::Connect
+        );
     }
 
     #[test]

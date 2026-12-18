@@ -528,10 +528,6 @@ impl<E: Entry> Store<E> {
         canceled: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let b = Action::encode_entry(actions)?;
-        // Whether an earlier try's entry may have committed and been
-        // folded into the base (see `Queue::commit_after`): then the
-        // table tells, before each try, whether it did.
-        let mut maybe_landed = false;
         for _ in 0..MAX_RETRIES {
             canceled()?;
             // Commit after the table checked, which is the one this load
@@ -540,10 +536,6 @@ impl<E: Entry> Store<E> {
             // another thread's commit can have reset it to 0; see
             // port/DIVERGENCES.md.)
             let (table, at, file) = self.load()?;
-            if maybe_landed && applied(&table, actions) {
-                self.state.write().unwrap().loaded = None;
-                return Ok(());
-            }
             check(&table)?;
             match self.journal.commit_after(at, file, &b) {
                 Ok(Committed::Landed) => {
@@ -551,16 +543,26 @@ impl<E: Entry> Store<E> {
                     self.state.write().unwrap().loaded = None;
                     return Ok(());
                 }
-                Ok(Committed::Folded) => maybe_landed = true,
+                // The entry may have committed and been folded into the
+                // base, or not (see `Queue::commit_after`).  If the table
+                // shows the change, it did: the entries a change sets are
+                // unique.  Otherwise it may have, and been changed since
+                // by another writer, or not: a retry could undo the other
+                // writer's change or apply this one twice, so it's
+                // uncertain.
+                Ok(Committed::Folded(uncertain)) => {
+                    self.state.write().unwrap().loaded = None;
+                    return if applied(&self.load()?.0, actions) {
+                        Ok(())
+                    } else {
+                        Err(uncertain)
+                    };
+                }
                 Err(e) if e.is_exists() => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(e) => return Err(e),
             }
-        }
-        if maybe_landed && applied(&self.load()?.0, actions) {
-            self.state.write().unwrap().loaded = None;
-            return Ok(());
         }
         Err(Error::other(format!(
             "config journal unavailable after {MAX_RETRIES} attempts"

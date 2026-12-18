@@ -32,9 +32,10 @@ fn main() {
         },
     };
     println!("cargo:rustc-env=SUPER_BUILD_VERSION={version}");
-    // On macOS, link only the libraries the binary calls: chrono (for the
-    // S3 engine) links CoreFoundation for a local time zone nothing asks
-    // for, and dyld would load it at every start (P4-11).
+    // On macOS, link only the libraries the binary calls (it drops
+    // libiconv), so dyld loads no more at each start than it needs
+    // (P4-11; frameworks such as CoreFoundation it keeps, so they're kept
+    // out of the build: see port/patches/iana-time-zone).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
     }

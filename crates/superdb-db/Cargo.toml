@@ -31,7 +31,10 @@ uuid = { version = "1", features = ["v7"] }
 # Security.framework, which slows every start of super.  The engine's
 # HTTP client is ureq (storage/s3_http.rs).
 object_store = { version = "0.14", default-features = false, features = ["aws-base", "aws-lc-rs"] }
-ureq = "3"
+# Without gzip (ureq's default), which would ask S3 for compression and
+# decode objects stored with Content-Encoding: gzip, which Go reads as
+# they are.  (Features unify: every crate's ureq turns gzip off.)
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"

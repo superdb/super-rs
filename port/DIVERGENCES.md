@@ -4411,13 +4411,33 @@ differences.
     object_store uses) links Security.framework and CoreFoundation,
     which macOS loads at every start of `super`, S3 or not (4.6 ms to
     6.2 ms for `super -c 'values 1'`).  So the engine's HTTP client is
-    ureq (storage/s3_http.rs), as `superdb-client` uses, and the
-    binary links macOS libraries only if it calls them
-    (`-dead_strip_dylibs`, for chrono's CoreFoundation).  Proxies come
-    from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, as Go,
-    or object_store's `proxy_url`; its `proxy_excludes`,
-    `proxy_ca_certificate`, HTTP/2 and pool settings are ignored.  Test
-    `storage::s3_http::tests::roots_from_env_and_system`.
+    ureq (storage/s3_http.rs), as `superdb-client` uses, and chrono's
+    iana-time-zone, which links CoreFoundation for a local time zone
+    nothing in `super` asks for, is replaced by a stand-in
+    (port/patches/iana-time-zone, a `[patch]`) that reads the
+    `/etc/localtime` link.  ureq is built without gzip (every crate:
+    features unify), so S3 objects stored with `Content-Encoding: gzip`
+    read as stored, as Go's, and the client and service ask for no
+    compression.
+  - The proxy for a request is Go's (`http.ProxyFromEnvironment`):
+    `HTTP_PROXY` for http and `HTTPS_PROXY` for https (uppercase, then
+    lowercase), never for localhost or a loopback address, and not for
+    a host or address in `NO_PROXY` (domains with subdomains, `.domain`,
+    `*.domain`, IPs, CIDRs, `:port`, `*`); `ALL_PROXY` isn't read.
+    Differences: plain http goes through the proxy as a CONNECT tunnel,
+    where Go sends an absolute-form request (ureq 3.6 has no other way;
+    a proxy that refuses CONNECT to a port other than 443 refuses
+    those requests); in a CGI program (`REQUEST_METHOD` set) http
+    requests go direct, where Go fails them; host names aren't
+    IDNA-encoded before matching.  object_store's `proxy_url`, if set,
+    is used for both schemes with `proxy_excludes` as `NO_PROXY`; its
+    `proxy_ca_certificate`, HTTP/2 and pool settings are ignored.  A
+    name lookup that fails for now (EAI_AGAIN) is retried, as reqwest
+    did; a name that doesn't exist isn't.  Tests
+    `storage::s3_http::tests::roots_from_env_and_system`,
+    `storage::s3_proxy::tests::proxies_as_go`,
+    `storage::s3_http::tests::lookup_errors`, `super` tests/s3.rs
+    `proxies` (Go and Rust), `s3_tests::gzip_encoded_objects_read_as_stored`.
 - Where: `crates/superdb-db/src/storage/s3.rs`,
   `crates/superdb-db/src/storage/s3_http.rs`; Go's
   `pkg/storage/s3.go` and `pkg/s3io`.
@@ -4459,28 +4479,44 @@ differences.
   at once): lost inserts in 5 of 100 runs on Go's design (origin/main,
   macOS), 51 (macOS) and 87 (Linux) of 100 with 788ac87's probe cache,
   none after.
-- Why: a move writes `TAIL` before it deletes entries, so Rust reads
-  `TAIL` after a successful put.  An entry below the tail either landed
-  where a move had already deleted the entries (lost, as above) or
-  committed and was folded into the base by a move right after (a real
-  commit, which Go reports as one); the journal can't tell which, so the
-  entry's store does, by its state: the store reloads, and if its table
-  shows the change (each key it set holds its entry, each key it deleted
-  is gone), the change committed; if not, it's tried again, its checks
-  first, so a change is never applied twice.  The same goes for an
-  entry that was taken (a lost response) and is gone with the tail past
-  it.  A branch move, whose store state can't tell a commit apart from
-  one after it, is checked by the branch's history (`Branch::landed`);
-  a table's creation, by the table.  One read more per commit.  (09c619e
-  took every entry below the tail for a lost one, removing a folded
-  commit and failing the retried insert with "key already exists", 9 in
-  800 stress runs.)
-- Where: `crates/superdb-db/src/journal/queue.rs` (`commit_after`),
-  `crates/superdb-db/src/journal/store.rs` (`commit_canceling`,
-  `applied`); tests `journal::tests::{commit_below_tail,
-  insert_folded_after_landing, delete_folded_after_landing,
-  retried_put_below_tail_applies_once, store_inserts_while_tail_moves}`;
-  Go's `db/journal/queue.go`.
+- Why: a move writes `TAIL` before it deletes entries.  Rust reads
+  `TAIL` before the put: a position the tail has passed is gone, and the
+  writer tries again without writing (this only spares most stale puts
+  the next case).  It reads `TAIL` after the put too: if the tail has
+  passed the entry, a move ran during the put, and the entry either
+  landed where the move had deleted the entries (never read: lost, as
+  above) or committed and was folded into the base by the move (a real
+  commit, which Go reports as one).  The journal can't tell which, and
+  can't record which without a format Go reads (entries and the base
+  are a BSUP stream of Go's types), so the entry's store tells by its
+  table: if it shows the change (each key set holds this commit's
+  entry, which is unique; each key deleted is gone), the change
+  committed.  If it doesn't, the change may never have counted, or may
+  have and been changed since by another writer (a folded delete of
+  "a" then another writer's insert of "a"): the commit fails as
+  uncertain, "commit outcome unknown: the journal's history was moved
+  while it was written, so the change may or may not have been made;
+  check the table before trying again", and isn't retried, since a
+  retry could undo the other writer's change or apply this one twice.
+  The same goes for an entry that was taken (by another writer, or by
+  this one's put whose response was lost) and is gone with the tail
+  past it.  A branch move that's uncertain is checked by the branch's
+  history (`Branch::landed`): in it, it committed; otherwise the load
+  fails as uncertain and keeps its objects.  The entry below the tail
+  is deleted: no reader (Rust's or Go's) reads below `TAIL`, and a
+  later move reads from `TAIL` and ignores failed deletes, as Go's
+  does.  Two reads more per commit.  Stress
+  (`store_inserts_while_tail_moves`, two runs at once): see the
+  hand-over note for the rate of uncertain inserts.
+- Where: `crates/superdb-db/src/journal/queue.rs` (`commit_after`,
+  `put_entry`), `crates/superdb-db/src/journal/store.rs`
+  (`commit_canceling`, `applied`); tests `journal::tests::{
+  commit_below_tail, taken_position_moved_away,
+  position_below_tail_isnt_written, insert_folded_after_landing,
+  delete_folded_after_landing, retried_put_below_tail_applies_once,
+  folded_delete_then_insert_keeps_the_insert,
+  folded_insert_then_delete_keeps_the_delete,
+  store_inserts_while_tail_moves}`; Go's `db/journal/queue.go`.
 
 ## db: a journal entry whose write outcome was lost, or whose HEAD wasn't written
 

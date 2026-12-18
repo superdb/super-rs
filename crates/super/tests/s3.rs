@@ -716,3 +716,131 @@ fn settings_and_errors() {
         }
     }
 }
+
+/// A forwarding proxy to `upstream`: a CONNECT is answered and then
+/// tunneled, any other request (absolute-form, as Go sends plain http) is
+/// passed through as it is.  Counts the connections it takes.
+fn forwarding_proxy(upstream: u16) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = count.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(client.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    return;
+                }
+                let mut server = TcpStream::connect(("127.0.0.1", upstream)).unwrap();
+                if first.starts_with("CONNECT ") {
+                    // Skip the CONNECT's headers.
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    (&client).write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                } else {
+                    server.write_all(first.as_bytes()).unwrap();
+                }
+                let pending = reader.buffer().to_vec();
+                server.write_all(&pending).unwrap();
+                let (mut c, mut s) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let up = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut c, &mut s);
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                });
+                let mut c = client;
+                let _ = std::io::copy(&mut server, &mut c);
+                let _ = c.shutdown(std::net::Shutdown::Both);
+                let _ = up.join();
+            });
+        }
+    });
+    (port, count)
+}
+
+/// The proxy for S3 requests is Go's choice: the request scheme's
+/// variable (`HTTP_PROXY` for http; `ALL_PROXY` isn't read), never for
+/// loopback, and not for a host in `NO_PROXY`.
+#[test]
+fn proxies() {
+    let Some(s3) = S3::start() else { return };
+    s3.fs.put_object(BUCKET, "x", b"1\n");
+    let mut bins = vec![RUST.to_string()];
+    bins.extend(go());
+    let x = format!("s3://{BUCKET}/x");
+    let (port, count) = forwarding_proxy(s3.fs.port());
+    let proxy = format!("http://127.0.0.1:{port}");
+    let dead = "http://127.0.0.1:1";
+    let read = |bin: &str, env: &[(&str, &str)]| {
+        let out = s3
+            .cmd(bin, &["-s", &x])
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let ok = ("1\n".to_string(), String::new());
+    let far = format!("http://s3.invalid:{}", s3.fs.port());
+    for bin in &bins {
+        // Loopback: direct, whatever is set.
+        let env = [
+            ("HTTP_PROXY", dead),
+            ("HTTPS_PROXY", dead),
+            ("ALL_PROXY", dead),
+        ];
+        assert_eq!(read(bin, &env), ok, "{bin}");
+        // Another host over http: HTTP_PROXY, not HTTPS_PROXY or ALL_PROXY.
+        let before = count.load(std::sync::atomic::Ordering::SeqCst);
+        let env = [
+            ("AWS_ENDPOINT_URL_S3", far.as_str()),
+            ("HTTP_PROXY", proxy.as_str()),
+            ("HTTPS_PROXY", dead),
+            ("ALL_PROXY", dead),
+        ];
+        assert_eq!(read(bin, &env), ok, "{bin}");
+        assert!(
+            count.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "{bin}"
+        );
+        // Lowercase too, the uppercase first.
+        let env = [
+            ("AWS_ENDPOINT_URL_S3", far.as_str()),
+            ("HTTP_PROXY", proxy.as_str()),
+            ("http_proxy", dead),
+        ];
+        assert_eq!(read(bin, &env), ok, "{bin}");
+        let env = [
+            ("AWS_ENDPOINT_URL_S3", far.as_str()),
+            ("http_proxy", proxy.as_str()),
+        ];
+        assert_eq!(read(bin, &env), ok, "{bin}");
+        // In NO_PROXY: direct, so the name doesn't resolve.
+        let before = count.load(std::sync::atomic::Ordering::SeqCst);
+        let env = [
+            ("AWS_ENDPOINT_URL_S3", far.as_str()),
+            ("HTTP_PROXY", proxy.as_str()),
+            ("NO_PROXY", "example.com,.invalid"),
+            ("AWS_MAX_ATTEMPTS", "1"),
+        ];
+        let (out, err) = read(bin, &env);
+        assert_eq!(out, "", "{bin}");
+        assert!(!err.is_empty(), "{bin}");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "{bin}"
+        );
+    }
+}

@@ -112,7 +112,9 @@ fn commit_at_races() {
 /// Stores on one journal insert while another moves the tail to the head
 /// over and over: every insert that succeeds is in the table.  (A writer
 /// whose position a move deleted used to commit where no reader looks.)
-/// Inserts may fail after Go's retries; they mustn't be lost.
+/// Inserts may fail after Go's retries, and then mustn't be in the table,
+/// or be uncertain (a move during the insert's own put), and then may be;
+/// those that succeed mustn't be lost.  Prints the counts of each.
 #[test]
 fn store_inserts_while_tail_moves() {
     const THREADS: usize = 6;
@@ -140,17 +142,17 @@ fn store_inserts_while_tail_moves() {
             let (engine, path) = (engine.clone(), path.clone());
             std::thread::spawn(move || {
                 let store = Store::<Config>::open(engine, path).unwrap();
-                let mut landed = Vec::new();
-                let mut gave_up = 0;
+                let (mut landed, mut gave_up, mut uncertain) = (Vec::new(), Vec::new(), 0);
                 for i in 0..PER {
                     let name = format!("b{t}-{i}");
                     match store.insert(branch(&name, t as u8)) {
                         Ok(()) => landed.push(name),
-                        Err(e) if e.message().contains("unavailable after") => gave_up += 1,
+                        Err(e) if e.message().contains("unavailable after") => gave_up.push(name),
+                        Err(e) if e.kind() == crate::ErrorKind::Uncertain => uncertain += 1,
                         Err(e) => panic!("{e}"),
                     }
                 }
-                (landed, gave_up)
+                (landed, gave_up, uncertain)
             })
         })
         .collect();
@@ -161,15 +163,25 @@ fn store_inserts_while_tail_moves() {
     let have: BTreeSet<String> = names(&store).into_iter().collect();
     let lost: Vec<_> = results
         .iter()
-        .flat_map(|(landed, _)| landed)
+        .flat_map(|(landed, _, _)| landed)
         .filter(|n| !have.contains(*n))
         .collect();
-    let gave_up: usize = results.iter().map(|(_, g)| g).sum();
-    eprintln!("gave_up={gave_up}");
+    let applied: Vec<_> = results
+        .iter()
+        .flat_map(|(_, gave_up, _)| gave_up)
+        .filter(|n| have.contains(*n))
+        .collect();
+    let gave_up: usize = results.iter().map(|(_, g, _)| g.len()).sum();
+    let uncertain: usize = results.iter().map(|(_, _, u)| u).sum();
+    eprintln!(
+        "inserts={} gave_up={gave_up} uncertain={uncertain}",
+        THREADS * PER
+    );
     assert!(
         lost.is_empty(),
         "lost inserts: {lost:?} (gave up on {gave_up})"
     );
+    assert!(applied.is_empty(), "failed inserts applied: {applied:?}");
 }
 
 /// Stores on one journal (as in separate processes) insert at once.
@@ -961,11 +973,19 @@ fn insert_and_move(engine: &Arc<dyn Engine>, from: u8, n: u8) {
         .unwrap();
 }
 
-/// A writer whose position a move of the tail deleted (it loaded, then
-/// another writer committed past it and moved the tail) puts its entry
-/// where no reader looks.  `TAIL`, read after the put, tells: the entry is
-/// removed and the writer commits again after the head (Go's `CommitAt`
-/// loses the change).
+/// The error of a commit whose entry the tail passed.
+const FOLDED: &str = "commit outcome unknown: the journal's history was moved while it was \
+                      written, so the change may or may not have been made; check the table \
+                      before trying again";
+
+/// A writer whose position a move of the tail deletes during its put
+/// (another writer committed past it and moved the tail) puts its entry
+/// where no reader looks.  `TAIL`, read after the put, says the entry is
+/// below the tail, which a real commit folded in right after would be
+/// too; the table doesn't show the change, which it wouldn't either if
+/// another writer had changed it since: it's uncertain, not retried (Go's
+/// `CommitAt` loses the change and reports it committed).  The entry is
+/// removed.
 #[test]
 fn commit_below_tail() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
@@ -978,15 +998,19 @@ fn commit_below_tail() {
         None
     });
     let store = Store::<Config>::open(engine, dir.clone()).unwrap();
-    store.insert(branch("c", 9)).unwrap();
+    let e = store.insert(branch("c", 9)).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Uncertain);
+    assert_eq!(e.to_string(), format!("/j/3.bsup: {FOLDED}"));
     let fresh = Store::<Config>::open(inner.clone(), dir.clone()).unwrap();
-    assert_eq!(names(&fresh), ["a", "b", "c", "o3", "o4", "o5"]);
-    assert_eq!(entries(&*inner, &dir), [5, 6]);
+    assert_eq!(names(&fresh), ["a", "b", "o3", "o4", "o5"]);
+    // The stale entry (3) is gone; 5 is the other writer's last.
+    assert_eq!(entries(&*inner, &dir), [5]);
 }
 
-/// A writer whose position another took, and whose read back of it finds
-/// it gone because a move of the tail deleted it meanwhile, lost the
-/// position: it commits again rather than failing as uncertain.
+/// A writer whose position was taken (by another, or by its own put whose
+/// response was lost), and whose read back finds it gone because a move
+/// of the tail folded it meanwhile, can't tell which: if the table doesn't
+/// show its change, it's uncertain.
 #[test]
 fn taken_position_moved_away() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
@@ -1000,9 +1024,10 @@ fn taken_position_moved_away() {
         )))
     });
     let store = Store::<Config>::open(engine, dir.clone()).unwrap();
-    store.insert(branch("c", 9)).unwrap();
+    let e = store.insert(branch("c", 9)).unwrap_err();
+    assert_eq!(e.to_string(), format!("/j/2.bsup: {FOLDED}"));
     let fresh = Store::<Config>::open(inner, dir).unwrap();
-    assert_eq!(names(&fresh), ["a", "c", "o2", "o3"]);
+    assert_eq!(names(&fresh), ["a", "o2", "o3"]);
 }
 
 /// A store that loaded at `HEAD` 5 sees the journal move on (entries to
@@ -1159,4 +1184,123 @@ fn probe_during_commit_isnt_kept() {
     cell.set(store.clone()).ok().unwrap();
     store.insert(branch("a", 1)).unwrap();
     assert_eq!(names(&store), ["a"]);
+}
+
+/// A commit that finishes (its `HEAD` written, its probe cached) while an
+/// older commit of the same store is between its put and its `HEAD`
+/// write isn't hidden by the older commit's cache: the store sees both.
+#[test]
+fn older_commit_doesnt_hide_newer() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    let cell: Arc<std::sync::OnceLock<Arc<Store<Config>>>> = Arc::default();
+    let other = cell.clone();
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let engine: Arc<dyn Engine> = Arc::new(storage::faulty::Faulty::new(
+        inner.clone(),
+        move |e, uri, data| {
+            (uri.to_string() == "/j/1.bsup"
+                && once.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| {
+                e.put_if_not_exists(uri, data)?;
+                // Another thread commits entry 2 before this one's
+                // HEAD write.
+                let store = other.get().unwrap().clone();
+                std::thread::spawn(move || store.insert(branch("b", 2)))
+                    .join()
+                    .unwrap()
+            })
+        },
+    ));
+    let store = Arc::new(Store::<Config>::open(engine, dir).unwrap());
+    cell.set(store.clone()).ok().unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    assert_eq!(names(&store), ["a", "b"]);
+}
+
+/// The same with the newer commit made between the older one's put and
+/// its `HEAD` write.
+#[test]
+fn older_head_write_doesnt_hide_newer() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    let cell: Arc<std::sync::OnceLock<Arc<Store<Config>>>> = Arc::default();
+    let other = cell.clone();
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let engine: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).failing_writes(move |u| {
+            if u.to_string() == "/j/HEAD" && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let store = other.get().unwrap().clone();
+                std::thread::spawn(move || store.insert(branch("b", 2)))
+                    .join()
+                    .unwrap()
+                    .unwrap();
+            }
+            None
+        }),
+    );
+    let store = Arc::new(Store::<Config>::open(engine, dir).unwrap());
+    cell.set(store.clone()).ok().unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    assert_eq!(names(&store), ["a", "b"]);
+}
+
+/// A's delete of "a" lands and a move folds it in; B then inserts a new
+/// "a".  A can't tell its delete from one that never happened (the table
+/// has an "a"): it's uncertain, and B's "a" stays (a retry would delete
+/// it).
+#[test]
+fn folded_delete_then_insert_keeps_the_insert() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let engine = landing_then(&inner, "/j/2.bsup", |e, _, _| {
+        let b = Store::<Config>::open(e.clone(), Uri::parse("/j").unwrap()).unwrap();
+        b.insert(branch("a", 7)).unwrap();
+        b.move_tail(b.journal().read_head().unwrap()).unwrap();
+        Ok(())
+    });
+    let a = Store::<Config>::open(engine, dir.clone()).unwrap();
+    let e = a.delete("a", None).unwrap_err();
+    assert_eq!(e.to_string(), format!("/j/2.bsup: {FOLDED}"));
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(fresh.lookup("a").unwrap().commit, Uuid([7; 16]));
+}
+
+/// A's insert of "c" lands and a move folds it in; B then deletes "c".
+/// A is uncertain, and "c" stays deleted (a retry would insert it again).
+#[test]
+fn folded_insert_then_delete_keeps_the_delete() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let engine = landing_then(&inner, "/j/2.bsup", |e, _, _| {
+        let b = Store::<Config>::open(e.clone(), Uri::parse("/j").unwrap()).unwrap();
+        b.delete("c", None).unwrap();
+        b.move_tail(b.journal().read_head().unwrap()).unwrap();
+        Ok(())
+    });
+    let a = Store::<Config>::open(engine, dir.clone()).unwrap();
+    let e = a.insert(branch("c", 3)).unwrap_err();
+    assert_eq!(e.to_string(), format!("/j/2.bsup: {FOLDED}"));
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(names(&fresh), ["a"]);
+}
+
+/// A commit at a position the tail has already passed isn't written: it
+/// would never be read.  The writer tries again from the journal's state.
+#[test]
+fn position_below_tail_isnt_written() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    insert_and_move(&inner, 2, 3);
+    let e = store.journal().commit_at(1, b"late").unwrap_err();
+    assert!(e.is_exists(), "{e}");
+    assert!(!entries(&*inner, &dir).contains(&2));
 }

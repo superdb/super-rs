@@ -42,6 +42,7 @@ mod replace;
 mod router;
 mod s3;
 mod s3_http;
+mod s3_proxy;
 mod stdio;
 
 use std::fmt;
