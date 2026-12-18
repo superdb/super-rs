@@ -5,12 +5,17 @@ use std::io::{BufReader, Read};
 
 use superdb::{Context, Value};
 
-use super::input::{Input, Track, read_full, read_line, read_up_to};
+use superdb_vector::projection::Projection;
+
+use super::input::{Input, Source, Track, read_full, read_line, read_up_to};
 use crate::util::go_quote;
-use crate::{Error, Reader, csvio, jsonio, lineio, supio, zeekio};
+use crate::{
+    Error, Reader, VecReader, VecValues, arrowio, csvio, jsonio, lineio, parquetio, supio, zeekio,
+};
 
 /// The options of a reader (Go's `anyio.ReaderOpts`, without the
-/// projection pushdown and progress, which the runtime handles).
+/// progress, and with only the projection of the pushdown, which only
+/// the Parquet reader uses here: the runtime reads BSUP itself).
 #[derive(Clone, Debug)]
 pub struct ReaderOpts {
     /// The format name (`-i`): "auto" to detect it, or one of "arrows",
@@ -21,6 +26,12 @@ pub struct ReaderOpts {
     /// the default.
     pub input_cap: usize,
     pub json: jsonio::ReaderOpts,
+    /// The data the query needs (Go's `Pushdown.Projection`), which picks
+    /// the columns the Parquet reader reads.
+    pub projection: Projection,
+    /// The threads the Parquet reader decodes row groups on (Go's
+    /// `ConcurrentReaders`, for Parquet).  Zero is one.
+    pub parquet_readers: usize,
     /// The number of threads that decode the frames of a BSUP input
     /// (Go's `ConcurrentReaders`), which the runtime's BSUP reader uses.
     /// One, the default (as in Go's `anyio.NewReader`), decodes them on
@@ -115,6 +126,8 @@ impl Default for ReaderOpts {
             csv: csvio::ReaderOpts::default(),
             input_cap: 0,
             json: jsonio::ReaderOpts::default(),
+            projection: Projection::all(),
+            parquet_readers: 1,
             concurrent_readers: 1,
         }
     }
@@ -122,6 +135,9 @@ impl Default for ReaderOpts {
 
 /// A reader of an input, which owns it and reads it as values are read.
 pub type BoxReader = Box<dyn Reader + Send>;
+
+/// A reader of an input's vectors (the Parquet and Arrow readers).
+pub type BoxVecReader = Box<dyn VecReader>;
 
 /// Go's `anyio.NewReader`: a reader of `input` in `opts.format`, or, if
 /// that's "auto", in the format detected.  Types are created in `sctx`
@@ -133,7 +149,17 @@ pub fn new_reader(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<Box
     if opts.format != "auto" {
         return lookup_reader(sctx, input, opts);
     }
-    detect(sctx, input, opts)
+    detect(sctx, input, opts).map(|o| into_values(o, opts))
+}
+
+/// A reader of the values of an input that detection opened.
+fn into_values(o: Opened, opts: &ReaderOpts) -> BoxReader {
+    match o {
+        Opened::Values(r) => r,
+        Opened::Vectors(r) => Box::new(VecValues::new(r)),
+        Opened::Json(input) => Box::new(json_reader(input, opts)),
+        Opened::Bsup(_) => unreachable!("detection opens BSUP as values"),
+    }
 }
 
 /// [`new_reader`], also returning the format read: `opts.format`, or the
@@ -150,7 +176,7 @@ pub fn new_reader_with_format(
     if opts.format != "auto" {
         return lookup_reader(sctx, input, opts).map(|r| (r, opts.format.clone()));
     }
-    detect_named(sctx, input, opts).map(|(r, f)| (r, f.to_string()))
+    detect_named(sctx, input, opts).map(|(r, f)| (into_values(r, opts), f.to_string()))
 }
 
 /// An input opened by [`open`]: a reader of its values or, for BSUP and
@@ -160,6 +186,8 @@ pub fn new_reader_with_format(
 pub enum Opened {
     /// A reader of the values.
     Values(BoxReader),
+    /// A reader of vectors (Parquet and Arrow).
+    Vectors(BoxVecReader),
     /// A BSUP input.
     Bsup(Input),
     /// A JSON input, after any byte order mark (see
@@ -180,13 +208,24 @@ pub fn open(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<Opened, E
             if probe_bsup(&header).is_ok() {
                 return Ok(Opened::Bsup(track.into_input()?));
             }
-            Ok(match detect_found(sctx, track.into_input()?)? {
-                Found::Reader(r, _) => Opened::Values(r),
-                Found::Json(input) => Opened::Json(input),
-            })
+            detect(sctx, track.into_input()?, opts)
         }
+        "arrows" | "parquet" => lookup_vectors(sctx, input, opts).map(Opened::Vectors),
         _ => lookup_reader(sctx, input, opts).map(Opened::Values),
     }
+}
+
+/// The reader of the Arrow IPC stream or Parquet input `input`.
+fn lookup_vectors(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxVecReader, Error> {
+    Ok(match opts.format.as_str() {
+        "arrows" => Box::new(arrowio::Reader::new(sctx, input.into_read())?),
+        _ => Box::new(parquetio::Reader::new(
+            sctx,
+            input,
+            &opts.projection,
+            opts.parquet_readers,
+        )?),
+    })
 }
 
 /// Go's `lookupReader`.  The text formats skip a leading UTF-8 byte order
@@ -196,6 +235,9 @@ fn lookup_reader(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxR
     if format == "bsup" {
         return Ok(Box::new(bsup_reader(sctx, input)));
     }
+    if format == "arrows" || format == "parquet" {
+        return Ok(Box::new(VecValues::new(lookup_vectors(sctx, input, opts)?)));
+    }
     let text = || input.skip_bom();
     Ok(match format {
         "csv" => Box::new(csv_reader(sctx, text()?, opts.csv.delim)),
@@ -204,9 +246,6 @@ fn lookup_reader(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxR
         "sup" => Box::new(supio::Reader::new(sctx, text()?.into_read())),
         "tsv" => Box::new(csv_reader(sctx, text()?, '\t')),
         "zeek" => Box::new(zeekio::Reader::new(sctx, text()?.into_buf_read())),
-        "arrows" | "parquet" => {
-            return Err(Error::unsupported(format!("{} input", opts.format)));
-        }
         f => return Err(Error::new(format!("no such format: \"{f}\""))),
     })
 }
@@ -231,9 +270,8 @@ const MAX_BSUP_HEADER: usize = 42;
 /// Go's format detection, which tries bsup, parquet, arrows, zeek, JSON,
 /// SUP, CSV and TSV, in that order, and fails with each format's error
 /// if none matches.  Each try reads the input from its start (see
-/// [`Track`]).  Parquet and Arrow aren't ported: an input Go might read
-/// as one of them is an error.
-fn detect(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<BoxReader, Error> {
+/// [`Track`]).
+fn detect(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<Opened, Error> {
     detect_named(sctx, input, opts).map(|(r, _)| r)
 }
 
@@ -242,25 +280,13 @@ fn detect_named(
     sctx: &Context,
     input: Input,
     opts: &ReaderOpts,
-) -> Result<(BoxReader, &'static str), Error> {
-    Ok(match detect_found(sctx, input)? {
-        Found::Reader(r, name) => (r, name),
-        Found::Json(input) => (Box::new(json_reader(input, opts)), "json"),
-    })
-}
-
-/// What format detection finds: a reader of the format, or a JSON input.
-enum Found {
-    Reader(BoxReader, &'static str),
-    Json(Input),
-}
-
-fn detect_found(sctx: &Context, input: Input) -> Result<Found, Error> {
+) -> Result<(Opened, &'static str), Error> {
+    let values = |r: BoxReader| Opened::Values(r);
     let mut track = Track::new(input);
     let bsup_err = match probe_bsup(&read_up_to(&mut track.attempt()?, MAX_BSUP_HEADER)?) {
         Ok(()) => {
-            return Ok(Found::Reader(
-                Box::new(bsup_reader(sctx, track.into_input()?)),
+            return Ok((
+                values(Box::new(bsup_reader(sctx, track.into_input()?))),
                 "bsup",
             ));
         }
@@ -269,18 +295,39 @@ fn detect_found(sctx: &Context, input: Input) -> Result<Found, Error> {
     let parquet_err = match read_full(&mut track.attempt()?, 4) {
         Err(e) => format!("parquet: {e}"),
         Ok(magic) if magic == b"PAR1" || magic == b"PARE" => {
-            return Err(Error::unsupported("parquet input"));
+            // Go's isParquetStream: an input that isn't seekable is read
+            // into memory, and the footer must read.
+            let input = match track.into_input()?.into_source() {
+                Source::Seek(r) => Input::from_seekable(r),
+                Source::Stream(mut r) => {
+                    let mut b = Vec::new();
+                    r.read_to_end(&mut b)?;
+                    Input::from_bytes(bytes::Bytes::from(b))
+                }
+            };
+            match parquetio::Reader::open(sctx, input, &opts.projection, opts.parquet_readers) {
+                Ok(r) => return Ok((Opened::Vectors(Box::new(r)), "parquet")),
+                Err((e, input)) => {
+                    track = Track::new(input);
+                    format!("parquet: {e}")
+                }
+            }
         }
         Ok(_) => "parquet: invalid header".to_string(),
     };
     let arrows_err = match arrows_schema_length(&mut track.attempt()?) {
         Err(e) => format!("arrows: {e}"),
         Ok(n) if n > 1_048_576 => "arrows: schema message length exceeds 1 MiB".into(),
-        // Go tries to read an Arrow stream here; an input whose first
-        // bytes give a schema length this small is very likely one.
-        Ok(_) => {
-            return Err(Error::unsupported("arrows input"));
-        }
+        // arrow-go's reader takes a message of length 0 for the end of the
+        // stream.
+        Ok(0) => "arrows: arrow/ipc: could not read message schema: EOF".into(),
+        Ok(_) => match arrowio::reader::probe(track.attempt()?) {
+            Ok(()) => {
+                let r = arrowio::Reader::new(sctx, track.into_input()?.into_read())?;
+                return Ok((Opened::Vectors(Box::new(r)), "arrows"));
+            }
+            Err(e) => format!("arrows: {e}"),
+        },
     };
     // The remaining formats are text, which may begin with a byte order
     // mark.
@@ -289,8 +336,8 @@ fn detect_found(sctx: &Context, input: Input) -> Result<Found, Error> {
     let zeek_err = match matches(zeek(track.attempt()?)) {
         Ok(()) => {
             let input = track.into_input()?;
-            return Ok(Found::Reader(
-                Box::new(zeekio::Reader::new(sctx, input.into_buf_read())),
+            return Ok((
+                values(Box::new(zeekio::Reader::new(sctx, input.into_buf_read()))),
                 "zeek",
             ));
         }
@@ -300,14 +347,14 @@ fn detect_found(sctx: &Context, input: Input) -> Result<Found, Error> {
     // reader.  The number of values wanted is greater than one for the
     // sake of tests.
     let json_err = match is_json_stream(track.attempt()?, 10) {
-        Ok(()) => return Ok(Found::Json(track.into_input()?)),
+        Ok(()) => return Ok((Opened::Json(track.into_input()?), "json")),
         Err(e) => format!("json: {e}"),
     };
     let sup_err = match matches(supio::Reader::new(&Context::new(), track.attempt()?)) {
         Ok(()) => {
             let input = track.into_input()?;
-            return Ok(Found::Reader(
-                Box::new(supio::Reader::new(sctx, input.into_read())),
+            return Ok((
+                values(Box::new(supio::Reader::new(sctx, input.into_read()))),
                 "sup",
             ));
         }
@@ -315,8 +362,8 @@ fn detect_found(sctx: &Context, input: Input) -> Result<Found, Error> {
     };
     let csv_err = match is_csv_stream(&mut track, ',', "csv") {
         Ok(()) => {
-            return Ok(Found::Reader(
-                Box::new(csv_reader(sctx, track.into_input()?, ',')),
+            return Ok((
+                values(Box::new(csv_reader(sctx, track.into_input()?, ','))),
                 "csv",
             ));
         }
@@ -324,8 +371,8 @@ fn detect_found(sctx: &Context, input: Input) -> Result<Found, Error> {
     };
     let tsv_err = match is_csv_stream(&mut track, '\t', "tsv") {
         Ok(()) => {
-            return Ok(Found::Reader(
-                Box::new(csv_reader(sctx, track.into_input()?, '\t')),
+            return Ok((
+                values(Box::new(csv_reader(sctx, track.into_input()?, '\t'))),
                 "tsv",
             ));
         }
