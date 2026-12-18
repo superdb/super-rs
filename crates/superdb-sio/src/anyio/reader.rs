@@ -24,16 +24,53 @@ pub struct ReaderOpts {
     /// The number of threads that decode the frames of a BSUP input
     /// (Go's `ConcurrentReaders`), which the runtime's BSUP reader uses.
     /// One, the default (as in Go's `anyio.NewReader`), decodes them on
-    /// the thread that reads the input.  See [`default_parallelism`].
+    /// the thread that reads the input.  See
+    /// [`default_concurrent_readers`].
     pub concurrent_readers: usize,
 }
 
-/// The parallelism Go's compiler is given by default
-/// (`compiler.Parallelism`, which is `GOMAXPROCS`): the number of CPUs
-/// this process may use.  The `super` command reads BSUP inputs with this
-/// many concurrent readers.
-pub fn default_parallelism() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+/// The number of concurrent readers with which the `super` command reads
+/// BSUP inputs: the number of physical CPU cores this process may use.
+///
+/// Go's default is `GOMAXPROCS`, the number of logical CPUs, which counts
+/// each hyper-threaded core twice.  Decoding frames gains no time from a
+/// core's second thread but takes more CPU time (two threads on a core
+/// each run slower), so Rust counts cores (see DIVERGENCES).  Where the
+/// cores can't be counted, it's the number of logical CPUs.
+pub fn default_concurrent_readers() -> usize {
+    static READERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *READERS.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        physical_cores().map_or(logical, |cores| cores.clamp(1, logical))
+    })
+}
+
+/// The number of physical cores among the CPUs this process may run on,
+/// from Linux's `/proc` and `/sys`, or `None` elsewhere.
+fn physical_cores() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let allowed = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
+    let mut cores = std::collections::HashSet::new();
+    for cpu in cpu_list(allowed.trim())? {
+        // The CPUs that share this CPU's core, the same for each of them.
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        cores.insert(std::fs::read_to_string(path).ok()?.trim().to_string());
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+/// The CPUs of a Linux CPU list, e.g. `0-3,8-11`.
+fn cpu_list(list: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in list.split(',') {
+        match part.split_once('-') {
+            Some((lo, hi)) => cpus.extend(lo.parse::<usize>().ok()?..=hi.parse::<usize>().ok()?),
+            None => cpus.push(part.parse().ok()?),
+        }
+    }
+    Some(cpus)
 }
 
 impl Default for ReaderOpts {
@@ -407,6 +444,22 @@ impl Reader for BsupReader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cpu_lists() {
+        assert_eq!(
+            super::cpu_list("0-3,8-9,12"),
+            Some(vec![0, 1, 2, 3, 8, 9, 12])
+        );
+        assert_eq!(super::cpu_list("5"), Some(vec![5]));
+        assert_eq!(super::cpu_list("x"), None);
+    }
+
+    #[test]
+    fn some_readers() {
+        let n = super::default_concurrent_readers();
+        assert!(n >= 1 && n <= std::thread::available_parallelism().unwrap().get());
+    }
+
     use super::*;
 
     #[test]

@@ -84,7 +84,7 @@ pub fn parse_args<'a>(args: &[&'a str]) -> Result<(Flags, Vec<&'a str>), String>
             // puts the format of "stdio:stdin" ("auto") in the DAG.
             format: String::new(),
             // As the super command reads BSUP.
-            concurrent_readers: superdb_sio::anyio::default_parallelism(),
+            concurrent_readers: superdb_sio::anyio::default_concurrent_readers(),
             ..ReaderOpts::default()
         },
         writer: WriterOpts::default(),

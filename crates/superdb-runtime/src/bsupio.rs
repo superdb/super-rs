@@ -14,10 +14,11 @@
 //! Frames are decoded on several threads, as Go's reader decodes them on
 //! the goroutines of the scan's concurrent pullers (see
 //! [`Pushdown::concurrent_readers`]).  Go hands each puller the next
-//! frame, so a parallelized query sees its frames in any order; the Rust
-//! runtime doesn't run parallelized DAGs, so this reader decodes frames
+//! frame, so a parallelized query sees its frames in any order; Rust's
+//! `super` queries aren't parallelized, so this reader decodes frames
 //! concurrently but returns their vectors in order, and every query gets
-//! the parallelism, not only those Go's optimizer parallelizes.  Each
+//! the parallelism, not only those Go's optimizer parallelizes.  Table
+//! scans read each object on one thread, as Go's do.  Each
 //! frame's typedefs are its own (Go's `RowFrame.Deserialize` says so), so
 //! frames decode independently into the query's type context, which is
 //! safe to share between threads.
@@ -189,10 +190,21 @@ impl Reader {
         frames: Box<dyn FrameIter>,
         pushdown: Pushdown,
     ) -> Reader {
+        Reader::with_budget(rctx, frames, pushdown, DEFAULT_BUDGET)
+    }
+
+    /// [`Reader::from_frames`] with a concurrent reader's frames bounded
+    /// by `budget` bytes (see [`DEFAULT_BUDGET`]).
+    fn with_budget(
+        rctx: &Arc<Context>,
+        frames: Box<dyn FrameIter>,
+        pushdown: Pushdown,
+        budget: u64,
+    ) -> Reader {
         let readers = pushdown.concurrent_readers;
         let decoder = Decoder::new(rctx, pushdown);
         let state = if readers > 1 {
-            State::Concurrent(Concurrent::new(frames, decoder, readers))
+            State::Concurrent(Concurrent::new(frames, decoder, readers, budget))
         } else {
             State::Serial(frames, decoder)
         };
@@ -355,22 +367,41 @@ impl Decoder {
 /// panic of the thread that decoded it, which the puller resumes.
 type Outcome = std::thread::Result<Result<Option<Any>>>;
 
+/// The bytes of memory that the frames a concurrent reader has read ahead
+/// of the puller may take, by default: the frames being decoded and the
+/// vectors decoded and not yet taken.  A frame the puller needs next is
+/// read whatever its size, so a frame larger than this is read on its
+/// own.  (Go bounds its frames by number: a channel of GOMAXPROCS frames
+/// and a frame per reader.  Its peak memory reading large frames comes to
+/// about as many decoded frames as readers.)
+pub const DEFAULT_BUDGET: u64 = 256 << 20;
+
 /// Frames decoded on up to `readers` threads and returned in order (the
 /// concurrency of Go's dispatcher and its readers).
 ///
 /// The threads take turns reading the next frame from the frame iterator
 /// (cheap for a seekable input, whose frames' bodies are read when
-/// they're decoded), then decode it on their own.  At most `window`
-/// frames are read and not yet returned, which bounds the memory the
-/// decoded frames take.  The first error in frame order is returned after
-/// the frames before it, and no frame is read after a frame fails (though
-/// frames after it may have been read already).  Threads start as the
-/// frames need them: a
-/// thread that takes a frame while no other is free starts another, up to
-/// `readers`, so a small input doesn't start many.  The threads stay until
-/// the reader stops (done, the end, an error, or dropping the reader),
-/// which stops them and joins them; a thread decoding a frame finishes
-/// that frame first.
+/// they're decoded), then decode it on their own.
+///
+/// Threads start as the puller needs them: while the puller waits for a
+/// frame and every thread is busy, another starts, up to `readers`.
+/// A query that consumes its vectors faster than the threads decode them
+/// gets more threads; one that consumes them more slowly, or a small
+/// input, starts few.
+///
+/// The frames read and not yet taken are bounded twice.  By number: one
+/// more than the threads started, so each thread has about one frame
+/// ahead of the puller, as each of Go's readers has the frame it decoded
+/// until its puller takes it.  And by memory: no frame is read while the
+/// frames read and not yet taken take `budget` bytes or more (see
+/// [`Frames::charged`]).  The threads stay until the reader
+/// stops (done, the end, an error, or dropping the reader), which stops
+/// them and joins them; a thread decoding a frame finishes that frame
+/// first.
+///
+/// The first error in frame order is returned after the frames before it,
+/// and no frame is read after a frame fails (though frames after it may
+/// have been read already).
 struct Concurrent {
     shared: Arc<Shared>,
 }
@@ -378,16 +409,15 @@ struct Concurrent {
 struct Shared {
     decoder: Decoder,
     readers: usize,
-    window: u64,
+    budget: u64,
     state: Mutex<Frames>,
-    /// Signaled when a frame's outcome is ready or the frames end.
+    /// Signaled when a frame's outcome is ready or the frames end (the
+    /// puller waits on it).
     ready: Condvar,
-    /// Signaled when a thread may read the next frame or should stop: the
-    /// puller has taken a frame, the frame iterator is free, or the frames
-    /// end or are abandoned.
+    /// Signaled when a thread may read the next frame or should stop.
     room: Condvar,
-    /// Signaled when a frame's decoding finishes or the reader stops (see
-    /// [`Shared::decode_in_order`]).
+    /// Signaled when a frame's decoding finishes or the reader stops, if a
+    /// decoding waits for its turn (see [`Shared::decode_in_order`]).
     turn: Condvar,
 }
 
@@ -406,28 +436,64 @@ struct Frames {
     end: u64,
     /// The number of the next frame the puller takes.
     taken: u64,
-    /// The outcomes of frames decoded and not yet taken, by number.
-    outcomes: HashMap<u64, Outcome>,
+    /// The outcomes of frames decoded and not yet taken, by number, with
+    /// the bytes charged for each.
+    outcomes: HashMap<u64, (Outcome, u64)>,
+    /// The bytes charged for the frames read and not yet taken: for a
+    /// frame being decoded, its size and an estimate of its vector's; for
+    /// a decoded frame, its vector's size ([`Any::heap_size`]).
+    charged: u64,
+    /// The sizes of the frames decoded so far and of their vectors, whose
+    /// ratio estimates the size of a frame's vector before it's decoded.
+    frame_bytes: u64,
+    vector_bytes: u64,
+    /// The most bytes charged at once, and the most for one frame (for
+    /// tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    peak: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    largest: u64,
     /// The frames being decoded, and the number of decodings finished (see
-    /// [`Shared::decode_in_order`]).
+    /// [`Shared::decode_in_order`]), and the number waiting their turn.
     decoding: BTreeSet<u64>,
     decoded: u64,
+    deferred: usize,
     /// Whether the reader has been stopped.
     stopped: bool,
+    /// Whether the puller is waiting for a frame.
+    waiting: bool,
     /// The threads started and the number of them not decoding a frame.
     threads: Vec<JoinHandle<()>>,
     idle: usize,
 }
 
+impl Frames {
+    /// The bytes to charge for a frame of `size` bytes while it's decoded.
+    fn estimate(&self, size: u64) -> u64 {
+        let vector = if self.frame_bytes == 0 {
+            size
+        } else {
+            (size as f64 * self.vector_bytes as f64 / self.frame_bytes as f64) as u64
+        };
+        size.saturating_add(vector)
+    }
+}
+
+/// The size of `frame` in its input.
+fn frame_size(frame: &Frame) -> u64 {
+    match frame {
+        Frame::Column(f) => f.size(),
+        Frame::Row(f) => f.size(),
+    }
+}
+
 impl Concurrent {
-    fn new(iter: Box<dyn FrameIter>, decoder: Decoder, readers: usize) -> Concurrent {
+    fn new(iter: Box<dyn FrameIter>, decoder: Decoder, readers: usize, budget: u64) -> Concurrent {
         Concurrent {
             shared: Arc::new(Shared {
                 decoder,
                 readers,
-                // Enough to keep every thread busy while the puller waits
-                // for the frame it needs next.
-                window: 2 * readers as u64,
+                budget,
                 state: Mutex::new(Frames {
                     iter: Some(iter),
                     reading: false,
@@ -435,9 +501,16 @@ impl Concurrent {
                     end: u64::MAX,
                     taken: 0,
                     outcomes: HashMap::new(),
+                    charged: 0,
+                    frame_bytes: 0,
+                    vector_bytes: 0,
+                    peak: 0,
+                    largest: 0,
                     decoding: BTreeSet::new(),
                     decoded: 0,
+                    deferred: 0,
                     stopped: false,
+                    waiting: false,
                     threads: Vec::new(),
                     idle: 0,
                 }),
@@ -452,18 +525,13 @@ impl Concurrent {
     fn next(&mut self, rctx: &Context) -> Result<Option<Any>> {
         let shared = &self.shared;
         let mut st = shared.lock();
-        if st.threads.is_empty()
-            && st.next < st.end
-            && let Err(e) = shared.start(&mut st)
-        {
-            return Err(Error::new(format!("bsup: can't start a reader: {e}")));
-        }
         loop {
             rctx.err()?;
             let taken = st.taken;
-            if let Some(outcome) = st.outcomes.remove(&taken) {
+            if let Some((outcome, charge)) = st.outcomes.remove(&taken) {
                 st.taken += 1;
-                shared.room.notify_all();
+                st.charged -= charge;
+                shared.room.notify_one();
                 match outcome {
                     Err(panic) => {
                         drop(st);
@@ -476,7 +544,15 @@ impl Concurrent {
             if st.taken >= st.end {
                 return Ok(None);
             }
+            // The frame isn't ready.
+            if let Err(e) = shared.grow(&mut st)
+                && st.threads.is_empty()
+            {
+                return Err(Error::new(format!("bsup: can't start a reader: {e}")));
+            }
+            st.waiting = true;
             st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+            st.waiting = false;
         }
     }
 }
@@ -506,6 +582,27 @@ impl Shared {
         lock(&self.state)
     }
 
+    /// Whether a thread may read the next frame now.  When no frame is
+    /// read and not taken, nothing is charged, so the frame the puller
+    /// needs is read whatever its size.
+    fn may_read(&self, st: &Frames) -> bool {
+        !st.reading
+            && st.next < st.end
+            && st.next < st.taken + st.threads.len() as u64 + 1
+            && st.charged < self.budget
+    }
+
+    /// Starts another thread if every thread is busy and another could
+    /// read a frame now.  The puller calls it when it waits for a frame,
+    /// and a thread when it has read a frame while the puller waits, so
+    /// the threads grow while they don't keep up with the puller.
+    fn grow(self: &Arc<Shared>, st: &mut Frames) -> std::io::Result<()> {
+        if st.idle == 0 && st.threads.len() < self.readers && self.may_read(st) {
+            self.start(st)?;
+        }
+        Ok(())
+    }
+
     /// Starts a thread decoding frames.
     fn start(self: &Arc<Shared>, st: &mut Frames) -> std::io::Result<()> {
         let shared = self.clone();
@@ -532,7 +629,7 @@ impl Shared {
                     st.idle -= 1;
                     return;
                 }
-                if !st.reading && st.next < st.end && st.next < st.taken + self.window {
+                if self.may_read(&st) {
                     break;
                 }
                 st = self.room.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -540,8 +637,7 @@ impl Shared {
             if self.decoder.rctx.err().is_err() {
                 // The puller returns the error.
                 st.end = st.next;
-                self.room.notify_all();
-                self.ready.notify_all();
+                self.ready.notify_one();
                 continue;
             }
             let n = st.next;
@@ -551,7 +647,6 @@ impl Shared {
             let read = catch_unwind(AssertUnwindSafe(|| iter.next_frame()));
             st = self.lock();
             st.reading = false;
-            self.room.notify_all();
             if st.stopped {
                 continue;
             }
@@ -559,40 +654,62 @@ impl Shared {
                 Ok(Ok(Some(frame))) => frame,
                 Ok(Ok(None)) => {
                     st.end = st.end.min(n);
-                    self.ready.notify_all();
+                    self.ready.notify_one();
                     continue;
                 }
                 Ok(Err(e)) => {
-                    st.outcomes.insert(n, Ok(Err(bsup_error(e))));
+                    st.outcomes.insert(n, (Ok(Err(bsup_error(e))), 0));
                     st.next = n + 1;
                     st.end = st.end.min(n + 1);
-                    self.ready.notify_all();
+                    self.ready.notify_one();
                     continue;
                 }
                 Err(panic) => {
-                    st.outcomes.insert(n, Err(panic));
+                    st.outcomes.insert(n, (Err(panic), 0));
                     st.next = n + 1;
                     st.end = st.end.min(n + 1);
-                    self.ready.notify_all();
+                    self.ready.notify_one();
                     continue;
                 }
             };
+            let size = frame_size(&frame);
+            let estimate = st.estimate(size);
+            st.charged += estimate;
+            st.peak = st.peak.max(st.charged);
+            st.largest = st.largest.max(estimate);
             st.iter = Some(iter);
             st.next += 1;
             st.idle -= 1;
             st.decoding.insert(n);
-            if st.idle == 0 && st.threads.len() < self.readers && st.next < st.end {
-                // Another thread reads the next frame while this one
-                // decodes.  If none can start, this one reads it later.
-                let _ = self.start(&mut st);
+            // Another thread may read the next frame while this one
+            // decodes, or start, if the puller waits for a frame after its
+            // second.  Until then, its pace doesn't show: a query often
+            // takes its first vector into a buffer (e.g., a writer's frame)
+            // and asks for the next at once, however slowly it consumes
+            // them.  If no thread starts here, one starts when the puller
+            // waits next.
+            self.room.notify_one();
+            if st.waiting && st.taken > 1 {
+                let _ = self.grow(&mut st);
             }
             drop(st);
             let outcome = self.decode_in_order(n, frame);
+            let charge = match &outcome {
+                Some(Ok(Ok(Some(vec)))) => vec.heap_size() as u64,
+                _ => 0,
+            };
             st = self.lock();
             st.idle += 1;
             st.decoding.remove(&n);
             st.decoded += 1;
-            self.turn.notify_all();
+            st.charged = st.charged - estimate + charge;
+            st.peak = st.peak.max(st.charged);
+            st.largest = st.largest.max(charge);
+            st.frame_bytes += size;
+            st.vector_bytes += charge;
+            if st.deferred > 0 {
+                self.turn.notify_all();
+            }
             let Some(outcome) = outcome else {
                 continue;
             };
@@ -602,10 +719,9 @@ impl Shared {
             if !matches!(outcome, Ok(Ok(_))) {
                 // No frame after the first that fails is read.
                 st.end = st.end.min(n + 1);
-                self.room.notify_all();
             }
-            st.outcomes.insert(n, outcome);
-            self.ready.notify_all();
+            st.outcomes.insert(n, (outcome, charge));
+            self.ready.notify_one();
         }
     }
 }
@@ -648,9 +764,11 @@ impl Shared {
                 return Some(outcome);
             }
             let mut st = self.lock();
+            st.deferred += 1;
             while !st.stopped && st.decoded == decoded && st.decoding.first() != Some(&n) {
                 st = self.turn.wait(st).unwrap_or_else(|e| e.into_inner());
             }
+            st.deferred -= 1;
             if st.stopped {
                 return None;
             }
@@ -665,6 +783,14 @@ impl Reader {
     fn threads(&self) -> Option<std::sync::Weak<Shared>> {
         match &self.state {
             State::Concurrent(c) => Some(Arc::downgrade(&c.shared)),
+            _ => None,
+        }
+    }
+
+    /// The state a concurrent reader's threads share.
+    fn shared(&self) -> Option<Arc<Shared>> {
+        match &self.state {
+            State::Concurrent(c) => Some(c.shared.clone()),
             _ => None,
         }
     }
@@ -950,6 +1076,18 @@ type eid=error(id)
     /// Reads `bytes` with `readers` threads and `pushdown`, as a seekable
     /// file or as a stream.
     fn read_with(bytes: &[u8], readers: usize, pushdown: &Pushdown, stream: bool) -> Read {
+        read_with_budget(bytes, readers, pushdown, stream, DEFAULT_BUDGET).0
+    }
+
+    /// [`read_with`] with a budget of `budget` bytes, and the most bytes
+    /// charged at once and for one frame.
+    fn read_with_budget(
+        bytes: &[u8],
+        readers: usize,
+        pushdown: &Pushdown,
+        stream: bool,
+        budget: u64,
+    ) -> (Read, (u64, u64)) {
         let rctx = Context::new(superdb::Context::new());
         let pushdown = Pushdown {
             concurrent_readers: readers,
@@ -960,7 +1098,10 @@ type eid=error(id)
         } else {
             Box::new(Seekable::new(Arc::new(bytes.to_vec())))
         };
-        let mut r = Reader::from_frames(&rctx, frames, pushdown);
+        let mut r = Reader::with_budget(&rctx, frames, pushdown, budget);
+        // The reader drops its state at the end, so it's held here.
+        let shared = r.shared();
+        let threads = r.threads();
         let mut out = Read {
             vecs: Vec::new(),
             end: None,
@@ -983,11 +1124,15 @@ type eid=error(id)
                 }
             }
         }
-        if let Some(t) = r.threads() {
-            drop(r);
+        let charges = shared.map_or((0, 0), |s| {
+            let st = s.lock();
+            (st.peak, st.largest)
+        });
+        drop(r);
+        if let Some(t) = threads {
             assert!(t.upgrade().is_none(), "reader threads still running");
         }
-        out
+        (out, charges)
     }
 
     /// The values as BSUP column frames of at most `cap` values, pushed
@@ -1213,5 +1358,35 @@ type eid=error(id)
             n += 1;
         }
         assert_eq!(n, 100);
+    }
+
+    #[test]
+    fn frames_in_flight_are_bounded_by_bytes() {
+        // Row frames of 2000 int64s, each about 10 KB in the file and 16 KB
+        // as a vector, read by 8 threads with budgets of no frame, of about
+        // two frames, and of about five.  The bytes charged exceed the
+        // budget by at most a frame or two: a frame is read only while the
+        // budget isn't spent, and a vector may come out larger than its
+        // estimate.  A frame larger than the budget is read on its own: with
+        // a budget of one byte, one frame at a time is read and decoded
+        // (without the budget, the threads have several at once).
+        let vals: Vec<_> = (0..100_000i64).map(superdb::Value::Int64).collect();
+        let bytes = rows(&vals, 2000, usize::MAX);
+        let want = read_with(&bytes, 1, &Pushdown::default(), false);
+        assert_eq!(want.vecs.len(), 50);
+        for budget in [1, 40_000, 100_000] {
+            for _ in 0..20 {
+                let (got, (peak, largest)) =
+                    read_with_budget(&bytes, 8, &Pushdown::default(), false, budget);
+                assert_eq!(want, got);
+                assert!(largest >= 16_000, "{largest}");
+                if budget == 1 {
+                    // One frame at a time.
+                    assert!(peak <= largest, "{peak} > {largest}");
+                } else {
+                    assert!(peak < budget + 2 * largest, "{peak} for {budget}");
+                }
+            }
+        }
     }
 }

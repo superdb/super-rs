@@ -169,14 +169,6 @@ pub(crate) fn new_objects_scanner(
     if let [o] = objects {
         return scanner(o);
     }
-    // A merge may have many objects open at once, so each is read on one
-    // thread, as Go reads every object (its parallelism comes from
-    // scanning partitions on parallel paths).  A single object is read
-    // with the scan's concurrent readers.
-    let pushdown = &Pushdown {
-        concurrent_readers: 1,
-        ..pushdown.clone()
-    };
     let keys = &table.config.sort_keys;
     let primary = keys.first().map(|k| PrimaryKey {
         eval: new_sort_key_expr(rctx, &k.path),
@@ -222,6 +214,13 @@ pub(crate) fn object_reader(
     pushdown: Pushdown,
 ) -> RtResult<BoxPuller> {
     let frames = object_frames(table, object)?;
+    // Each object is read on the scan's thread, as Go's table scanner
+    // reads it: a query's parallelism comes from scanning partitions on
+    // parallel paths, and a merge may have many objects open at once.
+    let pushdown = Pushdown {
+        concurrent_readers: 1,
+        ..pushdown
+    };
     Ok(Box::new(Reader::from_frames(rctx, frames, pushdown)))
 }
 

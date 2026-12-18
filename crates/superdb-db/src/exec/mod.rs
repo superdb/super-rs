@@ -118,10 +118,11 @@ impl Environment {
             dynamic: false,
             fuse_input: std::env::var_os("SUPER_FUSEINPUT").is_some_and(|v| !v.is_empty()),
             ignore_open_errors: false,
-            // Go's queries read BSUP with as many concurrent readers as
-            // the compiler's parallelism (GOMAXPROCS); so do table scans.
+            // Go's queries read BSUP files with as many concurrent
+            // readers as the compiler's parallelism (table scans read each
+            // object on one thread; see `object_reader`).
             reader_opts: ReaderOpts {
-                concurrent_readers: superdb_sio::anyio::default_parallelism(),
+                concurrent_readers: superdb_sio::anyio::default_concurrent_readers(),
                 ..ReaderOpts::default()
             },
             static_: false,
