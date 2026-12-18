@@ -48,7 +48,7 @@ use superdb_sio::anyio::{Input, Source};
 use superdb_vector::loader::FrameLoader;
 use superdb_vector::projection::{Projection, ProjectionNode};
 use superdb_vector::types::record_fields;
-use superdb_vector::{Any, DynamicValueBuilder, Null, pick, uint_value, unbuildable};
+use superdb_vector::{Any, Dynamic, DynamicValueBuilder, Null, pick, uint_value, unbuildable};
 
 use crate::context::{Context, unsupported_error};
 use crate::error::{Error, Result};
@@ -71,6 +71,9 @@ pub struct Pushdown {
     /// `concurrentReaders`, which Go passes beside its pushdown).  Zero
     /// and one decode them on the puller's thread.
     pub concurrent_readers: usize,
+    /// Whether the query doesn't need the values in order (Go's
+    /// `Unordered`), so a column frame's values may come in any order.
+    pub unordered: bool,
     /// The filter on the zone maps of the frames, if any.
     pub meta_filter: Option<MetaFilter>,
     /// The filter on the strings of a column frame, if any.
@@ -403,7 +406,12 @@ impl Decoder {
                     return Ok(None);
                 }
                 let loaded = i64::from(loader.len());
-                (loaded, self.load_and_filter(&loader).map_err(bsup_error)?)
+                let vec = if self.pushdown.unordered {
+                    self.load_unordered(&loader)
+                } else {
+                    self.load_and_filter(loader.len(), &|p| loader.load(p))
+                };
+                (loaded, vec.map_err(bsup_error)?)
             }
             Frame::Row(f) => {
                 progress.add(&Progress {
@@ -466,15 +474,43 @@ impl Decoder {
         }
     }
 
+    /// Go's handling of a column frame for a scan whose values may come in
+    /// any order (`unordered`): each vector of a dynamic root is loaded and
+    /// filtered on its own, so the root's tags, which order its values,
+    /// aren't read.  Go returns the vectors one at a time; here they're the
+    /// values of one dynamic vector, by vector.
+    fn load_unordered(&self, loader: &FrameLoader) -> superdb::Result<Option<Any>> {
+        let mut vecs = Vec::new();
+        for l in loader.unordered_loaders() {
+            if let Some(vec) = self.load_and_filter(l.len(), &|p| l.load(p))? {
+                vecs.push(vec);
+            }
+        }
+        if vecs.len() <= 1 {
+            return Ok(vecs.pop());
+        }
+        let mut tags = Vec::new();
+        for (k, vec) in vecs.iter().enumerate() {
+            tags.extend(std::iter::repeat_n(k as u32, vec.len() as usize));
+        }
+        Ok(Some(Dynamic::new(tags, vecs).into()))
+    }
+
     /// Go's `loadAndFilter`: the data the query needs of the values of a
-    /// column frame that pass the data filter, or `None` if none do.
-    fn load_and_filter(&self, loader: &FrameLoader) -> superdb::Result<Option<Any>> {
+    /// column frame that pass the data filter, or `None` if none do: of
+    /// `len` values, which `load` loads with a projection (of a frame, or
+    /// of one of the vectors of its dynamic root).
+    fn load_and_filter(
+        &self,
+        len: u32,
+        load: &dyn Fn(&Projection) -> superdb::Result<Any>,
+    ) -> superdb::Result<Option<Any>> {
         let load = |p: &Projection| -> superdb::Result<Any> {
             if p.is_empty() {
                 // No data is needed, only the number of values.
-                Ok(Null::new(loader.len()).into())
+                Ok(Null::new(len).into())
             } else {
-                loader.load(p)
+                load(p)
             }
         };
         let mut filtered = None;
@@ -518,23 +554,81 @@ fn filtered_seekable(
     let mut skipped = 0;
     let mut err = None;
     let offs = seekable
-        .filter_frames(|zone_maps| match eval_meta_filter(sctx, mf, zone_maps) {
-            Ok((keep, n)) => {
-                skipped += n;
-                Ok(keep)
-            }
-            Err(e) => {
-                // An error of the runtime, kept to return as is.
-                err = Some(e);
-                Err(superdb::Error::Message("meta filter failed".into()))
-            }
-        })
+        .filter_frames(
+            |zone_maps, fused| match eval_meta_filter(sctx, mf, zone_maps, fused) {
+                Ok((keep, n)) => {
+                    skipped += n;
+                    Ok(keep)
+                }
+                Err(e) => {
+                    // An error of the runtime, kept to return as is.
+                    err = Some(e);
+                    Err(superdb::Error::Message("meta filter failed".into()))
+                }
+            },
+        )
         .map_err(|e| err.take().unwrap_or_else(|| bsup_error(e)))?;
     let Some(offs) = offs else {
         return Ok(Box::new(seekable));
     };
     bump(&pushdown.progress.frames_skipped_meta_filter, skipped);
     Ok(Box::new(OffsetsSeekable::new(seekable, offs)))
+}
+
+/// The part of `projection`, a projection of zone map records, that
+/// [`superdb::bsup::bounds_cover`] says may be used by the fused type
+/// `fused`: all of it if the fused type covers all of its paths, and
+/// otherwise the paths below `min` and `max` it covers (none without a
+/// fused type).
+fn covered_projection(projection: &Projection, fused: Option<&superdb::Type>) -> Projection {
+    use superdb::bsup::{bounds_cover, bounds_cover_all};
+    // The part of `p`, at `path` below min or max, that's covered, or
+    // `None` if none is.
+    fn restrict(
+        p: &Projection,
+        fused: &superdb::Type,
+        path: &mut Vec<String>,
+    ) -> Option<Projection> {
+        if p.is_all() {
+            return bounds_cover(fused, path).then(Projection::all);
+        }
+        let mut nodes = Vec::new();
+        for n in p.nodes() {
+            if n.types || n.assert {
+                // A test of the bounds' types: kept only if everything
+                // here is covered.
+                return bounds_cover(fused, path).then(|| p.clone());
+            }
+            path.push(n.name.clone());
+            if let Some(proj) = restrict(&n.proj, fused, path) {
+                nodes.push(ProjectionNode::field(n.name.clone(), proj));
+            }
+            path.pop();
+        }
+        (!nodes.is_empty()).then(|| Projection::of(nodes))
+    }
+    let Some(fused) = fused else {
+        return Projection::none();
+    };
+    if projection.is_all() {
+        return if bounds_cover_all(fused) {
+            Projection::all()
+        } else {
+            Projection::none()
+        };
+    }
+    let mut nodes = Vec::new();
+    for n in projection.nodes() {
+        match n.name.as_str() {
+            "min" | "max" if !n.types && !n.assert => {
+                if let Some(proj) = restrict(&n.proj, fused, &mut Vec::new()) {
+                    nodes.push(ProjectionNode::field(n.name.clone(), proj));
+                }
+            }
+            _ => nodes.push(n.clone()),
+        }
+    }
+    Projection::of(nodes)
 }
 
 /// The name of the field of a zone map record that holds its frame's
@@ -547,13 +641,27 @@ const ZONE_MAP_OFFSET: &str = "offset";
 /// number of frames skipped.  A frame is skipped only when the filter is
 /// false of its zone map record, so frames whose zone maps are missing
 /// (or give errors) are kept.
+///
+/// The filter sees only the bounds of the paths whose bounds cover every
+/// value that might match (see [`superdb::bsup::bounds_cover`]), by the
+/// super frame's fused type `fused` (a type value), as if the others had
+/// none: e.g., a path that may hold a value of `super(all)`, whose bounds
+/// are those of the path's other values.
 fn eval_meta_filter(
     sctx: &superdb::Context,
     mf: &MetaFilter,
     zone_maps: Arc<ColFrame>,
+    fused: &[u8],
 ) -> Result<(Vec<u64>, i64)> {
     let loader = FrameLoader::new(sctx, zone_maps).map_err(bsup_error)?;
-    let mut projection = mf.projection.clone();
+    let fused = match fused {
+        [] => None,
+        b => Some(
+            sctx.lookup_by_value(b)
+                .map_err(|e| Error::new(format!("super footer fused type: {e}")))?,
+        ),
+    };
+    let mut projection = covered_projection(&mf.projection, fused.as_ref());
     if !projection.is_all() {
         let mut nodes = projection.nodes().to_vec();
         nodes.push(ProjectionNode::field(ZONE_MAP_OFFSET, Projection::all()));
@@ -1256,6 +1364,9 @@ impl Shared {
             bump(&progress.type_bytes_loaded, io.progress().type_bytes_loaded);
             let mut st = self.lock();
             st.deferred += 1;
+            // Tests wait for a decoding to be abandoned.
+            #[cfg(test)]
+            self.ready.notify_all();
             while !st.stopped && !st.wants(n) {
                 st = self.turn.wait(st).unwrap_or_else(|e| e.into_inner());
             }
@@ -2085,6 +2196,50 @@ type eid=error(id)
     }
 
     #[test]
+    fn unordered_frames_skip_the_tags() {
+        // A frame of records of two types has a dynamic root.  A scan
+        // whose values may come in any order loads each type's vector on
+        // its own, as Go does, without the root's tags segment (the
+        // difference in bytes loaded, whatever the projection), and gets
+        // the same values.
+        let sctx = superdb::Context::new();
+        let mut text = String::new();
+        for i in 0..50 {
+            text += &format!("{{x:{i},s:\"a{i}\"}} {{x:\"b{i}\",s:\"c{i}\"}} ");
+        }
+        let vals = parse(&sctx, &text);
+        let bytes = cols(&sctx, &vals, 1000, 1000);
+        let read = |unordered: bool, projection: Projection| {
+            let rctx = Context::new(superdb::Context::new());
+            let pushdown = Pushdown {
+                unordered,
+                projection,
+                ..Pushdown::default()
+            };
+            let progress = pushdown.progress.clone();
+            let frames = Box::new(Seekable::new(Arc::new(bytes.clone())));
+            let mut r = Reader::from_frames(&rctx, frames, pushdown);
+            let mut out = Vec::new();
+            while let Some(vec) = r.pull(false).unwrap() {
+                out.extend(show(&vec));
+            }
+            out.sort();
+            (out, progress.progress())
+        };
+        let mut tags = Vec::new();
+        let only_s = Projection::new(&[superdb_vector::projection::dotted("s")]);
+        for projection in [Projection::all(), only_s] {
+            let (ordered, op) = read(false, projection.clone());
+            let (unordered, up) = read(true, projection.clone());
+            assert_eq!(ordered, unordered, "{projection:?}");
+            assert_eq!(ordered.len(), 100);
+            assert_eq!(op.values_scanned, up.values_scanned);
+            tags.push(op.data_bytes_loaded - up.data_bytes_loaded);
+        }
+        assert!(tags[0] > 0 && tags[0] == tags[1], "{tags:?}");
+    }
+
+    #[test]
     fn redecoded_frames_count_once() {
         // Frames after the first each bind a new name, so threads that
         // decode them ahead of the puller abandon them and decode them
@@ -2111,8 +2266,15 @@ type eid=error(id)
                 let frames = Box::new(Seekable::new(Arc::new(bytes.clone())));
                 let mut r = Reader::from_frames(&rctx, frames, pushdown);
                 let mut n = r.pull(false).unwrap().map_or(0, |v| v.len());
-                // Time for the threads to decode ahead.
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                // The threads decode ahead, and a decoding binding a name
+                // is abandoned (the second frame binds n1) before the
+                // puller pulls again.
+                if let Some(shared) = r.shared() {
+                    let mut st = shared.lock();
+                    while st.deferred == 0 {
+                        st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
                 while let Some(vec) = r.pull(false).unwrap() {
                     n += vec.len();
                 }

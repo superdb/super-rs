@@ -793,7 +793,7 @@ fn column_writer_control_frames() {
     assert_eq!(format_type(&typ), "{a:int64}");
     // The zone maps' frame offsets must locate the column frames.
     let offs = seekable
-        .filter_frames(|zone_maps| {
+        .filter_frames(|zone_maps, _| {
             let fl = FrameLoader::new(&sctx, zone_maps)?;
             let vec = fl.load(&Projection::all())?;
             Ok((0..vec.len())
@@ -837,7 +837,7 @@ fn zone_maps_single_record_vector() {
     let seekable = Seekable::new(r);
     let mut calls = 0;
     let offs = seekable
-        .filter_frames(|zone_maps| {
+        .filter_frames(|zone_maps, _| {
             calls += 1;
             let fl = FrameLoader::new(&sctx, zone_maps)?;
             assert!(
@@ -889,7 +889,7 @@ fn filtered_super_frames_in_file_order() {
     let r: Arc<dyn ReadAt> = Arc::new(b);
     let mut mins = Vec::new();
     let offs = Seekable::new(r.clone())
-        .filter_frames(|zone_maps| {
+        .filter_frames(|zone_maps, _| {
             let vec = FrameLoader::new(&sctx, zone_maps)?.load(&Projection::all())?;
             let mut offs = Vec::new();
             for slot in 0..vec.len() {

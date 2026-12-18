@@ -4476,6 +4476,38 @@ differences.
   filter of `where a.b.c >= 1.5 and x == null`, which Rust builds of
   the first comparison only.  Not yet fixed in Go.
 
+## bsup: zone-map pruning skips frames holding a matching value of super(all) (Go bug, fixed in Rust)
+
+- What: a value of `super(all)` (e.g., `7::any`) has no zone-map
+  bounds, in Go's writers and Rust's.  The other values at its path do
+  have bounds, so a frame holding both is bounded by the other values
+  only.  Go's reader prunes on those bounds, so `super -f bsup -o a.bsup
+  -c "values {x:7::any}, {x:1}"`, then `from 'a.bsup' | where x == 7`,
+  gives nothing in Go.  With `head 9 |` before the `where` it gives
+  `{x:7}`.  The same happens with `x > 5`, `x == 'zz'`, `like` and
+  `in`, whoever wrote the file.  It's the bool bug above again, from
+  the same cause: the pruner trusts a path's bounds without knowing
+  whether they bound every value there.  Since the literal here is an
+  int, the pruner's check of the literal can't catch it.
+- Why: pruning must never change a query's results.  Rust's reader
+  uses only the bounds of the paths whose bounds cover every value
+  that might match.  It checks each super frame's fused type, which
+  its footer holds, so the check costs no read of a frame.  A path that
+  may hold a value of `super(all)`, or of a primitive type it doesn't
+  know to be bounded, has its bounds left out of the meta filter's
+  zone-map records.  A missing bound never rules a frame out.  The
+  lake's key lookup ignores such a path's bounds too.  The fused type
+  is per super frame, so a super frame with such a value at a path
+  isn't pruned on that path in any of its frames.  The column frames'
+  own types would be finer, but they'd cost a read of each frame's
+  header.
+- Where: `crates/superdb/src/bsup/zonemap.rs` (`bounds_cover`),
+  `crates/superdb-runtime/src/bsupio.rs` (`covered_projection`),
+  `crates/superdb-db/src/ops/lookup.rs` (`read_frame_stats`); Go's
+  `sio/bsupio/reader.go` (`evalMetaFilter`).  Tests: `bounds_cover_paths`
+  in zonemap.rs, and `pruning_cases` and `pruning_matches_full_scan` in
+  `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
+
 ## bsup: a pushed-down filter reads the super frames of a file backward (Go bug, fixed in Rust)
 
 - What: a BSUP file of several super frames (e.g., BSUP files

@@ -655,7 +655,7 @@ impl Builder {
     /// Go's `compilePushdown`, for the BSUP reader: the projection, with
     /// the types of its assertions resolved in the query's type context,
     /// the filters, the environment's number of concurrent readers, and
-    /// the query's meter.  Go's `unordered` isn't used.
+    /// the query's meter.
     pub fn compile_pushdown(
         &mut self,
         p: &superdb_dag::op::Pushdown,
@@ -719,6 +719,7 @@ impl Builder {
             projection,
             data_filter,
             concurrent_readers: readers,
+            unordered: p.unordered,
             meta_filter,
             search_filter,
             progress: self.progress.clone(),

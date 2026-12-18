@@ -1055,7 +1055,9 @@ impl Seekable {
     /// Go's `FilterFrames`: the offsets of the column frames that `filter`
     /// selects from the zone maps of each super frame, in the order of the
     /// file.  `filter` is called with the zone maps frame of each super
-    /// frame, from the first super frame to the last, and returns the
+    /// frame and the super frame's fused type (as a type value's bytes,
+    /// empty if it has none: see [`super::bounds_cover`] for its use), from
+    /// the first super frame to the last, and returns the
     /// offsets, relative to the start of the super frame, of the frames to
     /// read.  If a super frame has no zone maps (e.g., it's of row frames),
     /// it returns `None` and every frame must be read.
@@ -1066,7 +1068,7 @@ impl Seekable {
     /// backward a super frame at a time (a Go bug; see DIVERGENCES.md).
     pub fn filter_frames(
         &self,
-        mut filter: impl FnMut(Arc<ColFrame>) -> Result<Vec<u64>>,
+        mut filter: impl FnMut(Arc<ColFrame>, &[u8]) -> Result<Vec<u64>>,
     ) -> Result<Option<Vec<u64>>> {
         // The super frames, last first: their offsets, footers, and the
         // offsets of their zone maps.
@@ -1075,24 +1077,27 @@ impl Seekable {
         while off > 0 {
             let footer = self.read_footer_backward(off)?;
             off -= footer.footer_size;
-            let zone_map_off = off + SUPER_FOOTER_SIZE as u64 + footer.fused_type_size;
+            let fused_off = off + SUPER_FOOTER_SIZE as u64;
+            let zone_map_off = fused_off + footer.fused_type_size;
             off = off
                 .checked_sub(footer.super_frame_size)
                 .ok_or_else(|| Error::msg("super footer back pointer overflow"))?;
             if footer.zone_map_size == 0 {
                 return Ok(None);
             }
-            supers.push((off, footer, zone_map_off));
+            let mut fused = vec![0; footer.fused_type_size as usize];
+            read_header_bytes(&*self.r, fused_off, &mut fused)?;
+            supers.push((off, footer, fused, zone_map_off));
         }
         let mut offs = Vec::new();
-        for (off, footer, zone_map_off) in supers.into_iter().rev() {
+        for (off, footer, fused, zone_map_off) in supers.into_iter().rev() {
             let section = Arc::new(Section::new(
                 self.r.clone(),
                 zone_map_off,
                 footer.zone_map_size,
             ));
             let zone_maps = new_zone_map_frame(section)?;
-            for o in filter(Arc::new(zone_maps))? {
+            for o in filter(Arc::new(zone_maps), &fused)? {
                 if o >= footer.super_frame_size {
                     return Err(bad_zone_map_section());
                 }
