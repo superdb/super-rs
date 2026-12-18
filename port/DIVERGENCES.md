@@ -3804,7 +3804,8 @@ differences.
 - What: infer tries strings as times with `dateparse.ParseAny`, whose
   Rust port covers the common layouts (see
   `crates/superdb-runtime/src/expr/cast/dateparse.rs`, which now also
-  has `Jan 2, 2006`, `Jan 2 2006` and `January 2, 2006`).  When none of
+  has `Jan 2, 2006`, `Jan 2 2006` and `January 2, 2006`, and times
+  with AM and PM after them and after `1/2/2006`).  When none of
   a field's strings certainly fails to parse but one is in a layout not
   ported (e.g., an IPv4 address among networks, which `ParseAny` reads
   as a date of dotted numbers, or not), the query fails as not yet
