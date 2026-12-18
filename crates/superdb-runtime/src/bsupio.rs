@@ -27,7 +27,7 @@
 //! frames with no match before the data filter runs, and loads unordered
 //! frames a vector at a time.  Those are optimizations not ported yet.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -159,11 +159,18 @@ fn bsup_error(e: superdb::Error) -> Error {
 pub struct Reader {
     rctx: Arc<Context>,
     state: State,
+    /// A frame after which a thread panics outside of `catch_unwind` (see
+    /// [`Shared::fault`]).
+    #[cfg(test)]
+    fault: Option<u64>,
 }
 
 enum State {
     /// Frames read and decoded on the puller's thread.
     Serial(Box<dyn FrameIter>, Decoder),
+    /// Frames to decode on up to `readers` threads, none started yet (see
+    /// [`Reader::start`]).
+    Starting(Box<dyn FrameIter>, Decoder, usize, u64),
     /// Frames decoded on threads of their own.
     Concurrent(Concurrent),
     /// The frames have ended, failed, or been abandoned.
@@ -204,30 +211,78 @@ impl Reader {
         let readers = pushdown.concurrent_readers;
         let decoder = Decoder::new(rctx, pushdown);
         let state = if readers > 1 {
-            State::Concurrent(Concurrent::new(frames, decoder, readers, budget))
+            State::Starting(frames, decoder, readers, budget)
         } else {
             State::Serial(frames, decoder)
         };
         Reader {
             rctx: rctx.clone(),
             state,
+            #[cfg(test)]
+            fault: None,
         }
     }
 
     fn next(&mut self) -> Result<Option<Any>> {
-        match &mut self.state {
-            State::Serial(frames, decoder) => loop {
-                self.rctx.err()?;
-                let Some(frame) = frames.next_frame().map_err(bsup_error)? else {
-                    return Ok(None);
-                };
-                if let Some(vec) = decoder.decode(frame)? {
-                    return Ok(Some(vec));
-                }
-            },
-            State::Concurrent(c) => c.next(&self.rctx),
-            State::Done => Ok(None),
+        loop {
+            return match &mut self.state {
+                State::Serial(frames, decoder) => loop {
+                    self.rctx.err()?;
+                    let Some(frame) = frames.next_frame().map_err(bsup_error)? else {
+                        return Ok(None);
+                    };
+                    if let Some(vec) = decoder.decode(frame)? {
+                        return Ok(Some(vec));
+                    }
+                },
+                State::Starting(..) => match self.start()? {
+                    Some(out) => Ok(out),
+                    None => continue,
+                },
+                State::Concurrent(c) => c.next(&self.rctx),
+                State::Done => Ok(None),
+            };
         }
+    }
+
+    /// Starts a concurrent reader's threads, or doesn't need to.  A
+    /// seekable input's first two frames are read here, which is cheap: if
+    /// there's only one, it's decoded on the puller's thread, as most of a
+    /// query's small files have one, and a thread costs more than its
+    /// frame.  An input whose reads may block (a pipe) is read by a thread
+    /// of its own (see [`Concurrent`]).  `Some` is the reader's result
+    /// when it's done here, and `None` means the threads have started.
+    fn start(&mut self) -> Result<Option<Option<Any>>> {
+        let State::Starting(mut frames, decoder, readers, budget) =
+            std::mem::replace(&mut self.state, State::Done)
+        else {
+            unreachable!("not starting")
+        };
+        let mut seed = Vec::new();
+        let mut failed = None;
+        if !frames.may_block() {
+            self.rctx.err()?;
+            let Some(first) = frames.next_frame().map_err(bsup_error)? else {
+                return Ok(Some(None));
+            };
+            seed.push(first);
+            match frames.next_frame() {
+                Ok(None) => {
+                    let frame = seed.pop().expect("first frame");
+                    return Ok(Some(decoder.decode(frame)?));
+                }
+                Ok(Some(second)) => seed.push(second),
+                Err(e) => failed = Some(bsup_error(e)),
+            }
+        }
+        let c = Concurrent::new(frames, decoder, readers, budget, seed, failed);
+        #[cfg(test)]
+        c.shared.fault.store(
+            self.fault.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.state = State::Concurrent(c);
+        Ok(None)
     }
 }
 
@@ -379,46 +434,67 @@ pub const DEFAULT_BUDGET: u64 = 256 << 20;
 /// Frames decoded on up to `readers` threads and returned in order (the
 /// concurrency of Go's dispatcher and its readers).
 ///
-/// The threads take turns reading the next frame from the frame iterator
-/// (cheap for a seekable input, whose frames' bodies are read when
-/// they're decoded), then decode it on their own.
+/// A seekable input's frames are read by the decoding threads, which take
+/// turns reading the next frame from the frame iterator (cheap: a frame's
+/// data is read at offsets as it's decoded), then decode it on their own.
+/// An input whose reads may block, like a pipe, is read by a thread of its
+/// own, which queues the frames it reads for the decoding threads: when
+/// the reader stops, it doesn't wait for that thread, which may be
+/// waiting for input the query will never use, and the thread ends when
+/// its read does.
 ///
-/// Threads start as the puller needs them: while the puller waits for a
-/// frame and every thread is busy, another starts, up to `readers`.
-/// A query that consumes its vectors faster than the threads decode them
-/// gets more threads; one that consumes them more slowly, or a small
-/// input, starts few.
+/// Decoding threads start as the puller needs them: while the puller
+/// waits for a frame and every thread is busy, another starts, up to
+/// `readers`.  A query that consumes its vectors faster than the threads
+/// decode them gets more threads; one that consumes them more slowly, or a
+/// small input, starts few.  They stay until the reader stops (done, the
+/// end, an error, or dropping the reader), which stops them and joins
+/// them; a thread decoding a frame finishes that frame first.
 ///
 /// The frames read and not yet taken are bounded twice.  By number: one
 /// more than the threads started, so each thread has about one frame
 /// ahead of the puller, as each of Go's readers has the frame it decoded
 /// until its puller takes it.  And by memory: no frame is read while the
 /// frames read and not yet taken take `budget` bytes or more (see
-/// [`Frames::charged`]).  The threads stay until the reader
-/// stops (done, the end, an error, or dropping the reader), which stops
-/// them and joins them; a thread decoding a frame finishes that frame
-/// first.
+/// [`Frames::charged`]).
 ///
 /// The first error in frame order is returned after the frames before it,
 /// and no frame is read after a frame fails (though frames after it may
-/// have been read already).
+/// have been read already).  A thread that panics leaves its panic as the
+/// outcome of the frame it had, or of the next frame, which ends the
+/// frames there, so the puller resumes the panic rather than wait.
 struct Concurrent {
     shared: Arc<Shared>,
+    /// Held by the decoding threads, so once it's gone they have ended.
+    #[cfg_attr(not(test), allow(dead_code))]
+    alive: Arc<()>,
 }
 
 struct Shared {
     decoder: Decoder,
     readers: usize,
     budget: u64,
+    /// Whether reading a frame may block (see [`FrameIter::may_block`]):
+    /// then the frames are read by a thread of their own.
+    blocking: bool,
+    alive: std::sync::Weak<()>,
     state: Mutex<Frames>,
     /// Signaled when a frame's outcome is ready or the frames end (the
     /// puller waits on it).
     ready: Condvar,
-    /// Signaled when a thread may read the next frame or should stop.
+    /// Signaled when a decoding thread may have a frame to read or decode,
+    /// or should stop.
     room: Condvar,
-    /// Signaled when a frame's decoding finishes or the reader stops, if a
-    /// decoding waits for its turn (see [`Shared::decode_in_order`]).
+    /// Signaled when the thread that reads a blocking input may read the
+    /// next frame, or should stop.
+    more: Condvar,
+    /// Signaled when the puller waits for a frame or the reader stops, if
+    /// a decoding waits for its turn (see [`Shared::decode_in_order`]).
     turn: Condvar,
+    /// For tests, the frame after whose reading a thread panics outside of
+    /// `catch_unwind`, as a bug would, while it holds the frame iterator.
+    #[cfg(test)]
+    fault: std::sync::atomic::AtomicU64,
 }
 
 /// The state of a [`Concurrent`] reader.
@@ -428,6 +504,11 @@ struct Frames {
     iter: Option<Box<dyn FrameIter>>,
     /// Whether a thread is reading a frame.
     reading: bool,
+    /// Whether the thread that reads a blocking input has started.
+    reader_started: bool,
+    /// Frames read and not yet being decoded, with their sizes and the
+    /// bytes charged for them, if they have been (see [`Frames::queue`]).
+    queue: VecDeque<(u64, Frame, u64, Option<u64>)>,
     /// The number of the next frame to read.
     next: u64,
     /// The number of the frame at which reading stops: the number of
@@ -440,8 +521,8 @@ struct Frames {
     /// the bytes charged for each.
     outcomes: HashMap<u64, (Outcome, u64)>,
     /// The bytes charged for the frames read and not yet taken: for a
-    /// frame being decoded, its size and an estimate of its vector's; for
-    /// a decoded frame, its vector's size ([`Any::heap_size`]).
+    /// frame not yet decoded, its size and an estimate of its vector's;
+    /// for a decoded frame, its vector's size ([`Any::heap_size`]).
     charged: u64,
     /// The sizes of the frames decoded so far and of their vectors, whose
     /// ratio estimates the size of a frame's vector before it's decoded.
@@ -453,22 +534,21 @@ struct Frames {
     peak: u64,
     #[cfg_attr(not(test), allow(dead_code))]
     largest: u64,
-    /// The frames being decoded, and the number of decodings finished (see
-    /// [`Shared::decode_in_order`]), and the number waiting their turn.
-    decoding: BTreeSet<u64>,
-    decoded: u64,
+    /// The number of decodings waiting for their turn (see
+    /// [`Shared::decode_in_order`]).
     deferred: usize,
     /// Whether the reader has been stopped.
     stopped: bool,
     /// Whether the puller is waiting for a frame.
     waiting: bool,
-    /// The threads started and the number of them not decoding a frame.
+    /// The decoding threads started and the number of them not decoding a
+    /// frame.
     threads: Vec<JoinHandle<()>>,
     idle: usize,
 }
 
 impl Frames {
-    /// The bytes to charge for a frame of `size` bytes while it's decoded.
+    /// The bytes to charge for a frame of `size` bytes until it's decoded.
     fn estimate(&self, size: u64) -> u64 {
         let vector = if self.frame_bytes == 0 {
             size
@@ -476,6 +556,34 @@ impl Frames {
             (size as f64 * self.vector_bytes as f64 / self.frame_bytes as f64) as u64
         };
         size.saturating_add(vector)
+    }
+
+    /// Charges `bytes` more.
+    fn charge(&mut self, bytes: u64) {
+        self.charged = self.charged.saturating_add(bytes);
+        self.peak = self.peak.max(self.charged);
+        self.largest = self.largest.max(bytes);
+    }
+
+    /// Queues frame `n`, just read, for decoding, and charges for it.  A
+    /// frame read before the reader started isn't charged until it's
+    /// taken to decode: it's a seekable input's frame, whose data is read
+    /// as it's decoded.
+    fn queue(&mut self, n: u64, frame: Frame, charge: bool) {
+        let size = frame_size(&frame);
+        let estimate = charge.then(|| self.estimate(size));
+        if let Some(bytes) = estimate {
+            self.charge(bytes);
+        }
+        self.queue.push_back((n, frame, size, estimate));
+    }
+
+    /// Whether a frame is queued that may be decoded now: one charged for,
+    /// or else if the budget allows.
+    fn has_queued(&self, budget: u64) -> bool {
+        self.queue
+            .front()
+            .is_some_and(|(.., estimate)| estimate.is_some() || self.charged < budget)
     }
 }
 
@@ -487,37 +595,77 @@ fn frame_size(frame: &Frame) -> u64 {
     }
 }
 
+/// What a thread has of the frames, which its panic leaves to the puller
+/// (see [`Shared::bail`]).
+#[derive(Clone, Copy)]
+enum Role {
+    /// Nothing.
+    Idle,
+    /// The frame iterator, reading frame `n`.
+    Reading(u64),
+    /// Frame `n`, decoding it.
+    Decoding(u64),
+}
+
 impl Concurrent {
-    fn new(iter: Box<dyn FrameIter>, decoder: Decoder, readers: usize, budget: u64) -> Concurrent {
+    /// A reader of `iter`, with `seed`, the frames read from it already,
+    /// and `failed`, the error reading the frame after them, if any.
+    fn new(
+        iter: Box<dyn FrameIter>,
+        decoder: Decoder,
+        readers: usize,
+        budget: u64,
+        seed: Vec<Frame>,
+        failed: Option<Error>,
+    ) -> Concurrent {
+        let alive = Arc::new(());
+        let blocking = iter.may_block();
+        let mut st = Frames {
+            iter: Some(iter),
+            reading: false,
+            reader_started: false,
+            queue: VecDeque::new(),
+            next: 0,
+            end: u64::MAX,
+            taken: 0,
+            outcomes: HashMap::new(),
+            charged: 0,
+            frame_bytes: 0,
+            vector_bytes: 0,
+            peak: 0,
+            largest: 0,
+            deferred: 0,
+            stopped: false,
+            waiting: false,
+            threads: Vec::new(),
+            idle: 0,
+        };
+        for frame in seed {
+            let n = st.next;
+            st.queue(n, frame, false);
+            st.next += 1;
+        }
+        if let Some(e) = failed {
+            st.outcomes.insert(st.next, (Ok(Err(e)), 0));
+            st.next += 1;
+            st.end = st.next;
+        }
         Concurrent {
             shared: Arc::new(Shared {
                 decoder,
                 readers,
                 budget,
-                state: Mutex::new(Frames {
-                    iter: Some(iter),
-                    reading: false,
-                    next: 0,
-                    end: u64::MAX,
-                    taken: 0,
-                    outcomes: HashMap::new(),
-                    charged: 0,
-                    frame_bytes: 0,
-                    vector_bytes: 0,
-                    peak: 0,
-                    largest: 0,
-                    decoding: BTreeSet::new(),
-                    decoded: 0,
-                    deferred: 0,
-                    stopped: false,
-                    waiting: false,
-                    threads: Vec::new(),
-                    idle: 0,
-                }),
+                blocking,
+                alive: Arc::downgrade(&alive),
+                state: Mutex::new(st),
                 ready: Condvar::new(),
                 room: Condvar::new(),
+                more: Condvar::new(),
                 turn: Condvar::new(),
+                #[cfg(test)]
+                fault: std::sync::atomic::AtomicU64::new(u64::MAX),
             }),
+            alive,
         }
     }
 
@@ -525,13 +673,24 @@ impl Concurrent {
     fn next(&mut self, rctx: &Context) -> Result<Option<Any>> {
         let shared = &self.shared;
         let mut st = shared.lock();
+        if shared.blocking && !st.reader_started {
+            st.reader_started = true;
+            let reader = shared.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("bsup stream reader".into())
+                .spawn(move || reader.read_stream())
+            {
+                return Err(Error::new(format!("bsup: can't start a reader: {e}")));
+            }
+            // The thread isn't joined (see above).
+        }
         loop {
             rctx.err()?;
             let taken = st.taken;
             if let Some((outcome, charge)) = st.outcomes.remove(&taken) {
                 st.taken += 1;
-                st.charged -= charge;
-                shared.room.notify_one();
+                st.charged = st.charged.saturating_sub(charge);
+                shared.wake_readers();
                 match outcome {
                     Err(panic) => {
                         drop(st);
@@ -547,10 +706,14 @@ impl Concurrent {
             // The frame isn't ready.
             if let Err(e) = shared.grow(&mut st)
                 && st.threads.is_empty()
+                && shared.has_work(&st)
             {
                 return Err(Error::new(format!("bsup: can't start a reader: {e}")));
             }
             st.waiting = true;
+            if st.deferred > 0 {
+                shared.turn.notify_all();
+            }
             st = shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
             st.waiting = false;
         }
@@ -558,16 +721,18 @@ impl Concurrent {
 }
 
 impl Drop for Concurrent {
-    /// Stops the threads and waits for them to end.
+    /// Stops the threads and waits for the decoding threads to end.
     fn drop(&mut self) {
         let threads = {
             let mut st = self.shared.lock();
             st.stopped = true;
             st.iter = None;
+            st.queue.clear();
             st.outcomes.clear();
             std::mem::take(&mut st.threads)
         };
         self.shared.room.notify_all();
+        self.shared.more.notify_all();
         self.shared.turn.notify_all();
         for t in threads {
             // A thread's panic is in the outcome of its frame, so it isn't
@@ -582,44 +747,84 @@ impl Shared {
         lock(&self.state)
     }
 
-    /// Whether a thread may read the next frame now.  When no frame is
-    /// read and not taken, nothing is charged, so the frame the puller
-    /// needs is read whatever its size.
+    /// Whether a frame may be read now.  When no frame is read and not
+    /// taken, nothing is charged, so the frame the puller needs is read
+    /// whatever its size.
     fn may_read(&self, st: &Frames) -> bool {
         !st.reading
+            && st.iter.is_some()
             && st.next < st.end
             && st.next < st.taken + st.threads.len() as u64 + 1
             && st.charged < self.budget
     }
 
-    /// Starts another thread if every thread is busy and another could
-    /// read a frame now.  The puller calls it when it waits for a frame,
-    /// and a thread when it has read a frame while the puller waits, so
-    /// the threads grow while they don't keep up with the puller.
+    /// Whether a decoding thread has a frame to decode or read now.
+    fn has_work(&self, st: &Frames) -> bool {
+        st.has_queued(self.budget) || (!self.blocking && self.may_read(st))
+    }
+
+    /// Wakes a thread that may read or decode a frame, as the bytes charged
+    /// or the frames taken have changed.
+    fn wake_readers(&self) {
+        self.room.notify_one();
+        if self.blocking {
+            self.more.notify_one();
+        }
+    }
+
+    /// Starts another decoding thread if every thread is busy and another
+    /// has a frame to read or decode.  The puller calls it when it waits
+    /// for a frame, and a thread when it has read a frame while the puller
+    /// waits, so the threads grow while they don't keep up with the
+    /// puller.
     fn grow(self: &Arc<Shared>, st: &mut Frames) -> std::io::Result<()> {
-        if st.idle == 0 && st.threads.len() < self.readers && self.may_read(st) {
-            self.start(st)?;
+        if st.idle == 0 && st.threads.len() < self.readers && self.has_work(st) {
+            let shared = self.clone();
+            let alive = self.alive.upgrade();
+            let t = std::thread::Builder::new()
+                .name("bsup reader".into())
+                .spawn(move || {
+                    let _alive = alive;
+                    shared.work()
+                })?;
+            st.threads.push(t);
+            st.idle += 1;
+            // The window of frames to read has grown.
+            if self.blocking {
+                self.more.notify_one();
+            }
         }
         Ok(())
     }
 
-    /// Starts a thread decoding frames.
-    fn start(self: &Arc<Shared>, st: &mut Frames) -> std::io::Result<()> {
-        let shared = self.clone();
-        let t = std::thread::Builder::new()
-            .name("bsup reader".into())
-            .spawn(move || shared.work())?;
-        st.threads.push(t);
-        st.idle += 1;
-        Ok(())
+    /// Starts another decoding thread, when a frame has just been read or
+    /// taken to decode, if the puller waits: up to two threads at first,
+    /// so the first frames decode at once, and more once the puller has
+    /// taken two frames.  Until then, its pace doesn't show: a query often
+    /// takes its first vector into a buffer (e.g., a writer's frame) and
+    /// asks for the next at once, however slowly it consumes them.  If no
+    /// thread starts here, one starts when the puller waits next.
+    fn grow_if_behind(self: &Arc<Shared>, st: &mut Frames) {
+        if st.waiting && (st.taken > 1 || st.threads.len() < 2) {
+            let _ = self.grow(st);
+        }
     }
 
-    /// The loop of a thread: read a frame, decode it, and leave its
-    /// outcome for the puller, until the frames end or the reader stops.
+    /// The loop of a decoding thread, until the reader stops.  Its panics
+    /// are left to the puller (see [`Shared::bail`]).
     fn work(self: Arc<Shared>) {
+        let role = std::cell::Cell::new(Role::Idle);
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.work_frames(&role))) {
+            self.bail(role.get(), panic, true);
+        }
+    }
+
+    /// Reads a frame or takes one from the queue, decodes it, and leaves
+    /// its outcome for the puller, until the reader stops.
+    fn work_frames(self: &Arc<Shared>, role: &std::cell::Cell<Role>) {
         let mut st = self.lock();
         loop {
-            // Wait for a frame to read.
+            // Wait for a frame.
             loop {
                 // A thread stays until the reader stops, even after the
                 // frames end: when a thread ends, the allocator abandons
@@ -629,69 +834,33 @@ impl Shared {
                     st.idle -= 1;
                     return;
                 }
-                if self.may_read(&st) {
+                if self.has_work(&st) {
                     break;
                 }
                 st = self.room.wait(st).unwrap_or_else(|e| e.into_inner());
             }
-            if self.decoder.rctx.err().is_err() {
-                // The puller returns the error.
-                st.end = st.next;
-                self.ready.notify_one();
+            if !st.has_queued(self.budget) {
+                if self.decoder.rctx.err().is_err() {
+                    // The puller returns the error.
+                    st.end = st.end.min(st.next);
+                    self.ready.notify_one();
+                    continue;
+                }
+                st = self.read_frame(st, role);
                 continue;
             }
-            let n = st.next;
-            let mut iter = st.iter.take().expect("frames left to read");
-            st.reading = true;
-            drop(st);
-            let read = catch_unwind(AssertUnwindSafe(|| iter.next_frame()));
-            st = self.lock();
-            st.reading = false;
-            if st.stopped {
-                continue;
-            }
-            let frame = match read {
-                Ok(Ok(Some(frame))) => frame,
-                Ok(Ok(None)) => {
-                    st.end = st.end.min(n);
-                    self.ready.notify_one();
-                    continue;
-                }
-                Ok(Err(e)) => {
-                    st.outcomes.insert(n, (Ok(Err(bsup_error(e))), 0));
-                    st.next = n + 1;
-                    st.end = st.end.min(n + 1);
-                    self.ready.notify_one();
-                    continue;
-                }
-                Err(panic) => {
-                    st.outcomes.insert(n, (Err(panic), 0));
-                    st.next = n + 1;
-                    st.end = st.end.min(n + 1);
-                    self.ready.notify_one();
-                    continue;
-                }
-            };
-            let size = frame_size(&frame);
-            let estimate = st.estimate(size);
-            st.charged += estimate;
-            st.peak = st.peak.max(st.charged);
-            st.largest = st.largest.max(estimate);
-            st.iter = Some(iter);
-            st.next += 1;
+            let (n, frame, size, estimate) = st.queue.pop_front().expect("a queued frame");
+            let estimate = estimate.unwrap_or_else(|| {
+                let bytes = st.estimate(size);
+                st.charge(bytes);
+                bytes
+            });
+            role.set(Role::Decoding(n));
             st.idle -= 1;
-            st.decoding.insert(n);
-            // Another thread may read the next frame while this one
-            // decodes, or start, if the puller waits for a frame after its
-            // second.  Until then, its pace doesn't show: a query often
-            // takes its first vector into a buffer (e.g., a writer's frame)
-            // and asks for the next at once, however slowly it consumes
-            // them.  If no thread starts here, one starts when the puller
-            // waits next.
-            self.room.notify_one();
-            if st.waiting && st.taken > 1 {
-                let _ = self.grow(&mut st);
+            if self.has_work(&st) {
+                self.room.notify_one();
             }
+            self.grow_if_behind(&mut st);
             drop(st);
             let outcome = self.decode_in_order(n, frame);
             let charge = match &outcome {
@@ -699,17 +868,13 @@ impl Shared {
                 _ => 0,
             };
             st = self.lock();
+            role.set(Role::Idle);
             st.idle += 1;
-            st.decoding.remove(&n);
-            st.decoded += 1;
-            st.charged = st.charged - estimate + charge;
-            st.peak = st.peak.max(st.charged);
-            st.largest = st.largest.max(charge);
-            st.frame_bytes += size;
-            st.vector_bytes += charge;
-            if st.deferred > 0 {
-                self.turn.notify_all();
-            }
+            st.charged = st.charged.saturating_sub(estimate);
+            st.charge(charge);
+            st.frame_bytes = st.frame_bytes.saturating_add(size);
+            st.vector_bytes = st.vector_bytes.saturating_add(charge);
+            self.wake_readers();
             let Some(outcome) = outcome else {
                 continue;
             };
@@ -724,20 +889,170 @@ impl Shared {
             self.ready.notify_one();
         }
     }
-}
 
-impl Shared {
-    /// Decodes frame `n`, binding the new names of named types in frame
-    /// order, as reading the frames one at a time would: if the frame
-    /// would bind a name while an earlier frame is still being decoded
-    /// (which might bind it differently), the decoding is abandoned before
-    /// anything is bound, and the frame is decoded again once an earlier
-    /// frame has finished, or none is left.  Only the frames that bind new
-    /// names wait; the rest decode at once.  `None` if the reader stops
-    /// meanwhile.
+    /// Reads the next frame of a seekable input and queues it.
+    fn read_frame<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, Frames>,
+        role: &std::cell::Cell<Role>,
+    ) -> MutexGuard<'a, Frames> {
+        let n = st.next;
+        let Some(mut iter) = st.iter.take() else {
+            return st;
+        };
+        role.set(Role::Reading(n));
+        st.reading = true;
+        drop(st);
+        let read = catch_unwind(AssertUnwindSafe(|| iter.next_frame()));
+        #[cfg(test)]
+        if self.fault.load(std::sync::atomic::Ordering::SeqCst) == n {
+            panic!("fault after reading frame {n}");
+        }
+        let mut st = self.lock();
+        st.iter = Some(iter);
+        st.reading = false;
+        role.set(Role::Idle);
+        self.room.notify_one();
+        if !st.stopped {
+            self.read(&mut st, n, read);
+        }
+        st
+    }
+
+    /// Records the result of reading frame `n`.
+    fn read(
+        &self,
+        st: &mut Frames,
+        n: u64,
+        read: std::thread::Result<superdb::Result<Option<Frame>>>,
+    ) {
+        match read {
+            Ok(Ok(Some(frame))) => {
+                st.queue(n, frame, true);
+                st.next = n + 1;
+            }
+            Ok(Ok(None)) => {
+                st.end = st.end.min(n);
+                self.ready.notify_one();
+            }
+            Ok(Err(e)) => {
+                st.outcomes.insert(n, (Ok(Err(bsup_error(e))), 0));
+                st.next = n + 1;
+                st.end = st.end.min(n + 1);
+                self.ready.notify_one();
+            }
+            Err(panic) => {
+                st.outcomes.insert(n, (Err(panic), 0));
+                st.next = n + 1;
+                st.end = st.end.min(n + 1);
+                self.ready.notify_one();
+            }
+        }
+    }
+
+    /// The loop of the thread that reads a blocking input: read the next
+    /// frame while there's room, and queue it for the decoding threads,
+    /// until the frames end or the reader stops.
+    fn read_stream(self: Arc<Shared>) {
+        let role = std::cell::Cell::new(Role::Idle);
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.read_frames(&role))) {
+            self.bail(role.get(), panic, false);
+        }
+    }
+
+    fn read_frames(self: &Arc<Shared>, role: &std::cell::Cell<Role>) {
+        let mut st = self.lock();
+        loop {
+            loop {
+                if st.stopped || st.next >= st.end {
+                    // The iterator is dropped with the reader, or here
+                    // once its frames end.
+                    st.iter = None;
+                    return;
+                }
+                if self.may_read(&st) {
+                    break;
+                }
+                st = self.more.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if self.decoder.rctx.err().is_err() {
+                st.end = st.end.min(st.next);
+                self.ready.notify_one();
+                continue;
+            }
+            let n = st.next;
+            let mut iter = st.iter.take().expect("the frame iterator");
+            role.set(Role::Reading(n));
+            st.reading = true;
+            drop(st);
+            let read = catch_unwind(AssertUnwindSafe(|| iter.next_frame()));
+            #[cfg(test)]
+            if self.fault.load(std::sync::atomic::Ordering::SeqCst) == n {
+                panic!("fault after reading frame {n}");
+            }
+            st = self.lock();
+            st.iter = Some(iter);
+            st.reading = false;
+            role.set(Role::Idle);
+            if st.stopped {
+                continue;
+            }
+            self.read(&mut st, n, read);
+            if !st.queue.is_empty() {
+                self.room.notify_one();
+                self.grow_if_behind(&mut st);
+            }
+        }
+    }
+
+    /// Leaves the panic of a thread to the puller: as the outcome of the
+    /// frame the thread had, which ends the frames there, or else of the
+    /// next frame, if it held the frame iterator.  A decoding thread that
+    /// panics while it has no frame leaves the others to go on.
+    fn bail(&self, role: Role, panic: Box<dyn std::any::Any + Send>, decoder: bool) {
+        let mut st = self.lock();
+        let n = match role {
+            Role::Idle => {
+                if decoder {
+                    st.idle = st.idle.saturating_sub(1);
+                }
+                None
+            }
+            Role::Reading(n) => {
+                if decoder {
+                    st.idle = st.idle.saturating_sub(1);
+                }
+                st.reading = false;
+                st.next = st.next.max(n + 1);
+                Some(n)
+            }
+            Role::Decoding(n) => Some(n),
+        };
+        if let Some(n) = n {
+            st.end = st.end.min(n + 1);
+            if !st.stopped {
+                st.outcomes.entry(n).or_insert((Err(panic), 0));
+            }
+        }
+        drop(st);
+        self.ready.notify_all();
+        self.room.notify_all();
+        self.more.notify_all();
+        self.turn.notify_all();
+    }
+
+    /// Decodes frame `n`, binding the new names of named types when the
+    /// puller waits for frame `n`, as reading the frames one at a time
+    /// would bind them while it waits for that frame: if the frame would
+    /// bind a name before then, the decoding is abandoned before anything
+    /// is bound, and the frame is decoded again once the puller waits for
+    /// it.  So names are bound in frame order, and in the order the query
+    /// pulls the frames of its inputs when it reads several with one type
+    /// context, whose first binding of a name stands.  Only the frames
+    /// that bind new names wait; the rest decode at once.  `None` if the
+    /// reader stops meanwhile.
     fn decode_in_order(self: &Arc<Shared>, n: u64, frame: Frame) -> Option<Outcome> {
         loop {
-            let decoded = self.lock().decoded;
             let deferred = std::rc::Rc::new(std::cell::Cell::new(false));
             let check: superdb::DeclareCheck = {
                 let (shared, deferred) = (self.clone(), deferred.clone());
@@ -745,7 +1060,7 @@ impl Shared {
                     // Once refused, a decoding is refused every name: it
                     // went on without the refused name (the loader leaves
                     // out a name it can't bind), so it mustn't bind others.
-                    if !deferred.get() && shared.lock().decoding.first() == Some(&n) {
+                    if !deferred.get() && shared.lock().wants(n) {
                         return Ok(());
                     }
                     deferred.set(true);
@@ -765,7 +1080,7 @@ impl Shared {
             }
             let mut st = self.lock();
             st.deferred += 1;
-            while !st.stopped && st.decoded == decoded && st.decoding.first() != Some(&n) {
+            while !st.stopped && !st.wants(n) {
                 st = self.turn.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.deferred -= 1;
@@ -776,13 +1091,20 @@ impl Shared {
     }
 }
 
+impl Frames {
+    /// Whether the puller waits for frame `n`.
+    fn wants(&self, n: u64) -> bool {
+        self.waiting && self.taken == n
+    }
+}
+
 #[cfg(test)]
 impl Reader {
-    /// The state a concurrent reader's threads share, which each of them
-    /// holds: once it's gone, they have all ended.
-    fn threads(&self) -> Option<std::sync::Weak<Shared>> {
+    /// A token the decoding threads of a concurrent reader hold: once it's
+    /// gone, they have all ended.
+    fn threads(&self) -> Option<std::sync::Weak<()>> {
         match &self.state {
-            State::Concurrent(c) => Some(Arc::downgrade(&c.shared)),
+            State::Concurrent(c) => Some(Arc::downgrade(&c.alive)),
             _ => None,
         }
     }
@@ -1099,15 +1421,21 @@ type eid=error(id)
             Box::new(Seekable::new(Arc::new(bytes.to_vec())))
         };
         let mut r = Reader::with_budget(&rctx, frames, pushdown, budget);
-        // The reader drops its state at the end, so it's held here.
-        let shared = r.shared();
-        let threads = r.threads();
+        // The reader starts its threads on the first pull and drops them at
+        // the end, so its state is held here once it has some.
+        let mut shared = None;
+        let mut threads = None;
         let mut out = Read {
             vecs: Vec::new(),
             end: None,
         };
         loop {
-            match catch_unwind(AssertUnwindSafe(|| r.pull(false))) {
+            let pulled = catch_unwind(AssertUnwindSafe(|| r.pull(false)));
+            if shared.is_none() {
+                shared = r.shared();
+                threads = r.threads();
+            }
+            match pulled {
                 Ok(Ok(Some(vec))) => out.vecs.push((format!("{:?}", vec.kind()), show(&vec))),
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => {
@@ -1283,6 +1611,9 @@ type eid=error(id)
     fn counted(n: usize) -> (Box<dyn FrameIter>, Arc<std::sync::atomic::AtomicUsize>) {
         struct Counted(Seekable, Arc<std::sync::atomic::AtomicUsize>);
         impl FrameIter for Counted {
+            fn may_block(&self) -> bool {
+                self.0.may_block()
+            }
             fn next_frame(&mut self) -> superdb::Result<Option<Frame>> {
                 self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.0.next_frame()
@@ -1387,6 +1718,189 @@ type eid=error(id)
                     assert!(peak < budget + 2 * largest, "{peak} for {budget}");
                 }
             }
+        }
+    }
+
+    /// Runs `f` on a thread of its own and returns its result, failing if
+    /// it doesn't return within a long time (the hang the test checks for).
+    fn without_hanging<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{what} hung"))
+    }
+
+    /// An input that gives `first`, then waits until `gate` is dropped,
+    /// then gives `rest`: a pipe that stalls.
+    struct Stall {
+        first: std::io::Cursor<Vec<u8>>,
+        gate: std::sync::mpsc::Receiver<()>,
+        rest: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl std::io::Read for Stall {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.first.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let _ = self.gate.recv();
+            self.rest.read(buf)
+        }
+    }
+
+    #[test]
+    fn stopping_doesnt_wait_for_a_stalled_stream() {
+        // A query that stops after the first frame of a pipe that then
+        // stalls (`head 1` of a slow producer) returns at once, though a
+        // thread waits to read the next frame.
+        use superdb::Value::Int64;
+        for how in ["done", "drop"] {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let input = Stall {
+                first: std::io::Cursor::new(rows(&[Int64(1)], 1, usize::MAX)),
+                gate,
+                rest: std::io::Cursor::new(rows(&[Int64(2), Int64(3)], 1, usize::MAX)),
+            };
+            let got = without_hanging("stopping", move || {
+                let rctx = Context::new(superdb::Context::new());
+                let pushdown = Pushdown {
+                    concurrent_readers: 4,
+                    ..Pushdown::default()
+                };
+                let mut r = Reader::from_frames(&rctx, Box::new(Stream::new(input)), pushdown);
+                let first = show(&r.pull(false).unwrap().unwrap());
+                let threads = r.threads().expect("a concurrent reader");
+                if how == "done" {
+                    assert!(r.pull(true).unwrap().is_none());
+                }
+                drop(r);
+                assert!(
+                    threads.upgrade().is_none(),
+                    "decoding threads still running"
+                );
+                first
+            });
+            assert_eq!(got, ["Int64(1)"]);
+            drop(release);
+        }
+    }
+
+    #[test]
+    fn a_threads_panic_reaches_the_puller() {
+        // A thread that panics while it holds the frame iterator, outside
+        // of the reader's catch_unwind (as a bug would), ends the frames:
+        // the puller gets the frames before, then the panic, rather than
+        // wait forever, and the other threads don't panic.
+        let vals: Vec<_> = (0..8i64).map(superdb::Value::Int64).collect();
+        let bytes = rows(&vals, 1, usize::MAX);
+        for stream in [false, true] {
+            let bytes = bytes.clone();
+            let (got, end) = without_hanging("the puller", move || {
+                let rctx = Context::new(superdb::Context::new());
+                let pushdown = Pushdown {
+                    concurrent_readers: 3,
+                    ..Pushdown::default()
+                };
+                let frames: Box<dyn FrameIter> = if stream {
+                    Box::new(Stream::new(std::io::Cursor::new(bytes)))
+                } else {
+                    Box::new(Seekable::new(Arc::new(bytes)))
+                };
+                let mut r = Reader::from_frames(&rctx, frames, pushdown);
+                r.fault = Some(3);
+                let mut got = 0;
+                let end = loop {
+                    match catch_unwind(AssertUnwindSafe(|| r.pull(false))) {
+                        Ok(Ok(Some(_))) => got += 1,
+                        Ok(Ok(None)) => break "end".to_string(),
+                        Ok(Err(e)) => break e.to_string(),
+                        Err(p) => {
+                            break p.downcast_ref::<String>().cloned().unwrap_or_default();
+                        }
+                    }
+                };
+                (got, end)
+            });
+            assert_eq!(got, 3, "stream {stream}");
+            assert_eq!(end, "fault after reading frame 3", "stream {stream}");
+        }
+    }
+
+    #[test]
+    fn one_frame_starts_no_threads() {
+        // A seekable input of one frame is decoded on the puller's thread;
+        // one of two frames starts threads.
+        let vals: Vec<_> = (0..4i64).map(superdb::Value::Int64).collect();
+        for (frame, threads) in [(4, false), (2, true)] {
+            let rctx = Context::new(superdb::Context::new());
+            let pushdown = Pushdown {
+                concurrent_readers: 8,
+                ..Pushdown::default()
+            };
+            let bytes = rows(&vals, frame, usize::MAX);
+            let frames = Box::new(Seekable::new(Arc::new(bytes)));
+            let mut r = Reader::from_frames(&rctx, frames, pushdown);
+            assert!(r.pull(false).unwrap().is_some());
+            assert_eq!(r.threads().is_some(), threads, "frames of {frame}");
+            while r.pull(false).unwrap().is_some() {}
+        }
+    }
+
+    #[test]
+    fn readers_sharing_a_context_bind_names_in_pull_order() {
+        // Two inputs read with one type context define the named type `id`
+        // differently, A in its second frame and B in its first.  A query
+        // that pulls A's first frame, then B, then the rest of A, gets
+        // what reading each frame as it's pulled gives (B's `id` stands
+        // and A's second frame fails), however far A's threads decode
+        // ahead while B is pulled.
+        let a = rows(
+            &parse(&superdb::Context::new(), "type id=int64 1 2::id 3"),
+            1,
+            usize::MAX,
+        );
+        let b = rows(
+            &parse(&superdb::Context::new(), r#"type id=string "s"::id"#),
+            1,
+            usize::MAX,
+        );
+        let read = |readers: usize| {
+            let rctx = Context::new(superdb::Context::new());
+            let pushdown = Pushdown {
+                concurrent_readers: readers,
+                ..Pushdown::default()
+            };
+            let open = |bytes: &Vec<u8>| {
+                let frames = Box::new(Seekable::new(Arc::new(bytes.clone())));
+                Reader::from_frames(&rctx, frames, pushdown.clone())
+            };
+            let (mut ra, mut rb) = (open(&a), open(&b));
+            let mut out = Vec::new();
+            let pull = |r: &mut Reader, out: &mut Vec<String>| match r.pull(false) {
+                Ok(Some(vec)) => {
+                    out.extend(show(&vec));
+                    true
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    out.push(e.to_string());
+                    false
+                }
+            };
+            pull(&mut ra, &mut out);
+            // Time for A's threads to decode ahead.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            while pull(&mut rb, &mut out) {}
+            while pull(&mut ra, &mut out) {}
+            out
+        };
+        let want = read(1);
+        assert!(want.iter().any(|s| s.contains("redefined")), "{want:?}");
+        for _ in 0..20 {
+            assert_eq!(want, read(4));
         }
     }
 }
