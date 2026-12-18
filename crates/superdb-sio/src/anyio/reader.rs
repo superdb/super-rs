@@ -68,29 +68,37 @@ pub fn new_reader_with_format(
     detect_named(sctx, input, opts).map(|(r, f)| (r, f.to_string()))
 }
 
-/// An input opened by [`open`]: a reader of its values or, for BSUP, the
-/// input itself, which the runtime reads as frames (Go's `bsupio`
-/// reader, which loads column frames straight into vectors).
+/// An input opened by [`open`]: a reader of its values or, for BSUP and
+/// JSON, the input itself, which the runtime reads into vectors (as Go's
+/// `bsupio` reader loads column frames and its `jsonio` reader parses
+/// JSON straight into vectors).
 pub enum Opened {
     /// A reader of the values.
     Values(BoxReader),
     /// A BSUP input.
     Bsup(Input),
+    /// A JSON input, after any byte order mark (see
+    /// [`crate::jsonio::Stream`] and [`crate::jsonio::VectorBuilder`]).
+    Json(Input),
 }
 
-/// [`new_reader`], except that a BSUP input, whether its format is given or
-/// detected, is returned as is.
+/// [`new_reader`], except that a BSUP or JSON input, whether its format is
+/// given or detected, is returned as is.
 pub fn open(sctx: &Context, input: Input, opts: &ReaderOpts) -> Result<Opened, Error> {
     match opts.format.as_str() {
         "" => Err(Error::new("file format required")),
         "bsup" => Ok(Opened::Bsup(input)),
+        "json" => Ok(Opened::Json(input.skip_bom()?)),
         "auto" => {
             let mut track = Track::new(input);
             let header = read_up_to(&mut track.attempt()?, MAX_BSUP_HEADER)?;
             if probe_bsup(&header).is_ok() {
                 return Ok(Opened::Bsup(track.into_input()?));
             }
-            detect(sctx, track.into_input()?, opts).map(Opened::Values)
+            Ok(match detect_found(sctx, track.into_input()?)? {
+                Found::Reader(r, _) => Opened::Values(r),
+                Found::Json(input) => Opened::Json(input),
+            })
         }
         _ => lookup_reader(sctx, input, opts).map(Opened::Values),
     }
@@ -150,9 +158,27 @@ fn detect_named(
     input: Input,
     opts: &ReaderOpts,
 ) -> Result<(BoxReader, &'static str), Error> {
+    Ok(match detect_found(sctx, input)? {
+        Found::Reader(r, name) => (r, name),
+        Found::Json(input) => (Box::new(json_reader(input, opts)), "json"),
+    })
+}
+
+/// What format detection finds: a reader of the format, or a JSON input.
+enum Found {
+    Reader(BoxReader, &'static str),
+    Json(Input),
+}
+
+fn detect_found(sctx: &Context, input: Input) -> Result<Found, Error> {
     let mut track = Track::new(input);
     let bsup_err = match probe_bsup(&read_up_to(&mut track.attempt()?, MAX_BSUP_HEADER)?) {
-        Ok(()) => return Ok((Box::new(bsup_reader(sctx, track.into_input()?)), "bsup")),
+        Ok(()) => {
+            return Ok(Found::Reader(
+                Box::new(bsup_reader(sctx, track.into_input()?)),
+                "bsup",
+            ));
+        }
         Err(e) => format!("bsup: {e}"),
     };
     let parquet_err = match read_full(&mut track.attempt()?, 4) {
@@ -178,7 +204,7 @@ fn detect_named(
     let zeek_err = match matches(zeek(track.attempt()?)) {
         Ok(()) => {
             let input = track.into_input()?;
-            return Ok((
+            return Ok(Found::Reader(
                 Box::new(zeekio::Reader::new(sctx, input.into_buf_read())),
                 "zeek",
             ));
@@ -189,22 +215,35 @@ fn detect_named(
     // reader.  The number of values wanted is greater than one for the
     // sake of tests.
     let json_err = match is_json_stream(track.attempt()?, 10) {
-        Ok(()) => return Ok((Box::new(json_reader(track.into_input()?, opts)), "json")),
+        Ok(()) => return Ok(Found::Json(track.into_input()?)),
         Err(e) => format!("json: {e}"),
     };
     let sup_err = match matches(supio::Reader::new(&Context::new(), track.attempt()?)) {
         Ok(()) => {
             let input = track.into_input()?;
-            return Ok((Box::new(supio::Reader::new(sctx, input.into_read())), "sup"));
+            return Ok(Found::Reader(
+                Box::new(supio::Reader::new(sctx, input.into_read())),
+                "sup",
+            ));
         }
         Err(e) => format!("sup: {e}"),
     };
     let csv_err = match is_csv_stream(&mut track, ',', "csv") {
-        Ok(()) => return Ok((Box::new(csv_reader(sctx, track.into_input()?, ',')), "csv")),
+        Ok(()) => {
+            return Ok(Found::Reader(
+                Box::new(csv_reader(sctx, track.into_input()?, ',')),
+                "csv",
+            ));
+        }
         Err(e) => e,
     };
     let tsv_err = match is_csv_stream(&mut track, '\t', "tsv") {
-        Ok(()) => return Ok((Box::new(csv_reader(sctx, track.into_input()?, '\t')), "tsv")),
+        Ok(()) => {
+            return Ok(Found::Reader(
+                Box::new(csv_reader(sctx, track.into_input()?, '\t')),
+                "tsv",
+            ));
+        }
         Err(e) => e,
     };
     let line_err = "line: auto-detection not supported".to_string();

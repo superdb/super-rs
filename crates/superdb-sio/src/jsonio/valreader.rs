@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 
 use crate::sonic::ERR_EOF;
-use crate::sonic::skip::skip;
+use crate::sonic::skip::skip_with;
 
 /// The largest value the reader takes, after which it grows no further.
 pub(crate) const MAX_SIZE: usize = 512 * 1024 * 1024;
@@ -22,6 +22,8 @@ pub struct ValReader<R> {
     cursor_end: usize,
     eof: bool,
     line: usize,
+    /// The stack of the skipping state machine.
+    stack: Vec<u8>,
 }
 
 impl<R: Read> ValReader<R> {
@@ -33,6 +35,7 @@ impl<R: Read> ValReader<R> {
             cursor_end: 0,
             eof: false,
             line: 0,
+            stack: Vec::new(),
         }
     }
 
@@ -50,7 +53,7 @@ impl<R: Read> ValReader<R> {
             if self.eof && self.cursor().is_empty() {
                 return Ok(None);
             }
-            let (start, end) = skip(self.cursor());
+            let (start, end) = skip_with(&self.buf[self.cursor..self.cursor_end], &mut self.stack);
             // A number ending at the end of the buffer may continue in input
             // not yet read, so read more first.
             let cut_number = start >= 0
@@ -241,6 +244,7 @@ fn last_rune(b: &[u8]) -> Option<(char, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use crate::sonic::skip::skip;
     // Ported from Go's valreader_test.go.
 
     use super::*;

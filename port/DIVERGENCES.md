@@ -657,10 +657,33 @@ differences.
   their own for map detection.
 - Why: Go parses a whole batch before returning any of it.  Other
   readers return the values before an error.
-- Where: `crates/superdb-sio/src/jsonio/reader.rs` (`pull`, `build`)
-  and `stream.rs`; Go's `sio/jsonio/reader.go` and `stream.go`.  The
-  interop harness expects Go to return only the values before the
-  error's batch.  Not yet fixed in Go.
+- Where: `crates/superdb-sio/src/jsonio/reader.rs` (`pull`, `build`),
+  `vector.rs` (`VectorBuilder::build`) and `stream.rs`; Go's
+  `sio/jsonio/reader.go` and `stream.go`.  The interop harness expects
+  Go to return only the values before the error's batch.  Not yet
+  fixed in Go.
+
+## jsonio: vectors have each value's own type, and batches are parsed in parallel in order
+
+- What: Go's JSON reader (`jsonvec`) fuses each batch into vectors of
+  super types with per-value subtypes, which queries and writers defuse;
+  its scanners parse batches on several goroutines and take them in
+  whatever order they finish.  The Rust runtime builds each batch into
+  the vectors of its values' own types (a dynamic of a vector per type,
+  as a `DynamicValueBuilder` builds them), on up to 4 threads, and
+  delivers the batches in input order.  Values, types and output are
+  the same, and the order is the input's, as with one reader.  BSUP
+  output differs from Go's byte for byte (it did before: Go writes the
+  fused types), and a query that needs no field of the values still
+  pays for building them, which Go's fused vectors make cheap on inputs
+  whose values have many types (e.g. `count()` of a million records of
+  half a million types: Go 0.3 s, Rust about 2 s on 4 threads).
+- Why: the runtime and the value reader take each value with its own
+  type, and in-order delivery keeps results the same from run to run.
+- Where: `crates/superdb-sio/src/jsonio/vector.rs` (`VectorBuilder`)
+  and `crates/superdb-runtime/src/jsonio.rs`; Go's
+  `sio/jsonio/jsonvec` and `sio/jsonio/reader.go`.  The vector
+  builder's tests check it against the value reader.
 
 ## jsonio: invalid UTF-8 in strings becomes U+FFFD when read
 
@@ -685,7 +708,7 @@ differences.
 - Why: `superdb::Value::String` holds a Rust `String`, which must be
   valid UTF-8, and a record can't have two fields with one name.
 - Where: `crates/superdb-sio/src/jsonio/builder.rs` (`to_string`,
-  `on_object_key`).
+  `on_object_key`) and `vector.rs` (`on_object_key`, `push_str`).
 
 ## jsonio: Unicode tables for NFC and the duplicate field message
 
