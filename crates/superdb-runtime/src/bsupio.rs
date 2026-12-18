@@ -95,6 +95,10 @@ pub struct MetaFilter {
     /// zone map gives the filter an error or null (e.g., for a path with
     /// no zone map) is read.
     pub not_expr: Arc<Mutex<BoxEval>>,
+    /// The paths of the values an `in` of the filter compares with a
+    /// container literal, which a container there may equal, or `None` if
+    /// they aren't known (so they may be any).
+    pub in_paths: Option<Vec<Vec<String>>>,
 }
 
 /// A filter the compiler pushed into a scan (Go's `vio.Filter`).
@@ -579,8 +583,13 @@ fn filtered_seekable(
 /// [`superdb::bsup::bounds_cover`] says may be used by the fused type
 /// `fused`: all of it if the fused type covers all of its paths, and
 /// otherwise the paths below `min` and `max` it covers (none without a
-/// fused type).
-fn covered_projection(projection: &Projection, fused: Option<&superdb::Type>) -> Projection {
+/// fused type).  A container may match at the paths of `in_paths` (all
+/// paths if `None`).
+fn covered_projection(
+    projection: &Projection,
+    fused: Option<&superdb::Type>,
+    in_paths: Option<&[Vec<String>]>,
+) -> Projection {
     use superdb::bsup::{bounds_cover, bounds_cover_all};
     // The part of `p`, at `path` below min or max, that's covered, or
     // `None` if none is.
@@ -588,19 +597,22 @@ fn covered_projection(projection: &Projection, fused: Option<&superdb::Type>) ->
         p: &Projection,
         fused: &superdb::Type,
         path: &mut Vec<String>,
+        in_paths: Option<&[Vec<String>]>,
     ) -> Option<Projection> {
+        let containers = in_paths.is_none_or(|ps| ps.contains(path));
+        let bounds_cover = |path: &[String]| bounds_cover(fused, path, containers);
         if p.is_all() {
-            return bounds_cover(fused, path).then(Projection::all);
+            return bounds_cover(path).then(Projection::all);
         }
         let mut nodes = Vec::new();
         for n in p.nodes() {
             if n.types || n.assert {
                 // A test of the bounds' types: kept only if everything
                 // here is covered.
-                return bounds_cover(fused, path).then(|| p.clone());
+                return bounds_cover(path).then(|| p.clone());
             }
             path.push(n.name.clone());
-            if let Some(proj) = restrict(&n.proj, fused, path) {
+            if let Some(proj) = restrict(&n.proj, fused, path, in_paths) {
                 nodes.push(ProjectionNode::field(n.name.clone(), proj));
             }
             path.pop();
@@ -611,7 +623,7 @@ fn covered_projection(projection: &Projection, fused: Option<&superdb::Type>) ->
         return Projection::none();
     };
     if projection.is_all() {
-        return if bounds_cover_all(fused) {
+        return if bounds_cover_all(fused, in_paths.is_none_or(|ps| !ps.is_empty())) {
             Projection::all()
         } else {
             Projection::none()
@@ -621,7 +633,7 @@ fn covered_projection(projection: &Projection, fused: Option<&superdb::Type>) ->
     for n in projection.nodes() {
         match n.name.as_str() {
             "min" | "max" if !n.types && !n.assert => {
-                if let Some(proj) = restrict(&n.proj, fused, &mut Vec::new()) {
+                if let Some(proj) = restrict(&n.proj, fused, &mut Vec::new(), in_paths) {
                     nodes.push(ProjectionNode::field(n.name.clone(), proj));
                 }
             }
@@ -661,7 +673,7 @@ fn eval_meta_filter(
                 .map_err(|e| Error::new(format!("super footer fused type: {e}")))?,
         ),
     };
-    let mut projection = covered_projection(&mf.projection, fused.as_ref());
+    let mut projection = covered_projection(&mf.projection, fused.as_ref(), mf.in_paths.as_deref());
     if !projection.is_all() {
         let mut nodes = projection.nodes().to_vec();
         nodes.push(ProjectionNode::field(ZONE_MAP_OFFSET, Projection::all()));

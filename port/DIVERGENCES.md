@@ -4508,6 +4508,84 @@ differences.
   in zonemap.rs, and `pruning_cases` and `pruning_matches_full_scan` in
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
 
+## optimizer: an unordered scan changes the results of head, tail, uniq and sort (Go bug, fixed in Rust)
+
+- What: a scan whose values the query needs in no particular order is
+  "unordered".  When the root vector of a BSUP column frame is dynamic
+  (it holds values of several types), Go's reader returns that frame's
+  values one type at a time.  Go's optimizer decides which scans are
+  unordered by walking the query backward from its end.  Below a sort,
+  top, distinct or aggregate, it marks the scan unordered, even with
+  head, tail or uniq in between, whose results depend on the order of
+  their input.  A sort also marks its input unordered, so ties lose
+  their input order, though sort is stable.
+  - Repros, from Go-written files:
+    - `printf '{x:1,s:"a"}\n{x:"b",s:"c"}\n' | super -f bsup -o m.bsup -`,
+      then `from m.bsup | head 1 | sort s` gives `{x:"b",s:"c"}`.
+    - `uniq | count()` over `{x:1,s:"a"} {x:"b",s:"c"} {x:1,s:"a"}`
+      gives 2.
+    - `sort k` over `{k:1,x:1} {k:1,x:"a"} {k:1,x:2}` gives the `"a"`
+      record first.
+  - From SUP, each gives what the values in order give.
+- Why: a scan's order mustn't change a query's results.  Rust marks a
+  scan unordered only when every operator below it is known not to
+  depend on the order of its input:
+  - Operators that map each value to its own outputs, plus combine,
+    joins and sort (which is stable), depend on their input's order
+    only if their output's order matters.
+  - Fork, switch and scatter pass their output's needs down each path.
+  - Aggregations of count, sum, avg, min, max, dcount, and, or, union,
+    quantile and median don't depend on order at all.
+  - Every other operator needs its input in order: head, tail, skip,
+    uniq, distinct, top, count, infer, fuse, debug, merge, other
+    aggregate functions (collect, array_agg, collect_map, any, fuse),
+    and any operator not listed.
+  - The rule, as a table, is in the comment of `set_pushdown_unordered`.
+
+  Rust never marks a scan unordered that Go doesn't, so the DAG corpus
+  test accepts the differences in `pushdown.unordered` where Rust has
+  `false` and Go `true`.  (The unordered reading itself is Go's, and
+  skips the tags of a dynamic root: `where s=='a' | count()` over m.bsup
+  loads 34 bytes of data, not 50.)
+- Where: `crates/superdb-compiler/src/optimizer/mod.rs`
+  (`set_pushdown_unordered`), `crates/superdb-runtime/src/bsupio.rs`
+  (`load_unordered`); Go's `compiler/optimizer/optimizer.go`
+  (`setPushdownUnordered`).  Tests: `crates/super/tests/bsup_ordering.rs`
+  (`bsup_order_matches_sup` and `unordered_scans_skip_the_tags`).  Not
+  yet fixed in Go.
+
+## bsup: zone-map pruning skips frames whose container equals an `in` literal (Go bug, fixed in Rust)
+
+- What: `x in [1,2]` is true when `x` is `1` or `2`, and also when it's
+  `[1,2]`.  Likewise `x in {a:1}` is true when `x` is `{a:1}`.  The
+  pruner prunes on the elements only, and a record, array, set or map
+  has no bounds of its own.  So a frame whose other values at the path
+  bound it away from the elements is skipped.
+  - Repros: `printf '{x:5}\n{x:[1,2]}\n' | super -f bsup -o c.bsup -`,
+    then `from c.bsup | where x in [1,2]` gives nothing in Go, where
+    `head 9 |` before the `where` gives `{x:[1,2]}`.
+  - The same happens with `{x:{a:1}}` and `where x in {a:1}`.
+  - The lake's key lookup (`get`, `deref`) has the same cause. In a table
+    keyed by `x` whose frame holds `{a:1}`, `[1]` and primitive keys,
+    `get(t, {a:1})` and `get(t, [1])` find nothing in Go. The frame's
+    zone map bounds only its primitive keys, so the lookup skips it.
+- Why: pruning must never change a query's results.  Rust's reader
+  finds, in the scan's data filter, the paths an `in` compares with a
+  container literal.  It doesn't count such a path as covered by its
+  bounds (see the `super(all)` entry above) if the path may hold a
+  record, array, set or map.  Other comparisons of the path are
+  unaffected, since a container never compares true with a primitive
+  literal.  The cost is no pruning on paths that mix containers with
+  primitive values, and only for those `in`s.  The lake's key lookup
+  always applies the rule, since a key may be a container.
+- Where: `crates/superdb/src/bsup/zonemap.rs` (`bounds_cover`),
+  `crates/superdb-runtime/src/rungen/mod.rs` (`in_container_paths`), and
+  the lookup's `read_frame_stats` too.  Tests: `bounds_cover_paths`,
+  `writes_match_go` in `crates/superdb-db/tests/go_ops.rs`, and
+  `pruning_cases` and
+  `pruning_matches_full_scan` in `crates/super/tests/bsup_pruning.rs`.
+  Not yet fixed in Go.
+
 ## bsup: a pushed-down filter reads the super frames of a file backward (Go bug, fixed in Rust)
 
 - What: a BSUP file of several super frames (e.g., BSUP files

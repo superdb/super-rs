@@ -42,6 +42,10 @@ struct Case {
     unsupported: bool,
 }
 
+/// The DIVERGENCES.md section of the scans Rust reads in order and Go
+/// doesn't.
+const SORT_ORDERED: &str = "optimizer: an unordered scan changes the results of head, tail, uniq and sort (Go bug, fixed in Rust)";
+
 const fn case(name: &'static str, args: &'static [&'static str]) -> Case {
     Case {
         name,
@@ -269,13 +273,29 @@ const CASES: &[Case] = &[
         "compile-C-dag-files",
         &["compile", "-C", "-dag", "pass", "a.sup", "b.sup"],
     ),
+    // A sort keeps its scan ordered, so ties keep their order: Go's scan
+    // is unordered.
+    Case {
+        expected_stdout_diff: Some(SORT_ORDERED),
+        ..case(
+            "compile-C-O",
+            &["compile", "-C", "-O", "from a.sup | where a > 1 | sort a"],
+        )
+    },
+    Case {
+        expected_stdout_diff: Some(SORT_ORDERED),
+        ..case(
+            "compile-C-P",
+            &["compile", "-C", "-P", "2", "from a.sup | sort a"],
+        )
+    },
     case(
-        "compile-C-O",
-        &["compile", "-C", "-O", "from a.sup | where a > 1 | sort a"],
+        "compile-C-O-unordered",
+        &["compile", "-C", "-O", "from a.sup | where a > 1 | count()"],
     ),
     case(
-        "compile-C-P",
-        &["compile", "-C", "-P", "2", "from a.sup | sort a"],
+        "compile-C-P-unordered",
+        &["compile", "-C", "-P", "2", "from a.sup | count()"],
     ),
     case("compile-ast-sup", &["compile", "-s", "values 1"]),
     case("compile-dag-sup", &["compile", "-dag", "-s", "values 1"]),

@@ -329,9 +329,10 @@ fn read_frame_stats(
     let offs = Seekable::new(r)
         .filter_frames(|zone_maps, fused| {
             // Bounds that don't cover every value at the path (e.g., of
-            // super(all)) aren't used: the frames are read.
+            // super(all)) aren't used: the frames are read.  A key may be
+            // a container, which a container in the table may equal.
             let covered = !fused.is_empty()
-                && superdb::bsup::bounds_cover(&sctx.lookup_by_value(fused)?, path);
+                && superdb::bsup::bounds_cover(&sctx.lookup_by_value(fused)?, path, true);
             let vec = FrameLoader::new(sctx, zone_maps)?.load(&Projection::all())?;
             let mut offs = Vec::new();
             for slot in 0..vec.len() {

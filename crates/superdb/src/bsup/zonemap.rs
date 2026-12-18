@@ -416,44 +416,44 @@ fn truncate_max(v: Value) -> Value {
 }
 
 /// Whether the zone maps of a super frame whose fused type is `typ` bound
-/// every value at `path` (a path from the root of each value), or below
-/// it, that a comparison with a number, string, bytes, UUID or address
-/// might be true of, so a pruner may rule frames out by the bounds there.  The values
-/// of `super(all)` aren't bounded, and neither are those of the primitive
-/// types this doesn't know to be (e.g., dates), so a path that may hold
-/// them isn't covered.
-pub fn bounds_cover(typ: &Type, path: &[String]) -> bool {
+/// every value at `path` (a path from the root of each value) that a
+/// pruned-on comparison with a literal might be true of, so a pruner may
+/// rule frames out by the bounds there.  The values of `super(all)` aren't
+/// bounded, nor are those of the primitive types this doesn't know to be
+/// (e.g., dates), so a path that may hold them isn't covered.  If
+/// `containers`, a container (record, array, set or map) at the path may
+/// match too, e.g., `[1,2]` in `x in [1,2]`, and it has no bounds of its
+/// own, so a path that may hold one isn't covered either.  Values below the
+/// path don't matter then.
+pub fn bounds_cover(typ: &Type, path: &[String], containers: bool) -> bool {
     crate::stack::grow(|| match typ.under() {
         Type::Primitive(p) => !path.is_empty() || covered_primitive(*p),
         Type::Record(fields) => match path.split_first() {
-            None => bounds_cover_all(typ),
+            None => !containers && fields.iter().all(|f| bounds_cover(&f.ty, &[], false)),
             Some((name, rest)) => fields
                 .iter()
                 .find(|f| f.name == *name)
-                .map_or(true, |f| bounds_cover(&f.ty, rest)),
+                .map_or(true, |f| bounds_cover(&f.ty, rest, containers)),
         },
-        Type::Union(members) => members.iter().all(|m| bounds_cover(m, path)),
-        Type::Super(t) => **t != Type::ALL && bounds_cover(t, path),
+        Type::Union(members) => members.iter().all(|m| bounds_cover(m, path, containers)),
+        Type::Super(t) => **t != Type::ALL && bounds_cover(t, path, containers),
         // The bounds of the values of options and errors are kept.
-        Type::Option(t) | Type::Error(t) => bounds_cover(t, path),
-        // Neither the values of these nor those inside them compare true
-        // with a primitive at the path.
-        Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Enum(_) => true,
+        Type::Option(t) | Type::Error(t) => bounds_cover(t, path, containers),
+        // A path into one of these finds no value, and neither the values
+        // of an enum nor those inside these compare true with a literal.
+        Type::Array(_) | Type::Set(_) | Type::Map(_) => !path.is_empty() || !containers,
+        Type::Enum(_) => true,
         Type::Named(_) | Type::Ref(_) | Type::Decimal(_) => false,
     })
 }
 
-/// [`bounds_cover`] for every path of the values of type `typ`.
-pub fn bounds_cover_all(typ: &Type) -> bool {
-    crate::stack::grow(|| match typ.under() {
-        Type::Primitive(p) => covered_primitive(*p),
-        Type::Record(fields) => fields.iter().all(|f| bounds_cover_all(&f.ty)),
-        Type::Union(members) => members.iter().all(bounds_cover_all),
-        Type::Super(t) => **t != Type::ALL && bounds_cover_all(t),
-        Type::Option(t) | Type::Error(t) => bounds_cover_all(t),
-        Type::Array(_) | Type::Set(_) | Type::Map(_) | Type::Enum(_) => true,
-        Type::Named(_) | Type::Ref(_) | Type::Decimal(_) => false,
-    })
+/// [`bounds_cover`] for every field of the values of type `typ`, which
+/// are records (or of `typ` itself if they aren't).
+pub fn bounds_cover_all(typ: &Type, containers: bool) -> bool {
+    match typ.under() {
+        Type::Record(fields) => fields.iter().all(|f| bounds_cover(&f.ty, &[], containers)),
+        _ => bounds_cover(typ, &[], containers),
+    }
 }
 
 /// Whether the values of `p` are all bounded in zone maps, or never
@@ -472,6 +472,13 @@ fn covered_primitive(p: Primitive) -> bool {
             | P::Int64
             | P::Duration
             | P::Timestamp
+            | P::Timestamp0
+            | P::Timestamp3
+            | P::Timestamp6
+            | P::TimestampNtz0
+            | P::TimestampNtz3
+            | P::TimestampNtz6
+            | P::TimestampNtz
             | P::Float16
             | P::Float32
             | P::Float64
@@ -503,21 +510,40 @@ mod tests {
     #[test]
     fn bounds_cover_paths() {
         let sctx = Context::new();
-        let cover = |t: &str, p: &[&str]| bounds_cover(&typ(&sctx, t), &path(p));
+        let cover = |t: &str, p: &[&str]| bounds_cover(&typ(&sctx, t), &path(p), true);
+        let cmp_cover = |t: &str, p: &[&str]| bounds_cover(&typ(&sctx, t), &path(p), false);
         // Bounded types, and types that never compare true with a literal
-        // pruned on (bools, nulls, type values, enums, containers).
+        // pruned on (bools, nulls, type values, enums), or a path into a
+        // container.
         for t in [
             "{x:int64}",
             "{x:super(int64|bool)}",
             "{x:int64|string|null}",
             "{x:super(int64|missing)}",
             "{x:enum(a,b)}",
-            "{x:[int64]}",
             "{x:error(int64)}",
             "{y:super(all)}",
         ] {
             assert!(cover(t, &["x"]), "{t}");
         }
+        // A container at the path may equal an `in` literal, but never
+        // compares true with a primitive one.
+        for t in [
+            "{x:[int64]}",
+            "{x:set[int64]}",
+            "{x:map{int64:int64}}",
+            "{x:{a:int64}}",
+        ] {
+            assert!(!cover(t, &["x"]), "{t}");
+            assert!(cmp_cover(t, &["x"]), "{t}");
+        }
+        assert!(!cover("{x:super(int64|[int64])}", &["x"]));
+        assert!(cmp_cover("{x:super(int64|[int64])}", &["x"]));
+        assert!(!cover("{x:int64|{a:int64}}", &["x"]));
+        // Without containers, a record's fields must still be covered.
+        assert!(!cmp_cover("{x:super(int64|{y:super(all)})}", &["x"]));
+        assert!(cover("{x:{a:int64}}", &["x", "a"]));
+        assert!(cover("{x:[int64]}", &["x", "a"]));
         // A path that may hold super(all) or an unknown primitive isn't
         // covered, nor anything above it.
         assert!(!cover("{x:super(all)}", &["x"]));
@@ -528,8 +554,13 @@ mod tests {
         assert!(!cover("{x:int64|super(all)}", &["x"]));
         assert!(!cover("{x:date}", &["x"]));
         assert!(!cover("super(all)", &[]));
-        assert!(!bounds_cover_all(&typ(&sctx, "{x:int64,y:super(all)}")));
-        assert!(bounds_cover_all(&typ(&sctx, "{x:int64,y:bool}")));
+        assert!(!bounds_cover_all(
+            &typ(&sctx, "{x:int64,y:super(all)}"),
+            false
+        ));
+        assert!(bounds_cover_all(&typ(&sctx, "{x:int64,y:bool}"), true));
+        assert!(bounds_cover_all(&typ(&sctx, "{x:int64,y:[int64]}"), false));
+        assert!(!bounds_cover_all(&typ(&sctx, "{x:int64,y:[int64]}"), true));
     }
 
     fn path(names: &[&str]) -> Vec<String> {

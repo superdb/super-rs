@@ -16,7 +16,8 @@
 //! frames' bounds are narrow enough to prune on.  A file is several such
 //! files concatenated, so it has several super frames of several column
 //! frames, whose values must come back in the order of the file.  The
-//! filters are random comparisons, `in`, `like`, keyword and regexp
+//! filters are random comparisons, `in` (with container literals, which
+//! it's true of as well as of their elements), `like`, keyword and regexp
 //! searches, and their `and`s and `or`s.  With `$SUPER_TEST_SCALE=full`,
 //! many more cases run.
 
@@ -99,6 +100,7 @@ const VALUES: &[&str] = &[
     "2020-01-01T00:00:00Z",
     "[1,2]",
     "{a:1}",
+    "set[1,2]",
 ];
 
 /// Strings longer than a bound keeps (32 bytes), alike in those bytes.
@@ -149,7 +151,14 @@ const HIDDEN: &[&str] = &[
     "\"\u{17f}t\"",
     "\"x\u{17f}ty\"",
     "\"\u{212a}ey\"",
+    "[1,2]",
+    "{a:1}",
+    "set[1,2]",
 ];
+
+/// The container literals of `in`, which is true of a value equal to its
+/// container as well as of one equal to an element.
+const CONTAINERS: &[&str] = &["[1,2]", "{a:1}", "set[1,2]", "[7]", "{a:7,b:\"st\"}"];
 
 /// The literal that a comparison might find `value` (SUP) with, if any:
 /// the value without its `::` cast, if that's a primitive.
@@ -159,7 +168,7 @@ fn literal_of(value: &'static str) -> Option<&'static str> {
         Some(k) if k > 0 && !value.starts_with("::") => &value[..k],
         _ => value,
     };
-    let complex = v.starts_with(['[', '{', 'm', 'e', '<']) && !v.starts_with("<int64>");
+    let complex = v.starts_with(['[', '{', 'm', 's', 'e', '<']) && !v.starts_with("<int64>");
     (!complex).then_some(v)
 }
 
@@ -229,7 +238,7 @@ fn filter(rng: &mut Rng, depth: usize, used: &[&'static str]) -> String {
         );
     }
     let field = rng.pick(FIELDS);
-    match rng.below(10) {
+    match rng.below(11) {
         0..=4 => {
             let op = rng.pick(&["==", "<", "<=", ">", ">="]);
             let lit = literal(rng, used);
@@ -239,17 +248,30 @@ fn filter(rng: &mut Rng, depth: usize, used: &[&'static str]) -> String {
                 format!("{field} {op} {lit}")
             }
         }
-        5 => {
+        5 | 6 => {
+            if rng.below(2) == 0 {
+                // Often a container in the file.
+                let used: Vec<&str> = used
+                    .iter()
+                    .copied()
+                    .filter(|v| CONTAINERS.contains(v))
+                    .collect();
+                let c = match used.len() {
+                    0 => rng.pick(CONTAINERS),
+                    n => used[rng.below(n)],
+                };
+                return format!("{field} in {c}");
+            }
             let n = rng.below(3) + 1;
             let lits: Vec<&str> = (0..n).map(|_| literal(rng, used)).collect();
             format!("{field} in [{}]", lits.join(","))
         }
-        6 => {
+        7 => {
             let prefix = rng.pick(&["st", "ab", "abcdefghijklmnopqrstuvwxyz0123456789-long", "z"]);
             format!("{field} like '{prefix}%'")
         }
-        7 => format!("\"{}\"", rng.pick(TERMS)),
-        8 => format!("/{}/", rng.pick(TERMS)),
+        8 => format!("\"{}\"", rng.pick(TERMS)),
+        9 => format!("/{}/", rng.pick(TERMS)),
         _ => format!("/(?i){}/", rng.pick(TERMS)),
     }
 }
@@ -336,8 +358,9 @@ fn pruning_matches_full_scan() {
 
 /// The cases of the bugs this test was written for, each a file and the
 /// filters whose results pruning once changed: bounds that leave out
-/// bools and values of `super(all)`, a keyword search's case variants,
-/// and the super frames of concatenated files.  The files are written by
+/// bools and values of `super(all)`, `in` with a container literal equal
+/// to a value, a keyword search's case variants, and the super frames of
+/// concatenated files.  The files are written by
 /// Rust's `super`, and by Go's too if `$SUPER` is set (its bounds are
 /// written the same way).
 #[test]
@@ -358,6 +381,9 @@ fn pruning_cases() {
         (&["{s:\"\u{17f}t\"}\n"], &["\"st\"", "\"ST\"", "/(?i)st/"]),
         (&["{s:\"\u{212a}ey\"}\n"], &["\"key\"", "/(?i)k/"]),
         (&["{x:1}\n", "{x:2}\n", "{x:3}\n"], &["x > 0", "x >= 2"]),
+        (&["{x:{a:1}}\n"], &["x in {a:1}"]),
+        (&["{x:5}\n{x:[1,2]}\n"], &["x in [1,2]", "x in [5]"]),
+        (&["{x:5}\n{x:set[1,2]}\n"], &["x in set[1,2]"]),
     ];
     let mut writers = vec![rust.to_path_buf()];
     writers.extend(go);
