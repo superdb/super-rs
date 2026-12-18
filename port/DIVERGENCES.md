@@ -4308,9 +4308,7 @@ differences.
   error" followed by a line per format.  A body with a gzip header and
   bad deflate data gets "no records in request".  Rust's detection
   stops at the first read error, so both get the gzip reader's
-  "unexpected EOF".  A BSUP body (`Content-Type: application/x-bsup`)
-  that ends inside a frame is "unexpected EOF" in Go and "malformed
-  BSUP: truncated frame" in Rust.  Matching these means changing
+  "unexpected EOF".  Matching these means changing
   superdb-sio's shared format detection (its `Track` replays data but
   not errors), which is left for the owners of that crate.
 - Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`) and
@@ -4449,3 +4447,49 @@ differences.
 - Where: `crates/superdb-client/src/queryio.rs`; Go's
   `api/queryio/client.go`.  The ztest service/ztests/query-stats.yaml
   expects Go's numbers, so Rust doesn't pass it.  Not yet fixed in Go.
+
+## optimizer: zone-map pruning skips frames holding a matching bool (Go bug, fixed in Rust)
+
+- What: a BSUP column frame's zone map bounds only the values of the
+  types its writer gives bounds to: numbers, strings, bytes, UUIDs,
+  IPs and nets.  Bools, nulls and type values (except a column of one
+  value) get none, in Go's writer and Rust's.  Go's pruner
+  (`compiler/optimizer/pruner.go`) builds a meta filter on any literal,
+  so a frame whose column holds bools and ints, bounded by the ints, is
+  skipped for `x == true`.  The comparison of `true` with those bounds
+  orders across types, and the bool matching `true` isn't in them.  So
+  `printf '{x:true}\n{x:5}\n' | super -f bsup -o t.bsup -`, then
+  `super -dynamic -s -c "from 't.bsup' | where x == true"` gives
+  nothing in Go.  With `head 9 |` before the `where` it gives
+  `{x:true}`.  The same happens with `x in [true]`, `x <= true`, and
+  `x == <int64>`.
+- Why: pruning must never change a query's results.  Rust's pruner
+  builds a meta filter only on literals of the types zone maps bound
+  (`bounded_literal`).  A comparison of different types is an error,
+  except among numbers, so only values of those types can match such a
+  literal.  This also covers files that Go writes.
+- Where: `crates/superdb-compiler/src/optimizer/pruner.rs`
+  (`metadata_pruner_pred`, `bounded_literal`); Go's
+  `compiler/optimizer/pruner.go` (`newMetadataPruner`).  Tests:
+  `unbounded_literals_dont_prune` in pruner.rs, and
+  `crates/super/tests/bsup_pruning.rs`.  The DAG corpus pins the meta
+  filter of `where a.b.c >= 1.5 and x == null`, which Rust builds of
+  the first comparison only.  Not yet fixed in Go.
+
+## bsup: a pushed-down filter reads the super frames of a file backward (Go bug, fixed in Rust)
+
+- What: a BSUP file of several super frames (e.g., BSUP files
+  concatenated) read with a meta filter goes through Go's
+  `Seekable.FilterFrames`, which finds the super frames by their
+  footers from the end of the file.  It returns the frames they select
+  in that order, last super frame first.  So for three single-value
+  files concatenated, `where x > 0` gives 3, 2, 1 in Go, and
+  `where x > 0 | head 1` gives `{x:3}`.  Without the filter, the frames
+  are read in file order.
+- Why: a filter must not reorder a file's values.  Rust reads the
+  footers backward, then filters the zone maps and returns the frames
+  from the first super frame to the last.
+- Where: `crates/superdb/src/bsup/frame.rs` (`Seekable::filter_frames`);
+  Go's `bsup/seekable.go`.  Tests: `filtered_super_frames_in_file_order`
+  in `crates/superdb-vector/tests/loader.rs`, and
+  `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.

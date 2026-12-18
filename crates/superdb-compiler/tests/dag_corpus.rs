@@ -858,6 +858,26 @@ const EXPECTED_PARALLELIZED: &[Pin] = &[
 /// same Go bugs, seen after the optimizer has moved things around.
 const EXPECTED_OPTIMIZED: &[Pin] = &[
     Pin {
+        query: "from 'a.json' | where a.b.c >= 1.5 and x == null",
+        why: "optimizer: zone-map pruning skips frames holding a matching bool (Go bug, fixed in Rust)",
+        // Go's meta filter also prunes on x == null, which no zone map
+        // bounds; Rust's is only the a.b.c half.
+        rust: Rust::Dags(&[
+            (".body[0].pushdown.meta_filter.projection.len", "3", "1"),
+            (".body[0].pushdown.meta_filter.expr.op", "\"and\"", "\">=\""),
+            (
+                ".body[0].pushdown.meta_filter.expr.lhs.kind",
+                "BinaryExpr",
+                "CallExpr",
+            ),
+            (
+                ".body[0].pushdown.meta_filter.expr.rhs.kind",
+                "BinaryExpr",
+                "PrimitiveExpr",
+            ),
+        ]),
+    },
+    Pin {
         query: "select (values 1 | count) as x from (values {a:1}) group by (values 1 | count)",
         why: "semantic: comparing expressions panics on some operators",
         rust: Rust::Sup("name:\"x\",value:{kind:\"ThisExpr\",chain:[{ID:\"k0\""),

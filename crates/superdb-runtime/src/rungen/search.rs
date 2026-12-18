@@ -150,8 +150,11 @@ pub fn compile_search(sctx: &superdb::Context, e: &dag::Expr) -> Result<Option<S
             if literal.typ(sctx).under() != &Type::STRING {
                 return Ok(None);
             }
+            // Rust's keyword search folds case as a regexp search does (see
+            // `ContainsFoldMatcher`), where Go's misses the variants that
+            // `search_for_fold` adds, so Go builds no others.
             let pattern = superdb::nfc(under_string(&literal));
-            Ok(SearchExpr::for_string_case(pattern.as_bytes()))
+            Ok(search_for_fold(&pattern))
         }
         dag::Expr::RegexpSearchExpr(e) => {
             if !matches!(e.expr, Some(dag::Expr::ThisExpr(_))) {
@@ -163,17 +166,26 @@ pub fn compile_search(sctx: &superdb::Context, e: &dag::Expr) -> Result<Option<S
             if !fold {
                 return Ok(SearchExpr::for_string(literal.as_bytes()));
             }
-            let expr = SearchExpr::for_string_case(literal.as_bytes());
-            let odd = odd_fold_variants(&literal);
-            Ok(match expr {
-                Some(expr) if !odd.is_empty() => {
-                    Some(SearchExpr::or(expr, SearchExpr::for_any_string(&odd)))
-                }
-                expr => expr,
-            })
+            Ok(search_for_fold(&literal))
         }
         _ => Ok(None),
     }
+}
+
+/// A search for strings containing `literal` under Unicode simple case
+/// folding: Go's search for the literal ignoring ASCII case, or'd with
+/// one for the literal's letters' case variants whose UTF-8 encodings have
+/// another length (the Kelvin sign for k, the long s for s), which an
+/// ASCII case-insensitive search misses.  (A literal that isn't ASCII has
+/// no search, so its other variants needn't be added.)
+fn search_for_fold(literal: &str) -> Option<SearchExpr> {
+    let expr = SearchExpr::for_string_case(literal.as_bytes())?;
+    let odd = odd_fold_variants(literal);
+    Some(if odd.is_empty() {
+        expr
+    } else {
+        SearchExpr::or(expr, SearchExpr::for_any_string(&odd))
+    })
 }
 
 /// Go's `isFieldEqualOrIn`: the literal of `this == literal` or
@@ -289,5 +301,21 @@ mod tests {
         assert!(re("(?i)ok", this()).unwrap().eval(&bufs(&["o\u{212a}"])));
         assert!(re("foo.*", this()).is_none());
         assert!(re("foo", prim("\"x\"")).is_none());
+        // A keyword search folds case as its evaluator does: a k may be
+        // the Kelvin sign and an s the long s.
+        let kw = |v: &str| {
+            search(
+                &dag::SearchExpr {
+                    text: v.into(),
+                    value: superdb::sup::quoted_string(v),
+                    expr: Some(this()),
+                }
+                .into(),
+            )
+        };
+        let st = kw("st").unwrap();
+        assert!(st.eval(&bufs(&["\u{17f}t"])) && st.eval(&bufs(&["ST"])));
+        assert!(kw("OK").unwrap().eval(&bufs(&["o\u{212a}"])));
+        assert!(!st.eval(&bufs(&["sx"])));
     }
 }

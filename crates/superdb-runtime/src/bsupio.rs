@@ -279,7 +279,7 @@ impl Reader {
                     let Some(frame) = frames.next_frame().map_err(bsup_error)? else {
                         return Ok(None);
                     };
-                    if let Some(vec) = decoder.decode(frame)? {
+                    if let Some(vec) = decoder.decode_counted(frame)? {
                         return Ok(Some(vec));
                     }
                 },
@@ -317,7 +317,7 @@ impl Reader {
             match frames.next_frame() {
                 Ok(None) => {
                     let frame = seed.pop().expect("first frame");
-                    return Ok(Some(decoder.decode(frame)?));
+                    return Ok(Some(decoder.decode_counted(frame)?));
                 }
                 Ok(Some(second)) => seed.push(second),
                 Err(e) => failed = Some(bsup_error(e)),
@@ -375,14 +375,19 @@ impl Decoder {
     /// there are none (a control frame, a column frame the search filter
     /// skips, or no value passes the data filter), counting what's read
     /// and skipped in the scan's meter.
-    fn decode(&self, frame: Frame) -> Result<Option<Any>> {
-        let sctx = &self.rctx.sctx;
+    fn decode_counted(&self, frame: Frame) -> Result<Option<Any>> {
         let progress = &self.pushdown.progress;
+        self.decode(frame, progress, progress)
+    }
+
+    /// [`Decoder::decode_counted`], counting in `progress`, except for the
+    /// bytes a column frame's loader reads of its sections, which the
+    /// frame counts in `io` (see [`ColFrame::link_progress`]).
+    fn decode(&self, frame: Frame, progress: &Arc<Meter>, io: &Arc<Meter>) -> Result<Option<Any>> {
+        let sctx = &self.rctx.sctx;
         let (loaded, vec) = match frame {
             Frame::Column(f) => {
-                // The frame counts the bytes its loader reads of its data
-                // and typedefs sections.
-                f.link_progress(progress);
+                f.link_progress(io);
                 progress.add(&Progress {
                     bytes_scanned: f.size() as i64,
                     frames_scanned: 1,
@@ -1233,14 +1238,22 @@ impl Shared {
                 })
             };
             let frame = frame.clone();
+            // An abandoned decoding isn't counted, as it's done again,
+            // except for the frame's typedefs section, which is read once
+            // (it's kept with the frame).
+            let (counts, io) = (Arc::new(Meter::default()), Arc::new(Meter::default()));
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 superdb::with_declare_check(&self.decoder.rctx.sctx, check, || {
-                    self.decoder.decode(frame)
+                    self.decoder.decode(frame, &counts, &io)
                 })
             }));
+            let progress = &self.decoder.pushdown.progress;
             if !deferred.get() {
+                progress.add(&counts.progress());
+                progress.add(&io.progress());
                 return Some(outcome);
             }
+            bump(&progress.type_bytes_loaded, io.progress().type_bytes_loaded);
             let mut st = self.lock();
             st.deferred += 1;
             while !st.stopped && !st.wants(n) {
@@ -2068,6 +2081,49 @@ type eid=error(id)
             assert!(r.pull(false).unwrap().is_some());
             assert_eq!(r.threads().is_some(), threads, "frames of {frame}");
             while r.pull(false).unwrap().is_some() {}
+        }
+    }
+
+    #[test]
+    fn redecoded_frames_count_once() {
+        // Frames after the first each bind a new name, so threads that
+        // decode them ahead of the puller abandon them and decode them
+        // again in turn; the meter counts each frame once, as a serial
+        // read does.
+        let sctx = superdb::Context::new();
+        let mut text = String::new();
+        for i in 0..8 {
+            text += &format!("type n{i}=int64 {{x:{i}::n{i},s:\"v{i}\"}} ");
+        }
+        let vals = parse(&sctx, &text);
+        let files = [
+            ("rows", rows(&vals, 1, usize::MAX)),
+            ("cols", cols(&sctx, &vals, 1, 1)),
+        ];
+        for (kind, bytes) in &files {
+            let read = |readers: usize| {
+                let rctx = Context::new(superdb::Context::new());
+                let pushdown = Pushdown {
+                    concurrent_readers: readers,
+                    ..Pushdown::default()
+                };
+                let progress = pushdown.progress.clone();
+                let frames = Box::new(Seekable::new(Arc::new(bytes.clone())));
+                let mut r = Reader::from_frames(&rctx, frames, pushdown);
+                let mut n = r.pull(false).unwrap().map_or(0, |v| v.len());
+                // Time for the threads to decode ahead.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                while let Some(vec) = r.pull(false).unwrap() {
+                    n += vec.len();
+                }
+                assert_eq!(n, 8, "{kind}");
+                progress.progress()
+            };
+            let want = read(1);
+            assert_eq!((want.frames_scanned, want.values_scanned), (8, 8), "{kind}");
+            for _ in 0..10 {
+                assert_eq!(read(4).fields(), want.fields(), "{kind}");
+            }
         }
     }
 

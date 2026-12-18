@@ -731,7 +731,7 @@ pub struct ColFrame {
     data: Section,
     /// The meter that counts the bytes read of the data and typedefs
     /// sections, once linked (Go's `progress`).
-    progress: OnceLock<Arc<Meter>>,
+    progress: Mutex<Option<Arc<Meter>>>,
 }
 
 impl ColFrame {
@@ -759,7 +759,7 @@ impl ColFrame {
             typedefs,
             loaded_typedefs: OnceLock::new(),
             data,
-            progress: OnceLock::new(),
+            progress: Mutex::new(None),
         })
     }
 
@@ -783,7 +783,7 @@ impl ColFrame {
                     .typedefs
                     .read(0, self.typedefs.len())
                     .map_err(|e| format!("load subtypes failed: {e}"))?;
-                if let Some(p) = self.progress.get() {
+                if let Some(p) = self.meter() {
                     bump(&p.type_bytes_loaded, b.len() as i64);
                 }
                 TypeDefs::from_bytes(&b)
@@ -805,10 +805,20 @@ impl ColFrame {
     }
 
     /// Go's `LinkProgress`: from now on, the bytes a loader reads of the
-    /// frame's data and typedefs sections are added to `p`.  A frame is
-    /// linked to one meter, the first.
+    /// frame's data and typedefs sections are added to `p`, in place of
+    /// the meter it was linked to before, if any.  (The typedefs section
+    /// is read once, by the first load that needs it, and counted in the
+    /// meter linked then.)
     pub fn link_progress(&self, p: &Arc<Meter>) {
-        let _ = self.progress.set(p.clone());
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+    }
+
+    /// The meter the frame is linked to, if any.
+    fn meter(&self) -> Option<Arc<Meter>> {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Returns the size of the frame's vector typedefs and locators.
@@ -828,7 +838,7 @@ impl ColFrame {
             return Ok(vec![0; s.mem_length as usize]);
         }
         let b = self.data.read(s.offset, s.length).map_err(truncated)?;
-        if let Some(p) = self.progress.get() {
+        if let Some(p) = self.meter() {
             bump(&p.data_bytes_loaded, b.len() as i64);
         }
         match s.format {
@@ -1043,18 +1053,25 @@ impl Seekable {
     }
 
     /// Go's `FilterFrames`: the offsets of the column frames that `filter`
-    /// selects from the zone maps of each super frame.  `filter` is called
-    /// with the zone maps frame of each super frame, from the last super
-    /// frame to the first, and returns the offsets, relative to the start
-    /// of the super frame, of the frames to read.  If a super frame has no
-    /// zone maps (e.g., it's of row frames), it returns `None` and every
-    /// frame must be read.
+    /// selects from the zone maps of each super frame, in the order of the
+    /// file.  `filter` is called with the zone maps frame of each super
+    /// frame, from the first super frame to the last, and returns the
+    /// offsets, relative to the start of the super frame, of the frames to
+    /// read.  If a super frame has no zone maps (e.g., it's of row frames),
+    /// it returns `None` and every frame must be read.
+    ///
+    /// Go calls `filter` from the last super frame to the first, as it
+    /// finds them by their footers, and returns their frames in that order,
+    /// so a file of several super frames (e.g., files concatenated) is read
+    /// backward a super frame at a time (a Go bug; see DIVERGENCES.md).
     pub fn filter_frames(
         &self,
         mut filter: impl FnMut(Arc<ColFrame>) -> Result<Vec<u64>>,
     ) -> Result<Option<Vec<u64>>> {
+        // The super frames, last first: their offsets, footers, and the
+        // offsets of their zone maps.
+        let mut supers = Vec::new();
         let mut off = self.r.size()?;
-        let mut offs = Vec::new();
         while off > 0 {
             let footer = self.read_footer_backward(off)?;
             off -= footer.footer_size;
@@ -1065,6 +1082,10 @@ impl Seekable {
             if footer.zone_map_size == 0 {
                 return Ok(None);
             }
+            supers.push((off, footer, zone_map_off));
+        }
+        let mut offs = Vec::new();
+        for (off, footer, zone_map_off) in supers.into_iter().rev() {
             let section = Arc::new(Section::new(
                 self.r.clone(),
                 zone_map_off,
@@ -1235,8 +1256,9 @@ pub(crate) fn next_frame_buffer(r: &mut impl Read) -> Result<Option<Vec<u8>>> {
     if n == 0 {
         return Ok(None);
     }
+    // A stream that ends inside a frame is Go's io.ReadFull error.
     if n < peek.len() {
-        return Err(Error::malformed("truncated frame header"));
+        return Err(Error::msg("unexpected EOF"));
     }
     let size = le64(&peek[6..]);
     if size > MAX_FRAME_SIZE {
@@ -1250,7 +1272,7 @@ pub(crate) fn next_frame_buffer(r: &mut impl Read) -> Result<Option<Vec<u8>>> {
     let mut buf = vec![0u8; size as usize];
     buf[..14].copy_from_slice(&peek);
     if read_full(r, &mut buf[14..])? < buf.len() - 14 {
-        return Err(Error::malformed("truncated frame"));
+        return Err(Error::msg("unexpected EOF"));
     }
     Ok(Some(buf))
 }
