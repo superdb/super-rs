@@ -3,7 +3,7 @@
 //! An [`Engine`] gets, puts, lists and deletes objects named by URIs
 //! ([`Uri`], from `superdb_sio::uri`, which ports Go's `storage.URI`).
 //! The database reaches storage only through this trait, so a lake can
-//! live on a local file system ([`FileSystem`]), in S3 (P4-11), or in
+//! live on a local file system ([`FileSystem`]), in S3 ([`S3Engine`]), or in
 //! memory for tests ([`MockEngine`]).  A [`Router`] is itself an engine
 //! that hands each call to the engine for the URI's scheme.
 //!
@@ -24,27 +24,32 @@
 //! * **Put-if-not-exists is exclusive on every engine.**  Go's S3 engine
 //!   doesn't support it, and its journal falls back to a plain put that
 //!   can clobber another writer's entry (Go issues #2686 and #2546).  The
-//!   Rust S3 engine is to use S3's conditional writes (`If-None-Match:
-//!   *`), failing with [`ErrorKind::Exists`] as the file engine does, so
-//!   callers have no fallback path (P4-PLAN.md, decision 4).
+//!   Rust S3 engine ([`S3Engine`]) uses S3's conditional writes
+//!   (`If-None-Match: *`), failing with [`ErrorKind::Exists`] as the file
+//!   engine does, so callers have no fallback path (P4-PLAN.md, decision
+//!   4).
 //! * Go's read-only HTTP engine and its in-memory `InternalEngine` (used
 //!   for inputs given inline) aren't ported: the db doesn't use them.
-//!   [`Router::enable`] installs a placeholder for the HTTP and S3
-//!   schemes, which fails every call as not yet supported.
+//!   [`Router::enable`] installs a placeholder for the HTTP schemes,
+//!   which fails every call as not yet supported.
 
 mod file;
+mod inputs;
 mod mock;
 mod replace;
 mod router;
+mod s3;
 mod stdio;
 
 use std::fmt;
 use std::io::{self, Read, Write};
 
 pub use file::FileSystem;
+pub use inputs::EngineInputs;
 pub use mock::{MockEngine, Op};
 pub use replace::{FileReplacer, replace_file};
 pub use router::{Router, new_local_engine, new_remote_engine};
+pub use s3::{S3Config, S3Engine};
 pub use stdio::StdioEngine;
 pub use superdb_sio::uri::Uri;
 
@@ -126,6 +131,62 @@ pub trait Reader: Read + Send {
     /// The object's size in bytes (Go's `storage.Size` of a reader).
     fn size(&self) -> Result<u64> {
         Err(Error::not_supported())
+    }
+
+    /// Moves the read position to `offset` (Go's `io.Seeker`, which Go's
+    /// S3 reader is).  An engine whose readers can't seek fails with
+    /// [`io::ErrorKind::Unsupported`].
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        let _ = offset;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            Error::not_supported().message(),
+        ))
+    }
+}
+
+/// A [`Reader`] that can seek, as `std::io::Seek`, for readers of formats
+/// that seek (BSUP's seekable reads, Parquet).  It needs a reader with
+/// [`Reader::size`] and [`Reader::seek_to`].
+pub struct SeekableReader {
+    r: Box<dyn Reader>,
+    pos: u64,
+    size: u64,
+}
+
+impl SeekableReader {
+    /// Wraps `r`, which is at its start.  A reader that doesn't know its
+    /// size can't seek from the end.
+    pub fn new(r: Box<dyn Reader>) -> Result<SeekableReader> {
+        let size = r.size().unwrap_or(u64::MAX);
+        Ok(SeekableReader { r, pos: 0, size })
+    }
+}
+
+impl Read for SeekableReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.r.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl io::Seek for SeekableReader {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            io::SeekFrom::Start(n) => Some(n),
+            io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            io::SeekFrom::End(d) => self.size.checked_add_signed(d),
+        };
+        let Some(pos) = pos else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek to a negative position",
+            ));
+        };
+        self.r.seek_to(pos)?;
+        self.pos = pos;
+        Ok(pos)
     }
 }
 

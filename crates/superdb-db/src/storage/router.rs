@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{Engine, FileSystem, Info, Reader, Scheme, StdioEngine, Uri, Writer};
+use super::{Engine, FileSystem, Info, Reader, S3Engine, Scheme, StdioEngine, Uri, Writer};
 use crate::error::{Error, Result};
 
 /// An [`Engine`] that sends each call to the engine enabled for the URI's
@@ -39,13 +39,14 @@ impl Router {
     }
 
     /// Enables `scheme` with its standard engine (Go's `Enable`).  The
-    /// HTTP and S3 engines aren't ported yet: their schemes get an engine
-    /// that fails every call as not yet supported.
+    /// HTTP engine isn't ported yet: its schemes get an engine that fails
+    /// every call as not yet supported.
     pub fn enable(&mut self, scheme: Scheme) {
         let engine: Arc<dyn Engine> = match scheme {
             Scheme::File => Arc::new(FileSystem::new()),
             Scheme::Stdio => Arc::new(StdioEngine::new()),
-            Scheme::Http | Scheme::Https | Scheme::S3 => Arc::new(Unported(scheme)),
+            Scheme::S3 => Arc::new(S3Engine::new()),
+            Scheme::Http | Scheme::Https => Arc::new(Unported(scheme)),
         };
         self.set(scheme, engine);
     }

@@ -29,12 +29,12 @@ fn parse(sctx: &Sctx, s: &str) -> Value {
     superdb::sup::parse_value(sctx, s).unwrap()
 }
 
-fn puller(rctx: &Context, vals: &[&str]) -> VecPuller {
+pub(crate) fn puller(rctx: &Context, vals: &[&str]) -> VecPuller {
     let vals: Vec<Value> = vals.iter().map(|s| parse(&rctx.sctx, s)).collect();
     VecPuller::new(from_values(&rctx.sctx, &vals).into_iter().collect())
 }
 
-fn key(order: Which, path: &[&str]) -> SortKeys {
+pub(crate) fn key(order: Which, path: &[&str]) -> SortKeys {
     vec![SortKey::new(
         order,
         path.iter().map(|s| s.to_string()).collect(),
@@ -104,13 +104,13 @@ fn sort_comparator() {
     }
 }
 
-fn create(root: &Root, keys: SortKeys, object_cap: u64) -> Table {
+pub(crate) fn create(root: &Root, keys: SortKeys, object_cap: u64) -> Table {
     root.create_table("t", keys, object_cap, 2, None, false)
         .unwrap()
 }
 
 /// The values of the data objects of the branch's tip, by object.
-fn objects(table: &Table) -> Vec<(u64, Value, Value)> {
+pub(crate) fn objects(table: &Table) -> Vec<(u64, Value, Value)> {
     let tip = table.lookup_branch_by_name("main").unwrap().commit;
     let mut objects = crate::commits::to_objects(&table.snapshot(tip).unwrap().select_all());
     crate::data::sort_objects(&mut objects, table.order());
@@ -338,7 +338,7 @@ fn read_object(table: &Table, o: &crate::data::Object) -> Vec<Value> {
 }
 
 /// The values of the branch's tip.
-fn values(table: &Table, branch: &str) -> Vec<String> {
+pub(crate) fn values(table: &Table, branch: &str) -> Vec<String> {
     let tip = table.lookup_branch_by_name(branch).unwrap().commit;
     let mut objects = crate::commits::to_objects(&table.snapshot(tip).unwrap().select_all());
     crate::data::sort_objects(&mut objects, table.order());

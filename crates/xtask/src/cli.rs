@@ -244,9 +244,16 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
             })
         }
     };
+    // Go's S3 tests start rustfs themselves (testdata/s3.sh); they need it
+    // and a few stand-ins on PATH.
+    let s3_tools = match superdb_testutil::rustfs::find() {
+        Some(rustfs) => Some(crate::s3::Tools::new(&rustfs)?),
+        None => None,
+    };
     let cfg = Config {
         spq: spq.as_ref(),
         no_scripts: None,
+        s3_path: s3_tools.as_ref().map(|t| t.path()),
         script_path,
         jobs: args
             .jobs
@@ -270,11 +277,17 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
     let elapsed = start.elapsed();
 
     let (mut passed, mut failed, mut skipped, mut listed) = (0, 0, 0, 0);
+    let mut unavailable: BTreeSet<&str> = BTreeSet::new();
+    let mut unavailable_count = 0;
     for (case, outcome) in selected.iter().zip(&outcomes) {
         match outcome {
             Outcome::Pass => passed += 1,
             Outcome::Skip(_) => skipped += 1,
             Outcome::SkipListed(_) => listed += 1,
+            Outcome::Unavailable(why) => {
+                unavailable_count += 1;
+                unavailable.insert(why);
+            }
             Outcome::Fail(msg) => {
                 failed += 1;
                 // With --check, details matter only for pass-listed tests.
@@ -299,6 +312,10 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
          {listed} skipped by the skip list, of {total} tests in {:.1}s",
         elapsed.as_secs_f64()
     );
+    if unavailable_count > 0 {
+        let why: Vec<&str> = unavailable.into_iter().collect();
+        println!("{unavailable_count} tests not run: {}", why.join("; "));
+    }
 
     let mut code = if failed > 0 && !args.check && !args.update && !args.report {
         ExitCode::FAILURE
@@ -316,7 +333,7 @@ fn ztest(args: ZtestArgs) -> Result<ExitCode, String> {
             checked += 1;
             let mut why = Vec::new();
             match outcome {
-                Outcome::Pass => {}
+                Outcome::Pass | Outcome::Unavailable(_) => {}
                 Outcome::Fail(_) => why.push("failed".to_string()),
                 Outcome::Skip(reason) => why.push(format!(
                     "skipped by the test ({reason}), so it no longer runs"

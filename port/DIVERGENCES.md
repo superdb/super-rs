@@ -3182,8 +3182,9 @@ differences.
   - The standard I/O engine's writer flushes on close; Go returns
     `os.Stdout` itself, whose `Close` closes descriptor 1.
   - Go's read-only HTTP engine and `InternalEngine` aren't ported (the
-    db doesn't use them); the router gives the HTTP and S3 schemes an
-    engine that fails as "not yet supported" until P4-11 (S3).
+    db doesn't use them); the router gives the HTTP schemes an engine
+    that fails as "not yet supported".  (S3: see "storage: the S3
+    engine".)
   - The mock engine is an in-memory engine that records calls and fails
     chosen ones, not a gomock expectation mock (Go's only use of its mock
     is a skipped test).
@@ -4298,3 +4299,58 @@ differences.
   curl and Go's client do, don't see the difference.
 - Where: `crates/superdb-service/src/server.rs` (`Unread`); Go's
   `net/http/transfer.go` (`body.Close`) and `server.go`.
+
+## db on S3: concurrent commits lose each other (Go bug #2686, fixed in Rust)
+
+- What: Go's S3 engine doesn't support `PutIfNotExists`, so its journal
+  falls back to a plain put of entry N+1, and two writers that commit at
+  once both write the same entry: the second overwrites the first, and
+  both report success.  Commits to one branch (and table and branch
+  changes) are lost silently.  Go issues #2686 and #2546.  With rustfs
+  (Go's `testdata/s3.sh` environment) and an S3 lake with table `t`:
+
+      for i in $(seq 1 8); do echo "{x:$i}" > $i.sup; done
+      for i in $(seq 1 8); do super db -attach s3://bucket/lake load -q -use t $i.sup & done; wait
+      super db -attach s3://bucket/lake -c "from t:log | where nameof(this)=='Commit' | count()"
+
+  All eight loads succeed, but Go's lake has one or two commits and as
+  many values; Rust's has eight of each.
+- Why: P4-PLAN.md decision 4.  The Rust S3 engine writes journal entries
+  with S3's conditional write (`If-None-Match: *`, object_store's
+  `PutMode::Create`), so the loser of a race gets "exists" and retries
+  at the next entry, as on files.  S3 has supported conditional writes
+  since August 2024, as do rustfs and MinIO; a server that ignores the
+  header would bring the race back.
+- Where: `crates/superdb-db/src/storage/s3.rs` (`put_if_not_exists`);
+  test `s3_tests::concurrent_commits_to_one_branch_all_land` (fails with
+  a plain put); Go's `pkg/storage/s3.go`, `db/journal/queue.go`.
+
+## storage: the S3 engine
+
+- What:
+  - A writer dropped without being closed (an error, a cancellation)
+    aborts its multipart upload and publishes nothing.  Go's
+    `s3io.Writer` publishes whatever it was given when closed and never
+    aborts an upload it doesn't finish, so S3 keeps its parts (and bills
+    for them) until a lifecycle rule removes them.
+  - Configuration comes from object_store: the `AWS_*` variables Go's SDK
+    reads (and a few more, such as `AWS_ENDPOINT`), instance, container
+    and web identity credentials, and, added here, the access key of
+    `AWS_PROFILE` (or `default`) in `~/.aws/credentials` and its region
+    in `~/.aws/config`.  Go's SDK also reads SSO, `credential_process`
+    and assumed-role settings from those files; Rust doesn't.  Without a
+    region Go fails ("MissingRegion"); Rust uses us-east-1.
+  - Errors other than a missing object ("file does not exist", as Go)
+    and a missing bucket on a write ("NoSuchBucket: The specified bucket
+    does not exist", as Go) are object_store's, not the AWS SDK's, e.g.,
+    "Generic S3 error: ..." for a request S3 refuses.  An S3 URI with no
+    bucket (`s3:///x`, `s3:/b/x`, `s3:b`) is "missing bucket name"; Go
+    reports the SDK's error, "MissingRegion: could not find region
+    configuration" without a region and a validation error ("minimum
+    field size of 1, HeadObjectInput.Bucket") with one (the
+    differential test's `o-s3-*`, `split-s3` and `in-s3-rooted` cases).
+  - `list` returns names sorted, as the engine trait asks; Go returns
+    objects in key order and then the common prefixes.
+- Where: `crates/superdb-db/src/storage/s3.rs`; Go's `pkg/storage/s3.go`
+  and `pkg/s3io`.
+
