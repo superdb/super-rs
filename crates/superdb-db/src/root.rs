@@ -259,14 +259,22 @@ impl Root {
             // on a lost response, then a move of the tail).  If the
             // tables journal has this table (its ID is new), it was
             // created; else, if uncertain, its storage stays.
-            Err(_) if self.tables.lookup_by_id(config.id).is_ok() => Ok(t),
-            Err(e) if e.kind() == ErrorKind::Uncertain => {
-                self.forget_table(config.id);
-                Err(e)
-            }
             Err(e) => {
                 self.forget_table(config.id);
-                Err(undo(e))
+                match self.tables.find_by_id(config.id) {
+                    Ok(Some(_)) => Ok(t),
+                    // Its storage is removed only if the add definitely
+                    // failed and the journal definitely hasn't the table.
+                    Ok(None) if e.kind() != ErrorKind::Uncertain => Err(undo(e)),
+                    Ok(None) => Err(e),
+                    Err(_) if e.kind() == ErrorKind::Uncertain => Err(e),
+                    Err(l) => Err(Error::new(
+                        ErrorKind::Uncertain,
+                        format!(
+                            "{e}; and whether the table was created can't be told ({l}): check before trying again"
+                        ),
+                    )),
+                }
             }
         }
     }
@@ -279,7 +287,25 @@ impl Root {
         // Other processes may have the table cached; with no entry in the
         // tables journal it's unreachable for them.
         self.forget_table(config.id);
-        table::remove_table(&self.engine, &self.path, &config)
+        // Its storage goes only if the journal definitely hasn't the table
+        // (by ID: a rename keeps it) once the drop has committed.
+        match self.tables.find_by_id(config.id) {
+            Ok(None) => table::remove_table(&self.engine, &self.path, &config),
+            Ok(Some(_)) => Err(Error::new(
+                ErrorKind::Uncertain,
+                format!(
+                    "{}: table still exists after its drop: its storage is kept",
+                    config.name
+                ),
+            )),
+            Err(e) => Err(Error::new(
+                ErrorKind::Uncertain,
+                format!(
+                    "{}: dropped, but whether it's gone can't be told ({e}): its storage is kept",
+                    config.name
+                ),
+            )),
+        }
     }
 
     /// Go's `RenameTable`.

@@ -17,6 +17,7 @@ pub(crate) struct Faulty {
     put: Box<PutHook>,
     get: Box<GetHook>,
     write: Box<WriteHook>,
+    delete: Box<WriteHook>,
 }
 
 impl Faulty {
@@ -29,6 +30,7 @@ impl Faulty {
             put: Box::new(put),
             get: Box::new(|_, _| None),
             write: Box::new(|_| None),
+            delete: Box::new(|_| None),
         }
     }
 
@@ -53,6 +55,15 @@ impl Faulty {
         f: impl Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync + 'static,
     ) -> Faulty {
         self.get = Box::new(f);
+        self
+    }
+
+    /// Fails the deletes `f` picks.
+    pub(crate) fn failing_deletes(
+        mut self,
+        f: impl Fn(&Uri) -> Option<Error> + Send + Sync + 'static,
+    ) -> Faulty {
+        self.delete = Box::new(f);
         self
     }
 
@@ -115,6 +126,9 @@ impl Engine for Faulty {
         }
     }
     fn delete(&self, uri: &Uri) -> Result<()> {
+        if let Some(e) = (self.delete)(uri) {
+            return Err(e);
+        }
         self.inner.delete(uri)
     }
     fn delete_by_prefix(&self, uri: &Uri) -> Result<()> {

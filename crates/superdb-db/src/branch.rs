@@ -514,7 +514,18 @@ impl Branch {
                             // Another writer moved the branch: try again.
                             rm?;
                         }
-                        _ => return Err(e),
+                        Ok(false) => return Err(e),
+                        // The history can't be read, so whether the commit
+                        // landed can't be told: uncertain, whatever `e`
+                        // was, so the caller keeps its objects.
+                        Err(l) => {
+                            return Err(Error::new(
+                                ErrorKind::Uncertain,
+                                format!(
+                                    "{e}; and whether the commit landed can't be told ({l}): check the branch before trying again"
+                                ),
+                            ));
+                        }
                     }
                 }
             }

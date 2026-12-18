@@ -25,6 +25,18 @@ pub type Id = u64;
 /// No entry (Go's `journal.Nil`).
 pub const NIL: Id = 0;
 
+/// How far below the tail an entry stays before it's deleted: a move of
+/// the tail deletes only the entries more than `LAG` below the new tail
+/// (see [`Queue::delete_entries`]).  A writer whose exclusive put at `p`
+/// succeeded then knows its entry is the only one ever at `p` while
+/// `TAIL` is at most `p + LAG`, and so committed (see
+/// [`Queue::commit_after`]).  For `TAIL` to pass `p + LAG` during one put,
+/// `LAG + 1` other commits must land in that time (a move never takes the
+/// tail past the head); 64 is far more than any run of concurrent
+/// writers lands during one put, and costs at most 64 small files per
+/// journal.
+pub const LAG: Id = 64;
+
 /// A journal: an append-only log of entries in one directory (Go's
 /// `journal.Queue`).
 ///
@@ -288,13 +300,14 @@ impl Queue {
     ///
     /// `at` can be stale: a move of the tail can have deleted the entry
     /// after it, and the put then lands where no reader looks (Go's
-    /// `CommitAt` reports it committed, and the change is lost).  The move
-    /// writes `TAIL` before it deletes entries, so `TAIL` read after the
-    /// put tells that the entry is below the tail, but not whether it got
-    /// there that way or committed and was folded into the base by a move
-    /// right after: here that's [`ErrorKind::Uncertain`], and a
-    /// [`super::Store`] tells the two apart by its state.  One read more
-    /// per commit.
+    /// `CommitAt` reports it committed, and the change is lost).  A move
+    /// writes `TAIL` before it deletes entries, and deletes only those
+    /// more than [`LAG`] below it, so `TAIL` read after the put tells:
+    /// at most `LAG` past the entry, it committed (a move that passed it
+    /// folded it in); further, the entry may have landed where one was
+    /// deleted, or committed and been folded right after, which is
+    /// [`ErrorKind::Uncertain`] here, and a [`super::Store`] tells the two
+    /// apart by its state where it can.  One read more per commit.
     ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
     /// [`ErrorKind::Uncertain`]: crate::ErrorKind::Uncertain
@@ -387,26 +400,34 @@ impl Queue {
             ));
         }
         match self.engine.put_if_not_exists(uri, b) {
+            // The put made the file, so `next` was free.  An entry is
+            // deleted only once `TAIL` is past it by more than `LAG`
+            // (`delete_entries`), and `TAIL` never goes back, so with
+            // `TAIL` at most `next + LAG` now, no entry was ever at `next`
+            // before this one: a move that passed `next` read this entry
+            // (a move fails on a missing entry) and folded it into the
+            // base.  It committed, whether or not the tail passed it.
             Ok(()) => match self.read_tail_if_any() {
-                Ok(Some(tail)) if next < tail.0 => {
-                    // Below the tail, the file is never read, by Rust's or
-                    // Go's readers (they read from TAIL to HEAD), nor by a
-                    // later move (it reads from TAIL too, and ignores
-                    // failed deletes, as Go's does).  If a move folded it,
-                    // the move had read it before writing TAIL.  So it's
-                    // removed rather than left behind.
-                    let _ = self.engine.delete(uri);
+                Ok(Some((tail, _))) if next.saturating_add(LAG) < tail => {
+                    // Another writer's entry may have been at `next`, and
+                    // deleted: this one may never have counted.  Below the
+                    // tail by more than `LAG`, it's never read (readers and
+                    // moves read from `TAIL`), so it's removed.
+                    let _ = self.delete_entries([next]);
                     Ok(Put::Folded)
                 }
+                // Folded by a move: committed, but `TAIL` isn't the
+                // journal's state as of this entry, so none is cached.
+                Ok(Some((tail, _))) if next < tail => Ok(Put::Landed(None)),
                 Ok(tail) => Ok(Put::Landed(tail)),
                 Err(e) => Err(uncertain(uri, e)),
             },
             Err(e) if e.is_exists() => match storage::get(&*self.engine, uri) {
                 Ok(found) if found == b => Ok(Put::Landed(None)),
                 Ok(_) => Err(e),
-                // Gone: if the tail has passed it, a move folded it into
-                // the base and deleted it.  Whether it was this writer's
-                // (a lost response, then a move) can't be told here.
+                // Gone: a move deleted it, with the tail past it by more
+                // than `LAG`.  Whether it was this writer's (a lost
+                // response, then a move) or another's can't be told.
                 Err(r) if r.is_not_exist() => match self.below_tail(next) {
                     Ok(true) => Ok(Put::Folded),
                     _ => Err(uncertain(uri, r)),
@@ -445,9 +466,24 @@ impl Queue {
         storage::get(&*self.engine, &self.uri(id))
     }
 
-    /// Deletes entry `id` (Go's `DeleteCommit`).
-    pub fn delete_commit(&self, id: Id) -> Result<()> {
-        self.engine.delete(&self.uri(id))
+    /// Deletes the entries of `ids` more than [`LAG`] below the tail,
+    /// skipping the others, ignoring failed deletes (Go's movers ignore
+    /// them: they leave garbage, nothing a reader reads), and returns the
+    /// positions it deleted.  It's the only way an entry is deleted
+    /// (Go's `DeleteCommit`, which deletes any).
+    ///
+    /// It reads `TAIL` itself, so it holds whatever its caller did:
+    /// `TAIL` never goes back (see [`super::Store::move_tail`]), so a
+    /// position below the `TAIL` read is below the tail from then on, and
+    /// one deleted is more than `LAG` below a tail already written.  The
+    /// commit rule of [`Queue::commit_after`] rests on that.
+    pub(crate) fn delete_entries(&self, ids: impl IntoIterator<Item = Id>) -> Result<Vec<Id>> {
+        let (tail, _) = self.read_tail()?;
+        let below = tail.saturating_sub(LAG);
+        Ok(ids
+            .into_iter()
+            .filter(|&id| id < below && self.engine.delete(&self.uri(id)).is_ok())
+            .collect())
     }
 
     /// The bounds of the entries to read, from `tail` to `head`, where a

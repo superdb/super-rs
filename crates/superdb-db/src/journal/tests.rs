@@ -4,6 +4,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use superdb_dag::Uuid;
 
+use super::queue::LAG;
 use super::*;
 use crate::branches::Config;
 use crate::error::{Error, ErrorKind};
@@ -355,7 +356,7 @@ fn snapshot() {
     assert_eq!(vals.len(), 13);
     // Remove the entries the snapshot covers: a new store still loads.
     for id in 1..=12 {
-        store.journal().delete_commit(id).unwrap();
+        engine.delete(&store.journal().uri(id)).unwrap();
     }
     let fresh = Store::<Config>::open(engine.clone(), Uri::parse("/j").unwrap()).unwrap();
     assert_eq!(fresh.all().unwrap().len(), 12);
@@ -403,8 +404,9 @@ fn move_tail() {
     assert_eq!(store.journal().read_tail().unwrap(), (4, 3));
     let keys = engine.keys();
     assert!(keys.contains(&"/j/3.base.bsup".to_string()), "{keys:?}");
+    // The entries before the tail stay until it's `LAG` past them.
     for id in 1..=3 {
-        assert!(!keys.contains(&format!("/j/{id}.bsup")), "{keys:?}");
+        assert!(keys.contains(&format!("/j/{id}.bsup")), "{keys:?}");
     }
     assert_eq!(store.all().unwrap(), before);
     assert_eq!(
@@ -521,7 +523,6 @@ fn shared_store_commits_after_its_table() {
     for h in handles {
         h.join().unwrap();
     }
-    assert!(!engine.keys().contains(&"/j/1.bsup".to_string()));
     let fresh = Store::<Config>::open(engine, Uri::parse("/j").unwrap()).unwrap();
     assert_eq!(fresh.all().unwrap().len(), 3 + THREADS * PER);
     assert_eq!(
@@ -671,6 +672,10 @@ pub(crate) fn check_head_behind_tail(engine: Arc<dyn Engine>, dir: Uri) {
         store.insert(branch(&format!("b{i}"), i)).unwrap();
     }
     store.move_tail(5).unwrap();
+    // Go's move deletes the entries before the tail at once.
+    for id in 1..5 {
+        engine.delete(&dir.join(&format!("{id}.bsup"))).unwrap();
+    }
     assert_eq!(entries(&*engine, &dir), [5]);
     storage::put(&*engine, &dir.join("HEAD"), b"2").unwrap();
     let store = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
@@ -978,16 +983,13 @@ const FOLDED: &str = "commit outcome unknown: the journal's history was moved wh
                       written, so the change may or may not have been made; check the table \
                       before trying again";
 
-/// A writer whose position a move of the tail deletes during its put
-/// (another writer committed past it and moved the tail) puts its entry
-/// where no reader looks.  `TAIL`, read after the put, says the entry is
-/// below the tail, which a real commit folded in right after would be
-/// too; the table doesn't show the change, which it wouldn't either if
-/// another writer had changed it since: it's uncertain, not retried (Go's
-/// `CommitAt` loses the change and reports it committed).  The entry is
-/// removed.
+/// A writer whose position another writer takes and a move of the tail
+/// passes during its put: the move keeps the entries within `LAG` of the
+/// tail, so the put finds the position taken and tries again after the
+/// head (Go's `CommitAt`, whose mover deletes at once, puts its entry
+/// where no reader looks and reports it committed).
 #[test]
-fn commit_below_tail() {
+fn commit_below_tail_within_lag() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
     let dir = Uri::parse("/j").unwrap();
     let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
@@ -998,21 +1000,51 @@ fn commit_below_tail() {
         None
     });
     let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("c", 9)).unwrap();
+    let fresh = Store::<Config>::open(inner.clone(), dir.clone()).unwrap();
+    assert_eq!(names(&fresh), ["a", "b", "c", "o3", "o4", "o5"]);
+    assert_eq!(entries(&*inner, &dir), [1, 2, 3, 4, 5, 6]);
+}
+
+/// The same with more than `LAG` commits during the put: the move deletes
+/// the position, the put lands where no reader looks, and `TAIL`, read
+/// after the put, is more than `LAG` past it, as it would be had the
+/// entry committed and been folded in right after.  The table doesn't
+/// show the change, which it wouldn't either if another writer had
+/// changed it since: it's uncertain, not retried.  The entry is removed.
+#[test]
+fn commit_below_tail() {
+    let n = LAG as u8 + 2;
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    let engine = racing(&inner, "/j/3.bsup", move |e| {
+        insert_and_move(e, 3, n);
+        None
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
     let e = store.insert(branch("c", 9)).unwrap_err();
     assert_eq!(e.kind(), crate::ErrorKind::Uncertain);
     assert_eq!(e.to_string(), format!("/j/3.bsup: {FOLDED}"));
     let fresh = Store::<Config>::open(inner.clone(), dir.clone()).unwrap();
-    assert_eq!(names(&fresh), ["a", "b", "o3", "o4", "o5"]);
-    // The stale entry (3) is gone; 5 is the other writer's last.
-    assert_eq!(entries(&*inner, &dir), [5]);
+    assert_eq!(names(&fresh).len(), 2 + n as usize);
+    assert!(!names(&fresh).contains(&"c".to_string()));
+    // The stale entry (3) is gone; the entries within `LAG` of the tail
+    // stay.
+    let head = 2 + n as Id;
+    assert_eq!(
+        entries(&*inner, &dir),
+        (head - LAG..=head).collect::<Vec<_>>()
+    );
 }
 
 /// A writer whose position was taken (by another, or by its own put whose
-/// response was lost), and whose read back finds it gone because a move
-/// of the tail folded it meanwhile, can't tell which: if the table doesn't
-/// show its change, it's uncertain.
+/// response was lost), and whose read back finds another entry there
+/// (the move kept it, within `LAG` of the tail): it tries again.
 #[test]
-fn taken_position_moved_away() {
+fn taken_position_moved_within_lag() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
     let dir = Uri::parse("/j").unwrap();
     let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
@@ -1024,10 +1056,32 @@ fn taken_position_moved_away() {
         )))
     });
     let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("c", 9)).unwrap();
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(names(&fresh), ["a", "c", "o2", "o3"]);
+}
+
+/// The same, with the read back finding it gone because a move more than
+/// `LAG` past it deleted it: the writer can't tell whose it was, and the
+/// table doesn't show its change: uncertain.
+#[test]
+fn taken_position_moved_away() {
+    let n = LAG as u8 + 2;
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let engine = racing(&inner, "/j/2.bsup", move |e| {
+        insert_and_move(e, 2, n);
+        Some(Err(storage::faulty::exists(
+            &Uri::parse("/j/2.bsup").unwrap(),
+        )))
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
     let e = store.insert(branch("c", 9)).unwrap_err();
     assert_eq!(e.to_string(), format!("/j/2.bsup: {FOLDED}"));
     let fresh = Store::<Config>::open(inner, dir).unwrap();
-    assert_eq!(names(&fresh), ["a", "o2", "o3"]);
+    assert_eq!(names(&fresh).len(), 1 + n as usize);
 }
 
 /// A store that loaded at `HEAD` 5 sees the journal move on (entries to
@@ -1120,7 +1174,9 @@ fn insert_folded_after_landing() {
     assert_eq!(names(&fresh), ["a", "b", "c", "o4"]);
 }
 
-/// The same for a delete (it used to fail with "no such key").
+/// The same for a delete (it used to fail with "no such key"): `TAIL` is
+/// within `LAG` of the entry, so the put's success says it committed,
+/// though the table can't show a delete.
 #[test]
 fn delete_folded_after_landing() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
@@ -1248,9 +1304,9 @@ fn older_head_write_doesnt_hide_newer() {
 }
 
 /// A's delete of "a" lands and a move folds it in; B then inserts a new
-/// "a".  A can't tell its delete from one that never happened (the table
-/// has an "a"): it's uncertain, and B's "a" stays (a retry would delete
-/// it).
+/// "a".  The table can't show A's delete, but `TAIL` is within `LAG` of
+/// A's entry, so A knows it committed and doesn't retry: B's "a" stays (a
+/// retry would delete it).
 #[test]
 fn folded_delete_then_insert_keeps_the_insert() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
@@ -1264,14 +1320,14 @@ fn folded_delete_then_insert_keeps_the_insert() {
         Ok(())
     });
     let a = Store::<Config>::open(engine, dir.clone()).unwrap();
-    let e = a.delete("a", None).unwrap_err();
-    assert_eq!(e.to_string(), format!("/j/2.bsup: {FOLDED}"));
+    a.delete("a", None).unwrap();
     let fresh = Store::<Config>::open(inner, dir).unwrap();
     assert_eq!(fresh.lookup("a").unwrap().commit, Uuid([7; 16]));
 }
 
 /// A's insert of "c" lands and a move folds it in; B then deletes "c".
-/// A is uncertain, and "c" stays deleted (a retry would insert it again).
+/// A knows it committed (`TAIL` is within `LAG` of its entry), and "c"
+/// stays deleted (a retry would insert it again).
 #[test]
 fn folded_insert_then_delete_keeps_the_delete() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
@@ -1285,8 +1341,7 @@ fn folded_insert_then_delete_keeps_the_delete() {
         Ok(())
     });
     let a = Store::<Config>::open(engine, dir.clone()).unwrap();
-    let e = a.insert(branch("c", 3)).unwrap_err();
-    assert_eq!(e.to_string(), format!("/j/2.bsup: {FOLDED}"));
+    a.insert(branch("c", 3)).unwrap();
     let fresh = Store::<Config>::open(inner, dir).unwrap();
     assert_eq!(names(&fresh), ["a"]);
 }
@@ -1302,5 +1357,181 @@ fn position_below_tail_isnt_written() {
     insert_and_move(&inner, 2, 3);
     let e = store.journal().commit_at(1, b"late").unwrap_err();
     assert!(e.is_exists(), "{e}");
-    assert!(!entries(&*inner, &dir).contains(&2));
+    assert_ne!(store.journal().load(2).unwrap(), b"late");
+}
+
+/// Two moves of the tail at once: the second read the journal's bounds
+/// before the first, which moved further, took the tail lock; the old
+/// entries were still there (the first kept them, within `LAG`, and its
+/// deletes failed), so the second could read them.  It reads the bounds
+/// again under the lock, so `TAIL` never goes back.
+#[test]
+fn moves_never_take_the_tail_back() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    for i in 1..=6 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    let first: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).failing_deletes(|u| {
+            // The entries' and the base's deletes, whose errors a move
+            // ignores.
+            let name = u.to_string().rsplit('/').next().unwrap().to_string();
+            (name.starts_with(|c: char| c.is_ascii_digit()) || name.starts_with("base"))
+                .then(|| Error::other("connection reset by peer"))
+        }),
+    );
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let second: Arc<dyn Engine> = Arc::new(storage::faulty::Faulty::new(
+        inner.clone(),
+        move |_, uri, _| {
+            if uri.to_string() == "/j/TAIL.lock"
+                && once.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let mover =
+                    Store::<Config>::open(first.clone(), Uri::parse("/j").unwrap()).unwrap();
+                mover.move_tail(5).unwrap();
+            }
+            None
+        },
+    ));
+    let late = Store::<Config>::open(second, dir.clone()).unwrap();
+    let _ = late.move_tail(3);
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(fresh.journal().read_tail().unwrap().0, 5);
+    assert_eq!(names(&fresh), ["b1", "b2", "b3", "b4", "b5", "b6"]);
+}
+
+/// A commit's entry lands at 3, then other writers commit `n` entries and
+/// move the tail to the head, 3 + `n`.  The delete it commits can't be
+/// shown by the table, so only the rule tells: with `TAIL` at most 3 +
+/// `LAG`, no entry was at 3 before (one is deleted only once `TAIL` is
+/// more than `LAG` past it), so this one was folded in: committed.  One
+/// more and it's uncertain.
+#[test]
+fn committed_while_tail_within_lag() {
+    for (n, committed) in [(LAG as u8, true), (LAG as u8 + 1, false)] {
+        let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let dir = Uri::parse("/j").unwrap();
+        let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+        store.insert(branch("a", 1)).unwrap();
+        store.insert(branch("b", 2)).unwrap();
+        let engine = landing_then(&inner, "/j/3.bsup", move |e, _, _| {
+            insert_and_move(e, 4, n);
+            Ok(())
+        });
+        let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+        let r = store.delete("a", None);
+        assert_eq!(store.journal().read_tail().unwrap().0, 3 + n as Id);
+        if committed {
+            r.unwrap();
+        } else {
+            assert_eq!(r.unwrap_err().to_string(), format!("/j/3.bsup: {FOLDED}"));
+        }
+        // Committed either way: the move read the entry.
+        let fresh = Store::<Config>::open(inner, dir).unwrap();
+        assert!(fresh.lookup("a").is_err());
+    }
+}
+
+/// Entries are deleted only once the tail is more than `LAG` past them,
+/// and only after `TAIL` is written: a move whose write of `TAIL` fails
+/// deletes nothing, and no deleter can remove an entry within `LAG` of
+/// the tail.
+#[test]
+fn entries_deleted_only_lag_below_tail() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    let n = 2 * LAG + 10;
+    for i in 0..n {
+        store.insert(branch(&format!("b{i}"), i as u8)).unwrap();
+    }
+    let all = (1..=n).collect::<Vec<_>>();
+    // Within `LAG` of the new tail: nothing deleted.
+    store.move_tail(LAG).unwrap();
+    assert_eq!(entries(&*inner, &dir), all);
+    // To `LAG` + 30: the entries below 30 go.
+    store.move_tail(LAG + 30).unwrap();
+    assert_eq!(entries(&*inner, &dir), all[29..]);
+    // A move whose `TAIL` write fails deletes nothing.
+    let failing: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).failing_writes(|u| {
+            (u.to_string() == "/j/TAIL").then(|| Error::other("connection reset by peer"))
+        }),
+    );
+    let mover = Store::<Config>::open(failing, dir.clone()).unwrap();
+    mover.move_tail(n).unwrap_err();
+    assert_eq!(store.journal().read_tail().unwrap().0, LAG + 30);
+    assert_eq!(entries(&*inner, &dir), all[29..]);
+    // The deleter refuses positions within `LAG` of the tail.
+    assert_eq!(
+        store.journal().delete_entries(30..=n).unwrap(),
+        Vec::<Id>::new()
+    );
+    assert_eq!(entries(&*inner, &dir), all[29..]);
+    // The table is whole throughout.
+    let fresh = Store::<Config>::open(inner.clone(), dir.clone()).unwrap();
+    assert_eq!(fresh.all().unwrap().len(), n as usize);
+    store.move_tail(n).unwrap();
+    assert_eq!(entries(&*inner, &dir), all[(n - LAG - 1) as usize..]);
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(fresh.all().unwrap().len(), n as usize);
+}
+
+/// A snapshot older than the base isn't used, though the entries after
+/// it are there (a move keeps those within `LAG` of the tail): the file
+/// at a position a move deleted may be a stale write, never committed.
+#[test]
+fn snapshot_below_base_unused() {
+    let (engine, store) = mock_store();
+    for i in 0..3 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    // A stale write at 2 where a Go move deleted the entry.
+    engine.delete(&store.journal().uri(2)).unwrap();
+    let stale = Action::encode_entry(&[Action::Add(branch("stale", 9))]).unwrap();
+    engine
+        .put_if_not_exists(&store.journal().uri(2), &stale)
+        .unwrap();
+    // A snapshot as of 1 (here, of an empty table) that a reader wrote
+    // while the tail moved.
+    let snap = Uri::parse("/j/snap.bsup").unwrap();
+    let vals = vec![superdb::Value::Uint64(1)];
+    storage::put(&*engine, &snap, &to_bsup(&vals).unwrap()).unwrap();
+    let fresh = Store::<Config>::open(engine, Uri::parse("/j").unwrap()).unwrap();
+    assert_eq!(names(&fresh), ["b0", "b1", "b2"]);
+}
+
+/// A commit whose entry the tail passed by more than `LAG`, and whose
+/// reload to check the table fails, stays uncertain: the reload's error
+/// isn't returned for the commit's (a caller would take it as definite).
+#[test]
+fn folded_reload_failure_is_uncertain() {
+    let n = LAG as u8 + 1;
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let arm = failing.clone();
+    let landing = landing_then(&inner, "/j/3.bsup", move |e, _, _| {
+        insert_and_move(e, 4, n);
+        arm.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let engine: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(landing, |_, _, _| None).failing_gets(move |_, uri| {
+            (uri.to_string() == "/j/HEAD"
+                && failing.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| Error::other("connection reset by peer"))
+        }),
+    );
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    let e = store.insert(branch("c", 3)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    assert_eq!(e.to_string(), format!("/j/3.bsup: {FOLDED}"));
 }

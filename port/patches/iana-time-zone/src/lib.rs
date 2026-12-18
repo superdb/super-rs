@@ -19,7 +19,9 @@ pub enum GetTimezoneError {
 impl fmt::Display for GetTimezoneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GetTimezoneError::FailedParsingString => f.write_str("GetTimezoneError::FailedParsingString"),
+            GetTimezoneError::FailedParsingString => {
+                f.write_str("GetTimezoneError::FailedParsingString")
+            }
             GetTimezoneError::IoError(e) => e.fmt(f),
             GetTimezoneError::OsError => f.write_str("OsError"),
         }
@@ -47,9 +49,18 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(zone_name("/usr/share/zoneinfo/Europe/Paris").as_deref(), Some("Europe/Paris"));
-        assert_eq!(zone_name("../usr/share/zoneinfo/UTC").as_deref(), Some("UTC"));
-        assert_eq!(zone_name("/var/db/timezone/zoneinfo/America/New_York").as_deref(), Some("America/New_York"));
+        assert_eq!(
+            zone_name("/usr/share/zoneinfo/Europe/Paris").as_deref(),
+            Some("Europe/Paris")
+        );
+        assert_eq!(
+            zone_name("../usr/share/zoneinfo/UTC").as_deref(),
+            Some("UTC")
+        );
+        assert_eq!(
+            zone_name("/var/db/timezone/zoneinfo/America/New_York").as_deref(),
+            Some("America/New_York")
+        );
         assert_eq!(zone_name("/usr/share/zoneinfo/"), None);
         assert_eq!(zone_name("/etc/whatever"), None);
     }

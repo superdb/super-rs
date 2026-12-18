@@ -4479,44 +4479,77 @@ differences.
   at once): lost inserts in 5 of 100 runs on Go's design (origin/main,
   macOS), 51 (macOS) and 87 (Linux) of 100 with 788ac87's probe cache,
   none after.
-- Why: a move writes `TAIL` before it deletes entries.  Rust reads
-  `TAIL` before the put: a position the tail has passed is gone, and the
-  writer tries again without writing (this only spares most stale puts
-  the next case).  It reads `TAIL` after the put too: if the tail has
-  passed the entry, a move ran during the put, and the entry either
-  landed where the move had deleted the entries (never read: lost, as
-  above) or committed and was folded into the base by the move (a real
-  commit, which Go reports as one).  The journal can't tell which, and
+- Why: Rust's moves keep the entries within `LAG` (64) of the new tail
+  and delete only those further below; `TAIL` is written before any
+  delete, never goes back (a move reads the journal's bounds again once
+  it holds the tail lock: Go's movers take no lock, and two at once can
+  take it back), and every delete of an entry goes through one function
+  (`Queue::delete_entries`) that reads `TAIL` and deletes only below
+  `TAIL - LAG`.  So a writer whose put-if-not-exists at `p` succeeded,
+  and that reads `TAIL` at most `p + LAG` after it, knows no entry was
+  ever at `p` before its own: a move that passed `p` read its entry (a
+  move fails on a missing entry, Rust's and Go's) and folded it in, so
+  the change committed, whether the table still shows it or not.  A
+  stale put finds the position taken (the entry is kept) and retries.
+  `TAIL` more than `LAG` past `p` takes `LAG` + 1 other commits during
+  the put (a move never takes the tail past the head); then the entry
+  either landed where a move had deleted the entries (lost, as above)
+  or committed and was folded in.  The journal can't tell which, and
   can't record which without a format Go reads (entries and the base
-  are a BSUP stream of Go's types), so the entry's store tells by its
-  table: if it shows the change (each key set holds this commit's
-  entry, which is unique; each key deleted is gone), the change
-  committed.  If it doesn't, the change may never have counted, or may
-  have and been changed since by another writer (a folded delete of
-  "a" then another writer's insert of "a"): the commit fails as
-  uncertain, "commit outcome unknown: the journal's history was moved
-  while it was written, so the change may or may not have been made;
-  check the table before trying again", and isn't retried, since a
-  retry could undo the other writer's change or apply this one twice.
-  The same goes for an entry that was taken (by another writer, or by
-  this one's put whose response was lost) and is gone with the tail
-  past it.  A branch move that's uncertain is checked by the branch's
-  history (`Branch::landed`): in it, it committed; otherwise the load
-  fails as uncertain and keeps its objects.  The entry below the tail
-  is deleted: no reader (Rust's or Go's) reads below `TAIL`, and a
-  later move reads from `TAIL` and ignores failed deletes, as Go's
-  does.  Two reads more per commit.  Stress
-  (`store_inserts_while_tail_moves`, two runs at once): see the
-  hand-over note for the rate of uncertain inserts.
+  are a BSUP stream of Go's types), so the store tells by its table: if
+  each key set holds this commit's entry (which is unique), it
+  committed.  A delete can't be shown (another writer's delete or
+  rename of the key leaves it gone too), and a failed reload shows
+  nothing: the commit fails as uncertain, "commit outcome unknown: the
+  journal's history was moved while it was written, so the change may
+  or may not have been made; check the table before trying again", and
+  isn't retried, since a retry could undo another writer's change or
+  apply this one twice.  The same goes for an entry that was taken (by
+  another writer, or by this one's put whose response was lost) and is
+  gone (so the tail is more than `LAG` past it).  Such an entry is
+  deleted: it's more than `LAG` below the tail, where nothing reads.
+  Rust reads `TAIL` before the put too: a position the tail has passed
+  is taken for good, and the writer tries again without writing.  A
+  snapshot older than the base isn't used: a stale write can leave a
+  file below the tail that isn't the journal's.
+  A branch move that's uncertain is checked by the branch's history
+  (`Branch::landed`): in it, it committed; otherwise the load fails as
+  uncertain and keeps its objects.  Storage is removed after a journal
+  outcome only when it's definite: a table's after its drop committed
+  and the journal definitely hasn't its ID (a rename keeps it), a new
+  table's after its add definitely failed and the journal definitely
+  hasn't it, a commit's objects when the branch's history definitely
+  hasn't the commit (a history that can't be read makes the commit
+  uncertain).
+  With Go's movers in the same lake (a Go `vacate` while Rust writes),
+  the rule doesn't hold: Go deletes the entries at once, so a stale
+  Rust put can land where Go deleted them and, with `TAIL` within
+  `LAG`, be reported committed and lost.  That's what every Go commit
+  does under a Go move, so a mixed lake is no worse than Go alone.  Go
+  movers also leave the entries Rust kept within `LAG` of the old tail
+  in place for good (they delete from their own tail up): garbage,
+  never read, at most `LAG` files per Go move after a Rust one.
+  Two reads more per commit (`TAIL` before and after the put).  Stress
+  (`store_inserts_while_tail_moves`, 800 runs two at a time, Linux):
+  see the hand-over note for the counts.
 - Where: `crates/superdb-db/src/journal/queue.rs` (`commit_after`,
   `put_entry`), `crates/superdb-db/src/journal/store.rs`
-  (`commit_canceling`, `applied`); tests `journal::tests::{
+  (`commit_canceling`, `applied`, `move_tail`, `try_load`),
+  `crates/superdb-db/src/root.rs` (`create_table`, `remove_table`),
+  `crates/superdb-db/src/branch.rs` (`commit_loop`); tests
+  `journal::tests::{committed_while_tail_within_lag,
+  entries_deleted_only_lag_below_tail, moves_never_take_the_tail_back,
+  snapshot_below_base_unused, folded_reload_failure_is_uncertain,
+  commit_below_tail_within_lag, taken_position_moved_within_lag,
   commit_below_tail, taken_position_moved_away,
   position_below_tail_isnt_written, insert_folded_after_landing,
   delete_folded_after_landing, retried_put_below_tail_applies_once,
   folded_delete_then_insert_keeps_the_insert,
   folded_insert_then_delete_keeps_the_delete,
-  store_inserts_while_tail_moves}`; Go's `db/journal/queue.go`.
+  store_inserts_while_tail_moves}`, `write_tests::{
+  drop_that_never_happened_keeps_renamed_table,
+  folded_create_with_failed_reads_keeps_storage,
+  unknown_history_keeps_load_objects}`; Go's `db/journal/queue.go`.
 
 ## db: a journal entry whose write outcome was lost, or whose HEAD wasn't written
 
@@ -4553,8 +4586,8 @@ differences.
   - A read back that fails, or finds the entry gone while the tail
     hasn't passed it, leaves the outcome unknown: the error says
     "write outcome unknown", and nothing is undone.  (Gone with the
-    tail past it, a move folded the entry into the base: it's taken
-    as another writer's, and the writer retries.)  A load, delete or
+    tail more than `LAG` past it, a move deleted it, whoever's it was:
+    the outcome is checked by the table, as below.)  A load, delete or
     compact then checks whether its commit is in its branch's history
     since its parent (another writer may already have committed past
     it; the walk reads only the commits made since): if so, it

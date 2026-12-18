@@ -1163,3 +1163,143 @@ fn cancel_after_folded_branch_move() {
     let table = root.open_table(root.table_id("t").unwrap()).unwrap();
     assert_eq!(values(&table, "main"), ["{x:1}"]);
 }
+
+/// A drops t; just before A's put, B renames t to u, commits `more`
+/// entries and moves the tables journal's tail to its head.  Within
+/// `LAG` of the tail, A's put finds its position taken and the drop
+/// fails: t's gone.  Further, the move deleted A's position, A's entry
+/// lands where no reader looks, and the drop is uncertain (t's name is
+/// gone either way).  Either way, u's storage stays.
+#[test]
+fn drop_that_never_happened_keeps_renamed_table() {
+    use crate::journal::LAG;
+    for (more, kind) in [
+        (3, ErrorKind::TableNotFound),
+        (LAG as usize + 2, ErrorKind::Uncertain),
+    ] {
+        let mock = MockEngine::new();
+        let other = mock.clone();
+        let once = std::sync::atomic::AtomicBool::new(true);
+        let engine: Arc<dyn Engine> = Arc::new(crate::storage::faulty::Faulty::new(
+            Arc::new(mock.clone()),
+            move |_, uri, _| {
+                if uri.to_string() == "/lake/tables/2.bsup"
+                    && once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let b =
+                        Root::open(Arc::new(other.clone()), Uri::parse("/lake").unwrap()).unwrap();
+                    let id = b.table_id("t").unwrap();
+                    b.rename_table(id, "u").unwrap();
+                    for i in 0..more {
+                        let name = if i % 2 == 0 { "v" } else { "u" };
+                        b.rename_table(id, name).unwrap();
+                    }
+                    if more % 2 == 1 {
+                        b.rename_table(id, "u").unwrap();
+                    }
+                    let head = b.tables().journal().journal().read_head().unwrap();
+                    b.tables().journal().move_tail(head).unwrap();
+                }
+                None
+            },
+        ));
+        let a = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+        let id = create(&a, key(Which::Asc, &["x"]), 10).id();
+        let e = a.remove_table(id).unwrap_err();
+        assert_eq!(e.kind(), kind, "{e}");
+        let b = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+        let u = b.open_table(b.table_id("u").unwrap()).unwrap();
+        assert_eq!(values(&u, "main"), Vec::<String>::new());
+    }
+}
+
+/// A create whose tables entry lands, after which another writer commits
+/// more than `LAG` entries and moves the tail past it (so the create
+/// can't tell it committed), and whose next reads of the tables journal
+/// fail, doesn't remove the table's storage: it's uncertain, and the
+/// table is in the journal and opens.
+#[test]
+fn folded_create_with_failed_reads_keeps_storage() {
+    use crate::journal::LAG;
+    let mock = MockEngine::new();
+    let other = mock.clone();
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let failing = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let arm = failing.clone();
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::new(Arc::new(mock.clone()), move |e, uri, data| {
+            (uri.to_string() == "/lake/tables/1.bsup"
+                && once.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| {
+                e.put_if_not_exists(uri, data)?;
+                let b = Root::open(Arc::new(other.clone()), Uri::parse("/lake").unwrap()).unwrap();
+                let x = b
+                    .create_table("x", key(Which::Asc, &["x"]), 10, 2, None, false)
+                    .unwrap()
+                    .id();
+                for i in 0..=LAG {
+                    b.rename_table(x, if i % 2 == 0 { "y" } else { "x" })
+                        .unwrap();
+                }
+                let head = b.tables().journal().journal().read_head().unwrap();
+                b.tables().journal().move_tail(head).unwrap();
+                arm.store(2, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        })
+        .failing_gets(move |_, uri| {
+            (uri.to_string() == "/lake/tables/HEAD"
+                && failing
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_ok())
+            .then(|| crate::Error::other("connection reset by peer"))
+        }),
+    );
+    let a = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let Err(e) = a.create_table("t", key(Which::Asc, &["x"]), 10, 2, None, false) else {
+        panic!("created");
+    };
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    let b = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let t = b.open_table(b.table_id("t").unwrap()).unwrap();
+    assert_eq!(values(&t, "main"), Vec::<String>::new());
+}
+
+/// A load whose branch move fails (here, reading the branches journal
+/// fails once its commit object is written) and whose check of the
+/// branch's history fails too can't tell whether it committed: it's
+/// uncertain and keeps its data objects (it used to remove them on the
+/// move's error).
+#[test]
+fn unknown_history_keeps_load_objects() {
+    let mock = MockEngine::new();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let arm = failing.clone();
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::new(Arc::new(mock.clone()), |_, _, _| None)
+            .failing_writes(move |uri| {
+                if uri.to_string().contains("/commits/") {
+                    arm.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                None
+            })
+            .failing_gets(move |_, uri| {
+                (failing.load(std::sync::atomic::Ordering::SeqCst)
+                    && uri.to_string().contains("/branches/"))
+                .then(|| crate::Error::other("connection reset by peer"))
+            }),
+    );
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    let e = branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    assert_eq!(data_files(&mock), 1);
+}
