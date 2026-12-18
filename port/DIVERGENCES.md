@@ -4409,6 +4409,41 @@ differences.
   gives the field the flattened union type and reads its values.
 - Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`field`).
 
+## Arrow writer: an option member of a nullable union (Go bug, fixed in Rust)
+
+- What: Go's `nullableUnion` skips option members, so a union of one
+  type, nulls and options (`int64|option(int64)`, `bool|option(string)|
+  missing`, as `fuse` makes from `{x:1}` and `{x?:2}`) is written as a
+  nullable field of the one type.  Go then writes each option value
+  with that type's builder: `some(2)` in an int64 column is 131200,
+  `none` is -128 or `true`, and an option of a string, float or record
+  panics the writer (`unexpected type for StringBuilder:
+  option(int64)`, an index out of range, a nil dereference), for Arrow
+  and Parquet alike.
+  - Rust writes an option of the one type as its values: `some(2)` is 2
+    and `none` is null.  The schema is Go's.
+  - A union with an option of another type (`bool|option(string)`) is
+    no nullable union in Rust: it's written as a dense union, as other
+    unions are (`x:bool|string` read back), so Parquet fails with Go's
+    error for unions (`parquetio: unsupported type: not implemented:
+    support for DENSE_UNION`) where Go panics or writes garbage.
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`nullable_union`,
+  `build_field`); Go's `sio/arrowio/writer.go` (`nullableUnion`,
+  `buildArrowValue`).  `crates/super/tests/arrow_fused.rs` counts these
+  cases and checks that Rust's files read the same in Go and Rust.
+
+## Arrow reader: a union child that's a union panics in Go (Go bug, fixed in Rust)
+
+- What: Go and Rust write an option of a union inside a union
+  (`missing|option(int64|string)`, from `fuse` of `{a?:1}`, `{a?:"s"}`
+  and `{}`) as a dense union with a child that's a dense union.  Go's
+  reader panics on it (`MustLookupTypeUnion` of a union in a union),
+  on its own files as on Rust's.  Rust reads the child's members as
+  members of the outer union (`a:1::(int64|string|null)`).
+- Where: `crates/superdb-sio/src/arrowio/types.rs` (`data_type`),
+  `tovec.rs` (`union`, `ChildSlots`); Go's `sio/arrowio/reader.go`
+  (`newUnionType`).
+
 ## Parquet reader: an empty fixed-size binary array panics in Go (Go bug, fixed in Rust)
 
 - What: Go's Parquet reader builds a fixed-size binary vector from

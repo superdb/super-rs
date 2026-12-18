@@ -11,6 +11,7 @@ use superdb::{Context, Type, Value};
 use superdb_vector::{self as vector, Any};
 
 use super::fromvec::{arrow_data_type, build_field, is_recursive};
+use super::gather::{Pick, gather};
 use crate::Error;
 
 /// Go's `recordBatchSize`: the values in each record batch but the last.
@@ -174,8 +175,15 @@ impl<'w, W: Write + Send + 'w> Writer<'w, W> {
         if parts.len() == 1 {
             return parts.pop().unwrap();
         }
+        // Not arrow-rs's concat, which checks nulls gather doesn't (see
+        // gather.rs).
         let refs: Vec<&dyn Array> = parts.iter().map(|a| a.as_ref()).collect();
-        arrow_select::concat::concat(&refs).expect("concat")
+        let picks: Vec<Pick> = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(s, a)| (0..a.len()).map(move |i| Some((s, i))))
+            .collect();
+        gather(parts[0].data_type(), &refs, &picks)
     }
 }
 

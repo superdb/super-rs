@@ -14,7 +14,7 @@ use arrow_array::types::*;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, GenericBinaryArray,
     GenericListArray, GenericStringArray, MapArray, NullArray, PrimitiveArray, StructArray,
-    UInt32Array, UnionArray, new_null_array,
+    UnionArray, new_null_array,
 };
 use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields};
@@ -22,6 +22,7 @@ use superdb::Type;
 use superdb_vector::types::{OPTION_SOME_TAG, TypeView, view};
 use superdb_vector::{self as vector, Any};
 
+use super::gather::{Pick, gather};
 use super::types::{
     day_time_interval_fields, decimal128_fields, month_day_nano_interval_fields, multiplier,
 };
@@ -50,7 +51,25 @@ pub(crate) fn nullable_union(typ: &Type) -> Option<usize> {
     if which.is_none() && !u.iter().any(|t| t.is_option_type()) {
         which = Some(0);
     }
+    // Go writes a value of an option member as one of the member it
+    // picked, which is garbage or a panic (port/DIVERGENCES.md).  Here an
+    // option of the member picked holds its values; a union with an
+    // option of another type is no nullable union.
+    if let Some(k) = which
+        && u.iter()
+            .any(|t| option_inner(t).is_some_and(|inner| *inner != u[k]))
+    {
+        return None;
+    }
     which
+}
+
+/// The type of the values of an option type.
+fn option_inner(t: &Type) -> Option<&Type> {
+    match view(t.under()) {
+        TypeView::Option(inner) => Some(inner),
+        _ => None,
+    }
 }
 
 fn is_nullish(t: &Type) -> bool {
@@ -262,18 +281,15 @@ pub(crate) fn is_recursive(typ: &Type, seen: &mut Vec<String>) -> bool {
     }
 }
 
-/// The indices of `take` for values with a null where `slot` is `None`.
-/// A null's index is out of range, so `take` puts a zero beneath it, as
-/// arrow-go's builders do.
+/// The values of `arr` at `index`, with a null where a slot is `None`.
 fn take_nullable(arr: &ArrayRef, index: Vec<Option<u32>>) -> ArrayRef {
-    let values: Vec<u32> = index.iter().map(|i| i.unwrap_or(u32::MAX)).collect();
-    let nulls: Vec<bool> = index.iter().map(|i| i.is_some()).collect();
-    let index = UInt32Array::new(values.into(), Some(nulls.into()));
-    arrow_select::take::take(arr, &index, None).expect("take")
+    let picks: Vec<Pick> = index.iter().map(|i| i.map(|i| (0, i as usize))).collect();
+    gather(arr.data_type(), &[arr.as_ref()], &picks)
 }
 
 fn take(arr: &ArrayRef, index: Vec<u32>) -> ArrayRef {
-    arrow_select::take::take(arr, &UInt32Array::from(index), None).expect("take")
+    let picks: Vec<Pick> = index.iter().map(|&i| Some((0, i as usize))).collect();
+    gather(arr.data_type(), &[arr.as_ref()], &picks)
 }
 
 /// The array of the values of `vec`, of type `typ`, for field `f` (Go's
@@ -332,20 +348,35 @@ pub(crate) fn build_field(f: &Field, typ: &Type, vec: &Any) -> ArrayRef {
             Any::Union(u) => u.clone(),
             v => panic!("union vector: {}", vector::format(v)),
         };
-        let k = u.type_tags().iter().position(|&t| t == which);
-        let Some(k) = k else {
+        // The union vector's vectors that hold values: that of the member
+        // picked and those of options of it.
+        let ks: Vec<usize> = u
+            .type_tags()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &t)| t == which || option_inner(&members[t]).is_some())
+            .map(|(k, _)| k)
+            .collect();
+        if ks.is_empty() {
             return new_null_array(f.data_type(), len);
-        };
-        let arr = build_field(f, &members[which], &u.values()[k]);
+        }
+        let arrays: Vec<ArrayRef> = ks
+            .iter()
+            .map(|&k| build_field(f, &members[u.type_tags()[k]], &u.values()[k]))
+            .collect();
+        let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
         let dynamic = u.dynamic();
         let forward = dynamic.forward_tag_map();
-        let index = dynamic
+        let picks: Vec<Pick> = dynamic
             .tags
             .iter()
             .enumerate()
-            .map(|(i, &t)| (t as usize == k).then_some(forward[i]))
+            .map(|(i, &t)| {
+                let src = ks.iter().position(|&k| k == t as usize)?;
+                Some((src, forward[i] as usize))
+            })
             .collect();
-        return take_nullable(&arr, index);
+        return gather(f.data_type(), &refs, &picks);
     }
     build_value(f, typ, vector::under(vec))
 }
@@ -687,6 +718,7 @@ fn build_union(ufields: &UnionFields, typ: &Type, vec: &Any) -> ArrayRef {
         .iter()
         .enumerate()
         .map(|(code, f)| {
+            // The vectors of the types with this code, and their picks.
             let ks: Vec<usize> = (0..arrays.len())
                 .filter(|&k| mapping[member_of[k]] == code)
                 .collect();
@@ -694,21 +726,27 @@ fn build_union(ufields: &UnionFields, typ: &Type, vec: &Any) -> ArrayRef {
                 [] => new_null_array(f.data_type(), 0),
                 [k] => arrays[*k].clone(),
                 _ => {
-                    let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
-                    arrow_select::interleave::interleave(&refs, &picks[code]).expect("interleave")
+                    let refs: Vec<&dyn Array> = ks.iter().map(|&k| arrays[k].as_ref()).collect();
+                    let picks: Vec<Pick> = picks[code]
+                        .iter()
+                        .map(|&(k, slot)| Some((ks.iter().position(|&j| j == k).unwrap(), slot)))
+                        .collect();
+                    gather(f.data_type(), &refs, &picks)
                 }
             }
         })
         .collect();
-    Arc::new(
-        UnionArray::try_new(
+    // SAFETY: each type ID is a code of `ufields`, and each offset indexes
+    // that code's child.  Only the check of nulls in a field that isn't
+    // nullable is skipped (see gather.rs).
+    Arc::new(unsafe {
+        UnionArray::new_unchecked(
             ufields.clone(),
             type_ids.into(),
             Some(offsets.into()),
             children,
         )
-        .expect("union array"),
-    )
+    })
 }
 
 /// The string Go writes for a value of an IP, net, type, enum or error

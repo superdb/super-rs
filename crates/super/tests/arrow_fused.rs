@@ -1,0 +1,558 @@
+//! The Arrow IPC stream (`-f arrows`) and Parquet (`-f parquet`) writers
+//! of the Rust `super` command against Go's, on fused and
+//! super-structured values.
+//!
+//! `crates/superdb-sio/tests/arrowparquet.rs` covers the writers on
+//! values of one type at a time.  This test covers what a query hands
+//! them: random records of many shapes (unions, optional fields, nulls,
+//! nested records and arrays of mixed types) through `fuse` (with and
+//! without `-superfused`) or as they are.  Both binaries write each case
+//! in each format; their errors must match, and a panic is a failure
+//! whatever Go does.  When both write, each binary reads both files (as
+//! BSUP, decoded and defused here) and all four reads must agree.
+//!
+//! It runs `$SUPER` (the pinned Go `super`).  Without `SUPER` it reports
+//! that it skipped and passes.  `ARROW_FUSED_FILTER`, if set, keeps only
+//! the case of that name, and `ARROW_FUSED_DUMP`, a directory, gets the
+//! input of each case run.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+use superdb::{Context, Type, Value};
+use superdb_vector::types::{TypeView, view};
+
+const THREADS: usize = 8;
+
+/// A small deterministic PRNG (xorshift64*), so failures reproduce.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+
+    fn chance(&mut self, pct: usize) -> bool {
+        self.below(100) < pct
+    }
+}
+
+const NAMES: &[&str] = &["a", "b", "c", "x"];
+
+/// A random SUP value.  Shallow values are scalars; deeper ones may be
+/// records, arrays of mixed types, or values of explicit unions.
+fn value(rng: &mut Rng, depth: usize) -> String {
+    let n = if depth == 0 { 9 } else { 14 };
+    match rng.below(n) {
+        0 => rng.pick(&["1", "-5", "100", "0"]).to_string(),
+        1 => rng.pick(&["\"s\"", "\"\"", "\"é\""]).to_string(),
+        2 => rng.pick(&["true", "false"]).to_string(),
+        3 => "null".to_string(),
+        4 => rng.pick(&["1.5", "-0.", "1e+100"]).to_string(),
+        5 => rng
+            .pick(&["10.0.0.1", "2020-01-01T00:00:00Z", "1s", "0x0102"])
+            .to_string(),
+        6 => rng
+            .pick(&["7::uint8", "3::int32", "2::float32"])
+            .to_string(),
+        // Values of explicit unions, nullable or not.
+        7 => rng
+            .pick(&[
+                "1::(int64|string)",
+                "\"u\"::(int64|string)",
+                "null::(int64|null)",
+                "2::(int64|null)",
+                "null::(int64|string|null)",
+                "true::(bool|string|null)",
+            ])
+            .to_string(),
+        8 => rng
+            .pick(&["null::(string|null)", "null::(float64|null)"])
+            .to_string(),
+        9 | 10 => record(rng, depth - 1),
+        11 | 12 => {
+            let e: Vec<String> = (0..rng.below(4)).map(|_| value(rng, depth - 1)).collect();
+            if e.is_empty() {
+                rng.pick(&["[]::[int64]", "[]::[string]"]).to_string()
+            } else {
+                format!("[{}]", e.join(","))
+            }
+        }
+        _ => format!("set[{}]", value(rng, 0)),
+    }
+}
+
+/// A random record: fields from a few names, now and then optional
+/// (present or absent).
+fn record(rng: &mut Rng, depth: usize) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    let mut used = Vec::new();
+    for _ in 0..rng.below(4) {
+        let n = *rng.pick(NAMES);
+        if used.contains(&n) {
+            continue;
+        }
+        used.push(n);
+        if rng.chance(12) {
+            let v = if rng.chance(50) {
+                rng.pick(&["none::int64", "none::string"]).to_string()
+            } else {
+                rng.pick(&["1", "\"o\"", "false"]).to_string()
+            };
+            fields.push(format!("{n}?:{v}"));
+        } else {
+            fields.push(format!("{n}:{}", value(rng, depth)));
+        }
+    }
+    format!("{{{}}}", fields.join(","))
+}
+
+struct Case {
+    name: String,
+    /// The flags before `-f`.
+    flags: Vec<&'static str>,
+    query: &'static str,
+    input: String,
+}
+
+/// 200 random cases (1,500 with SUPER_TEST_SCALE=full).  Most have a
+/// few records; some have enough that the writers split them into
+/// several record batches.
+fn cases() -> Vec<Case> {
+    let mut rng = Rng(0x5eed_f05e_a770_0001);
+    let mut out = Vec::new();
+    for i in 0..superdb_testutil::scaled(200, 1500) {
+        let n = match rng.below(12) {
+            0 => 1100 + rng.below(1000),
+            _ => rng.below(6) + 1,
+        };
+        // Records of a few shapes, repeated, so fusion has work to do.
+        let shapes: Vec<String> = (0..rng.below(4) + 1).map(|_| record(&mut rng, 2)).collect();
+        let mut input = String::new();
+        for _ in 0..n {
+            input.push_str(rng.pick(&shapes));
+            input.push('\n');
+        }
+        let (flags, query) = match rng.below(10) {
+            0..=5 => (vec![], "fuse"),
+            6..=8 => (vec!["-superfused"], "fuse"),
+            _ => (vec![], "pass"),
+        };
+        out.push(Case {
+            name: format!("fused#{i}"),
+            flags,
+            query,
+            input,
+        });
+    }
+    out
+}
+
+struct Run {
+    stdout: Vec<u8>,
+    stderr: String,
+    ok: bool,
+}
+
+fn run(bin: &Path, args: &[&str], stdin: &[u8]) -> Run {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("running super");
+    let mut w = child.stdin.take().unwrap();
+    let input = stdin.to_vec();
+    let feeder = std::thread::spawn(move || {
+        let _ = w.write_all(&input);
+    });
+    let out = child.wait_with_output().unwrap();
+    feeder.join().unwrap();
+    Run {
+        stdout: out.stdout,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        ok: out.status.success(),
+    }
+}
+
+/// The values a binary reads from a file, each as the Debug form of the
+/// defused value, or its error.
+type Read = Result<Vec<String>, String>;
+
+fn read(bin: &Path, path: &Path, format: &str) -> Read {
+    let r = run(
+        bin,
+        &["-i", format, "-f", "bsup", path.to_str().unwrap()],
+        b"",
+    );
+    if !r.ok {
+        return Err(r.stderr);
+    }
+    let sctx = Context::new();
+    let mut rd = superdb::bsup::Reader::with_context(&r.stdout[..], sctx.clone());
+    let mut vals = Vec::new();
+    while let Some(v) = rd.next_value().map_err(|e| format!("decoding BSUP: {e}"))? {
+        vals.push(debug(&sctx, v));
+    }
+    Ok(vals)
+}
+
+fn debug(sctx: &Context, v: Value) -> String {
+    format!("{:?}", v.defuse(sctx).unwrap())
+}
+
+fn panicked(stderr: &str) -> bool {
+    stderr.contains("panicked") || stderr.contains("panic:")
+}
+
+/// A mismatch that's a known Go bug (port/DIVERGENCES.md): Go's Arrow
+/// writer takes a union of one type, options and nulls (`int64|option
+/// (int64)`, `bool|option(string)|missing`) for a nullable field of the
+/// one type, and writes each option's value as a value of that type:
+/// garbage, or a panic.
+const OPTION_IN_NULLABLE_UNION: &str = "Go writes an option member of a nullable union wrong";
+
+/// A known Go bug (port/DIVERGENCES.md): Go's Arrow reader panics on a
+/// nullable union field (`x?:(int64|string)`) and on a union child that's
+/// itself a union (`missing|option(int64|string)`).
+const GO_READER_PANICS: &str = "Go's Arrow reader panics on a nullable or nested union";
+
+/// Whether the values Go's query gives have a union of the kind
+/// [`OPTION_IN_NULLABLE_UNION`] is about.
+fn has_option_in_nullable_union(go: &Path, case: &Case) -> bool {
+    let mut args = case.flags.clone();
+    args.extend(["-f", "bsup", "-c", case.query, "-"]);
+    let r = run(go, &args, case.input.as_bytes());
+    let sctx = Context::new();
+    let mut rd = superdb::bsup::Reader::with_context(&r.stdout[..], sctx.clone());
+    let mut found = false;
+    while let Ok(Some(v)) = rd.next_value() {
+        found |= option_in_nullable_union(&v.typ(&sctx));
+    }
+    found
+}
+
+fn option_in_nullable_union(t: &Type) -> bool {
+    match view(t) {
+        TypeView::Union(members) => {
+            let plain = members
+                .iter()
+                .filter(|m| {
+                    ![Type::NULL, Type::MISSING, Type::NONE].contains(m) && !m.is_option_type()
+                })
+                .count();
+            (plain == 1 && members.iter().any(Type::is_option_type))
+                || members.iter().any(option_in_nullable_union)
+        }
+        TypeView::Record(fields) => fields.iter().any(|f| option_in_nullable_union(&f.ty)),
+        TypeView::Array(t) | TypeView::Set(t) | TypeView::Option(t) | TypeView::Named(_, t) => {
+            option_in_nullable_union(t)
+        }
+        TypeView::Map(k, v) => option_in_nullable_union(k) || option_in_nullable_union(v),
+        _ => false,
+    }
+}
+
+/// The outcome of a case-format: `None` if it passes, else the known Go
+/// bug it is or what's wrong.
+enum Outcome {
+    Pass,
+    Known(&'static str),
+    Fail(String),
+}
+
+fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outcome {
+    let mut args = case.flags.clone();
+    args.extend(["-f", format, "-c", case.query, "-"]);
+    let g = run(go, &args, case.input.as_bytes());
+    let r = run(rust, &args, case.input.as_bytes());
+    if panicked(&r.stderr) {
+        return Outcome::Fail(format!("Rust panics writing:\n{}", r.stderr));
+    }
+    // With the Go bug, only Rust's own consistency is checked: each
+    // file reads the same in both readers (Go's file as Go wrote it).
+    let known = || has_option_in_nullable_union(go, case);
+    let gp = dir.join(format!("{}-go.{format}", case.name));
+    let rp = dir.join(format!("{}-rust.{format}", case.name));
+    let mismatch = match (g.ok, r.ok) {
+        (false, false) => (g.stderr != r.stderr)
+            .then(|| format!("write errors differ\n  go: {}rust: {}", g.stderr, r.stderr)),
+        (false, true) => Some(format!("Go fails to write ({}), Rust writes", g.stderr)),
+        (true, false) => Some(format!("Rust fails to write ({}), Go writes", r.stderr)),
+        (true, true) => None,
+    };
+    if g.ok {
+        std::fs::write(&gp, &g.stdout).unwrap();
+    }
+    if r.ok {
+        std::fs::write(&rp, &r.stdout).unwrap();
+    }
+    let reads = |p: &Path| (read(go, p, format), read(rust, p, format));
+    let go_file = g.ok.then(|| reads(&gp));
+    let rust_file = r.ok.then(|| reads(&rp));
+    let _ = std::fs::remove_file(&gp);
+    let _ = std::fs::remove_file(&rp);
+    for (what, rr) in [
+        ("Rust reading Go's file", go_file.as_ref().map(|(_, r)| r)),
+        (
+            "Rust reading Rust's file",
+            rust_file.as_ref().map(|(_, r)| r),
+        ),
+    ] {
+        if let Some(Err(e)) = rr
+            && panicked(e)
+        {
+            return Outcome::Fail(format!("{what} panics:\n{e}"));
+        }
+    }
+    // Go's reader may panic too (see GO_READER_PANICS).
+    let consistent = |f: &Option<(Read, Read)>| {
+        f.as_ref()
+            .is_none_or(|(g, r)| g == r || (r.is_ok() && g.as_ref().is_err_and(|e| panicked(e))))
+    };
+    if let Some(m) = mismatch {
+        if known() && consistent(&go_file) && consistent(&rust_file) {
+            return Outcome::Known(OPTION_IN_NULLABLE_UNION);
+        }
+        return Outcome::Fail(m);
+    }
+    let (Some((go_go, rust_go)), Some((go_rust, rust_rust))) = (go_file, rust_file) else {
+        return Outcome::Pass;
+    };
+    let go_panics = |r: &Read| r.as_ref().is_err_and(|e| panicked(e));
+    if go_panics(&go_go) || go_panics(&go_rust) {
+        // Go's reader panics on a nullable union field and on a union
+        // child that's a union; Rust's reads must agree (unless Go's
+        // writer is wrong too).
+        if rust_rust.is_ok() && (rust_go == rust_rust || known()) {
+            return Outcome::Known(GO_READER_PANICS);
+        }
+        return Outcome::Fail(format!(
+            "Go's reader panics, and Rust's reads differ\n{}",
+            diff(&rust_go, &rust_rust)
+        ));
+    }
+    for (what, r) in [
+        ("Go reading Rust's file", &go_rust),
+        ("Rust reading Go's file", &rust_go),
+        ("Rust reading Rust's file", &rust_rust),
+    ] {
+        if *r != go_go {
+            if known() && go_rust == rust_rust && go_go == rust_go {
+                return Outcome::Known(OPTION_IN_NULLABLE_UNION);
+            }
+            return Outcome::Fail(format!(
+                "{what} differs from Go reading Go's file\n{}",
+                diff(&go_go, r)
+            ));
+        }
+    }
+    Outcome::Pass
+}
+
+fn diff(go: &Read, other: &Read) -> String {
+    match (go, other) {
+        (Ok(g), Ok(o)) => {
+            let i = g
+                .iter()
+                .zip(o)
+                .position(|(a, b)| a != b)
+                .unwrap_or(g.len().min(o.len()));
+            format!(
+                "  go #{i} ({} values): {}\nother #{i} ({} values): {}",
+                g.len(),
+                g.get(i).map_or("<none>", |s| s.as_str()),
+                o.len(),
+                o.get(i).map_or("<none>", |s| s.as_str())
+            )
+        }
+        _ => format!(
+            "  go: {:?}\nother: {:?}",
+            go.as_ref().err(),
+            other.as_ref().err()
+        ),
+    }
+}
+
+fn parallel<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    let next = Mutex::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                loop {
+                    let i = {
+                        let mut next = next.lock().unwrap();
+                        *next += 1;
+                        *next - 1
+                    };
+                    let Some(item) = items.get(i) else { break };
+                    f(item);
+                }
+            });
+        }
+    });
+}
+
+fn shorten(input: &str) -> String {
+    let lines: Vec<&str> = input.lines().collect();
+    let mut s = lines.iter().take(6).copied().collect::<Vec<_>>().join("\n");
+    if lines.len() > 6 {
+        s.push_str(&format!("\n... ({} records)", lines.len()));
+    }
+    s
+}
+
+#[test]
+fn arrow_parquet_fused_match_go() {
+    let Some(go) = std::env::var_os("SUPER").map(PathBuf::from) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED arrow_fused::arrow_parquet_fused_match_go: SUPER is not set"
+        );
+        return;
+    };
+    let rust = PathBuf::from(env!("CARGO_BIN_EXE_super"));
+    let filter = std::env::var("ARROW_FUSED_FILTER").unwrap_or_default();
+    let dir = tempfile::tempdir().unwrap();
+    let cases: Vec<Case> = cases()
+        .into_iter()
+        .filter(|c| filter.is_empty() || c.name == filter)
+        .collect();
+    if let Some(dump) = std::env::var_os("ARROW_FUSED_DUMP") {
+        // The cases' inputs, for reproducing a failure by hand.
+        for c in &cases {
+            std::fs::write(Path::new(&dump).join(format!("{}.sup", c.name)), &c.input).unwrap();
+        }
+    }
+    let work: Vec<(&Case, &str)> = cases
+        .iter()
+        .flat_map(|c| [(c, "arrows"), (c, "parquet")])
+        .collect();
+    let failures = Mutex::new(Vec::new());
+    let known = Mutex::new(std::collections::BTreeMap::<&str, usize>::new());
+    parallel(&work, |(case, format)| {
+        match check(&go, &rust, dir.path(), case, format) {
+            Outcome::Pass => {}
+            Outcome::Known(k) => *known.lock().unwrap().entry(k).or_default() += 1,
+            Outcome::Fail(f) => failures.lock().unwrap().push(format!(
+                "{} {} -f {format} -c {}: {f}\ninput:\n{}",
+                case.name,
+                case.flags.join(" "),
+                case.query,
+                shorten(&case.input)
+            )),
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    let known = known.into_inner().unwrap();
+    let _ = writeln!(
+        std::io::stderr(),
+        "arrow_fused: {} case-formats, {} known Go bugs {:?}, {} mismatches",
+        work.len(),
+        known.values().sum::<usize>(),
+        known,
+        failures.len()
+    );
+    if !failures.is_empty() {
+        for f in failures.iter().take(20) {
+            let _ = writeln!(std::io::stderr(), "{f}\n");
+        }
+        panic!("{} mismatches", failures.len());
+    }
+}
+
+/// Fused values Rust writes as Arrow and reads back, each line the input
+/// and the values read (SUP), with no Go needed.  The first two are the
+/// repros that panicked Rust's writer; the reads are Go's reads of Go's
+/// files except where Go's writer is wrong (port/DIVERGENCES.md).
+#[test]
+fn fused_arrows_round_trip() {
+    let rust = PathBuf::from(env!("CARGO_BIN_EXE_super"));
+    let cases: &[(&str, &str)] = &[
+        // A union member that's a record, with nulls under a field that
+        // isn't nullable.
+        (
+            "{}\n{\"x\":false}\n{\"x\":{\"y\":\"s\"}}\n",
+            "{x:null::(bool|null|{y:string})}\n{x:false::(bool|null|{y:string})}\n{x:{y:\"s\"}::(bool|null|{y:string})}\n",
+        ),
+        // Union members null and missing share an Arrow child.
+        (
+            "{}\n{\"x\":null}\n{\"x\":100}\n{\"x\":true}\n",
+            "{x:null::(int64|bool|null)}\n{x:null::(int64|bool|null)}\n{x:100::(int64|bool|null)}\n{x:true::(int64|bool|null)}\n",
+        ),
+        // The same inside a list: Rust's reader decoded no such struct.
+        (
+            "{a:[{},{x:false},{x:{y:\"s\"}}]}\n",
+            "{a:[{x:null::(bool|null|{y:string})},{x:false::(bool|null|{y:string})},{x:{y:\"s\"}::(bool|null|{y:string})}]}\n",
+        ),
+        // A union member that's a record with a union field: decoded with
+        // the union nullable, read with the stream's own types.
+        (
+            "{x:{y:1}}\n{x:{y:\"s\"}}\n{x:false}\n",
+            "{x:{y:1::(int64|string)}::(bool|{y:int64|string})}\n{x:{y:\"s\"::(int64|string)}::(bool|{y:int64|string})}\n{x:false::(bool|{y:int64|string})}\n",
+        ),
+        // An option of the type of a nullable union (Go writes garbage).
+        (
+            "{x:1}\n{x?:2}\n{x?:none::int64}\n",
+            "{x:1::(int64|null)}\n{x:2::(int64|null)}\n{x:null::(int64|null)}\n",
+        ),
+        // An option of another type (Go writes garbage or panics).
+        (
+            "{x:true}\n{x?:\"s\"}\n",
+            "{x:true::(bool|string)}\n{x:\"s\"::(bool|string)}\n",
+        ),
+        // An option of a union: a union child that's a union (Go's reader
+        // panics).
+        (
+            "{a?:1}\n{a?:\"s\"}\n{}\n",
+            "{a:1::(int64|string|null)}\n{a:\"s\"::(int64|string|null)}\n{a:null::(int64|string|null)}\n",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (input, want) in cases {
+        let w = run(
+            &rust,
+            &["-f", "arrows", "-c", "fuse", "-"],
+            input.as_bytes(),
+        );
+        let r = run(&rust, &["-s", "-i", "arrows", "-"], &w.stdout);
+        let got = String::from_utf8_lossy(&r.stdout);
+        if !w.ok || !r.ok || got != *want {
+            failures.push(format!(
+                "input:\n{input}write: {}read: {}got:\n{got}want:\n{want}",
+                w.stderr, r.stderr
+            ));
+        }
+    }
+    // Several record batches of a union of a record: their arrays are
+    // concatenated.
+    let input = "{}\n{\"x\":false}\n{\"x\":{\"y\":\"s\"}}\n".repeat(700);
+    let w = run(
+        &rust,
+        &["-f", "arrows", "-c", "fuse", "-"],
+        input.as_bytes(),
+    );
+    let r = run(
+        &rust,
+        &["-s", "-i", "arrows", "-c", "count()", "-"],
+        &w.stdout,
+    );
+    if !w.ok || String::from_utf8_lossy(&r.stdout) != "2100\n" {
+        failures.push(format!("multi-batch: {}{}", w.stderr, r.stderr));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
