@@ -1713,6 +1713,7 @@ runtime/ztests/types/uuid.yaml/2  0cc2dae3
 runtime/ztests/types/uuid.yaml/3  39ffc789
 runtime/ztests/types/uuid.yaml/4  f56dadb9
 service/ztests/accept-header.yaml  cae79b9e
+service/ztests/auth.yaml  1bcdf787
 service/ztests/compact.yaml  668e0313
 service/ztests/compile.yaml  6bce02da
 service/ztests/create-uuid-name.yaml  8dba1de3
