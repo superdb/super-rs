@@ -1587,8 +1587,9 @@ fn delayed_tail_write_cant_move_tail_back() {
     assert_eq!(names(&fresh).len(), 10);
 }
 
-/// A move whose `TAIL` changed after it read it (a Go mover, which takes
-/// no lock and writes it unconditionally) fails and deletes nothing.
+/// A move whose `TAIL` changed after it read it (by a writer that didn't
+/// hold the lock: one removed by hand, or released by a late delete)
+/// fails and deletes nothing.
 #[test]
 fn move_fails_if_tail_changed() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
@@ -1600,7 +1601,8 @@ fn move_fails_if_tail_changed() {
     store.move_tail(3).unwrap();
     let racing: Arc<dyn Engine> = Arc::new(
         storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).replacing(|e, uri, _, _| {
-            // Go's move to 4 (base 3, which exists) lands first.
+            // A move to 4 (base 3) by a writer without the lock lands
+            // first.
             storage::put(e, uri, b"4 3").unwrap();
             None
         }),
@@ -1663,4 +1665,141 @@ fn lost_response_then_position_reused_update() {
     assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
     let fresh = Store::<Config>::open(inner, dir).unwrap();
     assert_eq!(fresh.lookup("a").unwrap().commit, Uuid([7; 16]));
+}
+
+/// A move whose `TAIL` write lands but is answered with a 412 (the
+/// client retried the request after a 5xx or a lost connection, and the
+/// first had landed) moved the tail: it succeeds and deletes the entries
+/// it passed by more than `LAG` (it used to fail, leaving them for good).
+#[test]
+fn move_whose_tail_write_landed_succeeds() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    let n = LAG + 20;
+    for i in 0..n {
+        store.insert(branch(&format!("b{i}"), i as u8)).unwrap();
+    }
+    let retried: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).replacing(
+            |e, uri, data, version| {
+                Some(
+                    e.replace_if(uri, data, version)
+                        .and_then(|()| e.replace_if(uri, data, version)),
+                )
+            },
+        ),
+    );
+    let a = Store::<Config>::open(retried, dir.clone()).unwrap();
+    a.move_tail(n).unwrap();
+    assert_eq!(store.journal().read_tail().unwrap(), (n, n - 1));
+    assert_eq!(entries(&*inner, &dir), (n - LAG..=n).collect::<Vec<_>>());
+}
+
+/// The same, with the read back of `TAIL` failing: the move may have
+/// landed, so it's uncertain, and nothing is deleted.
+#[test]
+fn move_with_unreadable_tail_after_412_is_uncertain() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    let n = LAG + 20;
+    for i in 0..n {
+        store.insert(branch(&format!("b{i}"), i as u8)).unwrap();
+    }
+    let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = landed.clone();
+    let retried: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None)
+            .replacing(move |e, uri, data, version| {
+                e.replace_if(uri, data, version).unwrap();
+                mark.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(Err(storage::changed(uri)))
+            })
+            .failing_gets(move |_, uri| {
+                (uri.to_string() == "/j/TAIL" && landed.load(std::sync::atomic::Ordering::SeqCst))
+                    .then(|| Error::other("connection reset by peer"))
+            }),
+    );
+    let a = Store::<Config>::open(retried, dir.clone()).unwrap();
+    let e = a.move_tail(n).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    assert_eq!(entries(&*inner, &dir), (1..=n).collect::<Vec<_>>());
+}
+
+/// Movers on the file engine with a tail lock that grants them all (one
+/// broken, or removed by hand): `TAIL` never goes back, and the table
+/// stays readable, as the conditional replace is atomic between them.
+#[test]
+fn file_movers_without_the_lock_keep_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Uri::parse(tmp.path().to_str().unwrap()).unwrap();
+    let fs: Arc<dyn Engine> = Arc::new(FileSystem::new());
+    let store = Store::<Config>::create(fs.clone(), dir.clone()).unwrap();
+    let n: Id = 200;
+    for i in 0..n {
+        store.insert(branch(&format!("b{i}"), i as u8)).unwrap();
+    }
+    let lockless: Arc<dyn Engine> =
+        Arc::new(storage::faulty::Faulty::new(fs.clone(), |_, uri, _| {
+            uri.to_string().ends_with("TAIL.lock").then_some(Ok(()))
+        }));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = {
+        let (store, done) = (
+            Store::<Config>::open(fs.clone(), dir.clone()).unwrap(),
+            done.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut last = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let (tail, _) = store.journal().read_tail().unwrap();
+                assert!(tail >= last, "TAIL went back from {last} to {tail}");
+                last = tail;
+            }
+        })
+    };
+    let movers: Vec<_> = (0..6)
+        .map(|m| {
+            let (engine, dir) = (lockless.clone(), dir.clone());
+            std::thread::spawn(move || {
+                let s = Store::<Config>::open(engine, dir).unwrap();
+                for t in (2 + m..n).step_by(3) {
+                    let _ = s.move_tail(t);
+                }
+            })
+        })
+        .collect();
+    for m in movers {
+        m.join().unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    watch.join().unwrap();
+    let fresh = Store::<Config>::open(fs, dir).unwrap();
+    assert_eq!(fresh.all().unwrap().len(), n as usize);
+}
+
+/// A move deletes the base files below the new base, among them one a
+/// move that lost its `TAIL` write left behind, and keeps those at or
+/// above it (a move in progress may have written one).
+#[test]
+fn move_deletes_orphaned_bases() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    for i in 1..=12 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    let orphan = dir.join("6.base.bsup");
+    let ahead = dir.join("11.base.bsup");
+    storage::put(&*inner, &orphan, b"").unwrap();
+    storage::put(&*inner, &ahead, b"").unwrap();
+    store.move_tail(9).unwrap();
+    assert!(!inner.exists(&orphan).unwrap());
+    assert!(!inner.exists(&dir.join("2.base.bsup")).unwrap());
+    assert!(inner.exists(&dir.join("8.base.bsup")).unwrap());
+    assert!(inner.exists(&ahead).unwrap());
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(names(&fresh).len(), 12);
 }

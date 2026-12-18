@@ -583,7 +583,8 @@ impl<E: Entry> Store<E> {
         // The bounds are checked before the lock (to fail early, as Go)
         // and read again under it: another move may have moved the tail
         // meanwhile, and one from the old bounds would take it back (Go's
-        // movers take no lock and have that race).
+        // `MoveTail` reads them only before taking the lock, and has that
+        // race).
         self.check_move(new_tail)?;
         self.journal.lock_tail()?;
         let result = self
@@ -639,14 +640,34 @@ impl<E: Entry> Store<E> {
         // the rule by which a writer knows its entry committed (see
         // `Queue::commit_after`).
         self.journal.move_tail(new_tail, new_base, version)?;
-        // Delete the old base and the entries that are now more than `LAG`
-        // below the tail (those within `LAG` of the old tail were kept by
-        // the last move).  Errors leave garbage behind but no
+        // Delete the old bases and the entries that are now more than
+        // `LAG` below the tail (those within `LAG` of the old tail were
+        // kept by the last move).  Errors leave garbage behind but no
         // inconsistency, so they're ignored, as in Go.
-        let _ = self.engine().delete(&self.base_uri(base));
+        let _ = self.delete_old_bases();
         let _ = self
             .journal
             .delete_entries((tail.saturating_sub(LAG).max(1)..new_tail).rev());
+        Ok(())
+    }
+
+    /// Deletes the base files below the base in `TAIL`: the old base, and
+    /// any a move that lost (its `TAIL` write failed) left behind.  None
+    /// is ever read again: `TAIL` only goes forward, and a move in
+    /// progress writes a base above it (or, from stale bounds, fails its
+    /// `TAIL` write).  Bases at or above it may be a move's in progress.
+    fn delete_old_bases(&self) -> Result<()> {
+        let (_, base) = self.journal.read_tail()?;
+        for info in self.engine().list(self.journal.path())? {
+            let old = info
+                .name
+                .strip_suffix(&format!(".base.{EXT}"))
+                .and_then(|n| n.parse::<Id>().ok())
+                .is_some_and(|b| b < base);
+            if old {
+                let _ = self.engine().delete(&self.journal.path().join(&info.name));
+            }
+        }
         Ok(())
     }
 

@@ -47,6 +47,20 @@ fn path_of(uri: &Uri) -> Result<&Path> {
 }
 
 /// Go's `fileErr` over the path error of `op` on `path`.
+/// Whether two stats are of one file.
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Elsewhere a file that's open can't be renamed over, so the locked one
+/// is the one at the path.
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+
 fn file_error(op: &str, path: &Path, e: &io::Error) -> Error {
     if e.kind() == io::ErrorKind::NotFound {
         return Error::not_exist();
@@ -70,16 +84,38 @@ fn check_path(path: &Path) -> Result<()> {
 }
 
 impl Engine for FileSystem {
-    /// Compares the content's version and then puts (a rename), so it
-    /// isn't atomic: two writers can both pass the check.  Local writes
-    /// aren't retried or delayed, which is what this guards against on
-    /// S3, and the journal's movers write `TAIL` under the tail lock.
+    /// Atomic with respect to other callers, in any local process: it
+    /// takes an exclusive lock (`flock`) on the file, checks that the
+    /// locked file is still the one at the path (a caller that waited
+    /// while another replaced it locked the old one, and starts over),
+    /// compares the content's version and then puts (a temporary file
+    /// renamed over it, so a crash leaves the old or the new content).
+    /// The lock goes with the old file.  Go's writes don't take it.
     fn replace_if(&self, uri: &Uri, data: &[u8], version: &super::Version) -> Result<()> {
-        match self.get_versioned(uri) {
-            Ok((_, v)) if v == *version => super::put(self, uri, data),
-            Ok(_) => Err(super::changed(uri)),
-            Err(e) if e.is_not_exist() => Err(super::changed(uri)),
-            Err(e) => Err(e),
+        let path = path_of(uri)?;
+        loop {
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(super::changed(uri)),
+                Err(e) => return Err(file_error("open", path, &e)),
+            };
+            file.lock().map_err(|e| file_error("flock", path, &e))?;
+            let locked = file.metadata().map_err(|e| file_error("stat", path, &e))?;
+            match std::fs::metadata(path) {
+                Ok(m) if same_file(&m, &locked) => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(super::changed(uri));
+                }
+                Err(e) => return Err(file_error("stat", path, &e)),
+            }
+            let mut b = Vec::new();
+            file.read_to_end(&mut b)
+                .map_err(|e| file_error("read", path, &e))?;
+            if super::Version::of(&b) != *version {
+                return Err(super::changed(uri));
+            }
+            return super::put(self, uri, data);
         }
     }
 

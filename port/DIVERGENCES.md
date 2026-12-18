@@ -4482,8 +4482,9 @@ differences.
 - Why: Rust's moves keep the entries within `LAG` (64) of the new tail
   and delete only those further below; `TAIL` is written before any
   delete, never goes back (a move reads the journal's bounds again once
-  it holds the tail lock: Go's movers take no lock, and two at once can
-  take it back), and every delete of an entry goes through one function
+  it holds the tail lock and writes `TAIL` only if unchanged since: Go's
+  `MoveTail` reads them only before taking the lock, so a move from
+  stale bounds can take it back), and every delete of an entry goes through one function
   (`Queue::delete_entries`) that reads `TAIL` and deletes only below
   `TAIL - LAG`.  So a writer whose put-if-not-exists at `p` succeeded,
   and that reads `TAIL` at most `p + LAG` after it, knows no entry was
@@ -4524,14 +4525,16 @@ differences.
   hasn't it, a commit's objects when the branch's history definitely
   hasn't the commit (a history that can't be read makes the commit
   uncertain).
-  With Go's movers in the same lake (a Go `vacate` while Rust writes),
-  the rule doesn't hold: Go deletes the entries at once, so a stale
-  Rust put can land where Go deleted them and, with `TAIL` within
-  `LAG`, be reported committed and lost.  That's what every Go commit
-  does under a Go move, so a mixed lake is no worse than Go alone.  Go
-  movers also leave the entries Rust kept within `LAG` of the old tail
-  in place for good (they delete from their own tail up): garbage,
-  never read, at most `LAG` files per Go move after a Rust one.
+  On S3 no Go move can run (Go's `vacate` fails there: its tail lock
+  is a `PutIfNotExists`, which Go's S3 engine doesn't support), so the
+  rule holds in any S3 lake.  In a file lake, a Go `vacate` while Rust
+  writes breaks it: Go deletes the entries at once, so a stale Rust put
+  can land where Go deleted them and, with `TAIL` within `LAG`, be
+  reported committed and lost.  That's what every Go commit does under
+  a Go move, so a mixed file lake is no worse than Go alone.  Go moves
+  also leave the entries Rust kept within `LAG` of the old tail in
+  place for good (they delete from their own tail up): garbage, never
+  read, at most `LAG` files per Go move after a Rust one.
   Two reads more per commit (`TAIL` before and after the put).  Stress
   (`store_inserts_while_tail_moves`, 800 runs two at a time, Linux):
   see the hand-over note for the counts.
@@ -4556,42 +4559,63 @@ differences.
   folded_create_with_failed_reads_keeps_storage,
   unknown_history_keeps_load_objects}`; Go's `db/journal/queue.go`.
 
-## db: a late write of a journal's TAIL moves it back (Go bug)
+## db: a journal's TAIL is written only if unchanged since the move read it
 
 - What: Go's move of a journal's tail (`vacate`, `TruncateHistory`)
-  writes `TAIL` with a plain overwrite, and the S3 client retries a put
-  that timed out.  If the first request is only delayed, the retry lands,
-  later moves take the tail further and delete the base the first names,
-  and then the first request lands: `TAIL` is back on a deleted base.
-  Every load then fails (Rust: `"main": branch not found` for the table;
-  Go panics).  It takes one slow request, no crash.  Go has no lock on
-  moves either, so two at once can also set `TAIL` back.
-- Why: Rust reads `TAIL` with its version under the tail lock and
-  writes it with a conditional replace on that version
-  (`Engine::replace_if`: on S3, `PUT` with `If-Match` on the ETag, which
-  object_store doesn't retry on a timeout).  A late or stale write finds
-  the version changed and fails; a move whose write fails that way
-  deletes nothing.  A write whose outcome is unknown is tried again on
-  the same version (only one can land), and one that then finds `TAIL`
-  changed reads it back: holding this move's value, an earlier try
-  landed.  Since `TAIL` changes only by such writes, two Rust movers at
-  once (a lock released by a late delete of `TAIL.lock`, or one removed
-  by hand) are safe: one write wins, the other deletes nothing.  The
-  lock stays an unconditional delete: object_store 0.14 has no
-  conditional delete, and the lock now only spares wasted work.
+  writes `TAIL` with a plain overwrite.  Go reads the journal's bounds
+  before it takes the tail lock (`MoveTail`, store.go), so a move whose
+  bounds went stale while another held the lock can write an older
+  tail, on a base the other deleted (it fails instead if the other's
+  deletes of the entries succeeded).  On S3 Go can't move a tail at all
+  (its lock is a `PutIfNotExists`, which Go's S3 engine doesn't
+  support), and its file writes aren't retried, so a late write is a
+  Rust exposure: the S3 client retries a plain put that timed out, and
+  if the first request is only delayed, the retry lands, later moves
+  take the tail further and delete the base the first names, and then
+  the first lands: `TAIL` is back on a deleted base, and every load
+  fails (`"main": branch not found`; Go panics on such a lake).  It
+  takes one slow request, no crash.
+- Why: Rust reads `TAIL` with its version under the tail lock, reads
+  the bounds again after it, and writes `TAIL` with a conditional
+  replace on that version (`Engine::replace_if`).  A late or stale
+  write finds the version changed and fails; a move whose write fails
+  that way deletes nothing.  On S3 that's a `PUT` with `If-Match` on
+  the ETag: object_store doesn't retry it on a timeout, but does on a
+  5xx, a 409 or a connection lost before the response, and a retry of a
+  request that landed gets 412.  So any write that finds `TAIL` changed
+  reads it back: holding this move's value (the mover holds the lock,
+  and `TAIL` only goes forward), the move landed; a failed read back is
+  uncertain, and nothing is deleted.  A write whose outcome is unknown
+  is tried again on the same version (only one can land).  Since `TAIL`
+  changes only by such writes, two Rust movers at once (a lock released
+  by a late delete of `TAIL.lock`, or one removed by hand) are safe: one
+  write wins, the other deletes nothing.  The lock is still released
+  with an unconditional delete (object_store 0.14 has no conditional
+  delete); it now only spares wasted work.
   Support: AWS S3 has `If-Match` on `PutObject` (since 2024), rustfs
   honors it (`s3_tests::replace_if_on_etag`), as do MinIO and R2.  The
-  file engine compares and then renames (not atomic between local
-  processes; local writes aren't retried or delayed, and movers hold the
-  lock).  A Go mover still writes unconditionally: a Rust move racing
-  it fails rather than deletes.
+  file engine is atomic between local processes too: it takes an
+  exclusive `flock` on `TAIL`, checks that the locked file is still the
+  one at the path, compares, and renames a new file over it (a crash
+  leaves the old or the new content).  Go's file writes of `TAIL` don't
+  take the `flock`, but a Go move holds the tail lock, which a Rust move
+  respects.
+  A mover that loses the race can leave its new base file behind (its
+  put came before the failed `TAIL` write); each move deletes the base
+  files below the new base (`delete_old_bases`), which nothing reads
+  again, so such a file goes with the next move past it.  Go deletes
+  only the old base.
 - Where: `crates/superdb-db/src/storage/{mod,s3,file,mock}.rs`
   (`get_versioned`, `replace_if`), `crates/superdb-db/src/journal/
   queue.rs` (`read_tail_versioned`, `move_tail`), `journal/store.rs`
   (`move_tail`); tests `journal::tests::{
-  delayed_tail_write_cant_move_tail_back, move_fails_if_tail_changed}`,
-  `s3_tests::replace_if_on_etag`; Go's `db/journal/queue.go`
-  (`MoveTail`).
+  delayed_tail_write_cant_move_tail_back, move_fails_if_tail_changed,
+  move_whose_tail_write_landed_succeeds,
+  move_with_unreadable_tail_after_412_is_uncertain,
+  file_movers_without_the_lock_keep_tail, move_deletes_orphaned_bases}`,
+  `s3_tests::replace_if_on_etag`; Go's `db/journal/store.go`
+  (`MoveTail`), `queue.go` (`MoveTail`), `pkg/storage/s3.go`
+  (`PutIfNotExists`).
 
 ## db: a create that fails partway leaves the table's storage
 

@@ -280,11 +280,16 @@ impl Queue {
     /// the first request landing after later moves) would otherwise set
     /// an old tail whose base and entries later moves deleted.  A write
     /// whose outcome is unknown is tried again with the same version
-    /// (only one can land); a try that finds `TAIL` changed after one
-    /// whose outcome was unknown reads it back: if it holds this move's
-    /// value, the earlier try landed.  Otherwise a changed `TAIL` (another
-    /// mover's, or a Go mover's) fails with [`ErrorKind::Changed`], and the
-    /// caller deletes nothing.
+    /// (only one can land).  A try that finds `TAIL` changed reads it
+    /// back, whatever came before: an earlier try of this move, or the
+    /// client's own retry of one request (object_store retries a
+    /// conditional put on a 5xx, a 409 or a connection lost before the
+    /// response, so a first request that landed shows up as a 412), may
+    /// have landed.  `TAIL` holding this move's value means it did (the
+    /// caller holds the lock, and `TAIL` only goes forward).  Otherwise
+    /// (another writer's, without the lock) it fails with
+    /// [`ErrorKind::Changed`], and the caller deletes nothing; a failed
+    /// read back is [`ErrorKind::Uncertain`].
     pub fn move_tail(&self, id: Id, base: Id, version: &Version) -> Result<()> {
         let data = format!("{id} {base}");
         let mut unknown = None;
@@ -295,7 +300,7 @@ impl Queue {
             {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == ErrorKind::Uncertain => unknown = Some(e),
-                Err(e) if e.kind() == ErrorKind::Changed && unknown.is_some() => {
+                Err(e) if e.kind() == ErrorKind::Changed => {
                     return match self.read_tail() {
                         Ok(ids) if ids == (id, base) => Ok(()),
                         Ok(_) => Err(e),

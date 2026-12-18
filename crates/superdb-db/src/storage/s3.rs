@@ -476,8 +476,11 @@ impl Engine for S3Engine {
     }
 
     /// A PUT with `If-Match` on the ETag.  object_store doesn't retry it
-    /// on a timeout (it isn't idempotent); a request it does retry (one
-    /// never sent) or that lands late can only land on that version.
+    /// on a timeout (it isn't idempotent), but does on a 5xx, a 409 or a
+    /// connection lost before the response: a retry of a request that
+    /// landed then fails with `Changed`, which the caller checks by
+    /// reading the object back.  A request that lands late can only land
+    /// on that version.
     fn replace_if(&self, uri: &Uri, data: &[u8], version: &super::Version) -> Result<()> {
         let (store, path) = self.locate(uri, "PutObject")?;
         let payload = PutPayload::from(Bytes::copy_from_slice(data));
