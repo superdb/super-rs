@@ -1,0 +1,356 @@
+//! Compile-time evaluation and scripts of multiple statements, Rust's
+//! `super` against Go's: constant expressions, casts, type declarations
+//! and type queries, operator arguments, f-strings in `from`, and
+//! scripts, each compiled (`super compile -C -dag`) and run (`super -s
+//! -c`) by both, with the same standard output, standard error and exit
+//! status, errors included.
+//!
+//! The queries are hand-written cases and random ones from fixed seeds
+//! (`superdb_testutil::scaled` sets how many).  The Go binary is
+//! `$SUPER`; without it the test reports that it skipped and passes.
+//! `CONST_EVAL_VERBOSE`, if set, prints every query compared.
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+/// Queries that are always compared.
+const CASES: &[&str] = &[
+    "const x = 1 + 2 values x",
+    "const x = 1.5 * 2.0 values x",
+    "const x = (0.0/0.0)==(0.0/0.0) values x",
+    "const x = -(-9223372036854775807-1) values x",
+    "const x = lower('ΑΣ') values x",
+    "const x = upper('ß') values x",
+    "const x = cast(1.0, <string>) values x",
+    "const x = cast(null, <string>) values x",
+    "const x = 0x0102::string values x",
+    "const x = {a:missing} values x",
+    "const x = [1,'a'] values x, typeof(x)",
+    "const x = |[2,1,2]| values x",
+    "const m = map{'x':1,'y':'s'} values m, typeof(m)",
+    "const c = upcast({a:1}, <any>) values c, typeof(c)",
+    "const s = some(1) const n = none::int64 values s, n, unwrap(s)",
+    "const x = error('boom') values x, is_error(x)",
+    "const x = 1 / 0 values x",
+    "const x = '1' + 1 values x",
+    "const x = 1 == 'a' values x",
+    "const x = (values 1, 2) values x",
+    "const x = [values 1, 2] values x",
+    "const x = (values 1 | pass) values x",
+    "const x = (values y + 1) const y = 2 values x",
+    "fn f(a): a * 2 const x = f(21) values x",
+    "fn u(s): upper(s) const foo = u('bar') values foo",
+    "type port = uint16 const p = 2::port values p, typeof(p)",
+    "type T = (values <int64>) values <T>, 1::T",
+    "type T = (values 1) values <T>",
+    "type T = (values <int64>, <string>) values <T>",
+    "type T = (values 1 | where false) values <T>",
+    "type T = (values typeof({a:1,b:'x'})) values {a:2,b:'y'}::T",
+    "type T = (values error('x')) values <T>",
+    "type T = (values null::net) values <T>",
+    "type T = (values 1::(int64|string)) values <T>",
+    "type T = (values <int64>::(type|string)) values <T>",
+    "let q = materialized (values <int64>) type T = (values q) values 1::T | typeof(this)",
+    "values 1, 2, 3 | head 1 + 1",
+    "values 1, 2, 3 | tail len('ab')",
+    "values 1, 2, 3 | head -1",
+    "values 1, 2, 3 | head 'a'",
+    "from f\"{1 + 1}.sup\"",
+    "from f\"{'a'}{'b'}.sup\"",
+    "const TABLE = 3.14 from f\"{TABLE}\"",
+    "values 1; values 2",
+    "const x = 1 values x; values x + 1 | values this * 10; select x + 2 as y",
+    "type port = uint16; const y = 2; values 1::port, y; values y",
+    "values 1; values nosuch(); values 3",
+    "values 1; create table t (a int)",
+    "const x = 1/0 values x; values 2",
+    "values 1; const x = 2 values x",
+    "values 1 | head 0; values 2",
+    "const y = (values -9223372036854775808) values y",
+    "const y = [(values -9223372036854775808, [1,2])] values y",
+    "values 1; const y = (values -9223372036854775808) values y",
+];
+
+/// Queries on which Rust differs from Go because of a Go bug that
+/// port/DIVERGENCES.md lists, by its section title.  Rust must succeed
+/// where Go fails.
+const GO_BUGS: &[(&str, &str)] = &[(
+    "type T = (values upcast(<int64>, <any>)) values <T>",
+    "semantic: a type query yielding a type value of type any fails (Go bug)",
+)];
+
+/// The errors of runtime operators that other work is porting (a robot
+/// scan is what `from` makes of an f-string that isn't a string), which
+/// running a query may stop at.  Compiling it is still compared.
+const UNPORTED: &[&str] = &["not yet supported by the Rust runtime: DAG operator RobotScan"];
+
+#[test]
+fn const_eval_matches_go() {
+    let Some(go) = std::env::var_os("SUPER") else {
+        eprintln!("SKIPPED const_eval::const_eval_matches_go: SUPER is not set");
+        return;
+    };
+    let rust = Path::new(env!("CARGO_BIN_EXE_super"));
+    let go = Path::new(&go);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("2.sup"), "{a:1}\n").unwrap();
+    let mut queries: Vec<String> = CASES.iter().map(|s| s.to_string()).collect();
+    queries.extend(GO_BUGS.iter().map(|(q, _)| q.to_string()));
+    let n = superdb_testutil::scaled(40, 400);
+    for seed in 0..n {
+        queries.push(random_query(&mut Rng::new(seed)));
+    }
+    let verbose = std::env::var_os("CONST_EVAL_VERBOSE").is_some();
+    let mut mismatches = Vec::new();
+    let (mut same, mut go_panics, mut unported) = (0, 0, 0);
+    for q in &queries {
+        if verbose {
+            eprintln!("{q:?}");
+        }
+        for args in [&["compile", "-C", "-dag"][..], &["-s", "-c"][..]] {
+            let g = run(go, dir.path(), args, q);
+            if String::from_utf8_lossy(&g.stderr).starts_with("panic:") {
+                // Go bugs: port/DIVERGENCES.md lists the ones the
+                // corpus tests pin; Rust mustn't panic.
+                go_panics += 1;
+                let r = run(rust, dir.path(), args, q);
+                if String::from_utf8_lossy(&r.stderr).contains("panicked") {
+                    mismatches.push(format!("{args:?} {q:?}: Rust panics too"));
+                }
+                continue;
+            }
+            let r = run(rust, dir.path(), args, q);
+            let (gs, rs) = (summary(&g), summary(&r));
+            if let Some((_, why)) = GO_BUGS.iter().find(|(b, _)| b == q) {
+                if gs.0 == rs.0 || rs.0 != Some(0) {
+                    mismatches.push(format!(
+                        "{args:?} {q:?}: pinned as {why:?}, but\n  go:   {gs:?}\n  rust: {rs:?}"
+                    ));
+                }
+                continue;
+            }
+            if UNPORTED.iter().any(|u| rs.2 == format!("{u}\n")) {
+                unported += 1;
+                continue;
+            }
+            if gs == rs {
+                same += 1;
+            } else {
+                mismatches.push(format!("{args:?} {q:?}:\n  go:   {gs:?}\n  rust: {rs:?}"));
+            }
+        }
+    }
+    eprintln!(
+        "const_eval: {} queries: {same} same, {go_panics} Go panics, \
+         {unported} need unported runtime operators, {} mismatches",
+        queries.len(),
+        mismatches.len()
+    );
+    assert!(same > 0);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Runs `bin` with `args` and then `query` in `dir`.
+fn run(bin: &Path, dir: &Path, args: &[&str], query: &str) -> Output {
+    Command::new(bin)
+        .args(args)
+        .arg(query)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// The exit status, standard output and standard error of `out`, with
+/// the times of a script's status records (`start`, `end`) dropped.
+fn summary(out: &Output) -> (Option<i32>, String, String) {
+    (
+        out.status.code(),
+        drop_times(&String::from_utf8_lossy(&out.stdout)),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn drop_times(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.lines() {
+        let mut line = line.to_string();
+        for key in [",start:", ",end:"] {
+            if let Some(k) = line.find(key) {
+                let rest = &line[k + key.len()..];
+                let end = rest.find(',').unwrap_or(rest.len());
+                line = format!("{}{}", &line[..k], &rest[end..]);
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+        xs[self.below(xs.len())]
+    }
+}
+
+/// The literals of random expressions.  -0.0, NaN, infinities and huge
+/// floats are left out: Go formats -0.0 as `0.` and casts out-of-range
+/// floats with the platform's conversion, both differences that
+/// port/DIVERGENCES.md lists ("SUP formats -0.0 as `0.`", "cast:
+/// out-of-range numbers are errors").
+const LITERALS: &[&str] = &[
+    "0",
+    "1",
+    "-1",
+    "42",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "1.5",
+    "0.0",
+    "0.1",
+    "'a'",
+    "'Hello'",
+    "''",
+    "'ΑΣ'",
+    "' x '",
+    "'123'",
+    "'1.5'",
+    "'true'",
+    "'10.0.0.1'",
+    "'2024-01-01T00:00:00Z'",
+    "'1h'",
+    "true",
+    "false",
+    "null",
+    "1::int8",
+    "200::uint8",
+    "1::uint64",
+    "1.5::float32",
+    "10.0.0.1",
+    "10.0.0.0/8",
+    "2024-01-01T00:00:00Z",
+    "1h30m",
+    "0x0102",
+    "<int64>",
+    "<string>",
+    "<{a:int64}>",
+    "error('x')",
+    "[1,2]",
+    "{a:1}",
+];
+
+const TYPES: &[&str] = &[
+    "int8",
+    "int16",
+    "int64",
+    "uint8",
+    "uint64",
+    "float32",
+    "float64",
+    "string",
+    "bool",
+    "bytes",
+    "ip",
+    "net",
+    "time",
+    "duration",
+    "type",
+    "{a:int64}",
+    "[int64]",
+    "|[string]|",
+    "int64|string",
+    "option(int64)",
+];
+
+const BINARY: &[&str] = &[
+    "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "and", "or", "??",
+];
+
+const FUNCS1: &[&str] = &[
+    "len",
+    "lower",
+    "upper",
+    "trim",
+    "typeof",
+    "abs",
+    "ceil",
+    "floor",
+    "round",
+    "is_error",
+    "has_error",
+    "kind",
+    "quiet",
+    "sqrt",
+    "string",
+    "unwrap",
+    "some",
+];
+
+const FUNCS2: &[&str] = &["concat", "coalesce", "split", "join", "levenshtein"];
+
+fn expr(r: &mut Rng, depth: usize) -> String {
+    if depth == 0 || r.below(4) == 0 {
+        return r.pick(LITERALS).to_string();
+    }
+    let d = depth - 1;
+    match r.below(16) {
+        0 | 1 => format!("({} {} {})", expr(r, d), r.pick(BINARY), expr(r, d)),
+        2 => format!("-{}", expr(r, d)),
+        3 => format!("!{}", expr(r, d)),
+        4 => format!("{}::{}", expr(r, d), r.pick(TYPES)),
+        5 => format!("cast({}, <{}>)", expr(r, d), r.pick(TYPES)),
+        6 => format!("{}({})", r.pick(FUNCS1), expr(r, d)),
+        7 => format!("{}({}, {})", r.pick(FUNCS2), expr(r, d), expr(r, d)),
+        8 => format!("{{a:{},b:{}}}", expr(r, d), expr(r, d)),
+        9 => format!("[{}, {}]", expr(r, d), expr(r, d)),
+        10 => format!("|[{}, {}]|", expr(r, d), expr(r, d)),
+        11 => format!("map{{{}:{}}}", expr(r, d), expr(r, d)),
+        12 => format!("({} ? {} : {})", expr(r, d), expr(r, d), expr(r, d)),
+        13 => match r.below(4) {
+            0 => format!("(values {})", expr(r, d)),
+            1 => format!("[values {}, {}]", expr(r, d), expr(r, d)),
+            2 => format!("(values {}, {})", expr(r, d), expr(r, d)),
+            _ => format!("(values {} | head 1)", expr(r, d)),
+        },
+        14 => format!("f\"{{{}}}-{{{}}}\"", expr(r, d), expr(r, d)),
+        _ => match r.below(3) {
+            0 => format!("[{}, {}][{}]", expr(r, d), expr(r, d), expr(r, d)),
+            1 => format!("{{a:{}}}.a", expr(r, d)),
+            _ => format!("{{a:{}}}[{}]", expr(r, d), expr(r, d)),
+        },
+    }
+}
+
+fn random_query(r: &mut Rng) -> String {
+    let e = expr(r, 3);
+    match r.below(10) {
+        0..=2 => format!("const x = {e} values x"),
+        3 => format!("values {e}"),
+        4 => format!("type T = (values typeof({e})) values <T>"),
+        5 => format!("type T = (values {e}) values <T>"),
+        6 => format!("values 1, 2, 3 | head {e}"),
+        7 => format!("from f\"{{{e}}}.sup\""),
+        8 => format!("const x = {e} values x; values typeof(x)"),
+        _ => format!("values {e}; const y = {} values y", expr(r, 2)),
+    }
+}

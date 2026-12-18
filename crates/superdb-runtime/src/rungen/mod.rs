@@ -622,6 +622,12 @@ impl Builder {
                 let typ = self.compile_expr_opt(&e.r#type)?;
                 Ok(Box::new(TypeAssert::new(&self.rctx, expr, typ)))
             }
+            // Go's runtime has no bad expression either, so this is its
+            // error, not one for something unported (the semantic pass
+            // evaluates one at compile time where Go does).
+            dag::Expr::BadExpr(_) => Err(Error::new(
+                "vector expression type *dag.BadExpr: not supported",
+            )),
             e => Err(unsupported_error(&format!(
                 "vector expression type {}",
                 e.kind()

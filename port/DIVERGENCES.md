@@ -1009,6 +1009,20 @@ differences.
   `crates/superdb-compiler/src/semantic/evaluator.rs`;
   `tests/data/dag_edges.spq`.
 
+## semantic: a type query yielding a type value of type any fails (Go bug)
+
+- What: Go's type query declaration takes `Value.Under` of the value
+  its query yields, which doesn't look under a value of type `any`, so
+  `type T = (values upcast(<int64>, <any>)) values <T>` fails with
+  "type query for \"T\" must yield a single type value: 0x08::all" (the
+  type value's bytes shown as a value of type `all`).  Rust looks under
+  the `any` and binds T to int64.
+- Why: the query yields a type value, and the error shows bytes, not a
+  value.
+- Where: `type_query_decl` in
+  `crates/superdb-compiler/src/semantic/op.rs`;
+  `crates/super/tests/const_eval.rs`.
+
 ## semantic: compile-time evaluation that needs an unported runtime path is an error
 
 - What: Go evaluates constant expressions (`const`, type query
