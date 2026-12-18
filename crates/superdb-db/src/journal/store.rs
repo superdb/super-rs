@@ -282,6 +282,7 @@ impl<E: Entry> Store<E> {
     /// One try of [`Store::load`]: `None` if the tail moved while it read.
     fn try_load(&self) -> Result<Option<Loaded<E>>> {
         let head = self.journal.read_head()?;
+        let probed_tail = self.journal.take_probed_tail();
         {
             let s = self.state.read().unwrap();
             if head == s.at {
@@ -308,7 +309,10 @@ impl<E: Entry> Store<E> {
         let (table, at) = match from_snapshot {
             Some(t) => t,
             None => {
-                let bounds = self.journal.read_tail()?;
+                let bounds = match probed_tail {
+                    Some(b) => b,
+                    None => self.journal.read_tail()?,
+                };
                 let (tail, base) = bounds;
                 let loaded = self.load_base(base).and_then(|mut table| {
                     replay(&mut table, tail)?;

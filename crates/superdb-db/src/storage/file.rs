@@ -135,27 +135,29 @@ impl Engine for FileSystem {
     fn put_if_not_exists(&self, uri: &Uri, data: &[u8]) -> Result<()> {
         let path = path_of(uri)?;
         check_path(path)?;
-        // O_EXCL: the open fails if the file exists, so one caller wins.
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(FILE_MODE);
-        }
-        let mut file = opts.open(path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                Error::new(ErrorKind::Exists, goerr::path_error("open", path, &e))
-            } else {
-                file_error("open", path, &e)
-            }
-        })?;
-        if let Err(e) = file.write_all(data) {
-            drop(file);
-            let _ = std::fs::remove_file(path);
-            return Err(Error::other(goerr::path_error("write", path, &e)));
-        }
-        Ok(())
+        // Written whole to a temporary file in the same directory and then
+        // linked into place: link(2) fails if the name is taken, so one
+        // caller wins, and no reader sees a partial file (Go's O_EXCL open
+        // and write shows one, which a journal reader probing past HEAD
+        // would take for a commit; port/DIVERGENCES.md).
+        let (mut file, tmp) =
+            super::replace::create_temp(&super::replace::temp_prefix(path), FILE_MODE)
+                .map_err(|(e, p)| file_error("open", &p, &e))?;
+        let written = file
+            .write_all(data)
+            .map_err(|e| Error::other(goerr::path_error("write", path, &e)));
+        drop(file);
+        let linked = written.and_then(|()| {
+            std::fs::hard_link(&tmp, path).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    Error::new(ErrorKind::Exists, goerr::path_error("open", path, &e))
+                } else {
+                    file_error("open", path, &e)
+                }
+            })
+        });
+        let _ = std::fs::remove_file(&tmp);
+        linked
     }
 
     fn delete(&self, uri: &Uri) -> Result<()> {
@@ -563,6 +565,47 @@ mod tests {
         assert!(e.is_exists());
         assert_eq!(e.to_string(), format!("open {}: file exists", p.display()));
         assert_eq!(get(&fs, &u).unwrap(), b"first");
+    }
+
+    /// A file a put-if-not-exists makes appears whole: a reader that sees
+    /// it exist reads all of it (a journal reader probing past HEAD takes
+    /// an entry it sees for a commit), and no temporary file is left.
+    #[test]
+    fn put_if_not_exists_appears_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let data: Vec<u8> = (0..4 << 20).map(|i| i as u8).collect();
+        let len = data.len();
+        let writer = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let fs = FileSystem::new();
+                for n in 0..20 {
+                    fs.put_if_not_exists(&uri(&dir.join(format!("{n}.bsup"))), &data)
+                        .unwrap();
+                }
+            })
+        };
+        let fs = FileSystem::new();
+        let mut partial = Vec::new();
+        for n in 0..20 {
+            let u = uri(&dir.join(format!("{n}.bsup")));
+            while !fs.exists(&u).unwrap() {
+                std::hint::spin_loop();
+            }
+            let got = get(&fs, &u).unwrap().len();
+            if got != len {
+                partial.push((n, got));
+            }
+        }
+        writer.join().unwrap();
+        assert!(partial.is_empty(), "partial reads: {partial:?}");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 20, "{names:?}");
     }
 
     /// Of many writers racing for one entry, exactly one wins, and the

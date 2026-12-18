@@ -6,7 +6,7 @@ use super::{Engine, Info, Reader, Uri, Writer};
 use crate::error::{Error, ErrorKind, Result};
 
 type PutHook = dyn Fn(&dyn Engine, &Uri, &[u8]) -> Option<Result<()>> + Send + Sync;
-type GetHook = dyn Fn(&Uri) -> Option<Error> + Send + Sync;
+type GetHook = dyn Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync;
 
 /// An engine that passes calls to `inner`, except the put-if-not-exists
 /// calls its put hook answers and the gets its get hook fails.
@@ -24,7 +24,7 @@ impl Faulty {
         Faulty {
             inner,
             put: Box::new(put),
-            get: Box::new(|_| None),
+            get: Box::new(|_, _| None),
         }
     }
 
@@ -43,13 +43,35 @@ impl Faulty {
         })
     }
 
-    /// Fails the gets `f` picks.
+    /// Fails the gets `f` picks (given the engine underneath).
     pub(crate) fn failing_gets(
         mut self,
-        f: impl Fn(&Uri) -> Option<Error> + Send + Sync + 'static,
+        f: impl Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync + 'static,
     ) -> Faulty {
         self.get = Box::new(f);
         self
+    }
+}
+
+/// A get hook that fails the first `n` gets of objects that `pick`
+/// picks and that exist (as a read back after a put does), as a lost
+/// connection does.
+pub(crate) fn fail_reads(
+    n: usize,
+    pick: impl Fn(&Uri) -> bool + Send + Sync + 'static,
+) -> impl Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync + 'static {
+    let left = std::sync::atomic::AtomicUsize::new(n);
+    move |e, uri| {
+        (pick(uri)
+            && e.exists(uri).unwrap_or(false)
+            && left
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |l| l.checked_sub(1),
+                )
+                .is_ok())
+        .then(|| Error::other(format!("{uri}: connection reset by peer")))
     }
 }
 
@@ -62,7 +84,7 @@ pub(crate) fn exists(uri: &Uri) -> Error {
 
 impl Engine for Faulty {
     fn get(&self, uri: &Uri) -> Result<Box<dyn Reader>> {
-        if let Some(e) = (self.get)(uri) {
+        if let Some(e) = (self.get)(&*self.inner, uri) {
             return Err(e);
         }
         self.inner.get(uri)

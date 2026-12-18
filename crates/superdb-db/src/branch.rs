@@ -100,7 +100,7 @@ impl Branch {
         // refers to them (port/DIVERGENCES.md); here they're removed.
         let r =
             r.and_then(|()| self.commit_load(rctx, &objects, author, message, meta, pre_commit));
-        if r.is_err() {
+        if r.as_ref().is_err_and(not_uncertain) {
             self.table.remove_uncommitted(&objects);
         }
         r
@@ -254,7 +254,7 @@ impl Branch {
             };
             Ok(patch.new_commit_object(parent.commit, retries, author, &message, meta.clone()))
         });
-        if r.is_err() {
+        if r.as_ref().is_err_and(not_uncertain) {
             self.table.remove_uncommitted(&written);
         }
         r
@@ -346,7 +346,7 @@ impl Branch {
         // removed.
         let r =
             r.and_then(|()| self.commit_compact(rctx, &original, &rollup, author, message, &meta));
-        if r.is_err() {
+        if r.as_ref().is_err_and(not_uncertain) {
             self.table.remove_uncommitted(&rollup);
         }
         r
@@ -492,11 +492,18 @@ impl Branch {
                 Ok(()) => return Ok(object.commit),
                 Err(e) if e.kind() == ErrorKind::Uncertain => {
                     // The branch's entry may have landed, and then the
-                    // commit object must stay.  If the branch's tip is
-                    // the commit, it did.
-                    return match branches.lookup_by_name(self.name()) {
-                        Ok(c) if c.commit == object.commit => Ok(object.commit),
-                        _ => Err(e),
+                    // commit object (and its data) must stay.  If the
+                    // commit is in the branch's history (another writer
+                    // may have moved the branch past it already), it did;
+                    // otherwise it's unknown, and the caller keeps
+                    // everything.
+                    let landed = branches
+                        .lookup_by_name(self.name())
+                        .and_then(|c| commits.path(c.commit))
+                        .is_ok_and(|path| path.contains(&object.commit));
+                    return match landed {
+                        true => Ok(object.commit),
+                        false => Err(e),
                     };
                 }
                 Err(e) => {
@@ -532,6 +539,13 @@ impl Branch {
         }
         Ok(ids)
     }
+}
+
+/// Whether `e` says the commit didn't happen, so that what it wrote can be
+/// removed: anything but [`ErrorKind::Uncertain`], whose commit may have
+/// landed.
+fn not_uncertain(e: &Error) -> bool {
+    e.kind() != ErrorKind::Uncertain
 }
 
 /// Go's `commonAncestor`: the first commit of `b` that's in `a`.

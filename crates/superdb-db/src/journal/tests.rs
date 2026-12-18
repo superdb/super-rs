@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 
 use superdb_dag::Uuid;
 
@@ -565,8 +565,8 @@ pub(crate) fn check_lost_responses(inner: Arc<dyn Engine>, dir: Uri) {
 }
 
 /// The checks of a journal whose writer stopped between an entry and
-/// `HEAD`: readers see the entry, writers commit after it, and `HEAD` is
-/// repaired.
+/// `HEAD`: readers see the entry (without writing `HEAD`), and writers
+/// commit after it and repair `HEAD`.
 pub(crate) fn check_stale_head(engine: Arc<dyn Engine>, dir: Uri) {
     let store = Store::<Config>::create(engine.clone(), dir.clone()).unwrap();
     store.insert(branch("a", 1)).unwrap();
@@ -576,7 +576,7 @@ pub(crate) fn check_stale_head(engine: Arc<dyn Engine>, dir: Uri) {
     assert_eq!(storage::get(&*engine, &dir.join("HEAD")).unwrap(), b"1");
     let store = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
     assert_eq!(names(&store), ["a", "b"]);
-    assert_eq!(storage::get(&*engine, &dir.join("HEAD")).unwrap(), b"2");
+    assert_eq!(storage::get(&*engine, &dir.join("HEAD")).unwrap(), b"1");
     // Again, with a store that loaded before entry 3 landed.
     let b = Action::encode_entry(&[Action::Add(branch("c", 3))]).unwrap();
     engine.put_if_not_exists(&dir.join("3.bsup"), &b).unwrap();
@@ -720,10 +720,146 @@ fn uncertain_commit() {
     let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
     let engine: Arc<dyn Engine> = Arc::new(
         storage::faulty::Faulty::losing(inner.clone(), is_entry)
-            .failing_gets(|u| is_entry(u).then(|| Error::other("connection reset"))),
+            .failing_gets(storage::faulty::fail_reads(1, is_entry)),
     );
     let store = Store::<Config>::create(engine, Uri::parse("/j").unwrap()).unwrap();
     let e = store.insert(branch("a", 1)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
     assert_eq!(entries(&*inner, &Uri::parse("/j").unwrap()), [1]);
+}
+
+/// An entry past `HEAD` that doesn't read whole (a Go writer, which writes
+/// in place, still writing it) isn't committed yet: readers don't apply
+/// it and writers don't commit after it, but wait for it, failing after
+/// Go's retries; once whole, it counts.
+fn check_partial_entry(engine: Arc<dyn Engine>, dir: Uri) {
+    let store = Store::<Config>::create(engine.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    let whole = Action::encode_entry(&[Action::Add(branch("c", 3))]).unwrap();
+    for partial in [&b""[..], &whole[..whole.len() / 2]] {
+        storage::put(&*engine, &dir.join("3.bsup"), partial).unwrap();
+        let store = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+        assert_eq!(names(&store), ["a", "b"]);
+        let e = store.insert(branch("d", 4)).unwrap_err();
+        assert!(e.message().contains("unavailable after"), "{e}");
+        assert_eq!(entries(&*engine, &dir), [1, 2, 3]);
+    }
+    storage::put(&*engine, &dir.join("3.bsup"), &whole).unwrap();
+    let store = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+    assert_eq!(names(&store), ["a", "b", "c"]);
+    store.insert(branch("d", 4)).unwrap();
+    assert_eq!(names(&store), ["a", "b", "c", "d"]);
+    assert_eq!(entries(&*engine, &dir), [1, 2, 3, 4]);
+}
+
+#[test]
+fn partial_entry() {
+    check_partial_entry(Arc::new(MockEngine::new()), Uri::parse("/j").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    check_partial_entry(
+        Arc::new(FileSystem::new()),
+        Uri::parse(tmp.path().to_str().unwrap()).unwrap(),
+    );
+}
+
+/// Readers never write `HEAD`, even when they find entries past it, and
+/// don't probe past it again while it doesn't change; a committer first
+/// moves a stale `HEAD` up to the entries it found, then to its own.
+#[test]
+fn head_writes_and_reads() {
+    let mock = MockEngine::new();
+    let engine: Arc<dyn Engine> = Arc::new(mock.clone());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(engine.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let b = Action::encode_entry(&[Action::Add(branch("b", 2))]).unwrap();
+    engine.put_if_not_exists(&dir.join("2.bsup"), &b).unwrap();
+    let head_writes = |m: &MockEngine| {
+        m.calls()
+            .iter()
+            .filter(|(op, u)| *op == storage::Op::Close && u == "/j/HEAD")
+            .count()
+    };
+    let before = head_writes(&mock);
+    let reader = Store::<Config>::open(engine.clone(), dir.clone()).unwrap();
+    assert_eq!(names(&reader), ["a", "b"]);
+    assert_eq!(head_writes(&mock), before);
+    // The probe isn't repeated while HEAD doesn't change.
+    let n = mock.calls().len();
+    assert_eq!(names(&reader), ["a", "b"]);
+    assert_eq!(
+        mock.calls()[n..],
+        [(storage::Op::Get, "/j/HEAD".to_string())]
+    );
+    // The committer, whose position is past HEAD: HEAD goes to 2 before
+    // entry 3 is written, then to 3.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    let watched: Arc<dyn Engine> = Arc::new(storage::faulty::Faulty::new(
+        engine.clone(),
+        move |e, uri, _| {
+            if uri.to_string() == "/j/3.bsup" {
+                saw.lock()
+                    .unwrap()
+                    .push(storage::get(e, &Uri::parse("/j/HEAD").unwrap()).unwrap());
+            }
+            None
+        },
+    ));
+    let writer = Store::<Config>::open(watched, dir.clone()).unwrap();
+    writer.insert(branch("c", 3)).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [b"2".to_vec()]);
+    assert_eq!(storage::get(&*engine, &dir.join("HEAD")).unwrap(), b"3");
+}
+
+/// A put that fails for sure (a refusal) is that error, not
+/// [`ErrorKind::Uncertain`]: the entry didn't land.
+#[test]
+fn definite_put_error() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let engine: Arc<dyn Engine> = Arc::new(storage::faulty::Faulty::new(inner, |_, uri, _| {
+        is_entry(uri).then(|| Err(Error::other("open /j/1.bsup: permission denied")))
+    }));
+    let store = Store::<Config>::create(engine, Uri::parse("/j").unwrap()).unwrap();
+    let e = store.insert(branch("a", 1)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Other, "{e}");
+}
+
+/// A put that reports [`ErrorKind::Exists`] and whose object is gone when
+/// read back (it landed, and a move of the tail folded it into a base and
+/// deleted it) leaves the outcome unknown.
+#[test]
+fn read_back_finds_nothing() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let engine: Arc<dyn Engine> = Arc::new(storage::faulty::Faulty::new(inner, |e, uri, data| {
+        is_entry(uri).then(|| {
+            e.put_if_not_exists(uri, data)?;
+            e.delete(uri)?;
+            Err(storage::faulty::exists(uri))
+        })
+    }));
+    let store = Store::<Config>::create(engine, Uri::parse("/j").unwrap()).unwrap();
+    let e = store.insert(branch("a", 1)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+}
+
+/// A move of the tail whose lock write lands but reports
+/// [`ErrorKind::Exists`], and whose read back fails, reads the lock again:
+/// it's the mover's, so the move goes on and releases it.
+#[test]
+fn uncertain_tail_lock() {
+    let mock = MockEngine::new();
+    let lock = |u: &Uri| u.to_string().ends_with("/TAIL.lock");
+    let engine: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::losing(Arc::new(mock.clone()), lock)
+            .failing_gets(storage::faulty::fail_reads(1, lock)),
+    );
+    let store = Store::<Config>::create(engine, Uri::parse("/j").unwrap()).unwrap();
+    for i in 0..3 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    assert_eq!(store.journal().read_tail().unwrap(), (3, 2));
+    assert!(!mock.keys().contains(&"/j/TAIL.lock".to_string()));
 }

@@ -74,10 +74,12 @@ pub trait Engine: Send + Sync {
 
     /// Writes `data` as the object at `uri` if no object is there,
     /// exclusively: of several concurrent callers for one URI, exactly one
-    /// succeeds and the others fail with [`ErrorKind::Exists`].  (On the
-    /// file engine, as in Go, a concurrent reader can see a partial
-    /// object.)  The
-    /// journal commits entries with this (Go's `PutIfNotExists`).
+    /// succeeds and the others fail with [`ErrorKind::Exists`].  The
+    /// object appears whole (Go's file engine shows a partial one).  A
+    /// failure after which the object may have been written anyway (a
+    /// lost connection, a timeout, a server error) is
+    /// [`ErrorKind::Uncertain`]; any other means it wasn't.  The journal
+    /// commits entries with this (Go's `PutIfNotExists`).
     fn put_if_not_exists(&self, uri: &Uri, data: &[u8]) -> Result<()>;
 
     /// Deletes the object at `uri`.  A missing object is
@@ -232,8 +234,6 @@ pub fn put_reader(engine: &dyn Engine, uri: &Uri, r: &mut dyn Read) -> Result<()
     w.close()
 }
 
-/// The [`Error`] of an I/O error from a [`Reader`] or [`Writer`], whose
-/// message is already in Go's words.
 /// Writes `data` as the object at `uri` if no object is there, as
 /// [`Engine::put_if_not_exists`] does, but takes an existing object that
 /// holds exactly `data` for this call's own write.
@@ -243,8 +243,10 @@ pub fn put_reader(engine: &dyn Engine, uri: &Uri, r: &mut dyn Read) -> Result<()
 /// engine then reports [`ErrorKind::Exists`] although the write happened.
 /// Reading the object back tells the two apart, as long as `data` is
 /// unique to the call, or another caller's write of the same `data` may
-/// count as this one's.  An error reading it back leaves the outcome
-/// unknown, which is [`ErrorKind::Uncertain`].
+/// count as this one's.  The outcome is unknown, [`ErrorKind::Uncertain`],
+/// if the read back fails or finds no object (a journal entry that
+/// landed can be folded into a base and deleted before it's read back),
+/// as it is when the engine says so.
 pub fn put_once(engine: &dyn Engine, uri: &Uri, data: &[u8]) -> Result<()> {
     let e = match engine.put_if_not_exists(uri, data) {
         Err(e) if e.is_exists() => e,
@@ -253,8 +255,6 @@ pub fn put_once(engine: &dyn Engine, uri: &Uri, data: &[u8]) -> Result<()> {
     match get(engine, uri) {
         Ok(b) if b == data => Ok(()),
         Ok(_) => Err(e),
-        // Deleted since: whoever wrote it, it's not there now.
-        Err(r) if r.is_not_exist() => Err(e),
         Err(r) => Err(Error::new(
             ErrorKind::Uncertain,
             format!("{uri}: write outcome unknown: {r}"),
@@ -262,6 +262,8 @@ pub fn put_once(engine: &dyn Engine, uri: &Uri, data: &[u8]) -> Result<()> {
     }
 }
 
+/// The [`Error`] of an I/O error from a [`Reader`] or [`Writer`], whose
+/// message is already in Go's words.
 pub fn io_error(e: io::Error) -> Error {
     let kind = match e.kind() {
         io::ErrorKind::NotFound => ErrorKind::NotExist,

@@ -252,11 +252,24 @@ impl Root {
             e
         };
         let t = self.open_table_config(config.clone()).map_err(undo)?;
-        self.tables.add(config.clone()).map_err(|e| {
-            self.forget_table(config.id);
-            undo(e)
-        })?;
-        Ok(t)
+        match self.tables.add(config.clone()) {
+            Ok(()) => Ok(t),
+            // The entry may have landed: if the tables journal has the
+            // table, it was created; else it's unknown, and its storage
+            // stays.
+            Err(e) if e.kind() == ErrorKind::Uncertain => match self.tables.lookup_by_id(config.id)
+            {
+                Ok(_) => Ok(t),
+                Err(_) => {
+                    self.forget_table(config.id);
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                self.forget_table(config.id);
+                Err(undo(e))
+            }
+        }
     }
 
     /// Go's `RemoveTable`: removes table `id` from the tables journal and

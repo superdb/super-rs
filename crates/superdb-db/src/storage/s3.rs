@@ -417,7 +417,17 @@ impl Engine for S3Engine {
         let opts = PutOptions::from(PutMode::Create);
         run(async move { store.put_opts(&path, payload, opts).await })
             .map(|_| ())
-            .map_err(s3_error)
+            .map_err(|e| match e {
+                // What object_store doesn't classify: a request that failed
+                // after its retries (a lost connection, a timeout, a 5xx),
+                // which may have been written.  (The others are answers:
+                // 404, 412, 401, 403 and the like.)
+                object_store::Error::Generic { .. } => Error::new(
+                    ErrorKind::Uncertain,
+                    format!("{uri}: write outcome unknown: {e}"),
+                ),
+                e => s3_error(e),
+            })
     }
 
     fn delete(&self, uri: &Uri) -> Result<()> {

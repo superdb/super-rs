@@ -783,7 +783,7 @@ fn uncertain_branch_move() {
         crate::storage::faulty::Faulty::losing(Arc::new(mock.clone()), |u| {
             u.to_string().ends_with("/branches/2.bsup")
         })
-        .failing_gets(move |u| {
+        .failing_gets(move |_, u| {
             (is_entry(u)
                 && u.to_string().ends_with("/branches/2.bsup")
                 && fail.swap(false, std::sync::atomic::Ordering::SeqCst))
@@ -801,4 +801,89 @@ fn uncertain_branch_move() {
     assert!(!armed.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(table.lookup_branch_by_name("main").unwrap().commit, commit);
     assert_eq!(values(&table, "main"), ["{x:1}"]);
+}
+
+/// A table create whose tables-journal entry lands but whose outcome is
+/// unknown (the read back fails) finds the table in the journal: the
+/// create succeeds and its storage stays.
+#[test]
+fn uncertain_table_create() {
+    let mock = MockEngine::new();
+    let tables_entry = |u: &Uri| u.to_string().ends_with("/tables/1.bsup");
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::losing(Arc::new(mock.clone()), tables_entry)
+            .failing_gets(crate::storage::faulty::fail_reads(1, tables_entry)),
+    );
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap();
+    let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    assert_eq!(values(&table, "main"), ["{x:1}"]);
+}
+
+/// A load whose branch entry lands, whose read back fails and whose check
+/// of the branch fails too, can't tell: it fails, but removes nothing, so
+/// the branch, which has the commit, still reads it.
+#[test]
+fn uncertain_branch_move_keeps_data() {
+    let mock = MockEngine::new();
+    let entry = |u: &Uri| u.to_string().ends_with("/branches/2.bsup");
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::losing(Arc::new(mock.clone()), entry)
+            .failing_gets(crate::storage::faulty::fail_reads(2, entry)),
+    );
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    let e = branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    assert_eq!(values(&table, "main"), ["{x:1}"]);
+}
+
+/// A load whose branch entry lands and whose read back fails, while
+/// another writer moves the branch past its commit, finds its commit in
+/// the branch's history: it succeeded, and both commits' data stays.
+#[test]
+fn uncertain_branch_move_past() {
+    let mock = MockEngine::new();
+    let entry = |u: &Uri| u.to_string().ends_with("/branches/2.bsup");
+    let other = mock.clone();
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::new(Arc::new(mock.clone()), move |e, uri, data| {
+            entry(uri).then(|| {
+                e.put_if_not_exists(uri, data)?;
+                // Another process loads on top of the landed commit.
+                let root =
+                    Root::open(Arc::new(other.clone()), Uri::parse("/lake").unwrap()).unwrap();
+                let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+                let branch = table.open_branch_by_name("main").unwrap();
+                let rctx = Context::new(Sctx::new());
+                branch
+                    .load(&rctx, &mut puller(&rctx, &["{x:2}"]), "", "", "")
+                    .unwrap();
+                Err(crate::storage::faulty::exists(uri))
+            })
+        })
+        .failing_gets(crate::storage::faulty::fail_reads(1, entry)),
+    );
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap();
+    let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    assert_eq!(values(&table, "main"), ["{x:1}", "{x:2}"]);
 }

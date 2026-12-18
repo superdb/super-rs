@@ -1,7 +1,7 @@
 //! The journal's log of entries (Go's `journal.Queue`).
 
 use std::io::{self, Read};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use superdb::Value;
@@ -47,6 +47,19 @@ pub struct Queue {
     head_path: Uri,
     tail_path: Uri,
     tail_lock_path: Uri,
+    /// The `TAIL` the last probe read, for [`Queue::take_probed_tail`].
+    probed_tail: Arc<Mutex<Option<(Id, Id)>>>,
+    /// What the last probe past `HEAD` found (see [`Queue::read_head`]).
+    probed: Arc<Mutex<Option<Probed>>>,
+}
+
+/// What [`Queue::read_head`] found past a value of `HEAD`.
+#[derive(Clone, Copy, Debug)]
+struct Probed {
+    /// The position in `HEAD`.
+    file: Id,
+    /// The last entry, at or past it.
+    head: Id,
 }
 
 impl Queue {
@@ -59,6 +72,8 @@ impl Queue {
             tail_lock_path: path.join("TAIL.lock"),
             engine,
             path,
+            probed_tail: Arc::default(),
+            probed: Arc::default(),
         }
     }
 
@@ -94,41 +109,90 @@ impl Queue {
     }
 
     /// The last entry's position (Go's `ReadHead`): the one in `HEAD`, or
-    /// past it if the entries after it exist, in which case `HEAD` is
-    /// rewritten.
+    /// past it if whole entries follow it.
     ///
     /// `HEAD` lags the entries when a writer stops between writing an
     /// entry and `HEAD` (a crash, or a failed write of `HEAD`).  Go reads
     /// `HEAD` only (its `XXX` in `ReadHead` asks for this probe), so a
     /// lagging `HEAD` makes every later commit lose its position forever;
-    /// see port/DIVERGENCES.md.
+    /// see port/DIVERGENCES.md.  The probe is in memory only: a reader
+    /// never writes `HEAD` (a late write would move it back), and the
+    /// next commit writes it (see [`Queue::commit_at`]).
     ///
-    /// `HEAD` can also go back: a writer or reader whose write of it is
-    /// slow can land an older position after a newer one.  The entries
-    /// below the tail can be gone, so the probe starts no lower than the
-    /// entry before the tail, which `TAIL` (written under the tail lock,
-    /// and never a hint) gives.
+    /// An entry past `HEAD` counts only if it reads whole: Go's file
+    /// engine writes an entry in place, so a reader can find it empty or
+    /// partial while its writer is still writing.
+    ///
+    /// `HEAD` can also go back: a writer whose write of it is slow can land
+    /// an older position after a newer one.  The entries below the tail can
+    /// be gone, so the probe starts no lower than the entry before the
+    /// tail, which `TAIL` (written under the tail lock, and never a hint)
+    /// gives.
+    ///
+    /// Probing costs a read of `TAIL`, which a load then takes (see
+    /// [`Queue::take_probed_tail`]) instead of reading it again, and a read
+    /// of the entry after the last.  So the queue (shared by its clones)
+    /// keeps what it found, and probes again only when `HEAD` changes or a
+    /// commit loses its position: otherwise this reads `HEAD` only, as
+    /// Go's does.  Until then, an entry another writer wrote without
+    /// `HEAD` isn't seen, as in Go.
     pub fn read_head(&self) -> Result<Id> {
-        let read = read_id(&*self.engine, &self.head_path)?.0;
+        let file = read_id(&*self.engine, &self.head_path)?.0;
+        if let Some(p) = self.probed()
+            && p.file == file
+        {
+            return Ok(p.head);
+        }
         let floor = match self.read_tail() {
-            Ok((tail, _)) => tail.saturating_sub(1),
+            Ok(bounds) => {
+                *self.probed_tail.lock().unwrap() = Some(bounds);
+                bounds.0.saturating_sub(1)
+            }
             // A journal being made has HEAD before TAIL.
             Err(e) if e.is_not_exist() => NIL,
             Err(e) => return Err(e),
         };
-        let mut head = read.max(floor);
-        while head < Id::MAX && self.engine.exists(&self.uri(head + 1))? {
+        let mut head = file.max(floor);
+        while head < Id::MAX && self.whole_entry(head + 1)? {
             head += 1;
         }
-        if head != read {
-            // A hint: the next reader probes again if this fails.
-            let _ = self.write_head(head);
-        }
+        self.set_probed(Some(Probed { file, head }));
         Ok(head)
+    }
+
+    fn probed(&self) -> Option<Probed> {
+        *self.probed.lock().unwrap()
+    }
+
+    fn set_probed(&self, p: Option<Probed>) {
+        *self.probed.lock().unwrap() = p;
+    }
+
+    /// Whether entry `id` exists and reads as a whole BSUP stream with a
+    /// value.
+    fn whole_entry(&self, id: Id) -> Result<bool> {
+        match self.load(id) {
+            Ok(b) => Ok(!b.is_empty() && codec::from_bsup(&b).is_ok_and(|v| !v.is_empty())),
+            Err(e) if e.is_not_exist() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Forgets the last probe, so the next [`Queue::read_head`] probes
+    /// again.
+    fn forget_probe(&self) {
+        self.set_probed(None);
     }
 
     fn write_head(&self, id: Id) -> Result<()> {
         storage::put(&*self.engine, &self.head_path, id.to_string().as_bytes())
+    }
+
+    /// The `TAIL` that the last [`Queue::read_head`] read to probe, if it
+    /// did, once: a reader that would read `TAIL` next and checks it again
+    /// after reading the entries can take it instead.
+    pub(crate) fn take_probed_tail(&self) -> Option<(Id, Id)> {
+        self.probed_tail.lock().unwrap().take()
     }
 
     /// The tail and base in `TAIL` (Go's `ReadTail`).
@@ -182,11 +246,15 @@ impl Queue {
     /// The entry is written with [`storage::put_once`]: a retried write
     /// that finds an entry holding exactly `b` takes it for its own (see
     /// [`super::Action::encode_entry`] on when another writer's entry can
-    /// be the same).  An error
-    /// that leaves it unknown whether the entry landed is
-    /// [`ErrorKind::Uncertain`].  Once the entry is written the commit
-    /// has happened, so a failure to write `HEAD`, a hint that
-    /// [`Queue::read_head`] corrects, is ignored.
+    /// be the same).  A failure that leaves it unknown whether the entry
+    /// landed is [`ErrorKind::Uncertain`]; other errors mean it didn't.
+    ///
+    /// Only a committer writes `HEAD`.  If `at` is past `HEAD` (entries
+    /// [`Queue::read_head`] found that their writers didn't record), it
+    /// first moves `HEAD` up to `at`, so a Go writer, which commits after
+    /// `HEAD`, can't take those positions; then, once its entry lands, to
+    /// the entry.  The commit has happened once the entry is written, so a
+    /// failed write of `HEAD` is ignored.
     ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
     /// [`ErrorKind::Uncertain`]: crate::ErrorKind::Uncertain
@@ -197,12 +265,22 @@ impl Queue {
                 self.path
             ))
         })?;
-        match storage::put_once(&*self.engine, &self.uri(next), b) {
-            Ok(()) => {}
-            Err(e) if e.is_exists() => return Err(e),
-            Err(e) => return Err(Error::new(ErrorKind::Uncertain, e.message())),
+        if let Some(p) = self.probed()
+            && p.head == at
+            && p.file < at
+        {
+            let _ = self.write_head(at);
         }
-        let _ = self.write_head(next);
+        if let Err(e) = storage::put_once(&*self.engine, &self.uri(next), b) {
+            self.forget_probe();
+            return Err(e);
+        }
+        if self.write_head(next).is_ok() {
+            self.set_probed(Some(Probed {
+                file: next,
+                head: next,
+            }));
+        }
         Ok(())
     }
 
@@ -290,9 +368,25 @@ impl Queue {
     /// The lock file holds a nonce, where Go's is empty, so that a write
     /// whose response was lost and retried takes its own lock rather than
     /// failing and leaving it held forever (see [`storage::put_once`]).
+    /// If that can't be told, the lock is read once more: holding the
+    /// nonce, it's this caller's; gone or holding another's, it isn't (only
+    /// its holder removes it).  Only if that read fails too is the outcome
+    /// [`ErrorKind::Uncertain`], and the lock may be left held, as a Go
+    /// mover that dies holding it leaves it.
+    ///
+    /// [`ErrorKind::Uncertain`]: crate::ErrorKind::Uncertain
     pub(crate) fn lock_tail(&self) -> Result<()> {
         let nonce = uuid::Uuid::now_v7().to_string();
-        storage::put_once(&*self.engine, &self.tail_lock_path, nonce.as_bytes())
+        let e = match storage::put_once(&*self.engine, &self.tail_lock_path, nonce.as_bytes()) {
+            Err(e) if e.kind() == ErrorKind::Uncertain => e,
+            r => return r,
+        };
+        match storage::get(&*self.engine, &self.tail_lock_path) {
+            Ok(b) if b == nonce.as_bytes() => Ok(()),
+            Ok(_) => Err(Error::new(ErrorKind::Exists, "tail lock held")),
+            Err(r) if r.is_not_exist() => Err(Error::new(ErrorKind::Exists, "tail lock held")),
+            Err(_) => Err(e),
+        }
     }
 
     /// Releases the tail lock (Go's `deleteTailLockFile`).

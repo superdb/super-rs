@@ -3164,11 +3164,16 @@ differences.
   write rolls back.  It is also what S3 does (an object appears when its
   upload completes), so engines agree.  Go reads the Rust engine's files
   as its own (`crates/superdb-db/tests/go_storage.rs`).
-- Not changed: `put_if_not_exists` writes the target with `O_EXCL` as
-  Go's does, so a crash mid-write can still leave a partial journal
-  entry.  Writing a temporary file and linking it into place would close
-  that too, at the cost of needing hard links (or `renameat2` /
-  `renamex_np`) from the file system.
+  `put_if_not_exists` (a journal entry, the lake's magic file, the tail
+  lock) writes a temporary file in the same directory and hard-links it
+  into place (EEXIST means taken), where Go creates the target with
+  `O_EXCL` and then writes it.  In Go, a reader sees the entry empty or
+  partial until the write finishes, and a crash mid-write leaves it so;
+  Rust journal readers took such an entry as committed and wrote after
+  it, losing commits (74 of 1500 runs of `concurrent_commits_all_land`).
+  Neither fsyncs, as Go doesn't.  Linking needs a file system with hard
+  links.  Test `put_if_not_exists_appears_whole` (and
+  `journal::tests::partial_entry` for Go's partial entries).
 - Where: `crates/superdb-db/src/storage/{mod,file,replace}.rs`; Go's
   `pkg/storage/file.go` and `db/journal/queue.go` (`writeID`).
 
@@ -4420,28 +4425,66 @@ differences.
   journal's entries as one BSUP stream, in which a `journal.Add` with
   an extra field is a second definition of the type, and Go fails on
   the lake ("type ID 48 not in typedefs table"; the db_cross test
-  `shared_lakes` caught this).  The tail lock file holds a nonce (Go's
-  is empty; Go only checks that it exists).  A read back that fails leaves the commit's outcome unknown,
-  and a load then checks whether its branch's tip is its commit (and
-  else keeps its commit object rather than removing it).  Readers probe
-  past `HEAD` for entries N+1, N+2, ... and rewrite `HEAD` when they
-  find any, so a stopped writer's entry is seen and committed after;
-  once its entry is written a commit no longer fails on writing `HEAD`.
-  Concurrent `db init`s of one lake all succeed (Go's, on files, all
-  but one fail with "file exists").
-  The probe starts no lower than the entry before the tail (from
-  `TAIL`): `HEAD` can also go back, when a slow write of an old position
-  lands after newer ones, and below the tail the entries are gone.  In
-  Go, a `HEAD` that went back below the tail makes the next writer
-  write an entry the move deleted, below the tail, and the table loses
-  the entries in between; Rust's readers would also rewrite `HEAD`
-  often enough to make that likely (the test `load_during_move_tail`
-  caught it).  Test `head_behind_tail`.
+  `shared_lakes` caught this).
+  - A read back that fails, or finds the entry gone (a move of the
+    tail can fold it into a base first), leaves the outcome unknown:
+    the error says "write outcome unknown", and nothing is undone.  A
+    load, delete or compact then checks whether its commit is in its
+    branch's history (another writer may already have committed past
+    it): if so, it succeeded; else it fails and keeps its data and
+    commit objects (Go's `commit` removes them on any error).  A table
+    create looks for its table in the tables journal, and else fails
+    and keeps the table's storage.  Only a put that may have landed
+    (on S3, a lost connection, a timeout or a 5xx after object_store's
+    retries) is uncertain; a refusal (403, a bad request, on files any
+    error) fails as it does in Go.
+  - The tail lock file holds a nonce (Go's is empty; Go only checks
+    that it exists).  If its read back fails, the lock is read once
+    more: holding the nonce, it's this mover's, which goes on and
+    releases it.  Only if that fails too can the lock stay held, as
+    Go's does when a mover dies holding it.
+  - Readers probe past `HEAD` for entries N+1, N+2, ... in memory and
+    commit after them; they never write `HEAD`.  A committer whose
+    position is past `HEAD` first moves `HEAD` up to it, then writes
+    its entry, then moves `HEAD` to its entry; once its entry is
+    written, a commit no longer fails on writing `HEAD`.  The probe
+    reads each entry whole: an entry that is empty or doesn't parse (a
+    Go writer on files writes an entry in place, and a reader can see it
+    half written) isn't there yet, so the probe stops before it and a
+    writer retries until it's whole or gives up after 10 tries, as in
+    Go (`: > branches/3.bsup` then `db load` fails; with 2813a1d it
+    committed at 4).  A store keeps what it probed and reads `HEAD` only
+    (as Go) until `HEAD` changes or a commit loses its position, so a
+    command makes one more request per journal than Go's (`db load`
+    38 against 36, `count()` 74 against 72, on S3).
+  - What Go writers see: a stale `HEAD` stays stale until a Rust
+    process commits to that journal (readers no longer repair it).
+    Until then Go writers behave as Go does with a stale `HEAD`: on
+    files they fail after 10 tries, and on S3, where Go's conditional
+    put is a plain put (#2686 above), a Go writer overwrites the entry
+    after `HEAD` and loses the change in it (seen with a proxy that
+    fails the write of `HEAD`: Rust load, Go load exit 0, count 1).
+  - Concurrent `db init`s of one lake all succeed (Go's, on files, all
+    but one fail with "file exists").
+  - The probe starts no lower than the entry before the tail (from
+    `TAIL`): `HEAD` can also go back, when a slow write of an old
+    position lands after newer ones, and below the tail the entries
+    are gone.  In Go, a `HEAD` that went back below the tail makes the
+    next writer write an entry the move deleted, below the tail, and
+    the table loses the entries in between (the test
+    `load_during_move_tail` caught it while Rust's readers wrote
+    `HEAD`).  Test `head_behind_tail`.
 - Where: `crates/superdb-db/src/storage/mod.rs` (`put_once`),
-  `journal/queue.rs` (`commit_at`, `read_head`, `lock_tail`),
-  `branch.rs` (`commit_loop`),
-  `magic.rs`; tests `journal::tests::{lost_responses, stale_head,
+  `storage/s3.rs` (`put_if_not_exists`), `journal/queue.rs`
+  (`commit_at`, `read_head`, `lock_tail`), `journal/store.rs`,
+  `branch.rs` (`commit_loop`), `root.rs` (`create_table`), `magic.rs`;
+  tests `journal::tests::{lost_responses, stale_head,
   head_behind_tail, same_change_from_another_writer,
-  lost_tail_lock_response, uncertain_commit}`, `write_tests::{lost_put_responses,
-  uncertain_branch_move}`, `s3_tests::{lost_journal_responses,
-  stale_journal_head, journal_head_behind_tail}`; Go's `db/journal/queue.go`, `db/root.go`.
+  lost_tail_lock_response, uncertain_commit, partial_entry,
+  head_writes_and_reads, definite_put_error, read_back_finds_nothing,
+  uncertain_tail_lock}`, `write_tests::{lost_put_responses,
+  uncertain_branch_move, uncertain_branch_move_keeps_data,
+  uncertain_branch_move_past, uncertain_table_create}`,
+  `s3_tests::{lost_journal_responses, stale_journal_head,
+  journal_head_behind_tail, put_if_not_exists_errors}`; Go's
+  `db/journal/queue.go`, `db/root.go`, `db/branch.go`.

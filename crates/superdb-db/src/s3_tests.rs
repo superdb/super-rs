@@ -435,3 +435,32 @@ fn journal_head_behind_tail() {
     let Some((_fs, e)) = server() else { return };
     journal::tests::check_head_behind_tail(e, u("behind"));
 }
+
+/// A conditional put S3 refuses (bad credentials) failed for sure; one
+/// whose connection fails (after object_store's retries) may have landed:
+/// [`ErrorKind::Uncertain`].
+#[test]
+fn put_if_not_exists_errors() {
+    let Some((fs, _e)) = server() else { return };
+    let engine = |endpoint: String, secret: &str| {
+        S3Engine::with_config(S3Config {
+            endpoint: Some(endpoint),
+            access_key: Some((rustfs::ACCESS_KEY.into(), secret.into())),
+            region: Some(rustfs::REGION.into()),
+            retry: Some(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            }),
+        })
+    };
+    let refused = engine(fs.endpoint(), "wrong")
+        .put_if_not_exists(&u("x"), b"x")
+        .unwrap_err();
+    assert_ne!(refused.kind(), ErrorKind::Uncertain, "{refused}");
+    assert_ne!(refused.kind(), ErrorKind::Exists, "{refused}");
+    let port = cutting_proxy(fs.port(), 0);
+    let cut = engine(format!("http://127.0.0.1:{port}"), rustfs::SECRET_KEY)
+        .put_if_not_exists(&u("x"), b"x")
+        .unwrap_err();
+    assert_eq!(cut.kind(), ErrorKind::Uncertain, "{cut}");
+}
