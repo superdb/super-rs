@@ -323,7 +323,7 @@ pub(crate) fn compare_floats(a: f64, b: f64) -> Ordering {
 /// SuperDB does (Go 1.27's `netip.Prefix.Compare`): by the address masked
 /// by the prefix (so by address family first, IPv4 before IPv6), then by
 /// the length of the prefix, then by the address itself.
-pub(crate) fn compare_nets(a: (&IpAddr, u8), b: (&IpAddr, u8)) -> Ordering {
+pub fn compare_nets(a: (&IpAddr, u8), b: (&IpAddr, u8)) -> Ordering {
     masked(a.0, a.1)
         .cmp(&masked(b.0, b.1))
         .then(a.1.cmp(&b.1))
