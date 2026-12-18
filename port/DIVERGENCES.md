@@ -4466,21 +4466,55 @@ differences.
 - What: Go's `ConcurrentPull` hands row groups to the scan's workers,
   which may emit them in any order.  Rust decodes row groups on up to
   8 threads (fewer with fewer cores) and delivers their vectors in file
-  order to the scan.
+  order to the scan, a batch (of Go's 16,184 rows) at a time as each is
+  decoded.
+  Threads read ahead only while the row groups being decoded fit 16 MB
+  (uncompressed, of the columns read) and their decoded batches waiting
+  to be delivered fit 4 MB, so a file of large row groups is decoded on
+  fewer threads; the row group being delivered is always read.
 - Why: the same parallelism without depending on the scan's workers;
-  output order is deterministic.
+  output order is deterministic; memory and an early stop (`head 1`)
+  don't grow with the row-group size.
 - Where: `crates/superdb-sio/src/parquetio/reader.rs` (`Pipeline`),
   `crates/superdb-runtime/src/exec.rs` (`parquet_readers`).
 
-## Parquet reader: INTERVAL columns
+## Parquet reader: INTERVAL columns inside other types
 
 - What: pqarrow reads a column of Parquet's (deprecated) INTERVAL type
-  as 12-byte fixed-size binary, which Go reads as bytes.  arrow-rs reads
-  it as an Arrow day-time interval, which Rust's Parquet reader rejects
+  as 12-byte fixed-size binary (bytes).  arrow-rs reads it as an Arrow
+  interval, losing bytes, and can't be told otherwise, so Rust reads a
+  top-level INTERVAL column itself (with parquet's column reader) as
+  Go's bytes.  One inside a struct, list or map is still rejected
   (`unimplemented Parquet type "day_time_interval"`).
-- Why: arrow-rs can't be told to read it as binary; Go writes no such
-  columns (pqarrow can't write intervals).
-- Where: `crates/superdb-sio/src/arrowio/types.rs` (`parquet_type`).
+- Why: top-level columns are what files have (DuckDB writes them);
+  splicing a nested one into arrow-rs's nested arrays isn't worth it.
+- Where: `crates/superdb-sio/src/parquetio/reader.rs`
+  (`interval_columns`, `read_interval`).
+
+## Parquet reader: a LargeList in a stored Arrow schema
+
+- What: Rust takes a Parquet file's types from its Parquet schema, never
+  from the Arrow schema a writer may store in it (as pqarrow does by
+  default for most types).  pqarrow does restore some types from the
+  stored schema, including LargeList, which Go then rejects
+  (`unimplemented Parquet type "large_list"`); Rust reads it as an
+  array.
+- Why: the stored schema otherwise changes types away from Go's
+  (timestamps for int64s, failures on string_view or decimal32), and an
+  error is no better than the array.
+- Where: `crates/superdb-sio/src/parquetio/reader.rs` (`Reader::open`).
+
+## Parquet and Arrow readers: corrupt input
+
+- What: where arrow-rs or parquet panic on corrupt input, Rust catches
+  the panic and fails with its message (prefixed `parquet: ` or
+  `arrow/ipc: `), so Rust's errors for corrupt files can differ from
+  Go's (for example `column start and length should not be negative`
+  where Go has `dictionary page must be before data page`).  Rows read
+  before the corruption are output first, as in Go.
+- Where: `crates/superdb-sio/src/lib.rs` (`catch_panic`), its callers in
+  `parquetio/reader.rs` and `arrowio/reader.rs`;
+  `crates/superdb-sio/tests/fuzz_arrow_parquet.rs`.
 
 ## Arrow IPC: the error for metadata that isn't a flatbuffer message
 

@@ -134,7 +134,7 @@ impl Environment {
                 }
                 Uri::Stdio { path, uri } if self.stream_stdin => {
                     Uri::stdio_input(&path, &uri).map_err(Error::new)?;
-                    Input::from_reader(std::io::stdin())
+                    stdin_input()
                 }
                 Uri::Stdio { .. } => {
                     // Without streaming (as in tests), standard input has
@@ -414,6 +414,24 @@ impl Puller for ValuesReader {
 /// The threads a Parquet reader decodes row groups on: the CPUs, up to 8.
 /// (Go decodes a row group's columns concurrently and, under the
 /// optimizer's parallel paths, several row groups at once.)
+/// Standard input: seekable if it's a regular file (as Go's `os.Stdin`
+/// is, so `-i parquet < f.parquet` reads), else a stream.
+fn stdin_input() -> Input {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        // A duplicate of descriptor 0 shares its offset, from which the
+        // reader starts.
+        if let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() {
+            let f = std::fs::File::from(fd);
+            if f.metadata().is_ok_and(|m| m.is_file()) {
+                return Input::from_seekable(f);
+            }
+        }
+    }
+    Input::from_reader(std::io::stdin())
+}
+
 fn parquet_readers() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())

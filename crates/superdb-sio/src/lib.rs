@@ -245,3 +245,37 @@ impl<W: Writer + ?Sized> Writer for Box<W> {
         (**self).close()
     }
 }
+
+thread_local! {
+    /// Whether this thread is in [`catch_panic`], whose panics aren't
+    /// printed by the panic hook.
+    static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, a call into a library (arrow-rs, parquet) that can panic on
+/// corrupt input, giving its panic's message as an error.  The panic hook
+/// doesn't print the panics it catches (on this thread; others print as
+/// before).
+pub(crate) fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !CATCHING.with(|c| c.get()) {
+                prev(info);
+            }
+        }));
+    });
+    let was = CATCHING.with(|c| c.replace(true));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    CATCHING.with(|c| c.set(was));
+    r.map_err(|panic| {
+        if let Some(s) = panic.downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = panic.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic".to_string()
+        }
+    })
+}

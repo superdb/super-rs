@@ -172,7 +172,16 @@ impl VecBuilder<'_> {
                 vector::Bytes::new(BytesTable::new(offsets, bytes)).into()
             }
             D::Date32 => ints::<Date32Type>(arr, typ, 86_400_000_000_000),
-            D::Date64 => ints::<Date64Type>(arr, typ, 1_000_000),
+            D::Date64 => {
+                // arrow-go's Date64.ToTime: whole days, truncated toward 0.
+                let values = arr
+                    .as_primitive::<Date64Type>()
+                    .values()
+                    .iter()
+                    .map(|&ms| (ms / 86_400_000).wrapping_mul(86_400_000_000_000))
+                    .collect();
+                vector::Int::new(typ.under().clone(), values).into()
+            }
             D::Timestamp(u, _) => match u {
                 TimeUnit::Second => ints::<TimestampSecondType>(arr, typ, multiplier(u)),
                 TimeUnit::Millisecond => ints::<TimestampMillisecondType>(arr, typ, multiplier(u)),
@@ -303,7 +312,7 @@ impl VecBuilder<'_> {
             }
             D::Map(entries, _) => {
                 let a = arr.as_map();
-                let (kf, vf) = map_fields(entries);
+                let (kf, vf) = map_fields(entries)?;
                 let Type::Map(kv) = typ else {
                     panic!("map type");
                 };
@@ -640,6 +649,39 @@ const POW10_TABLE: [f64; 153] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Date64 values that aren't whole days are truncated to the day,
+    /// toward 0, as arrow-go's `Date64.ToTime` does.
+    #[test]
+    fn date64_truncates_to_days() {
+        use arrow_array::Date64Array;
+        let sctx = Context::new();
+        let arr: ArrayRef =
+            std::sync::Arc::new(Date64Array::from(vec![1_641_600_000_123, -1, -86_400_001]));
+        let b = VecBuilder {
+            sctx: &sctx,
+            mapping: Mapping::Arrows,
+        };
+        let f = Field::new("d", DataType::Date64, false);
+        let typ = Types {
+            sctx: &sctx,
+            mapping: Mapping::Arrows,
+        }
+        .of_field(&f)
+        .unwrap();
+        let vec = b.build(&arr, &f, &typ).unwrap();
+        let vals: Vec<String> = (0..3)
+            .map(|i| superdb::sup::format_value(&superdb_vector::to_value(&vec, i).unwrap()))
+            .collect();
+        assert_eq!(
+            vals,
+            [
+                "2022-01-08T00:00:00Z::arrow_date64",
+                "1970-01-01T00:00:00Z::arrow_date64",
+                "1969-12-31T00:00:00Z::arrow_date64",
+            ]
+        );
+    }
 
     #[test]
     fn decimals_as_go() {

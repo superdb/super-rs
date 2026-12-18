@@ -284,8 +284,15 @@ impl Types<'_> {
             }
             D::Dictionary(_, v) => self.data_type(v)?,
             D::Map(entries, _) => {
-                let (k, v) = map_fields(entries);
+                let (k, v) = map_fields(entries)?;
                 self.sctx.lookup_type_map(&self.field(k)?, &self.field(v)?)
+            }
+            // arrow-go's FixedSizeListOf panics on a size that isn't
+            // positive, which its IPC reader gives as an error.
+            D::FixedSizeList(_, n) if *n <= 0 => {
+                return Err(Error::new(
+                    "arrow/ipc: unknown error while reading: arrow: invalid size",
+                ));
             }
             D::FixedSizeList(f, n) => {
                 let t = self.sctx.lookup_type_array(&self.field(f)?);
@@ -341,7 +348,7 @@ impl Types<'_> {
             }
             D::Struct(fields) => self.record(fields)?,
             D::Map(entries, _) => {
-                let (k, v) = map_fields(entries);
+                let (k, v) = map_fields(entries)?;
                 self.sctx.lookup_type_map(&self.field(k)?, &self.field(v)?)
             }
             dt => return Err(self.unimplemented(dt)),
@@ -349,10 +356,11 @@ impl Types<'_> {
     }
 }
 
-/// The key and value fields of a map's entries field.
-pub(crate) fn map_fields(entries: &Field) -> (&Field, &Field) {
+/// The key and value fields of a map's entries field (which a corrupt
+/// schema can lack).
+pub(crate) fn map_fields(entries: &Field) -> Result<(&Field, &Field), Error> {
     match entries.data_type() {
-        DataType::Struct(f) if f.len() == 2 => (&f[0], &f[1]),
-        dt => panic!("map entries of type {dt}"),
+        DataType::Struct(f) if f.len() == 2 => Ok((&f[0], &f[1])),
+        dt => Err(Error::new(format!("arrow: invalid map entries type {dt}"))),
     }
 }

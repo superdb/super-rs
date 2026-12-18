@@ -117,7 +117,10 @@ impl Reader {
 impl VecReader for Reader {
     fn read_vec(&mut self) -> Result<Option<Any>, Error> {
         loop {
-            let Some(batch) = self.reader.next() else {
+            // arrow-rs can panic on corrupt input.
+            let next = crate::catch_panic(|| self.reader.next())
+                .map_err(|msg| Error::new(format!("arrow/ipc: {msg}")))?;
+            let Some(batch) = next else {
                 return Ok(None);
             };
             let batch = batch.map_err(arrow_error)?;
@@ -129,7 +132,10 @@ impl VecReader for Reader {
                 sctx: &self.sctx,
                 mapping: Mapping::Arrows,
             };
-            return b.batch(&batch, &self.typ).map(Some);
+            // A batch arrow-rs accepted may still be inconsistent.
+            return crate::catch_panic(|| b.batch(&batch, &self.typ))
+                .map_err(|msg| Error::new(format!("arrow/ipc: {msg}")))?
+                .map(Some);
         }
     }
 
@@ -141,15 +147,68 @@ impl VecReader for Reader {
 /// Go's `isArrowStream` after its check of the schema length: whether the
 /// stream's schema and first record batch read.
 pub(crate) fn probe(r: impl Read) -> Result<(), String> {
-    let mut reader = StreamReader::try_new_buffered(framed(r)?, None).map_err(schema_error)?;
+    let r = framed(r)?;
+    let mut reader = crate::catch_panic(|| StreamReader::try_new_buffered(r, None))
+        .map_err(|msg| format!("arrow/ipc: {msg}"))?
+        .map_err(schema_error)?;
     Types {
         sctx: &Context::new(),
         mapping: Mapping::Arrows,
     }
     .record(reader.schema().fields())
     .map_err(|e| e.to_string())?;
-    match reader.next() {
+    match crate::catch_panic(|| reader.next()).map_err(|msg| format!("arrow/ipc: {msg}"))? {
         Some(Err(e)) => Err(e.to_string()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_ipc::CompressionType;
+    use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+    use arrow_schema::{DataType, Field, Schema};
+    use superdb::Context;
+
+    use super::Reader;
+    use crate::{Reader as _, VecValues};
+
+    /// Streams with zstd and LZ4 frame body compression read, as in Go.
+    #[test]
+    fn compressed_streams() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000));
+        let s: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..1000).map(|i| format!("s{}", i % 10)),
+        ));
+        let batch = RecordBatch::try_new(schema.clone(), vec![x, s]).unwrap();
+        for c in [CompressionType::ZSTD, CompressionType::LZ4_FRAME] {
+            let opts = IpcWriteOptions::default()
+                .try_with_compression(Some(c))
+                .unwrap();
+            let mut file = Vec::new();
+            let mut w = StreamWriter::try_new_with_options(&mut file, &schema, opts).unwrap();
+            w.write(&batch).unwrap();
+            w.finish().unwrap();
+            drop(w);
+            let sctx = Context::new();
+            let r = Reader::new(&sctx, Box::new(std::io::Cursor::new(file))).unwrap();
+            let mut vals = VecValues::new(r);
+            let mut n = 0;
+            while let Some(v) = vals.read().unwrap() {
+                assert_eq!(
+                    superdb::sup::format_value(&v),
+                    format!("{{x:{n},s:\"s{}\"}}", n % 10)
+                );
+                n += 1;
+            }
+            assert_eq!(n, 1000, "{c:?}");
+        }
     }
 }
