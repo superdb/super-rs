@@ -26,8 +26,12 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::table::Table;
 use crate::writer::Writer;
 
-/// Go's `maxCommitRetries`.
-const MAX_COMMIT_RETRIES: usize = 10;
+/// How many times a commit that loses the branch to another writer is
+/// tried: Go's `maxCommitRetries` is 10, and under contention Go fails
+/// loads that would land on a later try.  100 is a stopgap against that
+/// starvation (port/DIVERGENCES.md); a writer that keeps losing still
+/// fails, with "exceeded max update attempts (100)".
+const MAX_COMMIT_RETRIES: usize = 100;
 
 /// Go's `maxMessageObjects`: the most objects a commit message lists.
 const MAX_MESSAGE_OBJECTS: usize = 10;
@@ -488,7 +492,7 @@ impl Branch {
             let parent = config.commit;
             config.commit = object.commit;
             let check = |e: &branches::Config| e.commit == parent;
-            match branches.update(config, Some(&check)) {
+            match branches.update_canceling(config, Some(&check), &|| Ok(rctx.err()?)) {
                 Ok(()) => return Ok(object.commit),
                 Err(e) if e.kind() == ErrorKind::Uncertain => {
                     // The branch's entry may have landed, and then the

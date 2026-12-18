@@ -4401,6 +4401,30 @@ differences.
 - Where: `crates/superdb-db/src/storage/s3.rs`; Go's `pkg/storage/s3.go`
   and `pkg/s3io`.
 
+## db: a branch commit is tried 100 times, where Go tries 10
+
+- What: a load, delete, compact, revert or merge whose branch another
+  writer moved first is tried again from the new tip, up to 100 times
+  (Go's `maxCommitRetries` is 10); past that it fails with Go's error,
+  "exceeded max update attempts (100) to branch tip: commit failed".
+  Each try checks for a cancel, so Ctrl-C stops a retrying load, and so
+  does the journal store's own retry loop for the branch's entry (Go
+  checks neither).  The journal store keeps Go's 10 tries ("config
+  journal unavailable after 10 attempts"): a try that finds an entry it
+  can't commit after, such as one a dead writer left empty, costs about
+  five requests, and 100 would take about 8 to 15 s on S3 to fail
+  (0.8 s against a local rustfs, 0.14 s on files).
+- Why: optimistic concurrency can starve a writer; under contention Go
+  fails loads that would land on a later try.  100 is a stopgap, not a
+  fix: a writer that keeps losing still waits and then fails.  A
+  longer-term fix is still to come.
+- Where: `crates/superdb-db/src/branch.rs` (`MAX_COMMIT_RETRIES`,
+  `commit_loop`), `journal/store.rs` (`update_canceling`),
+  `commits/object.rs` (the commit's `retries` saturates at 255); tests
+  `write_tests::{many_writers_on_one_branch,
+  starved_commit_hits_the_limit, cancel_stops_a_retrying_load,
+  cancel_stops_journal_retries}`; Go's `db/branch.go`.
+
 ## db: a commit can land below the tail and be lost (Go bug fixed in Rust)
 
 - What: a writer commits at the position after the entry its state is

@@ -13,6 +13,10 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::storage::{self, Engine, Uri};
 
 /// How many times a commit that loses a race is tried (Go's `maxRetries`).
+/// The branch commit loop allows more (see `branch.rs`), but here each try
+/// that finds an entry it can't commit after (one a dead writer left
+/// empty) costs about five requests, so 100 would take seconds on S3
+/// before failing.
 pub const MAX_RETRIES: usize = 10;
 
 /// An entry a [`Store`] keeps (Go's `journal.Entry`): a table config or a
@@ -462,8 +466,29 @@ impl<E: Entry> Store<E> {
     /// the old one (Go's `Update`), failing with [`ErrorKind::NoSuchKey`]
     /// or [`ErrorKind::Constraint`].
     pub fn update(&self, e: E, c: Option<Constraint<E>>) -> Result<()> {
+        self.update_canceling(e, c, &|| Ok(()))
+    }
+
+    /// [`Store::update`], stopping its retries with `canceled`'s error
+    /// once it gives one (a context's cancellation, on Ctrl-C).
+    pub fn update_canceling(
+        &self,
+        e: E,
+        c: Option<Constraint<E>>,
+        canceled: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let key = e.key().to_string();
-        self.commit_with_constraint(&key, c, Action::Update(e))
+        self.commit_canceling(
+            |t| match t.get(&key) {
+                None => Err(no_such_key()),
+                Some(old) if c.is_some_and(|c| !c(old)) => {
+                    Err(Error::new(ErrorKind::Constraint, "constraint failed"))
+                }
+                Some(_) => Ok(()),
+            },
+            &[Action::Update(e)],
+            canceled,
+        )
     }
 
     fn commit_with_constraint(
@@ -492,8 +517,19 @@ impl<E: Entry> Store<E> {
         check: impl Fn(&BTreeMap<String, E>) -> Result<()>,
         actions: &[Action<E>],
     ) -> Result<()> {
+        self.commit_canceling(check, actions, &|| Ok(()))
+    }
+
+    /// [`Store::commit`], checking `canceled` before each try.
+    fn commit_canceling(
+        &self,
+        check: impl Fn(&BTreeMap<String, E>) -> Result<()>,
+        actions: &[Action<E>],
+        canceled: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let b = Action::encode_entry(actions)?;
         for _ in 0..MAX_RETRIES {
+            canceled()?;
             // Commit after the table checked, which is the one this load
             // returned: another thread can load or commit meanwhile.  (Go
             // reads the position back from the store's state, where

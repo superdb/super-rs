@@ -295,6 +295,158 @@ fn concurrent_commits_all_land() {
     assert_eq!(table.commits().path(tip).unwrap().len(), writers * loads);
 }
 
+/// 16 writers, each with its own Root as separate processes have, load
+/// 10 times each into one branch.  With 100 tries a load allows (Go
+/// allows 10), every load lands in practice; a writer that keeps losing
+/// could still use up its tries in principle.
+#[test]
+fn many_writers_on_one_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine: Arc<dyn Engine> = Arc::new(crate::storage::FileSystem::new());
+    let uri = Uri::parse(dir.path().to_str().unwrap()).unwrap();
+    let root = Root::create(engine.clone(), uri.clone()).unwrap();
+    create(&root, key(Which::Asc, &["x"]), 10);
+    let (writers, loads) = (16, 10);
+    let barrier = std::sync::Barrier::new(writers);
+    std::thread::scope(|s| {
+        for w in 0..writers {
+            let (engine, uri, barrier) = (engine.clone(), uri.clone(), &barrier);
+            s.spawn(move || {
+                let root = Root::open(engine, uri).unwrap();
+                let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+                let branch = table.open_branch_by_name("main").unwrap();
+                barrier.wait();
+                for k in 0..loads {
+                    let rctx = Context::new(Sctx::new());
+                    let v = format!("{{x:{k},w:{w}}}");
+                    branch
+                        .load(&rctx, &mut puller(&rctx, &[&v]), "", "", "")
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    assert_eq!(objects(&table).len(), writers * loads);
+    let tip = table.lookup_branch_by_name("main").unwrap().commit;
+    assert_eq!(table.commits().path(tip).unwrap().len(), writers * loads);
+}
+
+/// An engine on which, each time a writer is about to commit to a
+/// branch, another writer's load lands first, so the writer loses every
+/// try; `each` runs after each of those loads with their count.
+fn starving(mock: &MockEngine, each: impl Fn(usize) + Send + Sync + 'static) -> Arc<dyn Engine> {
+    let other = mock.clone();
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    Arc::new(crate::storage::faulty::Faulty::new(
+        Arc::new(mock.clone()),
+        move |e, uri, data| {
+            let u = uri.to_string();
+            if !(u.contains("/branches/") && u.ends_with(".bsup") && !u.contains("snap")) {
+                return None;
+            }
+            let root = Root::open(Arc::new(other.clone()), Uri::parse("/lake").unwrap()).unwrap();
+            let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+            let branch = table.open_branch_by_name("main").unwrap();
+            let rctx = Context::new(Sctx::new());
+            branch
+                .load(&rctx, &mut puller(&rctx, &["{x:0}"]), "", "", "")
+                .unwrap();
+            each(n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            Some(e.put_if_not_exists(uri, data))
+        },
+    ))
+}
+
+/// A writer that loses the branch on every try stops after 100 tries
+/// with Go's error, and leaves no commit object behind.
+#[test]
+fn starved_commit_hits_the_limit() {
+    let mock = MockEngine::new();
+    let root = Root::create(Arc::new(mock.clone()), Uri::parse("/lake").unwrap()).unwrap();
+    create(&root, key(Which::Asc, &["x"]), 10);
+    let root = Root::open(starving(&mock, |_| {}), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    let branch = table.open_branch_by_name("main").unwrap();
+    let rctx = Context::new(Sctx::new());
+    let e = branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "branch \"main\": exceeded max update attempts (100) to branch tip: commit failed"
+    );
+    let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    let tip = table.lookup_branch_by_name("main").unwrap().commit;
+    let path = table.commits().path(tip).unwrap();
+    assert_eq!(path.len(), 100);
+    assert_eq!(objects(&table).len(), 100);
+}
+
+/// A cancel (Ctrl-C) stops a load that keeps losing the branch, at its
+/// next try.
+#[test]
+fn cancel_stops_a_retrying_load() {
+    let mock = MockEngine::new();
+    let root = Root::create(Arc::new(mock.clone()), Uri::parse("/lake").unwrap()).unwrap();
+    create(&root, key(Which::Asc, &["x"]), 10);
+    let rctx = Context::new(Sctx::new());
+    let cancel = rctx.clone();
+    let root = Root::open(
+        starving(&mock, move |n| {
+            if n == 5 {
+                cancel.cancel();
+            }
+        }),
+        Uri::parse("/lake").unwrap(),
+    )
+    .unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    let branch = table.open_branch_by_name("main").unwrap();
+    let e = branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap_err();
+    assert_eq!(e.to_string(), "context canceled");
+    let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    assert_eq!(objects(&table).len(), 5);
+}
+
+/// A cancel stops a branch move that the journal store is retrying (an
+/// entry a dead writer left empty takes the position each time), rather
+/// than after the store's 10 tries.
+#[test]
+fn cancel_stops_journal_retries() {
+    let mock = MockEngine::new();
+    let root = Root::create(Arc::new(mock.clone()), Uri::parse("/lake").unwrap()).unwrap();
+    create(&root, key(Which::Asc, &["x"]), 10);
+    let rctx = Context::new(Sctx::new());
+    let cancel = rctx.clone();
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = tries.clone();
+    let engine: Arc<dyn Engine> = Arc::new(crate::storage::faulty::Faulty::new(
+        Arc::new(mock.clone()),
+        move |e, uri, _| {
+            uri.to_string().ends_with("/branches/2.bsup").then(|| {
+                let _ = e.put_if_not_exists(uri, b"");
+                if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 3 {
+                    cancel.cancel();
+                }
+                Err(crate::storage::faulty::exists(uri))
+            })
+        },
+    ));
+    let root = Root::open(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    let branch = table.open_branch_by_name("main").unwrap();
+    let e = branch
+        .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
+        .unwrap_err();
+    assert_eq!(e.to_string(), "context canceled");
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
 #[test]
 fn empty_branch_writes() {
     let (_, root) = lake();
