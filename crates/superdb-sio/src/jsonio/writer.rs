@@ -58,8 +58,10 @@ impl<W: Write> Writer<W> {
         self.buf.clear();
         self.write_any(0, val)?;
         self.buf.push(b'\n');
+        // Not flushed: as Go's, whose Flush empties only its own buffer,
+        // flushing the stream is the caller's (FlushingOutput's, for
+        // -unbuffered).
         self.writer.write_all(&self.buf)?;
-        self.writer.flush()?;
         Ok(())
     }
 

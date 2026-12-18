@@ -549,10 +549,12 @@ differences.
   `{a:[]::[int64]}`.  The same happens inside one value, since the
   elements of a container are a vector too:
   `[[]::[super(int64|null)],[super(1::(int64|null),<int64>)]]` is
-  written as `[[]::[int64],[1]]`.  `Value::defuse` and SUP formatting
-  defuse each value, and each part of a value, apart from the others,
-  so Rust writes `[[],[1]]`.
-- Where: `crates/superdb/src/value.rs` (`defuse`); Go's
+  written as `[[]::[int64],[1]]`.  The defuser in front of Rust's
+  writers (the runtime's vector `SuperDefuse`) defuses each value, and
+  each part of a value, apart from the others, so Rust writes
+  `[[],[1]]`.
+- Where: `crates/superdb-runtime/src/expr/superdefuse.rs`, which
+  `writer_defuse` hands the writers; Go's
   `runtime/expr/superdefuse.go`.  The SUP harness lists the case as a
   known difference.  Not yet fixed in Go.
 
@@ -4042,3 +4044,257 @@ differences.
   column z.  Rust gives `<{x:u,z:u}>`: the column's type is u.
 - Where: `crates/superdb-db/src/cast.rs` (`denull`); Go's
   `db/cast.go`.
+
+## BSUP column frames: the order of a frame's vectors varies from run to run (Go bug, fixed in Rust)
+
+- What: when the vectors pushed into one column frame include the same
+  type more than once (e.g. a type that ends one batch and starts the
+  next, with another type between), Go's `MergeSameTypesInDynamic`
+  merges them by iterating a Go map, so the order of the frame's
+  vectors, and so its tags and locators, changes from run to run:
+
+      super -f bsup -framecap 100000 -o a.bsup <a file of mixed types>
+
+  written twice can give different bytes, though both read back as the
+  same values.  Rust keeps the vectors in the order their types first
+  appear, which is Go's order whenever it doesn't merge, so Rust's
+  output is deterministic and is Go's bytes for every input where Go's
+  is.
+- Where: `crates/superdb-vector/src/vbuild.rs`
+  (`merge_same_types_in_dynamic`); Go's `vector/vbuild/merge.go`.
+
+## -framecap past 2^32 - 1 wraps (Go bug, fixed in Rust)
+
+- What: Go compares the number of values in a BSUP frame with the frame
+  cap truncated to 32 bits (`uint32(c.framecap)` in `ColumnWriter.Push`,
+  `uint32(opt.FrameCap)` for row frames), so `-framecap 4294967296`
+  acts as 0 and `-framecap 4294967297` as 1: both end a frame after
+  every batch pushed to the writer, as small caps do (frames end only
+  between pushes):
+
+      seq 1 30000 | super -i line -f bsup -framecap 4294967297 -o out.bsup -
+
+  Go writes 300 frames (one per batch of 100 lines); so does Rust with
+  `-framecap 1`.  Rust compares the cap as 64 bits, so a cap that large
+  puts every value in one frame.
+- Where: `crates/superdb-vector/src/bsup/writer.rs`; Go's
+  `bsup/writer.go`.
+
+## vbuild: -0 becomes 0 (Go bug, fixed in Rust)
+
+- What: Go's vector builders (`vector/vbuild`) key float constants and
+  dict entries with a Go `map[float64]` and `==`, where 0 and -0 are
+  equal, so a -0 that follows a 0 in a constant or dict is built as 0.
+  `collect` and the BSUP writer build vectors this way.  Two files with
+  constant columns, one of 0 and one of -0:
+
+      echo '{x:0.} {x:0.}' | super -f bsup -o z1.bsup -
+      echo '{x:-0.} {x:-0.}' | super -f bsup -o z2.bsup -
+      cat z1.bsup z2.bsup > z.bsup
+      super -s -c "values 1./x" z.bsup                              # +Inf +Inf -Inf -Inf
+      super -s -c "collect(x) | unnest this | values 1./this" z.bsup  # Go: +Inf +Inf +Inf +Inf
+      super -f bsup z.bsup | super -s -c "values 1./x" -            # Go: +Inf +Inf +Inf +Inf
+
+  (Go's SUP formats -0 as `0.`, so `1./x` shows the sign.)  Rust gives
+  `+Inf +Inf -Inf -Inf` for all three.
+- Why: Rust keys floats by their bits, with every NaN still a key of its
+  own as in Go, so a value's bits are kept and the BSUP bytes are Go's
+  for every input without both 0 and -0.
+- Where: `crates/superdb-vector/src/vbuild.rs` (`FloatKey`); Go's
+  `vector/vbuild/generic.go`.
+
+## super db load: no progress display
+
+- What: on a terminal, Go's `super db load` shows a line of bytes read
+  and values loaded while it loads.  Rust's shows nothing (it never did
+  when stderr isn't a terminal, which is the case the tests see).
+- Why: not ported; the display is cosmetic.
+- Where: `crates/super/src/db/load.rs`; Go's `cmd/super/db/load` and
+  `cli/inputflags`' display.
+
+## super db load: inputs that fail to open are skipped, a signal ends a load at once
+
+- What: as in Go, an input that can't be opened prints `path: error`
+  and the load goes on with the others.  A SIGINT or SIGTERM ends a
+  load at once, even one blocked on reading a pipe or detecting an
+  input's format, and nothing is committed.  Go also cancels, but it
+  prints `path: context canceled`, where Rust is quiet (see "super:
+  SIGINT and SIGTERM end super quietly").
+- Where: `crates/super/src/db/load.rs` (`Cancelable`).  Checked by
+  `load_interrupted` and `load_from_blocked_pipe` in
+  `crates/super/tests/db_signals.rs`.
+
+## super db manage: -log.filemode rotate appends
+
+- What: Go's `-log.filemode rotate` writes the log through lumberjack,
+  which rotates and compresses it at 5 MB.  Rust's appends to the file
+  and never rotates it.
+- Why: not ported; the service (P4-8) owns the logger and may port
+  rotation.
+- Where: `crates/super/src/db/logger.rs`; Go's `service/logger/file.go`.
+
+## client: the text of a connection error
+
+- What: when the service can't be reached, Go says
+  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`
+  and Rust says `Post "http://localhost:1/query?ctrl=T": connection refused`.
+- Why: the HTTP client's error text; the request and the cause are the
+  same.
+- Where: `crates/superdb-client/src/client.rs`.
+
+## super db manage: YAML errors
+
+- What: Rust's errors for a bad `-config` file have Go's
+  goccy/go-yaml messages and `[line:col]` positions (`cannot unmarshal
+  uint64 into Go struct field Config.Interval of type time.Duration`,
+  `sequence was used where mapping is expected`, `unknown field`,
+  `mapping key ... already defined at ...`), with these differences:
+  - Go follows the message with an excerpt of the file around the
+    error; Rust doesn't.
+  - Syntax errors come from a different parser, so their text differs
+    (e.g., for `a: [` Go says `[1:4] sequence end token ']' not found`
+    and Rust `[2:1] while parsing a node, did not find expected node
+    content`).
+  - With several unknown keys at the top level, Go names the second
+    (for `a1: 1` then `a2: 2`, `[2:1] unknown field "a2"`); Rust names
+    the first.
+  - Columns count a tab as one, where Go's can be off by one after
+    a tab.
+- Why: goccy/go-yaml's excerpts and parser messages aren't worth
+  porting for a config file of two fields.
+- Where: `crates/super/src/db/manage.rs` (`parse_config`).  Checked
+  (first line only) by `twin_lakes` in `crates/super/tests/db_cross.rs`.
+
+## service: no /metrics or /debug/pprof
+
+- What: Go's service serves Prometheus metrics at `/metrics` and Go's
+  profiler at `/debug/pprof/...`.  The Rust service serves neither, so
+  those paths are 404s.
+- Why: they expose Go runtime internals (decision 6 in
+  port/P4-PLAN.md drops pprof; the metrics are Go's process and
+  request counters, which nothing in the port reads).
+- Where: `crates/superdb-service/src/router.rs` (`aux`); Go's
+  `service/core.go`.
+
+## service: -log.filemode=rotate appends
+
+- What: Go's `rotate` file mode rotates the log file with lumberjack
+  (by size, keeping old files).  Rust's opens the file to append and
+  never rotates it.
+- Why: log rotation is better left to the system (logrotate, the
+  service manager); `append` and `truncate` behave as Go's.
+- Where: `crates/superdb-service/src/logger.rs` (`FileMode`); Go's
+  `service/logger/file.go`.
+
+## service: GET / ignores Range and conditional headers
+
+- What: Go serves `/` (the root content) with `http.ServeContent`,
+  which answers `Range`, `If-Range` and `If-Modified-Since` requests
+  with 206 and 304 responses.  Rust always answers 200 with the whole
+  content (and Go's `Accept-Ranges: bytes` header and sniffed
+  Content-Type).
+- Why: the root content is a small page for browsers; nothing fetches
+  ranges of it.
+- Where: `crates/superdb-service/src/router.rs` (`aux`).
+
+## service: JSON and timestamp parse error messages
+
+- What: a request with bad JSON (e.g., the `SuperDB-Commit` header of
+  a load) fails with serde_json's message after Go's prefix, such as
+  `key must be a string at line 1 column 2`, where Go gives
+  encoding/json's `invalid character 'b' looking for beginning of
+  object key string`.  A bad `ts` for `/vacate` fails with SUP's
+  timestamp parse error (`invalid ISO time: bad`) where Go gives Go's
+  `time.Parse` error.  The status and kind are Go's.
+- Why: the messages come from the parsers; copying Go's would mean
+  porting encoding/json's and time.Parse's errors.
+- Where: `crates/superdb-service/src/request.rs` (`commit_message`),
+  `handlers.rs` (`vacate`).  Allowed by `responses_like_go` in
+  `crates/super/tests/serve.rs`.
+
+## service: a load keeps the values before a read error
+
+- What: when a load's body fails to parse partway, the values before
+  the error are loaded and the error becomes a warning in the commit
+  response, as in Go, but Go also drops the values of the batch the
+  error was in (see "runtime: a SUP read error discards its batch's
+  earlier values").  Rust loads every value before the error.
+- Where: `crates/superdb-service/src/body.rs` (`WarningsReader`); Go's
+  `service/handlers.go` (`handleBranchLoad`) and `sbuf.WarningsReader`.
+
+
+## service: Go's JSON results end at a commit from `from t:log`
+
+- What: a `/query` of `from t:log` with JSON or NDJSON output (Accept
+  `application/json` or `application/x-ndjson`) gets only the branch
+  tips from Go.  Go's JSON writer panics on the first commit row
+  ("unsupported id=40", for its `meta` field's super type), and the
+  service's panic handler ends the response there.  SUP and BSUP
+  output have every row in both.  Rust writes the commit rows to JSON
+  too.  This is a Go bug.
+- Where: `crates/superdb-service/src/query.rs`; Go's
+  `sio/jsonio/writer.go`.
+
+## service: load errors from a corrupt gzip body
+
+- What: Go's format detection gives a read error to each format's
+  detector in turn, and each words the error its own way.  So a
+  truncated or corrupt gzip body that is loaded gets "format detection
+  error" followed by a line per format.  A body with a gzip header and
+  bad deflate data gets "no records in request".  Rust's detection
+  stops at the first read error, so both get the gzip reader's
+  "unexpected EOF".  A BSUP body (`Content-Type: application/x-bsup`)
+  that ends inside a frame is "unexpected EOF" in Go and "malformed
+  BSUP: truncated frame" in Rust.  Matching these means changing
+  superdb-sio's shared format detection (its `Track` replays data but
+  not errors), which is left for the owners of that crate.
+- Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`) and
+  `anyio/input.rs` (`Track`); Go's `sio/anyio/reader.go` and
+  `track.go`.
+
+## service: a slow event subscriber is dropped
+
+- What: Go's `publishEvent` starts a goroutine for each event that
+  sends it to every subscriber, so a subscriber that doesn't read
+  holds up every later event's goroutine, and they accumulate without
+  limit.  Rust queues up to 1024 events for each subscriber and drops
+  a subscriber that falls further behind, which ends its `/events`
+  stream and logs "Dropping a slow event subscriber".
+- Where: `crates/superdb-service/src/events.rs` (`publish_event`); Go's
+  `service/core.go`.
+
+## service: a malformed request's 400 has a Date and Content-Length
+
+- What: for a request Go's net/http can't parse, such as a path with a
+  bad percent-escape (`/table/t%2/branch/main`), both answer 400 with
+  "400 Bad Request", `Content-Type: text/plain; charset=utf-8` and
+  `Connection: close`.  Go writes only those headers.  Rust's server
+  (hyper) also adds `Date` and `Content-Length`.
+- Where: `crates/superdb-service/src/server.rs` (`bad_request`).
+
+## service: a lingering close reads and ends when the client closes
+
+- What: when a connection closes after a request whose body wasn't all
+  read, both servers shut down the write side and wait up to 500 ms
+  before the full close, so that a RST doesn't discard the end of the
+  response.  Go's `closeWriteAndWait` sleeps the whole 500 ms.  Rust
+  reads and discards the client's input meanwhile, and closes as soon
+  as the client does.
+- Where: `crates/superdb-service/src/server.rs` (`Linger`); Go's
+  `net/http/server.go` (`closeWriteAndWait`, `rstAvoidanceDelay`).
+
+## service: Go resets a closing connection whose body arrives late
+
+- What: Go's server answers some requests before it reads their bodies,
+  for example a load with a bad `SuperDB-Commit` header, a bad
+  `csv.delim` or an unknown table or branch.  If the request says
+  `Connection: close`, net/http's `body.Close` skips draining the body
+  ("closing the connection next"), and the connection closes without
+  `closeWriteAndWait`.  A body that arrives after that close draws a
+  RST.  On a busy machine the RST can reach the client before the
+  response does, and the client's read fails with ECONNRESET.  Rust's
+  server waits for the body (up to 256 KiB) before it answers, so it
+  sends no RST.  Clients that send a small request in one write, as
+  curl and Go's client do, don't see the difference.
+- Where: `crates/superdb-service/src/server.rs` (`Unread`); Go's
+  `net/http/transfer.go` (`body.Close`) and `server.go`.

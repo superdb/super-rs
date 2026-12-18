@@ -11,11 +11,13 @@ mod charm;
 mod cli;
 mod compile;
 mod db;
+mod dbserve;
 mod dev;
 mod devbsup;
 mod emitter;
 mod goerr;
 mod goflag;
+mod gotime;
 mod query;
 mod rlimit;
 mod root;
@@ -25,8 +27,8 @@ mod typer;
 
 /// mimalloc rather than the system allocator: query output is made of
 /// many small values (records of strings, say), and glibc's malloc and
-/// free took half the time to make and write them (see
-/// ~/port-notes/output-path.md for the measurements).
+/// free took half the time to make and write them (as
+/// crates/super/tests/output_bench.rs measures).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
