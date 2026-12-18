@@ -70,6 +70,19 @@ fn check_path(path: &Path) -> Result<()> {
 }
 
 impl Engine for FileSystem {
+    /// Compares the content's version and then puts (a rename), so it
+    /// isn't atomic: two writers can both pass the check.  Local writes
+    /// aren't retried or delayed, which is what this guards against on
+    /// S3, and the journal's movers write `TAIL` under the tail lock.
+    fn replace_if(&self, uri: &Uri, data: &[u8], version: &super::Version) -> Result<()> {
+        match self.get_versioned(uri) {
+            Ok((_, v)) if v == *version => super::put(self, uri, data),
+            Ok(_) => Err(super::changed(uri)),
+            Err(e) if e.is_not_exist() => Err(super::changed(uri)),
+            Err(e) => Err(e),
+        }
+    }
+
     fn get(&self, uri: &Uri) -> Result<Box<dyn Reader>> {
         let path = path_of(uri)?;
         let file = File::open(path).map_err(|e| file_error("open", path, &e))?;

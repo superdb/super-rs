@@ -459,6 +459,44 @@ impl Engine for S3Engine {
             })
     }
 
+    /// One GET, with the object's ETag as its version.
+    fn get_versioned(&self, uri: &Uri) -> Result<(Vec<u8>, super::Version)> {
+        let (store, path) = self.locate(uri, "HeadObject")?;
+        let (b, etag) = run(async move {
+            let r = store.get(&path).await?;
+            let etag = r.meta.e_tag.clone();
+            Ok::<_, object_store::Error>((r.bytes().await?, etag))
+        })
+        .map_err(|e| match e {
+            object_store::Error::NotFound { .. } => Error::not_exist(),
+            e => s3_error(e),
+        })?;
+        let etag = etag.ok_or_else(|| Error::other(format!("{uri}: no ETag")))?;
+        Ok((b.to_vec(), super::Version(etag)))
+    }
+
+    /// A PUT with `If-Match` on the ETag.  object_store doesn't retry it
+    /// on a timeout (it isn't idempotent); a request it does retry (one
+    /// never sent) or that lands late can only land on that version.
+    fn replace_if(&self, uri: &Uri, data: &[u8], version: &super::Version) -> Result<()> {
+        let (store, path) = self.locate(uri, "PutObject")?;
+        let payload = PutPayload::from(Bytes::copy_from_slice(data));
+        let opts = PutOptions::from(PutMode::Update(object_store::UpdateVersion {
+            e_tag: Some(version.0.clone()),
+            version: None,
+        }));
+        run(async move { store.put_opts(&path, payload, opts).await })
+            .map(|_| ())
+            .map_err(|e| match e {
+                object_store::Error::Precondition { .. } => super::changed(uri),
+                object_store::Error::Generic { .. } => Error::new(
+                    ErrorKind::Uncertain,
+                    format!("{uri}: write outcome unknown: {e}"),
+                ),
+                e => s3_error(e),
+            })
+    }
+
     fn delete(&self, uri: &Uri) -> Result<()> {
         let (store, path) = self.locate(uri, "HeadObject")?;
         run(async move {

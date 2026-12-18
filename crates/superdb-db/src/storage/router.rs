@@ -87,6 +87,14 @@ impl Engine for Router {
         self.lookup(uri)?.put_if_not_exists(uri, data)
     }
 
+    fn get_versioned(&self, uri: &Uri) -> Result<(Vec<u8>, super::Version)> {
+        self.lookup(uri)?.get_versioned(uri)
+    }
+
+    fn replace_if(&self, uri: &Uri, data: &[u8], version: &super::Version) -> Result<()> {
+        self.lookup(uri)?.replace_if(uri, data, version)
+    }
+
     fn delete(&self, uri: &Uri) -> Result<()> {
         self.lookup(uri)?.delete(uri)
     }

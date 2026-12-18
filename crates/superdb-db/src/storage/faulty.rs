@@ -8,6 +8,8 @@ use crate::error::{Error, ErrorKind, Result};
 type PutHook = dyn Fn(&dyn Engine, &Uri, &[u8]) -> Option<Result<()>> + Send + Sync;
 type GetHook = dyn Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync;
 type WriteHook = dyn Fn(&Uri) -> Option<Error> + Send + Sync;
+type ReplaceHook =
+    dyn Fn(&dyn Engine, &Uri, &[u8], &super::Version) -> Option<Result<()>> + Send + Sync;
 
 /// An engine that passes calls to `inner`, except the put-if-not-exists
 /// calls its put hook answers, the gets its get hook fails and the
@@ -18,6 +20,7 @@ pub(crate) struct Faulty {
     get: Box<GetHook>,
     write: Box<WriteHook>,
     delete: Box<WriteHook>,
+    replace: Box<ReplaceHook>,
 }
 
 impl Faulty {
@@ -31,6 +34,7 @@ impl Faulty {
             get: Box::new(|_, _| None),
             write: Box::new(|_| None),
             delete: Box::new(|_| None),
+            replace: Box::new(|_, _, _, _| None),
         }
     }
 
@@ -55,6 +59,19 @@ impl Faulty {
         f: impl Fn(&dyn Engine, &Uri) -> Option<Error> + Send + Sync + 'static,
     ) -> Faulty {
         self.get = Box::new(f);
+        self
+    }
+
+    /// Answers the conditional replaces `f` picks (given the engine
+    /// underneath).
+    pub(crate) fn replacing(
+        mut self,
+        f: impl Fn(&dyn Engine, &Uri, &[u8], &super::Version) -> Option<Result<()>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Faulty {
+        self.replace = Box::new(f);
         self
     }
 
@@ -125,6 +142,23 @@ impl Engine for Faulty {
             None => self.inner.put_if_not_exists(uri, data),
         }
     }
+    fn get_versioned(&self, uri: &Uri) -> Result<(Vec<u8>, super::Version)> {
+        if let Some(e) = (self.get)(&*self.inner, uri) {
+            return Err(e);
+        }
+        self.inner.get_versioned(uri)
+    }
+
+    fn replace_if(&self, uri: &Uri, data: &[u8], version: &super::Version) -> Result<()> {
+        if let Some(r) = (self.replace)(&*self.inner, uri, data, version) {
+            return r;
+        }
+        if let Some(e) = (self.write)(uri) {
+            return Err(e);
+        }
+        self.inner.replace_if(uri, data, version)
+    }
+
     fn delete(&self, uri: &Uri) -> Result<()> {
         if let Some(e) = (self.delete)(uri) {
             return Err(e);

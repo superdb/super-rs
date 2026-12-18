@@ -1535,3 +1535,132 @@ fn folded_reload_failure_is_uncertain() {
     assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
     assert_eq!(e.to_string(), format!("/j/3.bsup: {FOLDED}"));
 }
+
+/// A move's write of `TAIL` times out and is tried again, which lands;
+/// the first request lands late, after another move took the tail further
+/// and deleted the base the first one names.  The write is conditional on
+/// the version the move read, so the late request fails and `TAIL` stays
+/// (unconditional, as Go's, it set the old tail back, and every load
+/// failed on the deleted base).
+#[test]
+fn delayed_tail_write_cant_move_tail_back() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    for i in 1..=10 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    type Held = (Vec<u8>, storage::Version);
+    let held: Arc<Mutex<Option<Held>>> = Arc::new(Mutex::new(None));
+    let hold = held.clone();
+    let delayed: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).replacing(
+            move |_, uri, data, version| {
+                let mut h = hold.lock().unwrap();
+                (uri.to_string() == "/j/TAIL" && h.is_none()).then(|| {
+                    *h = Some((data.to_vec(), version.clone()));
+                    Err(Error::new(
+                        ErrorKind::Uncertain,
+                        "/j/TAIL: write outcome unknown: request timed out",
+                    ))
+                })
+            },
+        ),
+    );
+    // A's first request is held; its retry lands.
+    let a = Store::<Config>::open(delayed, dir.clone()).unwrap();
+    a.move_tail(6).unwrap();
+    assert_eq!(store.journal().read_tail().unwrap(), (6, 5));
+    // B moves on, deleting 5.base.bsup.
+    let b = Store::<Config>::open(inner.clone(), dir.clone()).unwrap();
+    b.move_tail(9).unwrap();
+    assert!(!inner.exists(&dir.join("5.base.bsup")).unwrap());
+    // A's first request lands now.
+    let (data, version) = held.lock().unwrap().take().unwrap();
+    let e = inner
+        .replace_if(&dir.join("TAIL"), &data, &version)
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Changed, "{e}");
+    assert_eq!(store.journal().read_tail().unwrap(), (9, 8));
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(names(&fresh).len(), 10);
+}
+
+/// A move whose `TAIL` changed after it read it (a Go mover, which takes
+/// no lock and writes it unconditionally) fails and deletes nothing.
+#[test]
+fn move_fails_if_tail_changed() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    for i in 1..=10 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    let racing: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None).replacing(|e, uri, _, _| {
+            // Go's move to 4 (base 3, which exists) lands first.
+            storage::put(e, uri, b"4 3").unwrap();
+            None
+        }),
+    );
+    let before = entries(&*inner, &dir);
+    let a = Store::<Config>::open(racing, dir.clone()).unwrap();
+    let e = a.move_tail(10).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Changed, "{e}");
+    assert_eq!(store.journal().read_tail().unwrap(), (4, 3));
+    assert!(inner.exists(&dir.join("2.base.bsup")).unwrap());
+    // Nothing deleted (the base Go names is its to write).
+    assert_eq!(entries(&*inner, &dir), before);
+}
+
+/// A put that lands but whose response is lost, after which more than
+/// `LAG` commits and a move delete its entry and a stale writer puts
+/// another there: the read back finds that one.  The insert committed
+/// (the move folded it in), so it isn't retried (that failed with "key
+/// already exists", and an update applied twice).
+#[test]
+fn lost_response_then_position_reused() {
+    let n = LAG as u8 + 1;
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let engine = landing_then(&inner, "/j/2.bsup", move |e, uri, _| {
+        insert_and_move(e, 3, n);
+        let stale = Action::encode_entry(&[Action::Add(branch("stale", 9))]).unwrap();
+        e.put_if_not_exists(uri, &stale).unwrap();
+        Err(storage::faulty::exists(uri))
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("c", 2)).unwrap();
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(fresh.lookup("c").unwrap().commit, Uuid([2; 16]));
+    assert!(fresh.lookup("stale").is_err());
+}
+
+/// The same for an update, after which another writer updates the key
+/// again: the first isn't applied a second time over the later one (a
+/// lost update).  The table can't show it, so it's uncertain.
+#[test]
+fn lost_response_then_position_reused_update() {
+    let n = LAG as u8 + 1;
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let engine = landing_then(&inner, "/j/2.bsup", move |e, uri, _| {
+        let other = Store::<Config>::open(e.clone(), Uri::parse("/j").unwrap()).unwrap();
+        other.update(branch("a", 7), None).unwrap();
+        insert_and_move(e, 3, n);
+        let stale = Action::encode_entry(&[Action::Add(branch("stale", 9))]).unwrap();
+        e.put_if_not_exists(uri, &stale).unwrap();
+        Err(storage::faulty::exists(uri))
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    let e = store.update(branch("a", 2), None).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    let fresh = Store::<Config>::open(inner, dir).unwrap();
+    assert_eq!(fresh.lookup("a").unwrap().commit, Uuid([7; 16]));
+}

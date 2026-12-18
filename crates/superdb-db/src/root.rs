@@ -246,11 +246,14 @@ impl Root {
                 superdb::encode_type_value(typ).map_err(|e| Error::other(e.to_string()))?;
             config.sql = sql;
         }
-        table::create_table(&self.engine, &self.path, &config)?;
         let undo = |e: Error| {
             let _ = table::remove_table(&self.engine, &self.path, &config);
             e
         };
+        // Nothing refers to the new table's ID until its tables entry
+        // lands, so storage it made before a failure here is removed,
+        // whatever the failure (Go leaves it).
+        table::create_table(&self.engine, &self.path, &config).map_err(undo)?;
         let t = self.open_table_config(config.clone()).map_err(undo)?;
         match self.tables.add(config.clone()) {
             Ok(()) => Ok(t),

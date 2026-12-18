@@ -9,7 +9,7 @@ use superdb::Value;
 
 use super::codec;
 use crate::error::{Error, ErrorKind, Result};
-use crate::storage::{self, Engine, Uri};
+use crate::storage::{self, Engine, Uri, Version};
 
 /// The extension of the journal's files.
 pub(crate) const EXT: &str = "bsup";
@@ -256,11 +256,59 @@ impl Queue {
         )
     }
 
+    /// The tail and base in `TAIL` and its version, for
+    /// [`Queue::move_tail`].
+    pub fn read_tail_versioned(&self) -> Result<((Id, Id), Version)> {
+        let (b, v) = self.engine.get_versioned(&self.tail_path)?;
+        let ids = parse_ids(&b).ok_or_else(|| {
+            Error::other(format!(
+                "can read but not parse contents of journal TAIL: {}",
+                String::from_utf8_lossy(&b)
+            ))
+        })?;
+        Ok((ids, v))
+    }
+
     /// Moves the tail to `id` and the base to `base`, without checking
-    /// them (Go's `MoveTail`).  The caller must hold the journal's tail
-    /// lock: `TAIL`, unlike `HEAD`, must always agree with the entries.
-    pub fn move_tail(&self, id: Id, base: Id) -> Result<()> {
-        self.write_tail(id, base)
+    /// them, if `TAIL` is still at `version` (Go's `MoveTail`, which
+    /// writes it unconditionally).  The caller must hold the journal's
+    /// tail lock: `TAIL`, unlike `HEAD`, must always agree with the
+    /// entries.
+    ///
+    /// The write is conditional so that `TAIL` never goes back: a write
+    /// whose request is delayed (a timeout, then a retry that lands, then
+    /// the first request landing after later moves) would otherwise set
+    /// an old tail whose base and entries later moves deleted.  A write
+    /// whose outcome is unknown is tried again with the same version
+    /// (only one can land); a try that finds `TAIL` changed after one
+    /// whose outcome was unknown reads it back: if it holds this move's
+    /// value, the earlier try landed.  Otherwise a changed `TAIL` (another
+    /// mover's, or a Go mover's) fails with [`ErrorKind::Changed`], and the
+    /// caller deletes nothing.
+    pub fn move_tail(&self, id: Id, base: Id, version: &Version) -> Result<()> {
+        let data = format!("{id} {base}");
+        let mut unknown = None;
+        for _ in 0..3 {
+            match self
+                .engine
+                .replace_if(&self.tail_path, data.as_bytes(), version)
+            {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::Uncertain => unknown = Some(e),
+                Err(e) if e.kind() == ErrorKind::Changed && unknown.is_some() => {
+                    return match self.read_tail() {
+                        Ok(ids) if ids == (id, base) => Ok(()),
+                        Ok(_) => Err(e),
+                        Err(r) => Err(Error::new(
+                            ErrorKind::Uncertain,
+                            format!("{}: write outcome unknown: {r}", self.tail_path),
+                        )),
+                    };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(unknown.unwrap())
     }
 
     /// The head, tail and base (Go's `Boundaries`).
@@ -424,7 +472,17 @@ impl Queue {
             },
             Err(e) if e.is_exists() => match storage::get(&*self.engine, uri) {
                 Ok(found) if found == b => Ok(Put::Landed(None)),
-                Ok(_) => Err(e),
+                // Another entry is there.  With `TAIL`, read after it, at
+                // most `LAG` past it, no entry at `next` was ever deleted,
+                // so this is the first one written there: this writer's
+                // didn't land.  Further, its own may have landed (a lost
+                // response), been folded in and deleted, and another
+                // written there since.
+                Ok(_) => match self.read_tail_if_any() {
+                    Ok(Some((tail, _))) if next.saturating_add(LAG) < tail => Ok(Put::Folded),
+                    Ok(_) => Err(e),
+                    Err(r) => Err(uncertain(uri, r)),
+                },
                 // Gone: a move deleted it, with the tail past it by more
                 // than `LAG`.  Whether it was this writer's (a lost
                 // response, then a move) or another's can't be told.

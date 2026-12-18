@@ -4506,7 +4506,10 @@ differences.
   isn't retried, since a retry could undo another writer's change or
   apply this one twice.  The same goes for an entry that was taken (by
   another writer, or by this one's put whose response was lost) and is
-  gone (so the tail is more than `LAG` past it).  Such an entry is
+  gone, or holds another entry, with the tail more than `LAG` past it
+  (this one's may have landed, been folded in and deleted, and a stale
+  writer's put there since); within `LAG`, another entry there is the
+  first ever written there, so this one didn't land and it retries.  Such an entry is
   deleted: it's more than `LAG` below the tail, where nothing reads.
   Rust reads `TAIL` before the put too: a position the tail has passed
   is taken for good, and the writer tries again without writing.  A
@@ -4541,6 +4544,8 @@ differences.
   entries_deleted_only_lag_below_tail, moves_never_take_the_tail_back,
   snapshot_below_base_unused, folded_reload_failure_is_uncertain,
   commit_below_tail_within_lag, taken_position_moved_within_lag,
+  lost_response_then_position_reused,
+  lost_response_then_position_reused_update,
   commit_below_tail, taken_position_moved_away,
   position_below_tail_isnt_written, insert_folded_after_landing,
   delete_folded_after_landing, retried_put_below_tail_applies_once,
@@ -4550,6 +4555,53 @@ differences.
   drop_that_never_happened_keeps_renamed_table,
   folded_create_with_failed_reads_keeps_storage,
   unknown_history_keeps_load_objects}`; Go's `db/journal/queue.go`.
+
+## db: a late write of a journal's TAIL moves it back (Go bug)
+
+- What: Go's move of a journal's tail (`vacate`, `TruncateHistory`)
+  writes `TAIL` with a plain overwrite, and the S3 client retries a put
+  that timed out.  If the first request is only delayed, the retry lands,
+  later moves take the tail further and delete the base the first names,
+  and then the first request lands: `TAIL` is back on a deleted base.
+  Every load then fails (Rust: `"main": branch not found` for the table;
+  Go panics).  It takes one slow request, no crash.  Go has no lock on
+  moves either, so two at once can also set `TAIL` back.
+- Why: Rust reads `TAIL` with its version under the tail lock and
+  writes it with a conditional replace on that version
+  (`Engine::replace_if`: on S3, `PUT` with `If-Match` on the ETag, which
+  object_store doesn't retry on a timeout).  A late or stale write finds
+  the version changed and fails; a move whose write fails that way
+  deletes nothing.  A write whose outcome is unknown is tried again on
+  the same version (only one can land), and one that then finds `TAIL`
+  changed reads it back: holding this move's value, an earlier try
+  landed.  Since `TAIL` changes only by such writes, two Rust movers at
+  once (a lock released by a late delete of `TAIL.lock`, or one removed
+  by hand) are safe: one write wins, the other deletes nothing.  The
+  lock stays an unconditional delete: object_store 0.14 has no
+  conditional delete, and the lock now only spares wasted work.
+  Support: AWS S3 has `If-Match` on `PutObject` (since 2024), rustfs
+  honors it (`s3_tests::replace_if_on_etag`), as do MinIO and R2.  The
+  file engine compares and then renames (not atomic between local
+  processes; local writes aren't retried or delayed, and movers hold the
+  lock).  A Go mover still writes unconditionally: a Rust move racing
+  it fails rather than deletes.
+- Where: `crates/superdb-db/src/storage/{mod,s3,file,mock}.rs`
+  (`get_versioned`, `replace_if`), `crates/superdb-db/src/journal/
+  queue.rs` (`read_tail_versioned`, `move_tail`), `journal/store.rs`
+  (`move_tail`); tests `journal::tests::{
+  delayed_tail_write_cant_move_tail_back, move_fails_if_tail_changed}`,
+  `s3_tests::replace_if_on_etag`; Go's `db/journal/queue.go`
+  (`MoveTail`).
+
+## db: a create that fails partway leaves the table's storage
+
+- What: Go's `CreateTable` makes the table's branches journal and main
+  branch before adding it to the tables journal, and leaves what it
+  made if a step fails (a `branches/HEAD` with no table, for good).
+- Why: nothing refers to the new table's ID until its tables entry
+  lands, so Rust removes its storage on any failure before then.
+- Where: `crates/superdb-db/src/root.rs` (`create_table`); test
+  `write_tests::failed_create_leaves_no_storage`.
 
 ## db: a journal entry whose write outcome was lost, or whose HEAD wasn't written
 

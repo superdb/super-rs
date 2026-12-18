@@ -541,7 +541,24 @@ impl Branch {
     /// commits made since (or, if the branch was reset off `parent`, back
     /// to the first).
     fn landed(&self, commit: Uuid, parent: Uuid) -> Result<bool> {
-        let tip = self.table.branches().lookup_by_name(self.name())?.commit;
+        // Not `lookup_by_name`, which takes a failed read for a missing
+        // branch: the caller reports this error.
+        let tip = self
+            .table
+            .branches()
+            .all()?
+            .into_iter()
+            .find(|c| c.name == self.name())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::BranchNotFound,
+                    format!(
+                        "{}: branch not found",
+                        superdb_sio::go_quote(self.name().as_bytes())
+                    ),
+                )
+            })?
+            .commit;
         if tip == commit {
             return Ok(true);
         }

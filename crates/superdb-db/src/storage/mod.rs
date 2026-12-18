@@ -94,6 +94,30 @@ pub trait Engine: Send + Sync {
     /// commits entries with this (Go's `PutIfNotExists`).
     fn put_if_not_exists(&self, uri: &Uri, data: &[u8]) -> Result<()>;
 
+    /// Reads all of the object at `uri` and its version, for
+    /// [`Engine::replace_if`].  By default, the version is a hash of the
+    /// content.
+    fn get_versioned(&self, uri: &Uri) -> Result<(Vec<u8>, Version)> {
+        let b = self.get_all(uri)?;
+        let v = Version::of(&b);
+        Ok((b, v))
+    }
+
+    /// Replaces the object at `uri` with `data` only if it's still at
+    /// `version` (from [`Engine::get_versioned`]); if it changed or is
+    /// gone, nothing is written and it fails with [`ErrorKind::Changed`].
+    /// A request that's delayed and lands late can't then undo a later
+    /// write.  Failures whose outcome is unknown are
+    /// [`ErrorKind::Uncertain`], as for [`Engine::put_if_not_exists`].
+    /// The journal writes `TAIL` with this.  By default, not supported.
+    fn replace_if(&self, uri: &Uri, data: &[u8], version: &Version) -> Result<()> {
+        let _ = (uri, data, version);
+        Err(Error::new(
+            ErrorKind::NotSupported,
+            "conditional replace not supported",
+        ))
+    }
+
     /// Deletes the object at `uri`.  A missing object is
     /// [`ErrorKind::NotExist`].
     fn delete(&self, uri: &Uri) -> Result<()>;
@@ -115,6 +139,30 @@ pub trait Engine: Send + Sync {
     /// The objects directly under `uri`, sorted by name (as Go's
     /// `os.ReadDir` sorts them).  The file engine includes directories.
     fn list(&self, uri: &Uri) -> Result<Vec<Info>>;
+}
+
+/// An object's version, for [`Engine::replace_if`]: S3's ETag, or a hash
+/// of the content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version(pub String);
+
+impl Version {
+    /// The version of content `b` for engines with none of their own.
+    /// Equal content has equal versions, as S3's ETag of a whole put.
+    pub fn of(b: &[u8]) -> Version {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        b.hash(&mut h);
+        Version(format!("{:016x}-{}", h.finish(), b.len()))
+    }
+}
+
+/// The error of a conditional replace whose object changed.
+pub fn changed(uri: &Uri) -> Error {
+    Error::new(
+        ErrorKind::Changed,
+        format!("{uri}: changed since it was read"),
+    )
 }
 
 /// An entry of [`Engine::list`] (Go's `storage.Info`).

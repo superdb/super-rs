@@ -10,7 +10,7 @@ use superdb::{Marshal, Marshaler, Type, Value};
 use super::codec::{self, Fields};
 use super::queue::{Committed, EXT, Id, LAG, NIL, Queue};
 use crate::error::{Error, ErrorKind, Result};
-use crate::storage::{self, Engine, Uri};
+use crate::storage::{self, Engine, Uri, Version};
 
 /// How many times a commit that loses a race is tried (Go's `maxRetries`).
 /// The branch commit loop allows more (see `branch.rs`), but here each try
@@ -586,10 +586,18 @@ impl<E: Entry> Store<E> {
         // movers take no lock and have that race).
         self.check_move(new_tail)?;
         self.journal.lock_tail()?;
-        let result = self.check_move(new_tail).and_then(|bounds| match bounds {
-            Some((tail, base)) => self.move_tail_locked(new_tail, tail, base),
-            None => Ok(()),
-        });
+        let result = self
+            .journal
+            .read_tail_versioned()
+            .and_then(|(_, version)| {
+                // `TAIL` changes only by a conditional write on this
+                // version, so the bounds read after it hold for the move.
+                Ok((self.check_move(new_tail)?, version))
+            })
+            .and_then(|(bounds, version)| match bounds {
+                Some((tail, base)) => self.move_tail_locked(new_tail, tail, base, &version),
+                None => Ok(()),
+            });
         let _ = self.journal.unlock_tail();
         result
     }
@@ -614,7 +622,7 @@ impl<E: Entry> Store<E> {
         Ok(Some((tail, base)))
     }
 
-    fn move_tail_locked(&self, new_tail: Id, tail: Id, base: Id) -> Result<()> {
+    fn move_tail_locked(&self, new_tail: Id, tail: Id, base: Id, version: &Version) -> Result<()> {
         let new_base = new_tail - 1;
         // The new base's entry must exist.
         self.journal.load(new_base)?;
@@ -630,7 +638,7 @@ impl<E: Entry> Store<E> {
         // (`Queue::delete_entries` enforces both, reading `TAIL` itself):
         // the rule by which a writer knows its entry committed (see
         // `Queue::commit_after`).
-        self.journal.move_tail(new_tail, new_base)?;
+        self.journal.move_tail(new_tail, new_base, version)?;
         // Delete the old base and the entries that are now more than `LAG`
         // below the tail (those within `LAG` of the old tail were kept by
         // the last move).  Errors leave garbage behind but no

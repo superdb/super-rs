@@ -515,3 +515,27 @@ fn put_if_not_exists_errors() {
         .unwrap_err();
     assert_eq!(cut.kind(), ErrorKind::Uncertain, "{cut}");
 }
+
+/// A conditional replace lands only on the version read (`If-Match` on
+/// the ETag): a late or stale one fails with `Changed`, as does one of a
+/// deleted object.
+#[test]
+fn replace_if_on_etag() {
+    let Some((_fs, e)) = server() else { return };
+    let tail = u("j/TAIL");
+    crate::storage::put(&*e, &tail, b"1 0").unwrap();
+    let (b, v1) = e.get_versioned(&tail).unwrap();
+    assert_eq!(b, b"1 0");
+    e.replace_if(&tail, b"6 5", &v1).unwrap();
+    let (b, v2) = e.get_versioned(&tail).unwrap();
+    assert_eq!(b, b"6 5");
+    e.replace_if(&tail, b"9 8", &v2).unwrap();
+    // The first move's request, landing late.
+    let late = e.replace_if(&tail, b"6 5", &v1).unwrap_err();
+    assert_eq!(late.kind(), ErrorKind::Changed, "{late}");
+    assert_eq!(crate::storage::get(&*e, &tail).unwrap(), b"9 8");
+    let (_, v3) = e.get_versioned(&tail).unwrap();
+    e.delete(&tail).unwrap();
+    let gone = e.replace_if(&tail, b"10 9", &v3).unwrap_err();
+    assert_eq!(gone.kind(), ErrorKind::Changed, "{gone}");
+}

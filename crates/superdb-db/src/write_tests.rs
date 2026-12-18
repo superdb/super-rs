@@ -1301,5 +1301,37 @@ fn unknown_history_keeps_load_objects() {
         .load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "")
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Uncertain, "{e}");
+    assert!(
+        e.to_string()
+            .ends_with("whether the commit landed can't be told (connection reset by peer): check the branch before trying again"),
+        "{e}"
+    );
     assert_eq!(data_files(&mock), 1);
+}
+
+/// A create that fails partway through making the table's storage (its
+/// branches journal's `TAIL` write fails after `HEAD`) leaves nothing.
+#[test]
+fn failed_create_leaves_no_storage() {
+    let mock = MockEngine::new();
+    let engine: Arc<dyn Engine> = Arc::new(
+        crate::storage::faulty::Faulty::new(Arc::new(mock.clone()), |_, _, _| None).failing_writes(
+            |u| {
+                u.to_string()
+                    .ends_with("/branches/TAIL")
+                    .then(|| crate::Error::other("connection reset by peer"))
+            },
+        ),
+    );
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let Err(e) = root.create_table("t", key(Which::Asc, &["x"]), 10, 2, None, false) else {
+        panic!("created");
+    };
+    assert_eq!(e.to_string(), "connection reset by peer");
+    let left: Vec<_> = mock
+        .keys()
+        .into_iter()
+        .filter(|k| !k.starts_with("/lake/tables/") && k != "/lake/superdb.bsup")
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
 }
