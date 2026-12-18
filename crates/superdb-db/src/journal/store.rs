@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use superdb::{Marshal, Marshaler, Type, Value};
 
 use super::codec::{self, Fields};
-use super::queue::{EXT, Id, NIL, Queue};
+use super::queue::{Committed, EXT, Id, NIL, Queue};
 use crate::error::{Error, ErrorKind, Result};
 use crate::storage::{self, Engine, Uri};
 
@@ -22,7 +22,7 @@ pub const MAX_RETRIES: usize = 10;
 /// An entry a [`Store`] keeps (Go's `journal.Entry`): a table config or a
 /// branch config.  It marshals as Go's type does (named, e.g.,
 /// `tables.Config`) and unmarshals with [`Entry::decode`].
-pub trait Entry: Marshal + Clone + Send + Sync + 'static {
+pub trait Entry: Marshal + Clone + PartialEq + Send + Sync + 'static {
     /// The entry's key in its store (Go's `Key`).
     fn key(&self) -> &str;
 
@@ -528,6 +528,10 @@ impl<E: Entry> Store<E> {
         canceled: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let b = Action::encode_entry(actions)?;
+        // Whether an earlier try's entry may have committed and been
+        // folded into the base (see `Queue::commit_after`): then the
+        // table tells, before each try, whether it did.
+        let mut maybe_landed = false;
         for _ in 0..MAX_RETRIES {
             canceled()?;
             // Commit after the table checked, which is the one this load
@@ -536,18 +540,27 @@ impl<E: Entry> Store<E> {
             // another thread's commit can have reset it to 0; see
             // port/DIVERGENCES.md.)
             let (table, at, file) = self.load()?;
+            if maybe_landed && applied(&table, actions) {
+                self.state.write().unwrap().loaded = None;
+                return Ok(());
+            }
             check(&table)?;
             match self.journal.commit_after(at, file, &b) {
-                Ok(()) => {
+                Ok(Committed::Landed) => {
                     // Lookups load again after a change.
                     self.state.write().unwrap().loaded = None;
                     return Ok(());
                 }
+                Ok(Committed::Folded) => maybe_landed = true,
                 Err(e) if e.is_exists() => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if maybe_landed && applied(&self.load()?.0, actions) {
+            self.state.write().unwrap().loaded = None;
+            return Ok(());
         }
         Err(Error::other(format!(
             "config journal unavailable after {MAX_RETRIES} attempts"
@@ -653,6 +666,21 @@ fn read_table<E: Entry>(vals: &[Value]) -> Result<BTreeMap<String, E>> {
 fn table_values<E: Entry>(table: &BTreeMap<String, E>) -> Result<Vec<Value>> {
     let m = codec::marshaler();
     table.values().map(|e| codec::marshal(&m, e)).collect()
+}
+
+/// Whether `table` shows `actions`, an entry's changes: each key holds
+/// what the last action on it left (an entry or nothing).  Entries are
+/// unique (a new timestamp or ID), so one that holds a change made it,
+/// except a delete, which another writer's delete of the key also shows.
+fn applied<E: Entry>(table: &BTreeMap<String, E>, actions: &[Action<E>]) -> bool {
+    let mut want: BTreeMap<&str, Option<&E>> = BTreeMap::new();
+    for a in actions {
+        match a {
+            Action::Add(e) | Action::Update(e) => want.insert(e.key(), Some(e)),
+            Action::Delete(k) => want.insert(k, None),
+        };
+    }
+    want.into_iter().all(|(k, e)| table.get(k) == e)
 }
 
 fn no_such_key() -> Error {

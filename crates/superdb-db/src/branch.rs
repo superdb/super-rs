@@ -468,7 +468,7 @@ impl Branch {
     /// branch's tip, writes it, and moves the branch to it if the branch
     /// is still at that tip.  If another writer moved the branch
     /// meanwhile, it removes the commit object and tries again from the
-    /// new tip, up to 10 times.
+    /// new tip, up to [`MAX_COMMIT_RETRIES`] (100) times.
     fn commit_loop(
         &self,
         rctx: &Arc<Context>,
@@ -494,34 +494,28 @@ impl Branch {
             let check = |e: &branches::Config| e.commit == parent;
             match branches.update_canceling(config, Some(&check), &|| Ok(rctx.err()?)) {
                 Ok(()) => return Ok(object.commit),
-                Err(e) if e.kind() == ErrorKind::Uncertain => {
-                    // The branch's entry may have landed, and then the
-                    // commit object (and its data) must stay.  If the
-                    // commit is in the branch's history (another writer
-                    // may have moved the branch past it already), it did;
-                    // otherwise it's unknown, and the caller keeps
-                    // everything.
-                    return match self.landed(object.commit, parent) {
-                        Ok(true) => Ok(object.commit),
-                        _ => Err(e),
-                    };
-                }
-                Err(e) if e.kind() == ErrorKind::Constraint => {
-                    // Another writer moved the branch.  Rarely, the move
-                    // is this one's: its entry landed though the journal
-                    // couldn't tell (a lost response, then a move of the
-                    // journal's tail took the entry), and the retry found
-                    // the branch past its parent.
+                Err(e) => {
+                    // The branch's entry may have landed whatever the
+                    // error (a lost response, then a move of the journal's
+                    // tail that took the entry; or a cancel or failure
+                    // after that), and then the commit object and its data
+                    // must stay.  If the commit is in the branch's history
+                    // (another writer may have moved the branch past it),
+                    // it did.  It's removed only when it definitely didn't
+                    // land: not in the history, after an error that isn't
+                    // uncertain.  Otherwise the caller keeps everything.
                     match self.landed(object.commit, parent) {
                         Ok(true) => return Ok(object.commit),
-                        Ok(false) => commits.remove(&object)?,
-                        Err(_) => return Err(e),
+                        Ok(false) if e.kind() != ErrorKind::Uncertain => {
+                            let rm = commits.remove(&object);
+                            if e.kind() != ErrorKind::Constraint {
+                                return Err(e);
+                            }
+                            // Another writer moved the branch: try again.
+                            rm?;
+                        }
+                        _ => return Err(e),
                     }
-                }
-                Err(e) => {
-                    // The branch didn't move, so remove the commit.
-                    let _ = commits.remove(&object);
-                    return Err(e);
                 }
             }
         }

@@ -187,7 +187,9 @@ fn builder(bucket: &str, config: &S3Config) -> AmazonS3Builder {
     // takes every AWS_* variable it knows (AWS_ENDPOINT_URL, AWS_ALLOW_HTTP
     // and so on).
     use object_store::aws::AmazonS3ConfigKey as Key;
-    let mut b = AmazonS3Builder::new().with_bucket_name(bucket);
+    let mut b = AmazonS3Builder::new()
+        .with_bucket_name(bucket)
+        .with_http_connector(super::s3_http::Connector);
     for (key, vars) in [
         (
             Key::AccessKeyId,

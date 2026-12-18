@@ -364,12 +364,19 @@ fn stale_journal_head() {
 /// relayed `limit` bytes of responses, as a server resetting long
 /// downloads does.  Its threads last as long as the test's process.
 fn cutting_proxy(upstream: u16, limit: usize) -> u16 {
+    proxy(upstream, move |_| limit)
+}
+
+/// A TCP proxy to `upstream` that passes the first `limit(n)` bytes of the
+/// response on connection `n` (counted from 0), then closes it.
+fn proxy(upstream: u16, limit: impl Fn(usize) -> usize + Send + 'static) -> u16 {
     use std::net::{Shutdown, TcpListener, TcpStream};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for client in listener.incoming() {
+        for (i, client) in listener.incoming().enumerate() {
             let Ok(mut client) = client else { return };
+            let limit = limit(i);
             std::thread::spawn(move || {
                 let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)) else {
                     return;
@@ -396,6 +403,25 @@ fn cutting_proxy(upstream: u16, limit: usize) -> u16 {
         }
     });
     port
+}
+
+/// A conditional put whose connection closes before the response (the
+/// request reached the server) is retried by object_store, whose retry
+/// finds the object and reads it back: the put succeeds.  (A lost
+/// connection before the response's head is a failed request, which
+/// object_store retries; see storage/s3_http.rs.)
+#[test]
+fn lost_response_retried() {
+    let Some((fs, _)) = server() else { return };
+    let port = proxy(fs.port(), |i| if i == 0 { 0 } else { usize::MAX });
+    let lossy = S3Engine::with_config(S3Config {
+        endpoint: Some(format!("http://127.0.0.1:{port}")),
+        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
+        region: Some(rustfs::REGION.into()),
+        retry: None,
+    });
+    lossy.put_if_not_exists(&u("once"), b"data").unwrap();
+    assert_eq!(get(&lossy, &u("once")).unwrap(), b"data");
 }
 
 /// A read whose connection breaks resumes from where it got to (Go's

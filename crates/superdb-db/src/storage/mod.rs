@@ -41,6 +41,7 @@ mod mock;
 mod replace;
 mod router;
 mod s3;
+mod s3_http;
 mod stdio;
 
 use std::fmt;

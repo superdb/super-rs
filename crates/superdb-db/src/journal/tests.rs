@@ -1051,3 +1051,112 @@ fn head_write_fails_after_commit() {
     assert_eq!(names(&store), ["a", "b"]);
     assert_eq!(storage::get(&*inner, &dir.join("HEAD")).unwrap(), b"0");
 }
+
+/// An engine over `inner` on which the put of entry `at` lands and then,
+/// before the writer reads `TAIL` back, `after` runs (once); the put then
+/// reports what `after` returns.
+fn landing_then(
+    inner: &Arc<dyn Engine>,
+    at: &'static str,
+    after: impl Fn(&Arc<dyn Engine>, &Uri, &[u8]) -> Result<(), Error> + Send + Sync + 'static,
+) -> Arc<dyn Engine> {
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let under = inner.clone();
+    Arc::new(storage::faulty::Faulty::new(
+        inner.clone(),
+        move |e, uri, data| {
+            (uri.to_string() == at && once.swap(false, std::sync::atomic::Ordering::SeqCst)).then(
+                || {
+                    e.put_if_not_exists(uri, data)?;
+                    after(&under, uri, data)
+                },
+            )
+        },
+    ))
+}
+
+/// A commit whose entry lands and is folded into the base by a move of
+/// the tail before the writer reads `TAIL` back committed: the insert
+/// succeeds (it used to retry and fail with "key already exists").
+#[test]
+fn insert_folded_after_landing() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    let engine = landing_then(&inner, "/j/3.bsup", |e, _, _| {
+        insert_and_move(e, 4, 1);
+        Ok(())
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("c", 3)).unwrap();
+    let fresh = Store::<Config>::open(inner.clone(), dir).unwrap();
+    assert_eq!(names(&fresh), ["a", "b", "c", "o4"]);
+}
+
+/// The same for a delete (it used to fail with "no such key").
+#[test]
+fn delete_folded_after_landing() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    store.insert(branch("b", 2)).unwrap();
+    let engine = landing_then(&inner, "/j/3.bsup", |e, _, _| {
+        insert_and_move(e, 4, 1);
+        Ok(())
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.delete("a", None).unwrap();
+    let fresh = Store::<Config>::open(inner.clone(), dir).unwrap();
+    assert_eq!(names(&fresh), ["b", "o4"]);
+}
+
+/// A put whose first try lands, is folded into the base and deleted, and
+/// whose retry (a lost response) lands again below the tail, is applied
+/// once: the store sees its change in the table and stops.
+#[test]
+fn retried_put_below_tail_applies_once() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    let engine = landing_then(&inner, "/j/2.bsup", |e, uri, data| {
+        insert_and_move(e, 3, 1);
+        // The retry of the put lands where the move deleted the first.
+        e.put_if_not_exists(uri, data)
+    });
+    let store = Store::<Config>::open(engine, dir.clone()).unwrap();
+    store.insert(branch("c", 2)).unwrap();
+    let fresh = Store::<Config>::open(inner.clone(), dir.clone()).unwrap();
+    assert_eq!(names(&fresh), ["a", "c", "o3"]);
+    assert_eq!(fresh.journal().read_head().unwrap(), 3);
+}
+
+/// A probe that overlaps a commit by another thread of the same store
+/// doesn't keep what it found: when the commit's write of `HEAD` fails,
+/// the store still sees its own entry.
+#[test]
+fn probe_during_commit_isnt_kept() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    let cell: Arc<std::sync::OnceLock<Arc<Store<Config>>>> = Arc::default();
+    let reader = cell.clone();
+    let engine: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), move |_, uri, _| {
+            if uri.to_string() == "/j/1.bsup" {
+                // Another thread reads while the put is in flight.
+                let store = reader.get().unwrap().clone();
+                std::thread::spawn(move || names(&store)).join().unwrap();
+            }
+            None
+        })
+        .failing_writes(|u| (u.to_string() == "/j/HEAD").then(|| Error::other("connection reset"))),
+    );
+    let store = Arc::new(Store::<Config>::open(engine, dir).unwrap());
+    cell.set(store.clone()).ok().unwrap();
+    store.insert(branch("a", 1)).unwrap();
+    assert_eq!(names(&store), ["a"]);
+}

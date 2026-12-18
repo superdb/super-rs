@@ -1123,3 +1123,43 @@ fn uncertain_branch_move_reads_new_commits_only() {
         .count();
     assert!(commit_reads <= 4, "{commit_reads} commit objects read");
 }
+
+/// A load whose branch entry lands though its response is lost, and is
+/// folded into the base by a move of the tail, and which is then canceled
+/// while its journal store retries, keeps its commit: the branch has it.
+#[test]
+fn cancel_after_folded_branch_move() {
+    let mock = MockEngine::new();
+    let other = mock.clone();
+    let rctx = Context::new(Sctx::new());
+    let cancel = rctx.clone();
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let engine: Arc<dyn Engine> = Arc::new(crate::storage::faulty::Faulty::new(
+        Arc::new(mock.clone()),
+        move |e, uri, data| {
+            (uri.to_string().ends_with("/branches/2.bsup")
+                && once.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| {
+                e.put_if_not_exists(uri, data)?;
+                // Another process makes a branch and moves the branches
+                // journal's tail past the load's entry.
+                let root =
+                    Root::open(Arc::new(other.clone()), Uri::parse("/lake").unwrap()).unwrap();
+                let id = root.table_id("t").unwrap();
+                let table = root.open_table(id).unwrap();
+                let tip = table.lookup_branch_by_name("main").unwrap().commit;
+                root.create_branch(id, "dev", tip).unwrap();
+                table.branches().truncate_history(3).unwrap();
+                cancel.cancel();
+                Err(crate::storage::faulty::exists(uri))
+            })
+        },
+    ));
+    let root = Root::create(engine, Uri::parse("/lake").unwrap()).unwrap();
+    let table = create(&root, key(Which::Asc, &["x"]), 10);
+    let branch = table.open_branch_by_name("main").unwrap();
+    let _ = branch.load(&rctx, &mut puller(&rctx, &["{x:1}"]), "", "", "");
+    let root = Root::open(Arc::new(mock), Uri::parse("/lake").unwrap()).unwrap();
+    let table = root.open_table(root.table_id("t").unwrap()).unwrap();
+    assert_eq!(values(&table, "main"), ["{x:1}"]);
+}

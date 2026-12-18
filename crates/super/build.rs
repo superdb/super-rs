@@ -32,6 +32,12 @@ fn main() {
         },
     };
     println!("cargo:rustc-env=SUPER_BUILD_VERSION={version}");
+    // On macOS, link only the libraries the binary calls: chrono (for the
+    // S3 engine) links CoreFoundation for a local time zone nothing asks
+    // for, and dyld would load it at every start (P4-11).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+    }
     // Rebuild when the commit or the index changes.  (An edit to a
     // tracked file that isn't staged doesn't trigger a rebuild, so
     // "-dirty" can lag until the next commit or `git add`.)  Cargo

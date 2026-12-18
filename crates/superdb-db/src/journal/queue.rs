@@ -1,6 +1,7 @@
 //! The journal's log of entries (Go's `journal.Queue`).
 
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -49,6 +50,23 @@ pub struct Queue {
     tail_lock_path: Uri,
     /// The last probe, shared by the queue's clones.
     probed: Arc<Mutex<Option<Probed>>>,
+    /// Counts commits started and ended, and the commits in flight, so
+    /// that a probe that overlapped one doesn't keep what it found (it may
+    /// predate the commit's entry).
+    generation: Arc<AtomicU64>,
+    committing: Arc<AtomicU64>,
+}
+
+/// How [`Queue::commit_after`] ended, when it didn't fail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Committed {
+    /// The entry is committed.
+    Landed,
+    /// The entry may have committed and since been folded into the base
+    /// by a move of the tail, or may never have counted (it landed where
+    /// a move had already deleted the entries): only the journal's
+    /// state, read again, tells (see [`super::Store`]).
+    Folded,
 }
 
 /// What a probe found as of a `HEAD` and a `TAIL`.
@@ -81,6 +99,8 @@ impl Queue {
             engine,
             path,
             probed: Arc::default(),
+            generation: Arc::default(),
+            committing: Arc::default(),
         }
     }
 
@@ -149,6 +169,8 @@ impl Queue {
     /// readers (as in Go, which never sees it), and the next commit here
     /// finds it.  Each read then costs what Go's does, `HEAD` and `TAIL`.
     pub(crate) fn probe(&self) -> Result<Head> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let quiet = self.committing.load(Ordering::SeqCst) == 0;
         let file = read_id(&*self.engine, &self.head_path)?.0;
         let tail = self.read_tail_if_any()?;
         if let Some(tail) = tail
@@ -167,7 +189,13 @@ impl Queue {
         while head < Id::MAX && self.whole_entry(head + 1)? {
             head += 1;
         }
-        *self.probed.lock().unwrap() = tail.map(|tail| Probed { file, tail, head });
+        let mut probed = self.probed.lock().unwrap();
+        if quiet
+            && self.committing.load(Ordering::SeqCst) == 0
+            && self.generation.load(Ordering::SeqCst) == generation
+        {
+            *probed = tail.map(|tail| Probed { file, tail, head });
+        }
         Ok(Head { file, head, tail })
     }
 
@@ -233,7 +261,7 @@ impl Queue {
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
     pub fn commit(&self, b: &[u8]) -> Result<Id> {
         let head = self.probe()?;
-        self.commit_after(head.head, head.file, b)?;
+        self.commit_at_or_uncertain(head.head, head.file, b)?;
         Ok(head.head + 1)
     }
 
@@ -255,16 +283,36 @@ impl Queue {
     /// mean it didn't.
     ///
     /// `at` can be stale: a move of the tail can have deleted the entry
-    /// after it, and the put then lands where no reader looks.  The move
+    /// after it, and the put then lands where no reader looks (Go's
+    /// `CommitAt` reports it committed, and the change is lost).  The move
     /// writes `TAIL` before it deletes entries, so `TAIL` read after the
-    /// put tells: an entry below the tail didn't commit, and it's removed
-    /// and reported as [`ErrorKind::Exists`] (Go's `CommitAt` loses the
-    /// commit).  One read more per commit.
+    /// put tells that the entry is below the tail, but not whether it got
+    /// there that way or committed and was folded into the base by a move
+    /// right after: here that's [`ErrorKind::Uncertain`], and a
+    /// [`super::Store`] tells the two apart by its state.  One read more
+    /// per commit.
     ///
     /// [`ErrorKind::Exists`]: crate::ErrorKind::Exists
     /// [`ErrorKind::Uncertain`]: crate::ErrorKind::Uncertain
     pub fn commit_at(&self, at: Id, b: &[u8]) -> Result<()> {
-        self.commit_after(at, at, b)
+        self.commit_at_or_uncertain(at, at, b)
+    }
+
+    /// [`Queue::commit_after`], for a caller with no state to tell a
+    /// folded entry by: it's [`ErrorKind::Uncertain`].
+    ///
+    /// [`ErrorKind::Uncertain`]: crate::ErrorKind::Uncertain
+    fn commit_at_or_uncertain(&self, at: Id, file: Id, b: &[u8]) -> Result<()> {
+        match self.commit_after(at, file, b)? {
+            Committed::Landed => Ok(()),
+            Committed::Folded => Err(Error::new(
+                ErrorKind::Uncertain,
+                format!(
+                    "{}: write outcome unknown: below the journal's tail",
+                    self.uri(at + 1)
+                ),
+            )),
+        }
     }
 
     /// [`Queue::commit_at`], by a writer that read `file` in `HEAD`.
@@ -275,7 +323,13 @@ impl Queue {
     /// can't take those positions; then, once its entry lands, to the
     /// entry.  The commit has happened once the entry is written, so a
     /// failed write of `HEAD` is ignored.
-    pub(crate) fn commit_after(&self, at: Id, file: Id, b: &[u8]) -> Result<()> {
+    ///
+    /// An entry the tail has passed once written, or that was taken and is
+    /// gone with the tail past it, is [`Committed::Folded`]: it may have
+    /// committed and been folded into the base by a move, or have landed
+    /// where a move had already deleted the entries, which no reader
+    /// sees.
+    pub(crate) fn commit_after(&self, at: Id, file: Id, b: &[u8]) -> Result<Committed> {
         let next = at.checked_add(1).ok_or_else(|| {
             Error::other(format!(
                 "{}: corrupt journal: no position after {at}",
@@ -286,40 +340,17 @@ impl Queue {
             let _ = self.write_head(at);
         }
         let uri = self.uri(next);
-        let lost = |what: &str| {
-            Error::new(
-                ErrorKind::Exists,
-                format!("{uri}: {what} below the journal's tail"),
-            )
-        };
-        // Whatever happens, the next read probes again.
+        // Whatever happens, the next read probes again, and a probe that
+        // overlaps the put doesn't keep what it found.
+        self.committing.fetch_add(1, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.forget_probe();
-        let tail = match self.engine.put_if_not_exists(&uri, b) {
-            Ok(()) => match self.read_tail_if_any() {
-                Ok(Some(tail)) if next < tail.0 => {
-                    let _ = self.engine.delete(&uri);
-                    return Err(lost("written"));
-                }
-                Ok(tail) => tail,
-                Err(e) => return Err(uncertain(&uri, e)),
-            },
-            Err(e) if e.is_exists() => match storage::get(&*self.engine, &uri) {
-                Ok(found) if found == b => None,
-                Ok(_) => return Err(e),
-                // Gone: if the tail has passed it, a move folded it into
-                // the base and deleted it.  Whether it was this writer's
-                // can't be told (a lost response, then a move), and the
-                // caller retries, as for another writer's: see
-                // `Branch::commit_loop` on how a branch tells.
-                Err(r) if r.is_not_exist() => {
-                    return match self.below_tail(next) {
-                        Ok(true) => Err(lost("taken and moved")),
-                        _ => Err(uncertain(&uri, r)),
-                    };
-                }
-                Err(r) => return Err(uncertain(&uri, r)),
-            },
-            Err(e) => return Err(e),
+        let result = self.put_entry(next, &uri, b);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.committing.fetch_sub(1, Ordering::SeqCst);
+        let tail = match result? {
+            Put::Landed(tail) => tail,
+            Put::Folded => return Ok(Committed::Folded),
         };
         if self.write_head(next).is_ok()
             && let Some(tail) = tail
@@ -330,7 +361,37 @@ impl Queue {
                 head: next,
             });
         }
-        Ok(())
+        Ok(Committed::Landed)
+    }
+
+    /// Writes entry `next`: see [`Queue::commit_after`].
+    fn put_entry(&self, next: Id, uri: &Uri, b: &[u8]) -> Result<Put> {
+        match self.engine.put_if_not_exists(uri, b) {
+            Ok(()) => match self.read_tail_if_any() {
+                Ok(Some(tail)) if next < tail.0 => {
+                    // Nothing reads below the tail (a move reads its
+                    // entries into the base before writing TAIL), so the
+                    // file can go either way.
+                    let _ = self.engine.delete(uri);
+                    Ok(Put::Folded)
+                }
+                Ok(tail) => Ok(Put::Landed(tail)),
+                Err(e) => Err(uncertain(uri, e)),
+            },
+            Err(e) if e.is_exists() => match storage::get(&*self.engine, uri) {
+                Ok(found) if found == b => Ok(Put::Landed(None)),
+                Ok(_) => Err(e),
+                // Gone: if the tail has passed it, a move folded it into
+                // the base and deleted it.  Whether it was this writer's
+                // (a lost response, then a move) can't be told here.
+                Err(r) if r.is_not_exist() => match self.below_tail(next) {
+                    Ok(true) => Ok(Put::Folded),
+                    _ => Err(uncertain(uri, r)),
+                },
+                Err(r) => Err(uncertain(uri, r)),
+            },
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether `TAIL` has passed entry `id`.
@@ -534,6 +595,13 @@ fn jitter(n: u64) -> u64 {
         .subsec_nanos() as u64;
     // Mix the clock's low bits so consecutive calls differ.
     nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15) % n.max(1)
+}
+
+/// What [`Queue::put_entry`] found: the entry landed (with the `TAIL` read
+/// after, if it was), or may have been folded.
+enum Put {
+    Landed(Option<(Id, Id)>),
+    Folded,
 }
 
 /// The error of a commit whose entry may or may not have landed at `uri`.

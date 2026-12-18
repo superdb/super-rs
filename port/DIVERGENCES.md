@@ -4398,8 +4398,29 @@ differences.
     differential test's `o-s3-*`, `split-s3` and `in-s3-rooted` cases).
   - `list` returns names sorted, as the engine trait asks; Go returns
     objects in key order and then the common prefixes.
-- Where: `crates/superdb-db/src/storage/s3.rs`; Go's `pkg/storage/s3.go`
-  and `pkg/s3io`.
+  - TLS trusts the certificates of `SSL_CERT_FILE` and `SSL_CERT_DIR`
+    (`:`-separated) if either is set; otherwise, off macOS, the system's
+    bundle at Go's paths (`/etc/ssl/certs/ca-certificates.crt` and the
+    rest of crypto/x509's list, then `/etc/ssl/certs` and
+    `/etc/pki/tls/certs`); otherwise (macOS, or no bundle, or the
+    variables name no certificate) Mozilla's roots, built in.  Go on
+    macOS asks the system (Keychain trust settings, so a root a company
+    adds to the Keychain is trusted) and ignores the variables; Rust
+    doesn't read the Keychain, and such a root has to be named with
+    `SSL_CERT_FILE`.  Why: the platform verifier (reqwest's, which
+    object_store uses) links Security.framework and CoreFoundation,
+    which macOS loads at every start of `super`, S3 or not (4.6 ms to
+    6.2 ms for `super -c 'values 1'`).  So the engine's HTTP client is
+    ureq (storage/s3_http.rs), as `superdb-client` uses, and the
+    binary links macOS libraries only if it calls them
+    (`-dead_strip_dylibs`, for chrono's CoreFoundation).  Proxies come
+    from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, as Go,
+    or object_store's `proxy_url`; its `proxy_excludes`,
+    `proxy_ca_certificate`, HTTP/2 and pool settings are ignored.  Test
+    `storage::s3_http::tests::roots_from_env_and_system`.
+- Where: `crates/superdb-db/src/storage/s3.rs`,
+  `crates/superdb-db/src/storage/s3_http.rs`; Go's
+  `pkg/storage/s3.go` and `pkg/s3io`.
 
 ## db: a branch commit is tried 100 times, where Go tries 10
 
@@ -4439,12 +4460,27 @@ differences.
   macOS), 51 (macOS) and 87 (Linux) of 100 with 788ac87's probe cache,
   none after.
 - Why: a move writes `TAIL` before it deletes entries, so Rust reads
-  `TAIL` after a successful put: an entry below the tail didn't commit,
-  and it's removed and the writer retries, as for a taken position.
-  One read more per commit.
-- Where: `crates/superdb-db/src/journal/queue.rs` (`commit_after`);
-  tests `journal::tests::{commit_below_tail,
-  store_inserts_while_tail_moves}`; Go's `db/journal/queue.go`.
+  `TAIL` after a successful put.  An entry below the tail either landed
+  where a move had already deleted the entries (lost, as above) or
+  committed and was folded into the base by a move right after (a real
+  commit, which Go reports as one); the journal can't tell which, so the
+  entry's store does, by its state: the store reloads, and if its table
+  shows the change (each key it set holds its entry, each key it deleted
+  is gone), the change committed; if not, it's tried again, its checks
+  first, so a change is never applied twice.  The same goes for an
+  entry that was taken (a lost response) and is gone with the tail past
+  it.  A branch move, whose store state can't tell a commit apart from
+  one after it, is checked by the branch's history (`Branch::landed`);
+  a table's creation, by the table.  One read more per commit.  (09c619e
+  took every entry below the tail for a lost one, removing a folded
+  commit and failing the retried insert with "key already exists", 9 in
+  800 stress runs.)
+- Where: `crates/superdb-db/src/journal/queue.rs` (`commit_after`),
+  `crates/superdb-db/src/journal/store.rs` (`commit_canceling`,
+  `applied`); tests `journal::tests::{commit_below_tail,
+  insert_folded_after_landing, delete_folded_after_landing,
+  retried_put_below_tail_applies_once, store_inserts_while_tail_moves}`;
+  Go's `db/journal/queue.go`.
 
 ## db: a journal entry whose write outcome was lost, or whose HEAD wasn't written
 
