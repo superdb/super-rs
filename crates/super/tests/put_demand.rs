@@ -142,6 +142,58 @@ fn put_and_rename_over_parquet() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A filter pushed into the scan skips frames by their zone maps (a file
+/// of several concatenated BSUP files has several super frames), and the
+/// frames it keeps still load all of a guarded value.  `-stats` shows
+/// that frames were skipped.
+#[test]
+fn put_and_rename_with_pruning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let parts = [
+        "{t:1,q:1}\n[{y:\"a\"}]\n{t:2,x:5,a:{x:1,y:2}}\n",
+        "{t:100,q:2}\n[{y:\"b\"}]\n{t:101,x:6,a:{x:3,y:4}}\n7\n",
+        "{t:200,a:{x:5}}\nmap{\"x\":1}\n{t:201,q:3}\n",
+    ];
+    let mut whole = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let (sup, bsup) = (format!("p{i}.sup"), format!("p{i}.bsup"));
+        fs::write(dir.join(&sup), part).unwrap();
+        let (ok, out) = run(dir, &["-f", "bsup", "-o", &bsup, &sup]);
+        assert!(ok, "writing {bsup}: {out}");
+        whole.extend(fs::read(dir.join(&bsup)).unwrap());
+    }
+    fs::write(dir.join("parts.bsup"), whole).unwrap();
+    let queries: Vec<String> = [
+        "where t>=100 | put z:=1 | values z",
+        "where t>=100 or is(this,<[{y:string}]>) | put z:=1 | values z",
+        "where t>=100 | put z:=typeof(this) | values z",
+        "where t>=100 | rename x:=t | values x",
+        "where a.x>=3 | rename a.y:=a.x | values a.y",
+        "where t>=200 | put a.b:=1 | values typeof(a)",
+    ]
+    .iter()
+    .map(|q| q.to_string())
+    .collect();
+    let failures = check(dir, &["parts.bsup"], &queries);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let (ok, stats) = run(
+        dir,
+        &[
+            "-dynamic",
+            "-s",
+            "-stats",
+            "-c",
+            "from parts.bsup | where t>=200 | put z:=1 | values z",
+        ],
+    );
+    assert!(ok, "{stats}");
+    assert!(
+        !stats.contains("frames_skipped_meta_filter:0,"),
+        "no frame skipped: {stats}"
+    );
+}
+
 /// A small, seeded xorshift generator, so a failure can be reproduced
 /// from the seed printed.
 struct Rng(u64);
