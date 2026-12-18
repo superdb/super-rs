@@ -752,7 +752,9 @@ differences.
   a vector between threads costs a few microseconds of wakeups, which at
   `-inputcap 1` was most of the time of a query that outputs its input
   (6-10 s for 1M values, against 1.3-2 s now).  Large vectors still wait,
-  so the channel holds little.
+  so the channel holds at most 64 vectors of up to 63 values each: few
+  values, though their size in bytes isn't bounded (a value may be
+  large).
 - Where: `Outputs::send` in `crates/superdb-runtime/src/op/mux.rs`.
 
 ## jsonio: projection finds keys with invalid UTF-8 by their names (Go bug)

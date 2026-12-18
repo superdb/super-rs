@@ -73,28 +73,28 @@ const QUERIES: &[&str] = &[
     r##"values c in [{x:1,y:2}]"##,
     r##"values [c]"##,
     r##"values {c}"##,
-    r##"values |[c]|"##,
+    r##"values set[c]"##,
     r##"values [c][0]"##,
     r##"values c.x"##,
     r##"values c?.x"##,
     r##"values typeof(c)"##,
     r##"values typeof(this)"##,
     r##"values kind(c)"##,
-    r##"values has(c.x)"##,
-    r##"values missing(c.x)"##,
+    r##"values has(c, "x")"##,
+    r##"values is_error(c.x)"##,
     r##"values len(c)"##,
     r##"values cast(c, <string>)"##,
-    r##"values string(c)"##,
-    r##"values quiet(c)"##,
+    r##"values cast(c, <string>)"##,
+    r##"values coalesce(c.x, 0)"##,
     r##"values coalesce(c, 1)"##,
-    r##"values c is <int64>"##,
+    r##"values is(c, <int64>)"##,
     r##"values c::string"##,
-    r##"values fields(c)"##,
+    r##"values keys(c)"##,
     r##"values grep('x', c)"##,
-    r##"values grep('x')"##,
-    r##"values map(a, (x) => x)"##,
-    r##"values map(a, (x) => [x])"##,
-    r##"values unnest a"##,
+    r##"values grep('x', this)"##,
+    r##"values map(a, lambda x: x)"##,
+    r##"values map(a, lambda x: [x])"##,
+    r##"unnest a"##,
     r##"unnest a"##,
     r##"values a | unnest this"##,
     r##"values hash(c)"##,
@@ -120,7 +120,7 @@ const QUERIES: &[&str] = &[
     r##"rename cc:=c"##,
     r##"put z:=c"##,
     r##"fuse"##,
-    r##"merge c"##,
+    r##"fork ( sort c, g ) ( sort c, g ) | merge c, g"##,
     r##"search x"##,
     r##"? 1"##,
     r##"where c==1"##,
@@ -130,12 +130,12 @@ const QUERIES: &[&str] = &[
     r##"select c, count() as n group by c order by c"##,
     r##"select c[1] as x"##,
     r##"select this[0] as x"##,
-    r##"switch c ( case 1 => values 1 default => values c )"##,
+    r##"switch c case 1 ( values 1 ) default ( values c ) | sort this"##,
     r##"values {...c}"##,
     r##"values {...this}"##,
     r##"values [...a]"##,
-    r##"values to_json(c)"##,
-    r##"values to_json(this)"##,
+    r##"values json_stringify(c)"##,
+    r##"values json_stringify(this)"##,
     r##"values nest_dotted(this)"##,
     r##"values unflatten(flatten(this))"##,
     r##"values under(c)"##,
@@ -145,7 +145,7 @@ const QUERIES: &[&str] = &[
     r##"values strftime("%Y", c)"##,
     r##"values join([s], ",")"##,
     r##"values split(s, "")"##,
-    r##"values sort(a)"##,
+    r##"values [unnest a | sort this]"##,
     r##"select x[1] as y"##,
     r##"select x[1]"##,
     r##"values this[d]"##,
@@ -187,7 +187,7 @@ const QUERIES: &[&str] = &[
     r##"aggregate count() by this | sort this"##,
     r##"aggregate count() by typeof(this) | sort this"##,
     r##"aggregate collect(this) by g | sort this"##,
-    r##"aggregate collect_map(|{g:c}|) | values len(collect_map)"##,
+    r##"aggregate collect_map(map{g:c})"##,
     r##"join (values {c:1,z:2}, {c:{x:1,y:2},z:3}, {c:2,z:4}) on left.c=right.c | sort this"##,
     r##"join (values {g:1,z:2}, {g:2,z:4}) on left.g=right.g | sort this"##,
     r##"fork ( pass ) ( pass ) | sort this"##,
@@ -197,7 +197,14 @@ const QUERIES: &[&str] = &[
     r##"values c | distinct this"##,
 ];
 
-fn run(query: &str, format: &str, cap: &str, input: &str) -> String {
+/// Queries expected to fail (parse, compile or run) on both sides.  Any
+/// other query that fails on both sides tests nothing, so it fails the
+/// test.
+const EXPECTED_ERRORS: &[&str] = &[];
+
+/// Runs `query` and returns its output (with its errors and exit status)
+/// and whether it succeeded.
+fn run(query: &str, format: &str, cap: &str, input: &str) -> (String, bool) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_super"))
         .args(["-s", "-i", format, "-inputcap", cap, "-c", query, "-"])
         .stdin(Stdio::piped())
@@ -205,19 +212,24 @@ fn run(query: &str, format: &str, cap: &str, input: &str) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .expect("run super");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("write stdin");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let input = input.as_bytes().to_vec();
+    // Write on a thread so that output can't fill its pipe while input
+    // is written, and ignore a broken pipe: super may exit (e.g., on a
+    // parse error) before it reads its input.
+    let writer = std::thread::spawn(move || match stdin.write_all(&input) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("write stdin: {e}"),
+        _ => {}
+    });
     let out = child.wait_with_output().expect("wait for super");
-    format!(
+    writer.join().expect("stdin writer");
+    let text = format!(
         "{}{}exit {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
         out.status.code().unwrap_or(-1)
-    )
+    );
+    (text, out.status.success())
 }
 
 #[test]
@@ -228,9 +240,13 @@ fn json_input_same_as_sup() {
     for cap in ["0", "1", "2", "3"] {
         for (i, input) in INPUTS.iter().enumerate() {
             for query in QUERIES {
-                let sup = run(query, "sup", cap, input);
-                let json = run(query, "json", cap, input);
-                if sup != json {
+                let (sup, sup_ok) = run(query, "sup", cap, input);
+                let (json, json_ok) = run(query, "json", cap, input);
+                if !sup_ok && !json_ok && !EXPECTED_ERRORS.contains(query) {
+                    failures.push(format!(
+                        "-inputcap {cap}, input {i}, query {query:?} fails on both sides:\n{sup}"
+                    ));
+                } else if sup != json {
                     failures.push(format!(
                         "-inputcap {cap}, input {i}, query {query:?}\n-i sup:\n{sup}\n-i json:\n{json}"
                     ));
@@ -244,4 +260,14 @@ fn json_input_same_as_sup() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+// super exits on a parse error without reading its input, so writing an
+// input larger than a pipe holds gets a broken pipe, which run ignores.
+#[test]
+fn run_survives_early_exit() {
+    let input = "{\"a\":1}\n".repeat(1 << 19);
+    let (out, ok) = run("values (", "json", "0", &input);
+    assert!(!ok);
+    assert!(out.contains("parse error"), "{out}");
 }

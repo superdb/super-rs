@@ -157,8 +157,9 @@ impl Mux {
 }
 
 /// Go's `pump`: pulls `p` until EOS or an error and then tells the mux
-/// that it's done.  Since an output operator's send is synchronous, all of
-/// `p`'s vectors have been received by the mux when `p` returns EOS.  A
+/// that it's done.  An output operator's vectors and then this end go on
+/// one channel in order (see [`Outputs::send`]), so the mux receives all
+/// of `p`'s vectors before its end.  A
 /// panic becomes an error, as Go's `Catcher` makes it.
 fn run_pump(rctx: &Context, outputs: &Outputs, mut p: BoxPuller) {
     let err = loop {
@@ -431,7 +432,8 @@ mod tests {
     }
 
     // Vectors from a pump, small and large, arrive in order, and then its
-    // end.
+    // end.  (A guard for the buffering: with Go's rendezvous channel, as
+    // before it, this can't fail.)
     #[test]
     fn mixed_vectors_keep_their_order() {
         let rctx = Context::new(superdb::Context::new());

@@ -586,6 +586,29 @@ mod tests {
     }
 
     /// Lines of JSON of a few shapes, with an error now and then.
+    /// `data` without its lines that may be invalid, repeated (with more random
+    /// input) to over 768 KiB, more than a buffer of the value reader.
+    fn big(data: &[u8], rng: &mut Rng) -> Vec<u8> {
+        let valid = |d: &[u8]| -> Vec<u8> {
+            String::from_utf8_lossy(d)
+                .lines()
+                // Duplicate fields (the wide records may have them too)
+                // and truncated values.
+                .filter(|l| {
+                    !l.contains("\"a\":1,\"a\":2")
+                        && !l.ends_with("{\"a\":")
+                        && !l.starts_with("{\"m")
+                })
+                .flat_map(|l| format!("{l}\n").into_bytes())
+                .collect()
+        };
+        let mut out = valid(data);
+        while out.len() < 3 << 18 {
+            out.extend(valid(&input(rng)));
+        }
+        out
+    }
+
     fn input(rng: &mut Rng) -> Vec<u8> {
         let mut out = String::new();
         let n = rng.below(300);
@@ -700,7 +723,14 @@ mod tests {
         let cases: u64 = superdb_testutil::scaled(150, 3000);
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         for case in 0..cases {
-            let data = input(&mut rng);
+            let mut data = input(&mut rng);
+            // The first cases span many of the value reader's buffers, so
+            // that batches whose values end a buffer are checked to be
+            // whole (as the serial reader's are): their inputs have no
+            // errors, which would end them early.
+            if case < 4 {
+                data = big(&data, &mut rng);
+            }
             let cap = [1, 2, 3, 10, 0][rng.below(5) as usize];
             let opts = ReaderOpts {
                 input_cap_bytes: [0, 40, 1000][rng.below(3) as usize],
@@ -727,7 +757,7 @@ mod tests {
                 got,
                 want,
                 "case {case} cap {cap} {opts:?} max {max} budget {budget} stream {stream}\n{}",
-                String::from_utf8_lossy(&data)
+                String::from_utf8_lossy(&data[..data.len().min(10_000)])
             );
         }
     }
