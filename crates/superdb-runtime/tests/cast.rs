@@ -249,27 +249,6 @@ const ATOMS: &[&str] = &[
     "\"2017-07-19 03:21:51+00:00\"",
     "\"1136214245\"",
     "\"2020-01-01 10:00:00\"",
-    // Times after month-first dates, with AM and PM.
-    "\"May 8, 2009 5:57:51 PM\"",
-    "\"5/26/2020 3:27pm\"",
-    "\"May 8 2009 5:57:51PM\"",
-    "\"May 8, 2009, 3:27 pm\"",
-    "\"May 8 09 9:5:7\"",
-    "\"June 1, 2025 12:05 AM\"",
-    "\"oct 7, 1970 12:05AM\"",
-    "\"5/26/20 12:05am\"",
-    "\"5/26/20 12:05 am\"",
-    "\"5/26/20 13:00 PM\"",
-    "\"5/26/20 13:00 AM\"",
-    "\"5/26/20 13:00am\"",
-    "\"5/26/20 0:05 PM\"",
-    "\"5/26/20 0:00 AM\"",
-    "\"5/26/2020 5:57:51.123 PM\"",
-    "\"5/26/2020 5:57:51.1234567891 pm\"",
-    "\"05/26/2020 15:27:01\"",
-    "\"May 8, 2009 24:00\"",
-    "\"5/26/20 23:60\"",
-    "\"Feb 30, 2020 1:00 PM\"",
     "\"1577836800\"",
     "\"1.2.3.4\"",
     "\"::1\"",
@@ -1398,6 +1377,31 @@ fn random_downcast() {
     report(failures);
 }
 
+/// Times after month-first dates, with AM and PM, for [`timestamps`].
+/// (Not in [`ATOMS`], from which [`rows`] draws random values.)
+const TIMES: &[&str] = &[
+    "\"May 8, 2009 5:57:51 PM\"",
+    "\"5/26/2020 3:27pm\"",
+    "\"May 8 2009 5:57:51PM\"",
+    "\"May 8, 2009, 3:27 pm\"",
+    "\"May 8 09 9:5:7\"",
+    "\"June 1, 2025 12:05 AM\"",
+    "\"oct 7, 1970 12:05AM\"",
+    "\"5/26/20 12:05am\"",
+    "\"5/26/20 12:05 am\"",
+    "\"5/26/20 13:00 PM\"",
+    "\"5/26/20 13:00 AM\"",
+    "\"5/26/20 13:00am\"",
+    "\"5/26/20 0:05 PM\"",
+    "\"5/26/20 0:00 AM\"",
+    "\"5/26/2020 5:57:51.123 PM\"",
+    "\"5/26/2020 5:57:51.1234567891 pm\"",
+    "\"05/26/2020 15:27:01\"",
+    "\"May 8, 2009 24:00\"",
+    "\"5/26/20 23:60\"",
+    "\"Feb 30, 2020 1:00 PM\"",
+];
+
 /// Casts to timestamps, of every atom and of random values.  Casting a
 /// string to a timestamp uses a partial port of Go's dateparse, which
 /// refuses strings in layouts it doesn't port as "not yet supported"
@@ -1416,6 +1420,7 @@ fn timestamps() {
     let mut input: Vec<String> = ATOMS
         .iter()
         .chain(EMPTIES)
+        .chain(TIMES)
         .map(|a| format!("{{a:{a}}}"))
         .chain(rows(11, 400))
         .filter(|row| parses(row))
