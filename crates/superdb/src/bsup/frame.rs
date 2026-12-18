@@ -511,15 +511,15 @@ impl ColumnHeader {
         Ok(c)
     }
 
-    fn locators_offset(&self) -> u64 {
+    pub(crate) fn locators_offset(&self) -> u64 {
         COLUMN_HEADER_SIZE as u64 + self.vector_typedefs_size
     }
 
-    fn typedefs_offset(&self) -> u64 {
+    pub(crate) fn typedefs_offset(&self) -> u64 {
         self.locators_offset() + self.locators_size
     }
 
-    fn data_offset(&self) -> u64 {
+    pub(crate) fn data_offset(&self) -> u64 {
         self.typedefs_offset() + self.typedefs_size
     }
 
@@ -651,7 +651,7 @@ impl Header {
 
 /// Go's `readNextHeader`: the header at `off` in `r`, or `None` at the end
 /// of `r`.
-fn read_next_header(r: &dyn ReadAt, off: u64, size: u64) -> Result<Option<Header>> {
+pub(crate) fn read_next_header(r: &dyn ReadAt, off: u64, size: u64) -> Result<Option<Header>> {
     if off >= size {
         return Ok(None);
     }
@@ -1208,30 +1208,9 @@ impl<R: Read + Send> Stream<R> {
 impl<R: Read + Send> FrameIter for Stream<R> {
     fn next_frame(&mut self) -> Result<Option<Frame>> {
         loop {
-            // Every frame begins with its magic (4), version (2) and size
-            // (8).
-            let mut peek = [0u8; 14];
-            let n = read_full(&mut self.r, &mut peek)?;
-            if n == 0 {
+            let Some(buf) = next_frame_buffer(&mut self.r)? else {
                 return Ok(None);
-            }
-            if n < peek.len() {
-                return Err(Error::malformed("truncated frame header"));
-            }
-            let size = le64(&peek[6..]);
-            if size > MAX_FRAME_SIZE {
-                return Err(Error::msg(format!(
-                    "streaming read of BSUP encountered implausible header size ({size} bytes)"
-                )));
-            }
-            if size < peek.len() as u64 {
-                return Err(Error::malformed("bad frame size"));
-            }
-            let mut buf = vec![0u8; size as usize];
-            buf[..14].copy_from_slice(&peek);
-            if read_full(&mut self.r, &mut buf[14..])? < buf.len() - 14 {
-                return Err(Error::malformed("truncated frame"));
-            }
+            };
             let buf: Arc<dyn ReadAt> = Arc::new(buf);
             let mut s = Seekable::new(buf);
             match s.next_frame()? {
@@ -1245,6 +1224,35 @@ impl<R: Read + Send> FrameIter for Stream<R> {
     fn fused_type(&mut self, _: &Context) -> Result<Option<Type>> {
         Ok(None)
     }
+}
+
+/// Go's `scanNextFrameBuffer`: the bytes of the next frame or super footer
+/// of `r`, or `None` at its end.
+pub(crate) fn next_frame_buffer(r: &mut impl Read) -> Result<Option<Vec<u8>>> {
+    // Every frame begins with its magic (4), version (2) and size (8).
+    let mut peek = [0u8; 14];
+    let n = read_full(r, &mut peek)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n < peek.len() {
+        return Err(Error::malformed("truncated frame header"));
+    }
+    let size = le64(&peek[6..]);
+    if size > MAX_FRAME_SIZE {
+        return Err(Error::msg(format!(
+            "streaming read of BSUP encountered implausible header size ({size} bytes)"
+        )));
+    }
+    if size < peek.len() as u64 {
+        return Err(Error::malformed("bad frame size"));
+    }
+    let mut buf = vec![0u8; size as usize];
+    buf[..14].copy_from_slice(&peek);
+    if read_full(r, &mut buf[14..])? < buf.len() - 14 {
+        return Err(Error::malformed("truncated frame"));
+    }
+    Ok(Some(buf))
 }
 
 /// Reads until `buf` is full or the end of `r`, returning the number of
