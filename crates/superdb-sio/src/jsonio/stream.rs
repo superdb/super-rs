@@ -68,6 +68,9 @@ pub struct Stream<R> {
     /// Tables of batches that were used and given back (see
     /// [`Stream::recycle`]), for the next batches.
     spares: Vec<BytesTable>,
+    /// A batch that [`Stream::next_buffered`] began but couldn't fill from
+    /// the values read already, which the next batch continues.
+    partial: Option<Batch>,
 }
 
 impl<R: Read> Stream<R> {
@@ -81,6 +84,7 @@ impl<R: Read> Stream<R> {
             done: false,
             last_size: 0,
             spares: Vec::new(),
+            partial: None,
         }
     }
 
@@ -104,9 +108,11 @@ impl<R: Read> Stream<R> {
 const MAX_SPARES: usize = 8;
 
 impl<R: Read> Stream<R> {
-    /// Like [`next`](Iterator::next), but returns a batch only of the values
-    /// whose bytes are read already, or `None` if the next value's aren't
-    /// (or the input ended), so this never waits for the input.
+    /// Like [`next`](Iterator::next), but never waits for the input: it
+    /// returns the next batch only if its values are read already, or
+    /// else `None` (also at the end of the input).  The batches are the
+    /// same as [`next`](Iterator::next)'s: a batch it can't fill, it
+    /// keeps, and the next call continues.
     pub fn next_buffered(&mut self) -> Option<Batch> {
         self.next_batch(false)
     }
@@ -115,29 +121,43 @@ impl<R: Read> Stream<R> {
         if self.done {
             return None;
         }
-        // Room for a little more than the last batch saves growing the
-        // table (and copying it) as it fills.
-        let cap = (self.last_size + self.last_size / 8).min(self.byte_cap + self.byte_cap / 8);
-        let table = match self.spares.pop() {
-            Some(mut t) => {
-                t.bytes.reserve(cap);
-                t
-            }
-            None => BytesTable::with_capacity(cap),
-        };
-        let batch = read_batch(&mut self.r, self.input_cap, self.byte_cap, table, may_fill);
-        match &batch {
-            Some(b) => {
-                self.last_size = b.table.bytes.len();
-                if b.err.is_some() {
-                    self.done = true;
+        let batch = match self.partial.take() {
+            Some(b) => b,
+            None => {
+                // Room for a little more than the last batch saves growing
+                // the table (and copying it) as it fills.
+                let cap =
+                    (self.last_size + self.last_size / 8).min(self.byte_cap + self.byte_cap / 8);
+                let table = match self.spares.pop() {
+                    Some(mut t) => {
+                        t.bytes.reserve(cap);
+                        t
+                    }
+                    None => BytesTable::with_capacity(cap),
+                };
+                Batch {
+                    table,
+                    start: self.r.position_line(),
+                    err: None,
                 }
             }
-            // Without filling, no value doesn't mean the end.
-            None if may_fill => self.done = true,
-            None => {}
+        };
+        let (batch, full) = read_batch(&mut self.r, self.input_cap, self.byte_cap, batch, may_fill);
+        if !full && !may_fill && !self.r.at_end() {
+            // The batch waits for more input.
+            self.partial = Some(batch);
+            return None;
         }
-        batch
+        // A batch that isn't full is the last, as is one with an error.
+        if !full || batch.err.is_some() {
+            self.done = true;
+        }
+        if batch.table.is_empty() && batch.err.is_none() {
+            self.recycle(batch.table);
+            return None;
+        }
+        self.last_size = batch.table.bytes.len();
+        Some(batch)
     }
 }
 
@@ -151,21 +171,22 @@ impl<R: Read> Iterator for Stream<R> {
     }
 }
 
-/// Reads values from `r` until the batch holds `input_cap` values or at
-/// least `byte_cap` bytes, whichever comes first, or until an error.  A
-/// batch always holds at least one value or an error so a value larger
-/// than `byte_cap` is still read.  The values go in `table`, which is
-/// empty.  Unless `may_fill`, only values in `r`'s buffer are read.
+/// Reads values from `r` into `batch` until it holds `input_cap` values or
+/// at least `byte_cap` bytes, whichever comes first, or until an error or
+/// the end of the input.  A batch always holds at least one value or an
+/// error so a value larger than `byte_cap` is still read.  Unless
+/// `may_fill`, only values in `r`'s buffer are read.  Returns the batch
+/// and whether it's full: whether it reached a cap or an error (and not
+/// the end of the input or of the values read).
 fn read_batch<R: Read>(
     r: &mut ValReader<R>,
     input_cap: usize,
     byte_cap: usize,
-    mut table: BytesTable,
+    mut batch: Batch,
     may_fill: bool,
-) -> Option<Batch> {
-    let start = r.position_line();
-    let mut err = None;
-    for _ in 0..input_cap {
+) -> (Batch, bool) {
+    let table = &mut batch.table;
+    while table.len() < input_cap && (table.is_empty() || table.bytes.len() < byte_cap) {
         let next = if may_fill {
             r.next()
         } else {
@@ -173,18 +194,94 @@ fn read_batch<R: Read>(
         };
         match next {
             Ok(Some(b)) => table.append(b),
-            Ok(None) => break,
+            Ok(None) => return (batch, false),
             Err(e) => {
-                err = Some(e);
-                break;
+                batch.err = Some(e);
+                return (batch, true);
             }
         }
-        if table.bytes.len() >= byte_cap {
-            break;
+    }
+    (batch, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads its input in chunks of varying sizes.
+    struct Chunked(Vec<u8>, usize, u64);
+
+    impl Read for Chunked {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.2 ^= self.2 << 13;
+            self.2 ^= self.2 >> 7;
+            self.2 ^= self.2 << 17;
+            let n = (1 + self.2 as usize % 70_000)
+                .min(buf.len())
+                .min(self.0.len() - self.1);
+            buf[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+            self.1 += n;
+            Ok(n)
         }
     }
-    if table.is_empty() && err.is_none() {
-        return None;
+
+    // Batches have -inputcap values (but the last), whether they're read
+    // with next or next_buffered, in any mix, on input that spans many
+    // buffers: next_buffered keeps a batch it can't fill for the next call.
+    #[test]
+    fn batches_are_full_however_read() {
+        let input: Vec<u8> = (0..60_000)
+            .flat_map(|i| format!("{{\"a\":{i},\"s\":\"{}\"}}\n", "x".repeat(i % 97)).into_bytes())
+            .collect();
+        assert!(input.len() > 3 << 20);
+        for cap in [1, 2, 3, 7, 100, 1000, 7000] {
+            let mut want = None;
+            for mix in 0..3u64 {
+                let r = Chunked(input.clone(), 0, 0x9e37_79b9 + mix);
+                let mut s = Stream::new(r, cap, 1 << 30);
+                let mut batches = Vec::new();
+                let mut values = Vec::new();
+                let mut k = mix;
+                loop {
+                    k = k.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    // Mix 0 reads with next only.
+                    let batch = if mix > 0 && k >> 62 != 0 {
+                        match s.next_buffered() {
+                            Some(b) => b,
+                            None => continue,
+                        }
+                    } else {
+                        match s.next() {
+                            Some(b) => b,
+                            None => break,
+                        }
+                    };
+                    assert!(batch.err.is_none());
+                    batches.push((batch.table.len(), batch.start));
+                    for i in 0..batch.table.len() {
+                        values.extend_from_slice(batch.table.get(i));
+                    }
+                }
+                let (last, rest) = batches.split_last().expect("batches");
+                assert!(
+                    rest.iter().all(|&(n, _)| n == cap) && last.0 <= cap,
+                    "cap {cap} mix {mix}: sizes {:?}",
+                    batches
+                        .iter()
+                        .map(|b| b.0)
+                        .filter(|&n| n != cap)
+                        .collect::<Vec<_>>()
+                );
+                // The values are the input, but the newline at its end.
+                assert!(
+                    values == input[..input.len() - 1],
+                    "cap {cap} mix {mix}: values differ"
+                );
+                match &want {
+                    None => want = Some(batches),
+                    Some(w) => assert!(*w == batches, "cap {cap} mix {mix}: batches differ"),
+                }
+            }
+        }
     }
-    Some(Batch { table, start, err })
 }

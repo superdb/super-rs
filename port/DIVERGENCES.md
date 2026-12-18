@@ -711,6 +711,50 @@ differences.
   `apply_fused` in `dot.rs`; Go's `vector/apply.go`.  Tested by
   `crates/super/tests/json_super.rs`.  Not yet fixed in Go.
 
+## uniq compares super values in their fused layout (Go bug)
+
+- What: Go's `uniq` compares each value with the last by its type and
+  bytes as `vector.ValueAt` gives them, which for a super vector (JSON
+  input) are the fused type and layout, which depend on the other values
+  of the vector.  So two equal values in different vectors can differ:
+  with `{"a":1} 100 100 {"b":2}` and `-inputcap 2`, `uniq -c` gives
+  `{value:100,count:1}` twice.  Rust compares the values defused, each
+  with its own type, so it gives `{value:100,count:2}`, as the same text
+  read as SUP does.
+- Why: a value's own type is its type; the fused layout is a way of
+  storing values.
+- Where: `crates/superdb-runtime/src/op/uniq.rs`; tested in
+  `crates/super/tests/json_super.rs` (at `-inputcap` 1, 2 and 3).
+
+## distinct passes the first row of a key inserted, not the first row (Go bug)
+
+- What: Go's `distinct` inserts the keys of a vector of mixed types
+  (a Dynamic) a type at a time and passes the row of each new key that
+  it inserts first.  A Dynamic may hold two vectors of one type, e.g., a
+  key that's null where the value is null and where its field is null,
+  so a later row can pass instead of the first: with
+  `{"a":1} null {"b":null}`, `distinct b` gives `{a:1} {b:null}`.  Rust
+  passes the first row with each new key, so it gives `{a:1} null`, as
+  the same text read as SUP does.
+- Why: distinct keeps the first value with each key, in input order.
+- Where: `insert` in `crates/superdb-runtime/src/op/distinct.rs`; tested
+  in `crates/super/tests/json_super.rs`.
+
+## The mux buffers small vectors
+
+- What: Go's output operators send each vector to the mux on an
+  unbuffered channel, so a leaf waits until the mux receives it.  Rust's
+  waits for vectors of 64 or more values, but a smaller vector is sent
+  without waiting, into a channel that holds up to 64 vectors.  Vectors
+  still arrive in the order each leaf sends them, and a leaf's end after
+  them.
+- Why: Go switches goroutines in well under a microsecond, but handing
+  a vector between threads costs a few microseconds of wakeups, which at
+  `-inputcap 1` was most of the time of a query that outputs its input
+  (6-10 s for 1M values, against 1.3-2 s now).  Large vectors still wait,
+  so the channel holds little.
+- Where: `Outputs::send` in `crates/superdb-runtime/src/op/mux.rs`.
+
 ## jsonio: projection finds keys with invalid UTF-8 by their names (Go bug)
 
 - What: Go's JSON projection builder looks up each key's bytes as read

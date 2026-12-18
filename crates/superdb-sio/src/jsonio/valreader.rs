@@ -58,6 +58,11 @@ impl<R: Read> ValReader<R> {
         self.next_value(false)
     }
 
+    /// True if the input has ended and only whitespace is left unread.
+    pub fn at_end(&self) -> bool {
+        self.eof && trim_space(self.cursor()).is_empty()
+    }
+
     fn next_value(&mut self, may_fill: bool) -> io::Result<Option<&[u8]>> {
         let mut has_filled = false;
         loop {

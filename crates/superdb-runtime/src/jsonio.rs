@@ -525,27 +525,22 @@ mod tests {
         }
     }
 
-    /// The values, each with its type, and the error, if any.  Vectors
-    /// may hold the values of several batches (see [`read`]), so values are
-    /// compared rather than vectors.
+    /// The vectors (structure and values) and the error, if any.
     type Read = (Vec<String>, Option<String>);
 
-    fn describe(sctx: &superdb::Context, v: &Any) -> Vec<String> {
-        superdb_vector::to_values(v)
-            .expect("values of a vector")
-            .iter()
-            .map(|v| {
-                let v = v.defuse(sctx).expect("defused value");
-                format!("{v} : {}", v.typ(sctx))
-            })
-            .collect()
+    fn describe(v: &Any) -> String {
+        format!(
+            "{}\n{}",
+            superdb_vector::format(v),
+            superdb_vector::format_values(v)
+        )
     }
 
     fn read_all(r: &mut Reader) -> Read {
         let mut vecs = Vec::new();
         loop {
             match r.pull(false) {
-                Ok(Some(v)) => vecs.extend(describe(&r.rctx.sctx, &v)),
+                Ok(Some(v)) => vecs.push(describe(&v)),
                 Ok(None) => return (vecs, None),
                 Err(e) => {
                     // As with every puller, the input ends after an error.
@@ -570,7 +565,7 @@ mod tests {
         for batch in s {
             let (vec, err) = b.build(&batch, maps.as_mut());
             if let Some(v) = vec {
-                vecs.extend(describe(sctx, &v));
+                vecs.push(describe(&v));
             }
             if let Some(e) = err {
                 return (vecs, Some(sio_error(e).to_string()));
@@ -649,7 +644,7 @@ mod tests {
                 let mut got = Vec::new();
                 while let Some(v) = r.pull(false).unwrap() {
                     vecs += 1;
-                    got.extend(describe(&rctx.sctx, &v));
+                    got.push(describe(&v));
                     if let State::Concurrent(c) = &r.state {
                         assert!(
                             c.groups <= 100,
@@ -664,8 +659,42 @@ mod tests {
         }
     }
 
+    // Each vector has -inputcap values but the last, as in Go, where
+    // -inputcap sets the size of vectors (e.g., where `super db load` cuts
+    // objects), on input that spans many of the value reader's buffers.
+    #[test]
+    fn vectors_have_inputcap_values() {
+        let data: Vec<u8> = (0..120_000)
+            .flat_map(|i| format!("{{\"a\":{i},\"s\":\"{}\"}}\n", "x".repeat(i % 61)).into_bytes())
+            .collect();
+        assert!(data.len() > 4 << 20);
+        for cap in [1, 7, 100, 4096] {
+            for stream in [false, true] {
+                let rctx = Context::new(superdb::Context::new());
+                let input = if stream {
+                    Input::from_reader(std::io::Cursor::new(data.clone()))
+                } else {
+                    Input::from_bytes(data.clone())
+                };
+                let mut r =
+                    Reader::with_limits(&rctx, input, cap, &ReaderOpts::default(), 4, BUDGET);
+                let mut sizes = Vec::new();
+                while let Some(v) = r.pull(false).unwrap() {
+                    sizes.push(v.len() as usize);
+                }
+                let (last, rest) = sizes.split_last().expect("vectors");
+                let short: Vec<_> = rest.iter().filter(|&&n| n != cap).collect();
+                assert!(
+                    short.is_empty() && *last <= cap,
+                    "cap {cap} stream {stream}: {short:?}"
+                );
+                assert_eq!(sizes.iter().sum::<usize>(), 120_000);
+            }
+        }
+    }
+
     // Reading concurrently, from bytes in memory or a stream, gives what
-    // reading serially gives, value by value, errors included.
+    // reading serially gives, batch by batch, errors included.
     #[test]
     fn concurrent_same_as_serial() {
         let cases: u64 = superdb_testutil::scaled(150, 3000);
@@ -748,8 +777,7 @@ mod tests {
                 (r, v.len())
             });
             let (mut r, n) = first;
-            // The first batch, and the batches read with it (see `read`).
-            assert!(n >= 2, "{n} values");
+            assert_eq!(n, 2);
             // The rest of the pipe's lines are read; it's then blocked.
             promptly("stopping", move || {
                 if drop_it {

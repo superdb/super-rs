@@ -7,6 +7,10 @@
 //! output either way: field order, record positions, fields a value
 //! lacks, grouping keys and the values shown in errors included.
 //!
+//! Stateful operators (uniq, distinct, sort, top, joins, aggregates)
+//! are run at small `-inputcap` too, so that values they compare are in
+//! different vectors.
+//!
 //! The input is read from stdin, so the static type checker (which runs on
 //! files) doesn't reject queries for the types of one form or the other.
 
@@ -35,6 +39,17 @@ const INPUTS: &[&str] = &[
 {"a":[],"m":{"q":{"z":[{"b":1,"a":2}]}},"n":"x"}
 {"a":[[1],[{"b":2,"a":1}]],"m":null}
 {"m":{"q":1,"p":2},"n":[1,{"b":1,"a":2}]}
+"##,
+    r##"{"a":1}
+100
+100
+{"b":2}
+"##,
+    r##"{"a":1}
+null
+{"b":null}
+{"b":null,"a":2}
+null
 "##,
 ];
 
@@ -150,11 +165,41 @@ const QUERIES: &[&str] = &[
     r##"values [m, n]"##,
     r##"values {m, n}"##,
     r##"values m.p[0], m.p[-1]"##,
+    r##"uniq"##,
+    r##"uniq -c"##,
+    r##"distinct b"##,
+    r##"distinct c"##,
+    r##"distinct this"##,
+    r##"distinct typeof(this)"##,
+    r##"top 2 this"##,
+    r##"top -r 3 c"##,
+    r##"sort -r this"##,
+    r##"sort a"##,
+    r##"head 2"##,
+    r##"tail 2"##,
+    r##"aggregate collect(c)"##,
+    r##"aggregate collect(this)"##,
+    r##"aggregate union(this)"##,
+    r##"aggregate d1:=dcount(c), d2:=dcount(this)"##,
+    r##"aggregate m1:=min(c), m2:=max(c), m3:=min(a), m4:=max(a)"##,
+    r##"aggregate avg(a), sum(a)"##,
+    r##"aggregate fuse(this)"##,
+    r##"aggregate count() by this | sort this"##,
+    r##"aggregate count() by typeof(this) | sort this"##,
+    r##"aggregate collect(this) by g | sort this"##,
+    r##"aggregate collect_map(|{g:c}|) | values len(collect_map)"##,
+    r##"join (values {c:1,z:2}, {c:{x:1,y:2},z:3}, {c:2,z:4}) on left.c=right.c | sort this"##,
+    r##"join (values {g:1,z:2}, {g:2,z:4}) on left.g=right.g | sort this"##,
+    r##"fork ( pass ) ( pass ) | sort this"##,
+    r##"fork ( sort c ) ( sort c ) | merge c"##,
+    r##"values {c} | uniq -c"##,
+    r##"values c | uniq -c"##,
+    r##"values c | distinct this"##,
 ];
 
-fn run(query: &str, format: &str, input: &str) -> String {
+fn run(query: &str, format: &str, cap: &str, input: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_super"))
-        .args(["-s", "-i", format, "-c", query, "-"])
+        .args(["-s", "-i", format, "-inputcap", cap, "-c", query, "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -178,14 +223,18 @@ fn run(query: &str, format: &str, input: &str) -> String {
 #[test]
 fn json_input_same_as_sup() {
     let mut failures = Vec::new();
-    for (i, input) in INPUTS.iter().enumerate() {
-        for query in QUERIES {
-            let sup = run(query, "sup", input);
-            let json = run(query, "json", input);
-            if sup != json {
-                failures.push(format!(
-                    "input {i}, query {query:?}\n-i sup:\n{sup}\n-i json:\n{json}"
-                ));
+    // Small batches (-inputcap) put a run of values, or the rows with a
+    // key, in different vectors of JSON input, some fused and some not.
+    for cap in ["0", "1", "2", "3"] {
+        for (i, input) in INPUTS.iter().enumerate() {
+            for query in QUERIES {
+                let sup = run(query, "sup", cap, input);
+                let json = run(query, "json", cap, input);
+                if sup != json {
+                    failures.push(format!(
+                        "-inputcap {cap}, input {i}, query {query:?}\n-i sup:\n{sup}\n-i json:\n{json}"
+                    ));
+                }
             }
         }
     }
