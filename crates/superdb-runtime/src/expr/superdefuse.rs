@@ -580,13 +580,3 @@ pub fn writer_defuse() -> superdb_sio::anyio::NewDefuse {
         Box::new(move |vec: &Any| super::Evaluator::eval(&mut defuse, vec))
     }))
 }
-
-/// The vector defuser of the writers of `superdb_sio::anyio::new_writer`
-/// (Go's `newDefuser`, which calls `NewSuperDefuse`): a [`SuperDefuse`]
-/// in the writer's type context.
-pub fn writer_defuse() -> superdb_sio::anyio::NewDefuse {
-    superdb_sio::anyio::NewDefuse(Arc::new(|sctx: &superdb::Context| {
-        let mut defuse = SuperDefuse::new(&Context::new(sctx.clone()));
-        Box::new(move |vec: &Any| super::Evaluator::eval(&mut defuse, vec))
-    }))
-}
