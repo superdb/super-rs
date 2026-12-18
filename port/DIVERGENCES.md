@@ -2937,6 +2937,34 @@ differences.
   Go's own order varies from run to run.
 - Where: `crates/super/src/query.rs` (`PARALLELISM`).
 
+## BSUP reader: frames decoded on several threads for every query, in order
+
+- What: Rust reads a BSUP input with `concurrent_readers` threads (the
+  number of CPUs for `super` and table scans, as Go's `GOMAXPROCS`
+  parallelism), which decode frames at once and return their vectors in
+  frame order.  Go decodes frames concurrently only on the paths of a
+  scatter, which its optimizer adds where order doesn't matter, and
+  each path gets whichever frame is next, so its frames arrive in any
+  order; other queries (`pass`, `sort`, `head`) read one frame at a
+  time.  Results are those of reading the frames one at a time: names
+  of named types are bound in frame order (a frame that would bind a
+  new name while an earlier one is still decoding is decoded again
+  after it), and the first error in frame order wins.  Go's parallel
+  paths bind names in whatever order they decode frames, so a file
+  that defines a name differently in two frames (`type "id" redefined`,
+  or a column frame losing the name) fails or not from run to run.
+  Table scans read a single data object with the scan's threads and
+  each object of a merge of several on one thread, as Go reads every
+  object (its parallelism comes from scanning partitions on parallel
+  paths).
+- Why: Rust queries run with parallelism 1 (see "super: queries run
+  with parallelism 1"), so without this the reader would decode on one
+  thread, at about 3x Go's wall time on row frames.
+- Where: `crates/superdb-runtime/src/bsupio.rs` (`Concurrent`,
+  `decode_in_order`), `superdb::with_declare_check`; Go's
+  `sio/bsupio/reader.go`.  Checked by `concurrent_same_as_serial` and
+  the other tests in `bsupio::tests`.
+
 ## super: -color applies only to JSON output
 
 - What: `-color` (on by default on a terminal) colors JSON output as in

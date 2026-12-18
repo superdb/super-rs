@@ -10,8 +10,7 @@ use crate::util::go_quote;
 use crate::{Error, Reader, csvio, jsonio, lineio, supio, zeekio};
 
 /// The options of a reader (Go's `anyio.ReaderOpts`, without the
-/// projection pushdown, progress, and parallelism, which the runtime
-/// handles).
+/// projection pushdown and progress, which the runtime handles).
 #[derive(Clone, Debug)]
 pub struct ReaderOpts {
     /// The format name (`-i`): "auto" to detect it, or one of "arrows",
@@ -22,6 +21,19 @@ pub struct ReaderOpts {
     /// the default.
     pub input_cap: usize,
     pub json: jsonio::ReaderOpts,
+    /// The number of threads that decode the frames of a BSUP input
+    /// (Go's `ConcurrentReaders`), which the runtime's BSUP reader uses.
+    /// One, the default (as in Go's `anyio.NewReader`), decodes them on
+    /// the thread that reads the input.  See [`default_parallelism`].
+    pub concurrent_readers: usize,
+}
+
+/// The parallelism Go's compiler is given by default
+/// (`compiler.Parallelism`, which is `GOMAXPROCS`): the number of CPUs
+/// this process may use.  The `super` command reads BSUP inputs with this
+/// many concurrent readers.
+pub fn default_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 impl Default for ReaderOpts {
@@ -31,6 +43,7 @@ impl Default for ReaderOpts {
             csv: csvio::ReaderOpts::default(),
             input_cap: 0,
             json: jsonio::ReaderOpts::default(),
+            concurrent_readers: 1,
         }
     }
 }
