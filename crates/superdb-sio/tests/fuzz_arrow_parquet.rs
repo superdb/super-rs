@@ -193,7 +193,16 @@ fn read(
                 match r.read() {
                     Ok(Some(_)) => n += 1,
                     Ok(None) => return (n, None),
-                    Err(e) => return (n, Some(e.to_string())),
+                    Err(e) => {
+                        // A read after an error gives the error again.
+                        let again = r.read().err().map(|e| e.to_string());
+                        assert_eq!(
+                            again.as_deref(),
+                            Some(e.to_string().as_str()),
+                            "read after an error"
+                        );
+                        return (n, Some(e.to_string()));
+                    }
                 }
             }
         });

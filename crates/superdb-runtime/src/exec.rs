@@ -411,9 +411,6 @@ impl Puller for ValuesReader {
     }
 }
 
-/// The threads a Parquet reader decodes row groups on: the CPUs, up to 8.
-/// (Go decodes a row group's columns concurrently and, under the
-/// optimizer's parallel paths, several row groups at once.)
 /// Standard input: seekable if it's a regular file (as Go's `os.Stdin`
 /// is, so `-i parquet < f.parquet` reads), else a stream.
 fn stdin_input() -> Input {
@@ -432,6 +429,9 @@ fn stdin_input() -> Input {
     Input::from_reader(std::io::stdin())
 }
 
+/// The threads a Parquet reader decodes row groups on: the CPUs, up to 8.
+/// (Go decodes a row group's columns concurrently and, under the
+/// optimizer's parallel paths, several row groups at once.)
 fn parquet_readers() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
