@@ -2308,7 +2308,7 @@ impl Translator {
                 format!(
                     "type query for {}: {}",
                     quote(name),
-                    superdb::sup::format_value(v)
+                    superdb::sup::format_value_fused(v)
                 ),
             );
             return;
@@ -2329,7 +2329,7 @@ impl Translator {
                 format!(
                     "type query for {} must yield a single type value: {}",
                     quote(name),
-                    superdb::sup::format_value(v)
+                    superdb::sup::format_value_fused(v)
                 ),
             );
             return;

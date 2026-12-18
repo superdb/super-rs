@@ -43,7 +43,21 @@ impl Inputs {
             fuse_input: std::env::var_os("SUPER_FUSEINPUT").is_some_and(|v| !v.is_empty()),
             reader_format: self.reader_opts.format.clone(),
             static_: self.static_,
+            runtime: Some(comp::RuntimeEnvRef(Arc::new(self.runtime_env(sources)))),
         }
+    }
+
+    /// The runtime's environment for a query reading `sources`.
+    pub fn runtime_env(&self, sources: &Sources) -> Environment {
+        let mut env = Environment::new();
+        // Inputs that typing read into memory are read from memory.
+        for (path, bytes) in sources.buffered() {
+            env.add_source(&path, bytes);
+        }
+        env.reader_opts = self.reader_opts.clone();
+        env.ignore_open_errors = self.ignore_open_errors;
+        env.stream_stdin = true;
+        env
     }
 }
 
@@ -77,14 +91,7 @@ pub fn run(
 ) -> Result<(), String> {
     let rctx = superdb_runtime::Context::new(superdb::Context::new());
     crate::signals::watch(&rctx);
-    let mut env = Environment::new();
-    // Inputs that typing read into memory are read from memory.
-    for (path, bytes) in sources.buffered() {
-        env.add_source(&path, bytes);
-    }
-    env.reader_opts = inputs.reader_opts.clone();
-    env.ignore_open_errors = inputs.ignore_open_errors;
-    env.stream_stdin = true;
+    let env = inputs.runtime_env(sources);
     let mut progress = None;
     let mut err = match Query::new(&rctx, Arc::new(env), main) {
         Err(e) => Some(e.to_string()),
