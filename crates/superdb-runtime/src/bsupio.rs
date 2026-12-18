@@ -7,9 +7,20 @@
 //! or bytes in memory) is read by random access ([`Seekable`]), and any
 //! other a frame at a time ([`Stream`]).
 //!
-//! The scan's data filter is applied here, as in Go: the compiler drops
-//! the `where` that it pushes down into a scan of BSUP files, so the
-//! reader must apply it.
+//! The scan's filters skip work, as in Go:
+//!
+//! - The meta filter is evaluated on the zone maps of each super frame of
+//!   a seekable input, before any frame is read, and selects the column
+//!   frames that might hold a match ([`Seekable::filter_frames`]).
+//! - The search filter is evaluated on the strings of each column frame,
+//!   and a frame none of whose strings might match is skipped before its
+//!   other data is loaded.
+//! - The data filter is applied to the values of each frame.  The
+//!   compiler drops the `where` that it pushes down into a scan of BSUP
+//!   files, so the reader must apply it.
+//!
+//! What's read and skipped is counted in the scan's meter (Go's
+//! `vio.Progress`).
 //!
 //! Frames are decoded on several threads, as Go's reader decodes them on
 //! the goroutines of the scan's concurrent pullers (see
@@ -23,29 +34,32 @@
 //! frames decode independently into the query's type context, which is
 //! safe to share between threads.
 //!
-//! Go's reader also takes the scan's search filter, which skips column
-//! frames with no match before the data filter runs, and loads unordered
-//! frames a vector at a time.  Those are optimizations not ported yet.
+//! Go's reader also loads unordered frames a vector at a time, an
+//! optimization not ported yet.
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use superdb::bsup::{Frame, FrameIter, Seekable, Stream};
+use superdb::bsup::{ColFrame, Frame, FrameIter, OffsetsSeekable, Seekable, Stream};
+use superdb::progress::{Meter, Progress, bump};
 use superdb_sio::anyio::{Input, Source};
 use superdb_vector::loader::FrameLoader;
-use superdb_vector::projection::Projection;
-use superdb_vector::{Any, DynamicValueBuilder, Null, pick, unbuildable};
+use superdb_vector::projection::{Projection, ProjectionNode};
+use superdb_vector::types::record_fields;
+use superdb_vector::{Any, DynamicValueBuilder, Null, pick, uint_value, unbuildable};
 
 use crate::context::{Context, unsupported_error};
 use crate::error::{Error, Result};
 use crate::expr::BoxEval;
 use crate::op::filter::bool_mask;
+use crate::search::SearchExpr;
 use crate::vio::Puller;
 
 /// What a scan needs of its inputs (the part of Go's `vio.Pushdown` that
-/// the BSUP reader uses), and how many threads read them.  Other formats
+/// the BSUP reader uses), how many threads read them, and the meter the
+/// scan counts its work in (which Go passes alongside).  Other formats
 /// read all of their data and leave filtering to the query.
 #[derive(Clone, Default)]
 pub struct Pushdown {
@@ -57,6 +71,27 @@ pub struct Pushdown {
     /// `concurrentReaders`, which Go passes beside its pushdown).  Zero
     /// and one decode them on the puller's thread.
     pub concurrent_readers: usize,
+    /// The filter on the zone maps of the frames, if any.
+    pub meta_filter: Option<MetaFilter>,
+    /// The filter on the strings of a column frame, if any.
+    pub search_filter: Option<Arc<SearchExpr>>,
+    /// The query's meter (Go's `progress`).
+    pub progress: Arc<Meter>,
+}
+/// A scan's filter on the zone maps of the frames of its inputs (Go's
+/// `MetaFilter`, a `vio.Filter`), which the compiler makes of its data
+/// filter (see the optimizer's `pruner`).  It's true of a frame's zone map
+/// record ({offset,min,max}) if the frame might hold a value that passes
+/// the data filter.
+#[derive(Clone)]
+pub struct MetaFilter {
+    /// The data the filter needs of the zone map records.
+    pub projection: Projection,
+    /// The negation of the filter (Go's `NewLogicalNot` of it), which is
+    /// true only of the zone maps of frames with no match.  A frame whose
+    /// zone map gives the filter an error or null (e.g., for a path with
+    /// no zone map) is read.
+    pub not_expr: Arc<Mutex<BoxEval>>,
 }
 
 /// A filter the compiler pushed into a scan (Go's `vio.Filter`).
@@ -181,11 +216,24 @@ impl Reader {
     /// A reader of `input` for a scan with `pushdown`.
     pub fn new(rctx: &Arc<Context>, input: Input, pushdown: Pushdown) -> Result<Reader> {
         let frames: Box<dyn FrameIter> = match input.into_source() {
-            Source::Seek(r) => Box::new(Seekable::new(
-                crate::exec::read_at(r).map_err(|e| Error::new(e.to_string()))?,
-            )),
+            Source::Seek(r) => {
+                let r = crate::exec::read_at(r).map_err(|e| Error::new(e.to_string()))?;
+                return Reader::from_seekable(rctx, Seekable::new(r), pushdown);
+            }
             Source::Stream(r) => Box::new(Stream::new(r)),
         };
+        Ok(Reader::from_frames(rctx, frames, pushdown))
+    }
+
+    /// A reader of the frames of `seekable` for a scan with `pushdown`,
+    /// which reads only the frames its meta filter selects (e.g., of a
+    /// table's data object).
+    pub fn from_seekable(
+        rctx: &Arc<Context>,
+        seekable: Seekable,
+        pushdown: Pushdown,
+    ) -> Result<Reader> {
+        let frames = filtered_seekable(&rctx.sctx, seekable, &pushdown)?;
         Ok(Reader::from_frames(rctx, frames, pushdown))
     }
 
@@ -324,20 +372,45 @@ impl Decoder {
     }
 
     /// The vector of the values of `frame` the query needs, or `None` if
-    /// there are none (a control frame, or no value passes the filter).
+    /// there are none (a control frame, a column frame the search filter
+    /// skips, or no value passes the data filter), counting what's read
+    /// and skipped in the scan's meter.
     fn decode(&self, frame: Frame) -> Result<Option<Any>> {
         let sctx = &self.rctx.sctx;
-        let vec = match frame {
+        let progress = &self.pushdown.progress;
+        let (loaded, vec) = match frame {
             Frame::Column(f) => {
+                // The frame counts the bytes its loader reads of its data
+                // and typedefs sections.
+                f.link_progress(progress);
+                progress.add(&Progress {
+                    bytes_scanned: f.size() as i64,
+                    frames_scanned: 1,
+                    meta_bytes_loaded: f.meta_size() as i64,
+                    type_bytes_loaded: f.type_size() as i64,
+                    ..Progress::default()
+                });
                 let loader = FrameLoader::new(sctx, f).map_err(bsup_error)?;
-                match self.load_and_filter(&loader).map_err(bsup_error)? {
-                    Some(vec) => vec,
-                    None => return Ok(None),
+                if let Some(sf) = &self.pushdown.search_filter
+                    && !sf.eval(&loader.strings().map_err(bsup_error)?)
+                {
+                    bump(&progress.frames_skipped_search_filter, 1);
+                    return Ok(None);
                 }
+                let loaded = i64::from(loader.len());
+                (loaded, self.load_and_filter(&loader).map_err(bsup_error)?)
             }
-            // Control messages are for readers of query results.
-            Frame::Row(f) if f.is_control() => return Ok(None),
             Frame::Row(f) => {
+                progress.add(&Progress {
+                    bytes_scanned: f.size() as i64,
+                    frames_scanned: 1,
+                    type_bytes_loaded: f.type_size() as i64,
+                    ..Progress::default()
+                });
+                if f.is_control() {
+                    // Control messages are for readers of query results.
+                    return Ok(None);
+                }
                 // Go's `RowFrame.Deserialize`: each value's body goes
                 // straight into the builder, without making a value.
                 let mut b = DynamicValueBuilder::new();
@@ -359,12 +432,20 @@ impl Decoder {
                     Ok(())
                 })
                 .map_err(bsup_error)?;
-                match self.filter(b.build(sctx)) {
-                    Some(vec) => vec,
-                    None => return Ok(None),
-                }
+                let vec = b.build(sctx);
+                (i64::from(vec.len()), self.filter(vec))
             }
         };
+        let Some(vec) = vec else {
+            bump(&progress.frames_skipped_data_filter, 1);
+            bump(&progress.values_skipped_data_filter, loaded);
+            return Ok(None);
+        };
+        let scanned = i64::from(vec.len());
+        if loaded > scanned {
+            bump(&progress.values_skipped_data_filter, loaded - scanned);
+        }
+        bump(&progress.values_scanned, scanned);
         Ok(if vec.is_empty() { None } else { Some(vec) })
     }
 
@@ -416,6 +497,88 @@ impl Decoder {
             Ok(Some(pick(&vec, &index)))
         }
     }
+}
+
+/// Go's `filteredSeekable`: the frames of `seekable` that the scan's meta
+/// filter selects from the zone maps of its super frames, or all of its
+/// frames if it has no meta filter or a super frame has no zone maps.
+fn filtered_seekable(
+    sctx: &superdb::Context,
+    seekable: Seekable,
+    pushdown: &Pushdown,
+) -> Result<Box<dyn FrameIter>> {
+    let Some(mf) = &pushdown.meta_filter else {
+        return Ok(Box::new(seekable));
+    };
+    let mut skipped = 0;
+    let mut err = None;
+    let offs = seekable
+        .filter_frames(|zone_maps| match eval_meta_filter(sctx, mf, zone_maps) {
+            Ok((keep, n)) => {
+                skipped += n;
+                Ok(keep)
+            }
+            Err(e) => {
+                // An error of the runtime, kept to return as is.
+                err = Some(e);
+                Err(superdb::Error::Message("meta filter failed".into()))
+            }
+        })
+        .map_err(|e| err.take().unwrap_or_else(|| bsup_error(e)))?;
+    let Some(offs) = offs else {
+        return Ok(Box::new(seekable));
+    };
+    bump(&pushdown.progress.frames_skipped_meta_filter, skipped);
+    Ok(Box::new(OffsetsSeekable::new(seekable, offs)))
+}
+
+/// The name of the field of a zone map record that holds its frame's
+/// offset in its super frame (Go's `bsup.ZoneMapOffset`).
+const ZONE_MAP_OFFSET: &str = "offset";
+
+/// Go's `evalMetaFilter`: evaluates `mf` on the zone map records in
+/// `zone_maps` (see [`superdb::bsup::ZoneMaps`]) and returns the offsets
+/// of the frames that might hold values matching the filter, with the
+/// number of frames skipped.  A frame is skipped only when the filter is
+/// false of its zone map record, so frames whose zone maps are missing
+/// (or give errors) are kept.
+fn eval_meta_filter(
+    sctx: &superdb::Context,
+    mf: &MetaFilter,
+    zone_maps: Arc<ColFrame>,
+) -> Result<(Vec<u64>, i64)> {
+    let loader = FrameLoader::new(sctx, zone_maps).map_err(bsup_error)?;
+    let mut projection = mf.projection.clone();
+    if !projection.is_all() {
+        let mut nodes = projection.nodes().to_vec();
+        nodes.push(ProjectionNode::field(ZONE_MAP_OFFSET, Projection::all()));
+        projection = Projection::of(nodes);
+    }
+    let vec = loader.load(&projection).map_err(bsup_error)?;
+    // The zone map records of a super frame have a single fused type, so
+    // they load as a record vector.
+    let Any::Record(rec) = &vec else {
+        return Err(Error::new("BSUP zone maps section is not a record vector"));
+    };
+    let offs = record_fields(&rec.typ)
+        .iter()
+        .position(|f| f.name == ZONE_MAP_OFFSET && f.ty == superdb::Type::UINT64)
+        .map(|k| &rec.fields[k])
+        .ok_or_else(|| Error::new("BSUP zone map records have no uint64 offset"))?;
+    let skip = mf
+        .not_expr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .eval(&vec);
+    let skip = bool_mask(&skip);
+    let mut keep = Vec::with_capacity(vec.len() as usize - skip.len());
+    let mut skips = skip.iter().peekable();
+    for slot in 0..vec.len() {
+        if skips.next_if_eq(&&slot).is_none() {
+            keep.push(uint_value(offs, slot));
+        }
+    }
+    Ok((keep, skip.len() as i64))
 }
 
 /// The outcome of decoding a frame: its vector, if any, an error, or the

@@ -69,6 +69,9 @@ pub struct Builder {
     /// The builder of the query's database operators, once one is needed,
     /// which the builders of recursive calls share.
     db: Arc<std::sync::OnceLock<Arc<dyn DbBuilder>>>,
+    /// What the query's scans have read and skipped (Go's `progress`),
+    /// which the builders of recursive calls share.
+    progress: Arc<superdb::progress::Meter>,
 }
 
 impl Builder {
@@ -85,7 +88,13 @@ impl Builder {
             state: None,
             deletes: Arc::default(),
             db: Arc::default(),
+            progress: Arc::default(),
         }
+    }
+
+    /// What the query's scans have read and skipped (Go's `Meter`).
+    pub fn progress(&self) -> &Arc<superdb::progress::Meter> {
+        &self.progress
     }
 
     /// The query's context.
@@ -645,13 +654,13 @@ impl Builder {
 
     /// Go's `compilePushdown`, for the BSUP reader: the projection, with
     /// the types of its assertions resolved in the query's type context,
-    /// the data filter, and the environment's number of concurrent
-    /// readers.  The search filter only lets Go's reader skip
-    /// frames, and the meta filter is for tables, so they're left out.
+    /// the filters, the environment's number of concurrent readers, and
+    /// the query's meter.  Go's `unordered` isn't used.
     pub fn compile_pushdown(
         &mut self,
         p: &superdb_dag::op::Pushdown,
     ) -> Result<crate::bsupio::Pushdown> {
+        use std::sync::{Arc, Mutex};
         use superdb_vector::projection::{AssertPath, Projection};
         let mut asserts = Vec::with_capacity(p.assert_projection.len());
         for a in &p.assert_projection {
@@ -670,27 +679,49 @@ impl Builder {
             &p.type_projection,
             Projection::unflatten_asserts(&asserts),
         );
+        let filter_projection = |f: &superdb_dag::op::ScanFilter| {
+            Projection::maybe(
+                f.has_projection,
+                &f.projection,
+                &f.type_projection,
+                Projection::all(),
+            )
+        };
         // Go's concurrent pullers each compile the filter; here each of
         // the readers' threads may evaluate one at once.
         let readers = self.env.reader_opts.concurrent_readers.max(1);
         let data_filter = match &p.data_filter {
             Some(df) => Some(crate::bsupio::DataFilter::new(
-                Projection::maybe(
-                    df.has_projection,
-                    &df.projection,
-                    &df.type_projection,
-                    Projection::all(),
-                ),
+                filter_projection(df),
                 (0..readers)
                     .map(|_| self.compile_expr_opt(&df.expr))
                     .collect::<Result<_>>()?,
             )),
             None => None,
         };
+        let meta_filter = match &p.meta_filter {
+            Some(mf) => {
+                let expr = self.compile_expr_opt(&mf.expr)?;
+                Some(crate::bsupio::MetaFilter {
+                    projection: filter_projection(mf),
+                    not_expr: Arc::new(Mutex::new(Box::new(crate::expr::logic::Not::new(
+                        &self.rctx, expr,
+                    )))),
+                })
+            }
+            None => None,
+        };
+        let search_filter = match p.search_filter.as_ref().and_then(|sf| sf.expr.as_ref()) {
+            Some(e) => search::compile_search(self.sctx(), e)?.map(Arc::new),
+            None => None,
+        };
         Ok(crate::bsupio::Pushdown {
             projection,
             data_filter,
             concurrent_readers: readers,
+            meta_filter,
+            search_filter,
+            progress: self.progress.clone(),
         })
     }
 

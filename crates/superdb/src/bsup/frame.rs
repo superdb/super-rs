@@ -28,6 +28,7 @@ use super::{
 use crate::context::Context;
 use crate::error::{Error, Result};
 use crate::fuser::Fuser;
+use crate::progress::{bump, Meter};
 use crate::typedefs::{
     decode_fixed_id, TypeDefs, TypeDefsMapper, MAX_ENUM_SYMBOLS, MAX_RECORD_FIELDS, MAX_UNION_TYPES,
 };
@@ -728,6 +729,9 @@ pub struct ColFrame {
     typedefs: Section,
     loaded_typedefs: OnceLock<std::result::Result<Arc<TypeDefs>, String>>,
     data: Section,
+    /// The meter that counts the bytes read of the data and typedefs
+    /// sections, once linked (Go's `progress`).
+    progress: OnceLock<Arc<Meter>>,
 }
 
 impl ColFrame {
@@ -755,6 +759,7 @@ impl ColFrame {
             typedefs,
             loaded_typedefs: OnceLock::new(),
             data,
+            progress: OnceLock::new(),
         })
     }
 
@@ -778,6 +783,9 @@ impl ColFrame {
                     .typedefs
                     .read(0, self.typedefs.len())
                     .map_err(|e| format!("load subtypes failed: {e}"))?;
+                if let Some(p) = self.progress.get() {
+                    bump(&p.type_bytes_loaded, b.len() as i64);
+                }
                 TypeDefs::from_bytes(&b)
                     .map(Arc::new)
                     .ok_or_else(|| "malformed BSUP typedefs section".to_string())
@@ -794,6 +802,13 @@ impl ColFrame {
     /// Returns the size of the frame.
     pub fn size(&self) -> u64 {
         self.header.frame_size
+    }
+
+    /// Go's `LinkProgress`: from now on, the bytes a loader reads of the
+    /// frame's data and typedefs sections are added to `p`.  A frame is
+    /// linked to one meter, the first.
+    pub fn link_progress(&self, p: &Arc<Meter>) {
+        let _ = self.progress.set(p.clone());
     }
 
     /// Returns the size of the frame's vector typedefs and locators.
@@ -813,6 +828,9 @@ impl ColFrame {
             return Ok(vec![0; s.mem_length as usize]);
         }
         let b = self.data.read(s.offset, s.length).map_err(truncated)?;
+        if let Some(p) = self.progress.get() {
+            bump(&p.data_bytes_loaded, b.len() as i64);
+        }
         match s.format {
             COMPRESSION_NONE => Ok(b),
             COMPRESSION_LZ4 => lz4::decompress(&b, s.mem_length as usize).and_then(|out| {
