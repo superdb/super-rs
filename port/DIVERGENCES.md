@@ -4298,3 +4298,54 @@ differences.
   curl and Go's client do, don't see the difference.
 - Where: `crates/superdb-service/src/server.rs` (`Unread`); Go's
   `net/http/transfer.go` (`body.Close`) and `server.go`.
+
+## mcp: SIGINT or SIGTERM stops an idle stdio server (Go bug)
+
+- What: Go's `super db mcp` cancels its context on SIGINT, SIGTERM or
+  SIGPIPE, but its read loop checks the context only after it reads a
+  line, so a signal that arrives while the client is idle (standard
+  input open, nothing sent) does nothing until the next line or EOF.
+  Rust's stops immediately: pending tool calls are canceled and
+  finished, and the command exits 1 without a message, as on a signal
+  elsewhere.  A write to a closed standard output (EPIPE) cancels the
+  server the same way (Go's SIGPIPE), rather than killing the process.
+- Why: an agent or a user stopping the server shouldn't have to close
+  its input too.
+- Where: `crates/superdb-service/src/mcp/stdio.rs` (`serve`, which
+  reads standard input on a thread of its own and selects on the lines
+  and the context); `crates/super/src/db/cmds.rs` (`Mcp::run`); test
+  `sigint_stops_idle_stdio_server` in `crates/super/tests/mcp.rs`.  Go's
+  `service/mcp/stdio.go` (`Serve`).
+
+## mcp: the read-only check names the first write in the query (Go bug)
+
+- What: for a query with more than one kind of write (e.g.,
+  `CREATE TABLE a; values 1 | load b`), Go's read-only rejection names
+  one of them, picked by Go's random map iteration order, so the
+  message varies from run to run.  Rust walks the AST depth first in
+  field order and names the first write it finds.
+- Why: the result should be deterministic.
+- Where: `crates/superdb-service/src/mcp/readonly.rs` (`find_write`);
+  Go's `findWrite` in `service/mcp/readonly.go`.
+
+## mcp: format "table" keeps vertical tabs and form feeds in values (Go bug)
+
+- What: Go's `renderTable` escapes newlines, carriage returns and tabs
+  in values before handing them to `text/tabwriter`, but not `\v` or
+  `\f`, which tabwriter treats as a cell terminator and a line break.
+  So `values {a:'x\vy',b:1}` renders as `x  y  1` (a value split into
+  two columns) and a `\f` breaks a row in two.  Rust's table renderer
+  keeps them as characters of the value (JSON-escaped in the result
+  like any control character).
+- Why: the table should show the values as they are.
+- Where: `crates/superdb-service/src/mcp/tools.rs` (`render_table`);
+  Go's `renderTable` in `service/mcp/tools.go`.
+
+## mcp: include files that aren't UTF-8
+
+- What: Go includes a file's bytes as they are; Rust replaces invalid
+  UTF-8 in an include file with U+FFFD before compiling it, since its
+  source text is UTF-8.  A query that depends on such bytes (e.g., in
+  a string literal) sees U+FFFD in Rust.
+- Why: the Rust compiler takes `&str` source.
+- Where: `crates/superdb-service/src/mcp/include.rs` (`read_in_root`).
