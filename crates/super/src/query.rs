@@ -128,9 +128,59 @@ pub fn run(
     }
 }
 
+/// Runs the script of multiple statements of `ast` (Go's `exec.Script`,
+/// which `runtime.CompileQuery` makes for a script), writing its "main"
+/// output, each statement's values and status record, to `out`, as
+/// [`run`] does.  Its queries read inputs as `inputs` says, with no
+/// database attached.
+pub fn run_script(
+    ast: &AST,
+    inputs: &Inputs,
+    out: &mut dyn Output,
+    stats: bool,
+) -> Result<(), String> {
+    use superdb_db::compiler::Query as _;
+    use superdb_db::exec::{Engine, Environment, QueryCompiler, Script};
+    let rctx = superdb_runtime::Context::new(superdb::Context::new());
+    crate::signals::watch(&rctx);
+    let mut env = Environment::new(Engine::Local, None);
+    env.dynamic = inputs.dynamic;
+    env.ignore_open_errors = inputs.ignore_open_errors;
+    env.reader_opts = inputs.reader_opts.clone();
+    env.static_ = inputs.static_;
+    env.stream_stdin = true;
+    let (opts, static_) = (inputs.reader_opts.clone(), inputs.static_);
+    env.file_typer = Some(Arc::new(move || {
+        comp::FileTyperRef(Rc::new(Typer(Sources::new(opts.clone(), static_))))
+    }));
+    let mut q = Script::new(&rctx, QueryCompiler::new(env), ast);
+    let mut err = copy_mux(&mut q, out).err();
+    if crate::signals::signaled() {
+        // As in run: a statement's thread may be blocked reading an input.
+        std::mem::forget(q);
+        if let Err(e) = out.close()
+            && err.is_none()
+        {
+            err = Some(e);
+        }
+        return err.map_or(Ok(()), Err);
+    }
+    // Go's deferred query.Pull(true).
+    let _ = q.pull(true);
+    if let Err(e) = out.close()
+        && err.is_none()
+    {
+        err = Some(e);
+    }
+    if stats {
+        crate::cli::queryflags::print_stats(&q.progress());
+    }
+    err.map_or(Ok(()), Err)
+}
+
 /// Go's `vio.CopyMux` with outputs "main" (to `out`) and "debug" (to
 /// standard error).
-fn copy_mux(q: &mut Query, out: &mut dyn Output) -> Result<(), String> {
+fn copy_mux(q: &mut dyn Puller, out: &mut dyn Output) -> Result<(), String> {
     let mut debug: Option<anyio::BoxWriter<'static>> = None;
     let res = loop {
         let vec = match q.pull(false) {
