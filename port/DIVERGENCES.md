@@ -5001,7 +5001,13 @@ differences.
     a list) is a union with a Null child added if it has none, and its
     none is a value there, read as null (`int64|string|null`); Go writes
     a zero of the union's first child (0, `""`, 1970-01-01), and Go's
-    reader panics on Rust's file ("a nullable or nested union").  A union with an option member and no Null child
+    reader panics on Rust's file ("a nullable or nested union").  So
+    does a nullable union whose one other member is a union (or an
+    option of it), as `fuse` makes of a named union field that's
+    sometimes absent (`type u=int64|string`, `{x:"a"::u}`, `{}`), or
+    `u|null`, `u|missing` or `u|option(u)`: its null, missing or none is
+    a value of an added Null child, where Go writes the first child's
+    zero (`{x:0}`, `false` or `0x`).  A union with an option member and no Null child
     (none of null, missing or none among its members, as
     `bool|option(string)` or `timestamp|option(timestamp|null)`) gets
     one: its schema has a Null child Go's doesn't, so it reads back with

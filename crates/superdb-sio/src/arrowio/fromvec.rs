@@ -115,9 +115,13 @@ pub(crate) fn arrow_field(name: &str, typ: &Type) -> Result<Field, Unsupported> 
         nullable = is_nullish(typ) || opt;
     }
     let mut dt = arrow_data_type(typ)?;
-    if opt && let DataType::Union(fs, mode) = &dt {
-        // An option's none is a null, which a dense union holds only as a
-        // value of a Null child (Go writes a zero of its first child).
+    if (opt || nullable)
+        && let DataType::Union(fs, mode) = &dt
+    {
+        // An option's none, and a nullable union's null, missing or none
+        // when its other member is a union, is a null, which a dense
+        // union holds only as a value of a Null child (Go writes a zero
+        // of its first child).
         let mut fields: Vec<Field> = fs.iter().map(|(_, f)| f.as_ref().clone()).collect();
         if !fields.iter().any(|f| *f.data_type() == DataType::Null) {
             fields.push(Field::new("", DataType::Null, true));

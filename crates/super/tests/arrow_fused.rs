@@ -282,6 +282,30 @@ fn debug(sctx: &Context, v: Value) -> String {
     format!("{:?}", v.defuse(sctx).unwrap())
 }
 
+/// JSON lines as values, each record's null fields dropped: Arrow has no
+/// missing, so a field JSON leaves out (missing, or none) reads back as
+/// null.
+fn json_values(out: &[u8]) -> Vec<serde_json::Value> {
+    fn drop_nulls(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.retain(|_, v| !v.is_null());
+                m.values_mut().for_each(drop_nulls);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(drop_nulls),
+            _ => {}
+        }
+    }
+    String::from_utf8_lossy(out)
+        .lines()
+        .map(|l| {
+            let mut v = serde_json::from_str(l).unwrap_or(serde_json::Value::String(l.into()));
+            drop_nulls(&mut v);
+            v
+        })
+        .collect()
+}
+
 fn panicked(stderr: &str) -> bool {
     stderr.contains("panicked") || stderr.contains("panic:")
 }
@@ -390,6 +414,43 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
     // With the Go bug, only Rust's own consistency is checked: each
     // file reads the same in both readers (Go's file as Go wrote it).
     let known = || has_option_in_union(go, case);
+    // Excused, Rust's read of its own file must still be the query's
+    // values, so an excuse can't hide a Rust bug.
+    let rust_ok = || -> Result<(), String> {
+        if !r.ok {
+            // Rust writes a union, which Parquet can't hold, where Go
+            // writes garbage (port/DIVERGENCES.md).
+            if format == "parquet" && r.stderr.contains("support for DENSE_UNION") {
+                return Ok(());
+            }
+            return Err(format!("Rust fails to write: {}", r.stderr));
+        }
+        let rp = dir.join(format!("{}-rust-want.{format}", case.name));
+        std::fs::write(&rp, &r.stdout).unwrap();
+        let got = run(rust, &["-i", format, "-j", rp.to_str().unwrap()], b"");
+        let _ = std::fs::remove_file(&rp);
+        let mut args = case.flags.clone();
+        args.extend(["-j", "-c", case.query, "-"]);
+        let want = run(rust, &args, case.input.as_bytes());
+        if got.ok && want.ok && json_values(&got.stdout) == json_values(&want.stdout) {
+            return Ok(());
+        }
+        let (g, w) = (
+            String::from_utf8_lossy(&got.stdout),
+            String::from_utf8_lossy(&want.stdout),
+        );
+        let i = g
+            .lines()
+            .zip(w.lines())
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        Err(format!(
+            "Rust's read of its own file isn't the query's values (record {i})\n  got:  {}\n  want: {}\n{}",
+            g.lines().nth(i).unwrap_or(""),
+            w.lines().nth(i).unwrap_or(""),
+            got.stderr
+        ))
+    };
     let gp = dir.join(format!("{}-go.{format}", case.name));
     let rp = dir.join(format!("{}-rust.{format}", case.name));
     let mismatch = match (g.ok, r.ok) {
@@ -423,6 +484,10 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
             return Outcome::Fail(format!("{what} panics:\n{e}"));
         }
     }
+    let excused = |k: &'static str| match rust_ok() {
+        Ok(()) => Outcome::Known(k),
+        Err(e) => Outcome::Fail(format!("{k}, but {e}")),
+    };
     // Go's reader may panic too (see GO_READER_PANICS).
     let consistent = |f: &Option<(Read, Read)>| {
         f.as_ref()
@@ -430,7 +495,7 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
     };
     if let Some(m) = mismatch {
         if known() && consistent(&go_file) && consistent(&rust_file) {
-            return Outcome::Known(OPTION_IN_UNION);
+            return excused(OPTION_IN_UNION);
         }
         return Outcome::Fail(m);
     }
@@ -443,7 +508,7 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
         // child that's a union; Rust's reads must agree (unless Go's
         // writer is wrong too).
         if rust_rust.is_ok() && (rust_go == rust_rust || known()) {
-            return Outcome::Known(GO_READER_PANICS);
+            return excused(GO_READER_PANICS);
         }
         return Outcome::Fail(format!(
             "Go's reader panics, and Rust's reads differ\n{}",
@@ -457,10 +522,10 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
     ] {
         if *read != go_go {
             if known() && go_rust == rust_rust && go_go == rust_go {
-                return Outcome::Known(OPTION_IN_UNION);
+                return excused(OPTION_IN_UNION);
             }
             if go_go == rust_go && rust_rust.is_ok() && permuted_unions(&r.stdout) {
-                return Outcome::Known(GO_READER_UNION_ORDER);
+                return excused(GO_READER_UNION_ORDER);
             }
             return Outcome::Fail(format!(
                 "{what} differs from Go reading Go's file\n{}",
@@ -653,6 +718,13 @@ fn fused_arrows_round_trip() {
             "{a?:1}\n{a?:\"s\"}\n{}\n",
             "{a:1::(int64|string|null)}\n{a:\"s\"::(int64|string|null)}\n{a:null::(int64|string|null)}\n",
         ),
+        // A named union sometimes absent: a nullable union field, whose
+        // nulls are values of an added Null child (not the first child's
+        // zero).
+        (
+            "type u=int64|string\n{x:\"a\"::u}\n{}\n",
+            "{x:\"a\"::(int64|string|null)}\n{x:null::(int64|string|null)}\n",
+        ),
     ];
     let mut failures = Vec::new();
     for (input, want) in cases {
@@ -749,6 +821,43 @@ fn fused_arrows_round_trip() {
             "option of a union of timestamp",
             "{b?:\"s\"::(timestamp|string)}\n{b?:none::(timestamp|string)}\n",
             "{b:\"s\"::(timestamp|string|null)}\n{b:null::(timestamp|string|null)}\n",
+        ),
+        // A nullable union of a union (one member plus null, missing or an
+        // option of it): its nulls are values of an added Null child too.
+        (
+            "null of a union",
+            "type u=int64|string\n{x:1::u::(u|null)}\n{x:null::(u|null)}\n",
+            "{x:1::(int64|string|null)}\n{x:null::(int64|string|null)}\n",
+        ),
+        (
+            "missing of a union in a record",
+            "type u=int64|string\n{r:{x:missing::(u|missing)}}\n",
+            "{r:{x:null::(int64|string|null)}}\n",
+        ),
+        (
+            "null of a union in a list",
+            "type u=int64|string\n{a:[1::u::(u|null),null::(u|null)]}\n",
+            "{a:[1,null]::[int64|string|null]}\n",
+        ),
+        (
+            "null of a union in a set",
+            "type u=int64|string\n{a:set[1::u::(u|null),null::(u|null)]}\n",
+            "{a:[null,1]::[int64|string|null]}\n",
+        ),
+        (
+            "null of a union in a map",
+            "type u=int64|string\n{a:map{1:\"x\"::u::(u|null),2:null::(u|null)}}\n",
+            "{a:map{1:\"x\",2:null}::map{int64:int64|string|null}}\n",
+        ),
+        (
+            "none of a union beside it",
+            "type u=bool|set[int64]\n{x:true::u::(u|option(u))}\n{x:none::u::(u|option(u))}\n",
+            "{x:true::(bool|null|[int64])}\n{x:null::(bool|null|[int64])}\n",
+        ),
+        (
+            "missing of a union of bytes",
+            "type u=bytes|ip\n{x:0x01::u::(u|missing)}\n{x:missing::(u|missing)}\n",
+            "{x:0x01::(bytes|string|null)}\n{x:null::(bytes|string|null)}\n",
         ),
     ];
     let wide = |n: usize, opt: &str| {
