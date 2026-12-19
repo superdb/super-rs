@@ -4,15 +4,3 @@
 # where <owner> is the branch or session doing the work.  The examples
 # still run: `cargo xtask mdtest --check` fails if one passes, and
 # `cargo xtask mdtest --update` moves those that pass to mdtest.pass.
-book/src/super-sql/declarations/constants.md:40 # const-eval: a const of a query needs compile-time evaluation on the runtime
-book/src/super-sql/declarations/types.md:40 # const-eval: a type computed by a query needs compile-time evaluation on the runtime
-book/src/super-sql/functions/parsing/parse_uri.md:46 # expr-diffs: parse_uri isn't ported
-book/src/super-sql/functions/parsing/parse_uri.md:59 # expr-diffs: parse_uri isn't ported
-book/src/super-sql/functions/parsing/parse_uri.md:72 # expr-diffs: parse_uri isn't ported
-book/src/super-sql/functions/parsing/parse_uri.md:87 # expr-diffs: parse_uri isn't ported
-book/src/super-sql/operators/from.md:349 # robot-http: from f'{this}' needs the robot scan
-book/src/super-sql/operators/from.md:470 # robot-http: from f"{name}" over a database's tables needs the robot scan
-book/src/super-sql/sql/from.md:231 # robot-http: FROM f'{this}' needs the robot scan
-book/src/super-sql/statements/create-super-table.md:89 # const-eval: a type computed from a table needs compile-time evaluation on the runtime
-book/src/super-sql/statements/create-super-table.md:116 # const-eval: needs the table that create-super-table.md:89 creates
-book/src/super-sql/types/map.md:67 # const-eval: a const map literal needs compile-time evaluation on the runtime

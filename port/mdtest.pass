@@ -134,6 +134,7 @@ book/src/super-sql/aggregates/union.md:21  4afab789
 book/src/super-sql/aggregates/union.md:34  9f481b2a
 book/src/super-sql/aggregates/union.md:48  4cb38b6c
 book/src/super-sql/declarations/constants.md:24  27b3fc02
+book/src/super-sql/declarations/constants.md:40  59262951
 book/src/super-sql/declarations/functions.md:106  4f4ce65b
 book/src/super-sql/declarations/functions.md:124  59f8613b
 book/src/super-sql/declarations/functions.md:136  eb53d4e9
@@ -156,6 +157,7 @@ book/src/super-sql/declarations/queries.md:73  83a42229
 book/src/super-sql/declarations/queries.md:89  e9cca3e2
 book/src/super-sql/declarations/types.md:108  5cb4c085
 book/src/super-sql/declarations/types.md:125  7e5a7b07
+book/src/super-sql/declarations/types.md:40  842e4b6a
 book/src/super-sql/declarations/types.md:59  2ff0c5ad
 book/src/super-sql/declarations/types.md:74  8f7ac34e
 book/src/super-sql/declarations/types.md:89  1a50fb5e
@@ -340,6 +342,10 @@ book/src/super-sql/functions/parsing/hex.md:49  23081c74
 book/src/super-sql/functions/parsing/hex.md:62  789dacdd
 book/src/super-sql/functions/parsing/parse_sup.md:23  5036b4ec
 book/src/super-sql/functions/parsing/parse_sup.md:36  b814888d
+book/src/super-sql/functions/parsing/parse_uri.md:46  ed5fdab2
+book/src/super-sql/functions/parsing/parse_uri.md:59  d494b9d9
+book/src/super-sql/functions/parsing/parse_uri.md:72  a15fa315
+book/src/super-sql/functions/parsing/parse_uri.md:87  0d54209c
 book/src/super-sql/functions/parsing/regexp.md:25  d6ccd172
 book/src/super-sql/functions/parsing/regexp_replace.md:36  ca6713bc
 book/src/super-sql/functions/parsing/regexp_replace.md:49  39b52f9d
@@ -511,12 +517,14 @@ book/src/super-sql/operators/from.md:278  222ef73c
 book/src/super-sql/operators/from.md:289  99c8d8c6
 book/src/super-sql/operators/from.md:304  daf83017
 book/src/super-sql/operators/from.md:316  c2918a83
+book/src/super-sql/operators/from.md:349  8ab54094
 book/src/super-sql/operators/from.md:368  3da4400e
 book/src/super-sql/operators/from.md:400  4ef00e31
 book/src/super-sql/operators/from.md:411  70bd0370
 book/src/super-sql/operators/from.md:423  f0c9b0a2
 book/src/super-sql/operators/from.md:434  5b5c687f
 book/src/super-sql/operators/from.md:449  ec654b29
+book/src/super-sql/operators/from.md:470  9fac76ea
 book/src/super-sql/operators/fuse.md:46  7b66cc45
 book/src/super-sql/operators/fuse.md:60  8a877d4f
 book/src/super-sql/operators/fuse.md:74  99de1ccd
@@ -625,6 +633,7 @@ book/src/super-sql/sql/from.md:150  09b8b737
 book/src/super-sql/sql/from.md:169  44d87ce1
 book/src/super-sql/sql/from.md:187  f5552ac2
 book/src/super-sql/sql/from.md:198  52fbcd5e
+book/src/super-sql/sql/from.md:231  65fb5cac
 book/src/super-sql/sql/from.md:254  3fcb62e4
 book/src/super-sql/sql/group-by.md:36  6234d151
 book/src/super-sql/sql/group-by.md:55  dfeffdd4
@@ -666,8 +675,10 @@ book/src/super-sql/sql/with.md:42  88f932d9
 book/src/super-sql/sql/with.md:57  6da20cce
 book/src/super-sql/sql/with.md:77  59769f38
 book/src/super-sql/sql/with.md:98  2c9e3907
+book/src/super-sql/statements/create-super-table.md:116  c8761ee0
 book/src/super-sql/statements/create-super-table.md:49  b79f9fa1
 book/src/super-sql/statements/create-super-table.md:67  bec35524
+book/src/super-sql/statements/create-super-table.md:89  35013905
 book/src/super-sql/statements/create-table.md:107  08b80f00
 book/src/super-sql/statements/create-table.md:124  3f4e1e8d
 book/src/super-sql/statements/create-table.md:63  2c894b34
@@ -700,6 +711,7 @@ book/src/super-sql/types/error.md:185  e0deafe9
 book/src/super-sql/types/error.md:198  d9254869
 book/src/super-sql/types/error.md:211  71a29085
 book/src/super-sql/types/map.md:57  1049ab0c
+book/src/super-sql/types/map.md:67  e721c6a1
 book/src/super-sql/types/named.md:47  fdd7a4ee
 book/src/super-sql/types/named.md:71  718d39ed
 book/src/super-sql/types/named.md:91  8f276a0f
