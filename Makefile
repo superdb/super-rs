@@ -60,8 +60,8 @@ test-full: bin/rustfs
 ztest: bin/rustfs
 	SUPER=$(SUPER) cargo xtask ztest --check
 
-# The book examples in book/, run with the Rust super and checked
-# against port/mdtest.pass.
+# The book examples in book/, run with the Rust super and checked against
+# port/mdtest.pass, mdtest.skip and mdtest.pending.
 mdtest:
 	cargo xtask mdtest --check
 

@@ -104,7 +104,11 @@ runner, over the `mdtest-*` blocks in the super tree's Markdown files
 (the book), with the same block kinds and semantics.  Every example runs
 with the Rust `super` (or `--super`) first on PATH.  Ids are
 `<file>:<line>`; `port/mdtest.pass` is their pass list, with the same
-`--check` and `--update` as the ztests'.
+`--check` and `--update` as the ztests'.  Every failing example must be
+on `port/mdtest.skip` (a divergence on purpose, with its reason) or
+`port/mdtest.pending` (waiting for another branch, with its owner), or
+`--check` fails, as it does when a skip or pending example passes.
+`--update` moves pending examples that pass to the pass list.
 
 **Pass list** (`port/ztests.pass`): every test expected to pass.  CI
 fails if one of them fails.  `cargo xtask ztest --update` adds the tests

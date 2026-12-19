@@ -62,14 +62,17 @@ struct MdtestArgs {
     /// Per-test timeout in seconds.
     #[arg(long, default_value_t = 60)]
     timeout: u64,
-    /// Exit nonzero only if a pass-listed test fails, has changed since
-    /// it was listed, or (with no filters) no longer exists.  Without
-    /// --check or --update, any failing test makes the exit nonzero.
+    /// Exit nonzero only if a pass-listed example fails or has changed
+    /// since it was listed, a failing example is on neither the skip nor
+    /// the pending list, an example on one of those passes, or (with no
+    /// filters) a listed example no longer exists.  Without --check or
+    /// --update, any failing example makes the exit nonzero.
     #[arg(long)]
     check: bool,
-    /// Add tests that pass to the pass list, and refresh the hashes of
-    /// listed tests that changed and pass.  Exits zero even if tests
-    /// fail (unless --check fails).
+    /// Add examples that pass to the pass list (taking them off the
+    /// pending list), and refresh the hashes of listed examples that
+    /// changed and pass.  Exits zero even if examples fail (unless
+    /// --check fails).
     #[arg(long)]
     update: bool,
     /// List the selected test ids without running them.
@@ -81,6 +84,14 @@ struct MdtestArgs {
     /// The pass list.  [default: port/mdtest.pass]
     #[arg(long, value_name = "FILE")]
     pass_list: Option<PathBuf>,
+    /// The skip list: examples that fail on purpose, as `<id> # <reason>`.
+    /// [default: port/mdtest.skip]
+    #[arg(long, value_name = "FILE")]
+    skip_list: Option<PathBuf>,
+    /// The pending list: examples that fail until another branch lands,
+    /// as `<id> # <owner>: <reason>`.  [default: port/mdtest.pending]
+    #[arg(long, value_name = "FILE")]
+    pending_list: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -243,6 +254,19 @@ fn mdtest(args: MdtestArgs) -> Result<ExitCode, String> {
         .clone()
         .unwrap_or_else(|| port_dir().join("mdtest.pass"));
     let pass = runner::PassList::read(&pass_path)?;
+    let skip_path = args
+        .skip_list
+        .clone()
+        .unwrap_or_else(|| port_dir().join("mdtest.skip"));
+    let pending_path = args
+        .pending_list
+        .clone()
+        .unwrap_or_else(|| port_dir().join("mdtest.pending"));
+    let expect = crate::mdtest::Expected::new(
+        pass.ids().map(String::from).collect(),
+        runner::read_skip_list(&skip_path)?,
+        crate::mdtest::read_pending_list(&pending_path)?,
+    )?;
 
     let super_bin = match &args.super_bin {
         Some(p) => script_super(p)?,
@@ -289,7 +313,7 @@ fn mdtest(args: MdtestArgs) -> Result<ExitCode, String> {
             Outcome::Pass => passed += 1,
             Outcome::Fail(msg) => {
                 failed += 1;
-                let show = !args.quiet && (!args.check || pass.contains(&case.id));
+                let show = !args.quiet && (!args.check || expect.must_pass_or_list(&case.id));
                 if show {
                     println!("--- FAIL: {}\n{}\n", case.id, msg.trim_end());
                 } else if !args.check {
@@ -310,9 +334,33 @@ fn mdtest(args: MdtestArgs) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     };
+    if args.check {
+        let results: Vec<(&str, bool)> = selected
+            .iter()
+            .zip(&outcomes)
+            .map(|(case, outcome)| (case.id.as_str(), *outcome == Outcome::Pass))
+            .collect();
+        let bad = expect.check(&results, &all_ids, !args.filters.is_empty());
+        if bad.is_empty() {
+            println!(
+                "check: every failing example is on {} or {}, and none of those passes",
+                skip_path.display(),
+                pending_path.display()
+            );
+        } else {
+            println!("check: {} examples are not where the lists say:", bad.len());
+            for b in &bad {
+                println!("  {b}");
+            }
+            code = ExitCode::FAILURE;
+        }
+    }
+    // Skip-listed examples never go on the pass list: an entry that
+    // passes is taken off by hand, as the team approves entries.
     let items: Vec<Item> = selected
         .iter()
         .zip(&outcomes)
+        .filter(|(case, _)| !expect.is_skipped(&case.id))
         .map(|(case, outcome)| Item {
             id: &case.id,
             outcome,
@@ -327,6 +375,23 @@ fn mdtest(args: MdtestArgs) -> Result<ExitCode, String> {
     };
     if !check_and_update(&lists, &items, &all_ids, pass, &pass_path)? {
         code = ExitCode::FAILURE;
+    }
+    if args.update {
+        // Pending examples that pass have moved to the pass list.
+        let moved: BTreeSet<&str> = selected
+            .iter()
+            .zip(&outcomes)
+            .filter(|(case, o)| **o == Outcome::Pass && expect.is_pending(&case.id))
+            .map(|(case, _)| case.id.as_str())
+            .collect();
+        if !moved.is_empty() {
+            crate::mdtest::remove_from_list(&pending_path, &moved)?;
+            println!(
+                "update: moved {} examples from {} to the pass list",
+                moved.len(),
+                pending_path.display()
+            );
+        }
     }
     Ok(code)
 }

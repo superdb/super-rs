@@ -23,7 +23,7 @@
 //! directory, which is also their home directory.  Files run in
 //! parallel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -515,6 +515,127 @@ fn run_file<'a>(
     outcomes
 }
 
+/// Reads the pending list: lines `<id> # <owner>: <reason>`, a skip
+/// list whose reasons must start with an owner (a branch or session).
+pub fn read_pending_list(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let list = crate::runner::read_skip_list(path)?;
+    for (id, reason) in &list {
+        let owner = reason.split_once(':').map(|(o, _)| o.trim());
+        if owner.is_none_or(|o| o.is_empty() || o.contains(char::is_whitespace)) {
+            return Err(format!(
+                "{}: {id}: a pending entry's reason must start with its owner and a colon",
+                path.display()
+            ));
+        }
+    }
+    Ok(list)
+}
+
+/// Removes the entries for `ids` from the list at `path`, keeping its
+/// other lines as they are.
+pub fn remove_from_list(path: &Path, ids: &BTreeSet<&str>) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let kept: String = text
+        .lines()
+        .filter(|line| {
+            let id = line.split_whitespace().next().unwrap_or("");
+            line.trim_start().starts_with('#') || !ids.contains(id)
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(path, kept).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// What the pass, skip and pending lists say of the examples: one on
+/// the pass list passes; one on the skip list (a divergence on purpose)
+/// or the pending list (waiting for another branch) fails.
+pub struct Expected {
+    pass: BTreeSet<String>,
+    skip: BTreeMap<String, String>,
+    pending: BTreeMap<String, String>,
+}
+
+impl Expected {
+    /// Fails if an id is on more than one list.
+    pub fn new(
+        pass: BTreeSet<String>,
+        skip: BTreeMap<String, String>,
+        pending: BTreeMap<String, String>,
+    ) -> Result<Expected, String> {
+        for id in skip.keys() {
+            if pass.contains(id) {
+                return Err(format!("{id} is on both the pass and skip lists"));
+            }
+            if pending.contains_key(id) {
+                return Err(format!("{id} is on both the skip and pending lists"));
+            }
+        }
+        if let Some(id) = pending.keys().find(|id| pass.contains(*id)) {
+            return Err(format!("{id} is on both the pass and pending lists"));
+        }
+        Ok(Expected {
+            pass,
+            skip,
+            pending,
+        })
+    }
+
+    pub fn is_skipped(&self, id: &str) -> bool {
+        self.skip.contains_key(id)
+    }
+
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.pending.contains_key(id)
+    }
+
+    /// Whether `--check` reports a failure of `id` (it's on the pass
+    /// list or on no list), so its details are worth showing.
+    pub fn must_pass_or_list(&self, id: &str) -> bool {
+        self.pass.contains(id) || !(self.is_skipped(id) || self.is_pending(id))
+    }
+
+    /// The problems `--check` reports besides the pass list's: an example
+    /// that fails and is on no list, one on the skip or pending list that
+    /// passes, and (unless `filtered`) a skip or pending entry that isn't
+    /// an example in `all_ids`.  `results` are ids and whether they
+    /// passed.
+    pub fn check(
+        &self,
+        results: &[(&str, bool)],
+        all_ids: &BTreeSet<&str>,
+        filtered: bool,
+    ) -> Vec<String> {
+        let mut bad = Vec::new();
+        for &(id, passed) in results {
+            match (passed, self.skip.get(id), self.pending.get(id)) {
+                (true, Some(_), _) => bad.push(format!(
+                    "{id}: passes but is on the skip list: if the divergence is gone, \
+                     take it off and run --update"
+                )),
+                (true, _, Some(reason)) => bad.push(format!(
+                    "{id}: passes but is on the pending list ({reason}): run --update to \
+                     move it to the pass list"
+                )),
+                (false, None, None) if !self.pass.contains(id) => bad.push(format!(
+                    "{id}: fails and is on no list: fix it, or add it to the skip or \
+                     pending list"
+                )),
+                _ => {}
+            }
+        }
+        if !filtered {
+            let listed = (self.skip.keys().map(|id| (id, "skip")))
+                .chain(self.pending.keys().map(|id| (id, "pending")));
+            for (id, list) in listed {
+                if !all_ids.contains(id.as_str()) {
+                    bad.push(format!("{id}: on the {list} list but not an example"));
+                }
+            }
+        }
+        bad
+    }
+}
+
 /// A short hash of what a test does and expects, for the pass list.  A
 /// command test's hash covers its file's inputs, which it may read.
 pub fn test_hash(c: &Case) -> String {
@@ -835,6 +956,96 @@ mod tests {
         );
         // A timeout isn't the failure a `fails` test expects.
         assert!(check_output(&t("", false, true), b"", Some("timed out".into()), true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    fn set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(i, r)| (i.to_string(), r.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn check() {
+        let e = Expected::new(
+            set(&["p:1"]),
+            map(&[("s:1", "a divergence"), ("s:2", "another")]),
+            map(&[("q:1", "robot-http: robot scans"), ("q:2", "const-eval: x")]),
+        )
+        .unwrap();
+        let all: BTreeSet<&str> = ["p:1", "s:1", "s:2", "q:1", "q:2", "n:1", "n:2"].into();
+        // As the lists say: nothing to report.
+        let ok = [
+            ("p:1", true),
+            ("s:1", false),
+            ("s:2", false),
+            ("q:1", false),
+            ("q:2", false),
+            ("n:1", true),
+        ];
+        assert_eq!(e.check(&ok, &all, false), Vec::<String>::new());
+        // A failure on no list, a skip entry that passes, and a stale
+        // pending entry.
+        let bad = [("n:2", false), ("s:1", true), ("q:1", true)];
+        let got = e.check(&bad, &all, true);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(
+            got[0].starts_with("n:2: fails and is on no list"),
+            "{got:?}"
+        );
+        assert!(
+            got[1].starts_with("s:1: passes but is on the skip list"),
+            "{got:?}"
+        );
+        assert!(
+            got[2].starts_with("q:1: passes but is on the pending list (robot-http"),
+            "{got:?}"
+        );
+        // Entries that aren't examples, unless filters chose the run.
+        let fewer: BTreeSet<&str> = ["p:1", "s:1", "q:1"].into();
+        assert_eq!(
+            e.check(&[], &fewer, false),
+            vec![
+                "s:2: on the skip list but not an example".to_string(),
+                "q:2: on the pending list but not an example".to_string(),
+            ]
+        );
+        assert!(e.check(&[], &fewer, true).is_empty());
+        // A pass-listed failure is the pass list's to report.
+        assert!(e.check(&[("p:1", false)], &all, true).is_empty());
+    }
+
+    #[test]
+    fn lists() {
+        let r = |id: &str| map(&[(id, "o: r")]);
+        assert!(Expected::new(set(&["a"]), r("a"), BTreeMap::new()).is_err());
+        assert!(Expected::new(set(&["a"]), BTreeMap::new(), r("a")).is_err());
+        assert!(Expected::new(set(&[]), r("a"), r("a")).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending");
+        fs::write(
+            &path,
+            "# header\na:1 # robot-http: why\nb:2 # const-eval: why\n",
+        )
+        .unwrap();
+        assert_eq!(read_pending_list(&path).unwrap().len(), 2);
+        remove_from_list(&path, &["a:1"].into()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# header\nb:2 # const-eval: why\n"
+        );
+        fs::write(&path, "a:1 # no owner here\n").unwrap();
+        assert!(read_pending_list(&path).is_err());
     }
 }
 
