@@ -57,10 +57,18 @@ fn main() {
         std::process::exit(1);
     }
     let mut fds = [0i32; 2];
-    // SAFETY: fds has room for the two descriptors pipe2 returns.  Both
-    // are close-on-exec, so the child gets only the read end, as fd 3.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    // SAFETY: fds has room for the two descriptors pipe returns.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         die(std::io::Error::last_os_error());
+    }
+    // Both ends are close-on-exec, so the child gets only the read end,
+    // as fd 3.  (pipe2, which sets this atomically, isn't on macOS;
+    // mockzui starts no other process meanwhile.)
+    for fd in fds {
+        // SAFETY: fd is a descriptor pipe just returned.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            die(std::io::Error::last_os_error());
+        }
     }
     let (r, _w) = (fds[0], fds[1]);
     let mut cmd = Command::new("super");

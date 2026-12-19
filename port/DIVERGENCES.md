@@ -2470,18 +2470,21 @@ differences.
 - Where: `crates/superdb-sio/src/anyio/gzip.rs`; Go's
   `sio/anyio/gzip.go` and `compress/gzip`.  Not yet fixed in Go.
 
-## csvio and tsv: an endless line is read forever (Go bug, fixed in Rust)
+## csvio and tsv: an endless line of NUL bytes is read forever (Go bug, fixed in Rust)
 
 - What: Go's CSV and TSV readers have no limit on the length of a
   line, so `super -i csv /dev/zero` (or `-i tsv`) reads forever,
-  growing a field in memory.  Rust's fail at a line of 50 MiB with
-  `line N: line too long`, the Zeek reader's limit and message (Go has
-  no message for it), so /dev/zero fails in a tenth of a second.  A
-  quoted field that spans lines counts by line.
+  growing a field in memory.  Rust fails on a line of only NUL bytes
+  once it reaches 16 MiB, with `line N: line of NUL bytes too long`
+  (Go has no message for it), so /dev/zero fails in a tenth of a
+  second.  Any other line reads up to 4 GiB, the most a string
+  vector's 32-bit offsets hold, as in Go (whose offsets are 32-bit
+  too), and fails beyond with `line N: line too long`.  A quoted field
+  that spans lines counts by line.
 - Where: `crates/superdb-sio/src/csvio/preprocess.rs`
-  (`MAX_LINE_SIZE`, `Preprocess::read_byte`); Go's
-  `sio/csvio/preprocess.go`.  Pinned by `line_too_long` there.  Not yet
-  fixed in Go.
+  (`MAX_NUL_LINE_SIZE`, `MAX_LINE_SIZE`, `Preprocess::read_byte`); Go's
+  `sio/csvio/preprocess.go`.  Pinned by `line_limits` and
+  `endless_nul_line_fails` there.  Not yet fixed in Go.
 
 ## csvio, tsv and zeekio: a duplicate flattened column panics (Go bug, fixed in Rust)
 

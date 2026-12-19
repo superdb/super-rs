@@ -302,11 +302,21 @@ mod tests {
         }
     }
 
-    /// The first line of an endless input without a newline fails once
-    /// it's longer than MAX_LINE_SIZE, whether the input seeks or not.
+    /// The first line of an input without a newline fails once it's
+    /// longer than MAX_LINE_SIZE, whether the input seeks or not and
+    /// whether it ends or not (as /dev/zero doesn't).
     #[test]
     fn read_line_of_endless_input_fails() {
-        for input in [Input::from_seekable(Zeros), Input::from_reader(Zeros)] {
+        // Bounded inputs first, so that without the limit this fails
+        // rather than hangs: a line of MAX_LINE_SIZE + 1 bytes, seekable
+        // and not.
+        let n = MAX_LINE_SIZE + 1;
+        for input in [
+            Input::from_bytes(vec![0u8; n]),
+            Input::from_reader(io::repeat(0).take(n as u64)),
+            Input::from_seekable(Zeros),
+            Input::from_reader(Zeros),
+        ] {
             let mut t = Track::new(input);
             let err = read_line(t.attempt().unwrap()).unwrap_err();
             assert_eq!(err.to_string(), "bufio: buffer full");
