@@ -8,4 +8,5 @@ pub mod bench;
 pub mod cleanup;
 pub mod cli;
 pub mod runner;
+pub mod s3;
 pub mod ztest;
