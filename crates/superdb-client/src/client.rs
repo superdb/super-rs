@@ -91,12 +91,12 @@ fn host_port(host_url: &str) -> Option<(&str, Option<&str>, u16)> {
 
 /// The error Go's dialer gives for `host_url` before it connects, if
 /// any: a port out of range, or a host that's neither an IP address nor
-/// a domain name.  Go's resolver takes a name of only digits and dots
-/// (`0`, `127.1`, `2130706433`) for no domain name, where the system
-/// resolver reads it as an IPv4 address, and it looks up a name such as
-/// `0x7f.1` in DNS, where the system resolver reads it as hexadecimal;
-/// both are refused here, without connecting to the address the system
-/// resolver gives.
+/// a domain name as Go's resolver judges one ([`is_domain_name`]), e.g.,
+/// `0`, `127.1`, `127.0.0.1.`, `1..2` or `-1`, which the system resolver
+/// might read as an IPv4 address.  A host that inet_aton(3) reads as
+/// hexadecimal (`0x7f.1`), which Go looks up in DNS, is refused too,
+/// rather than connecting to the address the system resolver gives
+/// (port/DIVERGENCES.md).  An empty host is the local system, as in Go.
 fn dial_error(host_url: &str) -> Option<String> {
     let (host, port, _) = host_port(host_url)?;
     if let Some(port) = port
@@ -104,10 +104,54 @@ fn dial_error(host_url: &str) -> Option<String> {
     {
         return Some(format!("dial tcp: address {port}: invalid port"));
     }
-    if host.parse::<std::net::IpAddr>().is_err() && is_inet_aton(host) {
+    if !host.is_empty()
+        && host.parse::<std::net::IpAddr>().is_err()
+        && (!is_domain_name(host) || is_inet_aton(host))
+    {
         return Some(format!("dial tcp: lookup {host}: no such host"));
     }
     None
+}
+
+/// Go's `isDomainName` (net/dnsclient.go): whether `s` is a domain name
+/// Go's resolver will look up.  A name of only digits and dots isn't.
+fn is_domain_name(s: &str) -> bool {
+    if s == "." {
+        return true;
+    }
+    let b = s.as_bytes();
+    let l = b.len();
+    if l == 0 || l > 254 || l == 254 && b[l - 1] != b'.' {
+        return false;
+    }
+    let mut last = b'.';
+    let mut non_numeric = false;
+    let mut partlen = 0;
+    for &c in b {
+        match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                non_numeric = true;
+                partlen += 1;
+            }
+            b'0'..=b'9' => partlen += 1,
+            b'-' => {
+                if last == b'.' {
+                    return false;
+                }
+                partlen += 1;
+                non_numeric = true;
+            }
+            b'.' => {
+                if last == b'.' || last == b'-' || partlen > 63 || partlen == 0 {
+                    return false;
+                }
+                partlen = 0;
+            }
+            _ => return false,
+        }
+        last = c;
+    }
+    last != b'-' && partlen <= 63 && non_numeric
 }
 
 /// Whether `host` is a numeric IPv4 address as inet_aton(3) reads it,
@@ -145,20 +189,49 @@ fn dial_addr(host_url: &str) -> Option<String> {
     Some(std::net::SocketAddr::new(ip.to_canonical(), port).to_string())
 }
 
-/// Go's `URL.Redacted`: `url` with any password replaced by `***`.
+/// `url` as Go's `URL.Redacted` writes it in an error: with any
+/// password replaced by `***` (and then the user name percent-decoded,
+/// as Go writes it), and without an empty port (`http://localhost:`).
 fn redacted(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    match authority.rsplit_once('@') {
-        Some((userinfo, host)) => match userinfo.split_once(':') {
-            Some((user, _)) => format!("{scheme}://{user}:***@{host}{}", &rest[end..]),
-            None => url.to_string(),
+    let (authority, tail) = rest.split_at(end);
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    let host = host.strip_suffix(':').unwrap_or(host);
+    let userinfo = match userinfo {
+        Some(u) => match u.split_once(':') {
+            Some((user, _)) => format!("{}:***@", percent_decode(user)),
+            None => format!("{u}@"),
         },
-        None => url.to_string(),
+        None => String::new(),
+    };
+    format!("{scheme}://{userinfo}{host}{tail}")
+}
+
+/// `s` with its `%XX` escapes decoded (others left as they are).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && s.is_char_boundary(i + 3)
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
     }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn io_error_text(e: &io::Error) -> String {
@@ -1350,7 +1423,19 @@ mod tests {
             refused("http://127.0.0.1:99999/"),
             "Get \"http://127.0.0.1:99999/status\": dial tcp: address 99999: invalid port"
         );
-        for host in ["0", "127.1", "2130706433", "0x7f.1"] {
+        for host in [
+            "0",
+            "127.1",
+            "2130706433",
+            "0x7f.1",
+            "127.0.0.1.",
+            "1.2.3.4.",
+            "1.2.3.4.5",
+            "1..2",
+            "1.",
+            "-1",
+            "a_b.-x",
+        ] {
             assert_eq!(
                 refused(&format!("http://{host}:1")),
                 format!("Get \"http://{host}:1/status\": dial tcp: lookup {host}: no such host")
@@ -1361,9 +1446,17 @@ mod tests {
             "http://localhost",
             "http://[::1]:1",
             "http://0.0.0.0:1",
+            "http://:1",
+            "http://localhost.:1",
+            "http://a_b.c-d:1",
         ] {
             assert_eq!(dial_error(url), None, "{url}");
         }
+        assert!(is_domain_name("."));
+        assert!(is_domain_name("x.example."));
+        assert!(!is_domain_name(&"a".repeat(64)));
+        assert!(!is_domain_name("a-"));
+        assert!(!is_domain_name("a b"));
         assert!(!is_inet_aton("0x7f.1.example"));
         assert!(!is_inet_aton("1.2.3.4.5"));
         assert!(!is_inet_aton("a"));
@@ -1380,6 +1473,17 @@ mod tests {
         assert_eq!(redacted("http://u:a@b@h"), "http://u:***@h");
         assert_eq!(redacted("http://u@h:1/x"), "http://u@h:1/x");
         assert_eq!(redacted("http://h:1/a@b:c"), "http://h:1/a@b:c");
+        // Go writes the user name decoded once its password is redacted,
+        // and drops an empty port.
+        assert_eq!(redacted("http://u%20x:p@h:1/x"), "http://u x:***@h:1/x");
+        assert_eq!(redacted("http://u%3Ax:p%20q@h:1"), "http://u:x:***@h:1");
+        assert_eq!(redacted("http://u%20x@h:1"), "http://u%20x@h:1");
+        assert_eq!(
+            redacted("http://localhost:/query"),
+            "http://localhost/query"
+        );
+        assert_eq!(redacted("http://[::1]:/query"), "http://[::1]/query");
+        assert_eq!(redacted("http://u:p@localhost:"), "http://u:***@localhost");
         let err = Connection::new("http://u:secret@localhost:65536")
             .ping()
             .unwrap_err()

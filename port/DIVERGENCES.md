@@ -2764,6 +2764,17 @@ differences.
   a subquery body free of done after the merge.  Not yet fixed in Go or
   Rust.
 
+## slice: fused bounds over fused JSON take other rows' elements (Go bug, fixed in Rust)
+
+- What: on JSON input fused with `fuse`, where the bounds `i` and `j`
+  are fused (union) values too, Go's `x[i:j]` sometimes returns
+  elements from other rows' `x`.  Rust's result for each row is what
+  Go gives when that row is run alone.  Found by a differential run of
+  random slice queries; there's no small repro yet.
+- Where: `crates/superdb-runtime/src/expr/slice.rs`; Go's
+  `runtime/expr/slice.go`.
+  Not yet fixed in Go.
+
 ## slice: a start past the end panics (Go bug, fixed in Rust)
 
 - What: Go panics on a slice of an array, set or bytes value whose
@@ -4369,11 +4380,15 @@ differences.
   returns, where Go names the first after its own resolver's RFC 6724
   sort, so for a name with several addresses they can differ.  As in
   Go, an IPv4-mapped IPv6 address is named as IPv4, a password in the
-  URL is shown as `***`, a port over 65535 gives `dial tcp: address
-  65536: invalid port`, and a host of only digits and dots that isn't
-  an IP address (`0`, `127.1`) gives `dial tcp: lookup 127.1: no such
-  host`, where the system resolver would read it as an IPv4 address.
-  Differences that remain:
+  URL is shown as `***` (with the user name percent-decoded), an empty
+  port isn't shown (`http://localhost:` reads `http://localhost/...`),
+  a port over 65535 gives `dial tcp: address 65536: invalid port`, and
+  a host that is neither an IP address nor a domain name by Go's
+  `isDomainName` (net/dnsclient.go) gives `dial tcp: lookup HOST: no
+  such host` without being dialed.  That includes any name of only
+  digits and dots (`0`, `127.1`, `127.0.0.1.`, `1.2.3.4.5`), which the
+  system resolver might read as an IPv4 address, and malformed names
+  (`1..2`, `-1`, `a_b.-x`).  Differences that remain:
   - A host that inet_aton(3) reads as hexadecimal (`0x7f.1`) is
     refused with `dial tcp: lookup 0x7f.1: no such host` and never
     dialed; Go looks it up in DNS and says `lookup 0x7f.1 on
@@ -4382,13 +4397,17 @@ differences.
     (`failed to lookup address information: Name or service not
     known`) in place of Go's `dial tcp: lookup NAME on SERVER: no such
     host`.
+  - An empty host (`http://:1`) gives the system resolver's lookup
+    error; Go dials the local system (`dial tcp :1: connect:
+    connection refused`).
   - Other errors than these and a refused or unreachable connect have
     the cause's text without Go's `dial tcp ...` or `read tcp ...`
     prefix.
 - Why: the HTTP client's error text and the system resolver; the
   request and the cause are the same.
 - Where: `crates/superdb-client/src/client.rs` (`request_error`,
-  `dial_error`, `dial_addr`, `redacted`).
+  `dial_error`, `is_domain_name`, `dial_addr`, `redacted`); tests
+  `dial_errors` and `redacts_passwords` there.
 
 ## super db manage: YAML errors
 
