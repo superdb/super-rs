@@ -5055,3 +5055,13 @@ differences.
   Go's `bsup/seekable.go`.  Tests: `filtered_super_frames_in_file_order`
   in `crates/superdb-vector/tests/loader.rs`, and
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
+
+## demand: a drop that empties a projected record (Go bug, not fixed)
+
+- What: `{x:{b:2,y:{a:1}}}` with `drop x.y.a | values x.y` gives "no
+  such field x" where through `values this` it gives "no such field y":
+  the projection loads only `x.y`, so the drop empties `x` (and drops
+  it), where the whole `x` keeps `b`.  Go gives the same.
+- Why not fixed: the drop's demand would need the fields beside each
+  dropped path (all of `x`) to know whether its record empties, which
+  costs every `drop` over wide records for the error's wording.

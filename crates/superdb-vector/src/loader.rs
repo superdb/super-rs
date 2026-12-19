@@ -1777,20 +1777,24 @@ fn prune_absent(p: &Projection, s: &Shadow) -> Projection {
 /// True if a projection of fields loads all of the values of `s` (they
 /// have no fields it could make up).
 fn loaded_whole(s: &Shadow) -> bool {
-    // Records, and what may hold them, may have fields; a constant or
-    // dictionary is left as it is (its projection isn't pruned).
-    !matches!(
-        s,
+    crate::stack::grow(|| match s {
+        // Records, and super values, constants and dictionaries (which
+        // may be records), may have fields.  (The projection of a
+        // constant or dictionary isn't pruned.)
         Shadow::Record { .. }
-            | Shadow::Named { .. }
-            | Shadow::Ref { .. }
-            | Shadow::Option { .. }
-            | Shadow::Union { .. }
-            | Shadow::Dynamic { .. }
-            | Shadow::Super { .. }
-            | Shadow::Const { .. }
-            | Shadow::Dict { .. }
-    )
+        | Shadow::Super { .. }
+        | Shadow::Const { .. }
+        | Shadow::Dict { .. } => false,
+        // A named, optional or union value has fields only if a value
+        // under it does (e.g., not a named int64).
+        Shadow::Named { values, .. }
+        | Shadow::Ref { values, .. }
+        | Shadow::Option { values, .. } => loaded_whole(values),
+        Shadow::Union { values, .. } | Shadow::Dynamic { values, .. } => {
+            values.iter().all(loaded_whole)
+        }
+        _ => true,
+    })
 }
 
 /// The nodes of `p` (with their projections merged likewise) that are in

@@ -400,6 +400,22 @@ fn absent_fields_are_not_made_up() {
             "rename x.k:=x.y, x.k:=x.b | count() by a | sort this",
         ],
     );
+    // A member that isn't a record under a name, an option or a union
+    // has no fields, so it doesn't keep the record member's absent ones.
+    for input in [
+        "type N=int64\n{t:{b:1}}\n{t:5::N}\n",
+        "{t:{b:1}}\n{t:5::option(int64)}\n",
+        "type U1=int64|string\n{t:{b:1}}\n{t:\"u\"::U1}\n",
+    ] {
+        check_input(
+            input,
+            fused,
+            &[
+                "rename t.y:=t.z, t.y:=t.t | values x",
+                "rename t.y:=t.z, t.y:=t.t | values t",
+            ],
+        );
+    }
 }
 
 /// A put of a record into a map field puts its fields as keys, so the
