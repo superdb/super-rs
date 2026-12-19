@@ -2219,31 +2219,41 @@ differences.
 - Why: performance; the output is the same.
 - Where: `Top::consume` in `crates/superdb-runtime/src/op/top.rs`.
 
-## sort: done passes upstream, vectors held as they come, runs of column frames
+## sort: done passes upstream, vectors held as they come, runs without names
 
 - What: Go's sort runs on a goroutine and, told done, reads the rest of
   its input and discards it; Rust's runs on the puller's thread and
   passes done to its parent, which stops it sooner with the same
   output.  Go copies each value into memory; Rust holds the vectors it
-  receives, sorts a permutation of their rows, and returns picks of
-  them.  Go writes the runs it spills as BSUP row frames; Rust writes
-  them as BSUP column frames (each a chunk the merge reads back as a
-  vector, of at most 8192 values and about `MEM_MAX_BYTES`/8 bytes,
-  between 4 and 16 MiB), or as row frames if the values can't be
-  columns (nested nearly `MAX_DEPTH` deep, their vectors nest deeper
-  than a column frame may), and merges picks of the chunks.  A sort
-  spills when the memory it holds reaches `MEM_MAX_BYTES` (Go's
+  receives, sorts a permutation of their rows (comparing a 64-bit
+  prefix of the first key held with each row, when the keys allow,
+  before the keys themselves), and returns picks of them a chunk at a
+  time (at most 8192 values and about `MEM_MAX_BYTES`/8 bytes, between
+  4 and 16 MiB) where Go returns them all at once.  Go writes the runs
+  it spills as BSUP row frames in a temporary directory that its
+  `Cleanup` removes, so a killed `super` leaves it behind; Rust's runs
+  are temporary files whose names it removes as it creates them, so the
+  system frees them however the process ends.  Rust writes a run as
+  BSUP column frames, each a chunk the merge reads back as a vector, or
+  as row frames if its values have more columns (the leaves of their
+  types) than a frame has values, which column frames encode slowly
+  (e.g., wide records of many types), or if the values can't be columns
+  (nested nearly `MAX_DEPTH` deep, their vectors nest deeper than a
+  column frame may), and merges picks of the chunks.  A sort spills
+  when the memory it holds reaches `MEM_MAX_BYTES` (Go's
   `MemMaxBytes`, which `super` sets from `-sortmem`).  Go counts only
   the bodies of the values; Rust counts the memory of the vectors it
-  holds (`Any::heap_size`), its copies of the sort keys and its index of
-  rows, which for short string keys can take more memory than the
-  values, so it may spill sooner than Go.  Like Go's, a merge keeps a
-  file open per run.
+  holds (`Any::heap_size`), its sort keys and its index of rows, which
+  for short string keys can take more memory than the values, so it may
+  spill sooner than Go.  Like Go's, a merge keeps a file open per run.
 - Why: no per-value copying, with no thread per sort, and memory
-  bounded by the limit.  Frames of a few values cost much more per value
-  for values of many columns, hence chunks of megabytes.
+  bounded by the limit, including the memory of the operators after the
+  sort, which take its values a chunk at a time.  Frames of a few values
+  cost much more per value for values of many columns, hence chunks of
+  megabytes.
 - Where: `crates/superdb-runtime/src/op/sort.rs`, `op/spill.rs`,
-  `SortKeys::mem_size` in `expr/sortcmp.rs`.
+  `SortKeys::mem_size` and `Prefixer` in `expr/sortcmp.rs`.  Tests:
+  `crates/super/tests/sort_vectors.rs`.
 
 ## sort: spilled sorts order values of different types differently (Go bug)
 
@@ -5373,3 +5383,20 @@ differences.
   Go's `bsup/seekable.go`.  Tests: `filtered_super_frames_in_file_order`
   in `crates/superdb-vector/tests/loader.rs`, and
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
+
+## vam: field access and `under` fail on dict-encoded type values (Go bug, fixed in Rust)
+
+- What: a BSUP file dict-encodes a column of few distinct values,
+  type values included.  Go's `DotExpr` and `under` have no case for a
+  `vector.Dict`, so on such a column `values k` gives
+  `error("cannot access field 'k' of type")` where the same data as SUP
+  gives `error({message:"no such field 'k'",on:<int64>})`, and
+  `under(<[string]>)` gives `<[string]>` where SUP gives `<string>`.
+  E.g., `printf '{k:1}\n<{a:int64}>\n<int64>\n<int64>\n'` written as BSUP.
+- Why: an encoding must not change a query's results.  Rust evaluates
+  both on the dict's distinct values and picks the results.
+- Where: `crates/superdb-runtime/src/expr/dot.rs` (`DotExpr::eval1`),
+  `expr/function/types.rs` (`Under::call1`); Go's
+  `runtime/expr/dot.go` and `runtime/expr/function/under.go`.  Tests:
+  `dict_encoded_type_values` in `crates/super/tests/sort_vectors.rs`.
+  Not yet fixed in Go.

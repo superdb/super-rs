@@ -24,7 +24,7 @@ use crate::error::Result;
 use crate::expr::coerce::{is_float, is_integer};
 use crate::expr::dot::new_dotted_expr;
 use crate::expr::sortcmp::{Comparator, SortExpr, SortKeys};
-use crate::op::spill::{MergeSort, chunk_bytes};
+use crate::op::spill::{MergeSort, chunk_bytes, chunk_rows};
 use crate::vio::{BoxPuller, Puller};
 
 /// The most bytes of values that a sort holds in memory before it spills
@@ -46,19 +46,24 @@ pub struct Sort {
     /// Made from the first value when the sort has no sort expressions,
     /// and kept for every later stream, as Go does.
     cmp: Option<Comparator>,
-    /// The values of the stream held in memory, a vector of copies of
-    /// the values of each vector received.
+    /// The values of the stream held in memory: each vector received,
+    /// as it came, and its sort keys.
     batches: Vec<Batch>,
-    /// The (batch, slot) of each value of `batches`.
+    /// The (batch, slot) of each value of `batches`, in sorted order once
+    /// they're sorted.
     rows: Vec<(u32, u32)>,
-    /// The bytes of the values in `batches`, of the copies of their sort
-    /// keys, and of `rows`.
+    /// The bytes of the vectors in `batches`, of their sort keys, and of
+    /// `rows`.
     nbytes: usize,
     spiller: Option<MergeSort>,
+    /// Where the spiller writes its runs.
+    spill_dir: std::path::PathBuf,
+    /// The values held in memory are sorted and going out, from row
+    /// `out_pos` on.
+    sorted: bool,
+    out_pos: usize,
     /// The values are sorted and the spiller is merging them.
     merging: bool,
-    /// The next pull returns EOS.
-    eos: bool,
 }
 
 struct Batch {
@@ -87,12 +92,16 @@ impl Sort {
             rows: Vec::new(),
             nbytes: 0,
             spiller: None,
+            spill_dir: std::env::temp_dir(),
+            sorted: false,
+            out_pos: 0,
             merging: false,
-            eos: false,
         }
     }
 
     fn reset(&mut self) {
+        self.sorted = false;
+        self.out_pos = 0;
         self.batches.clear();
         self.rows.clear();
         self.nbytes = 0;
@@ -124,6 +133,35 @@ impl Sort {
         let cmp = self.cmp.as_ref().unwrap();
         let batches = &self.batches;
         let total = SortKeys::total_order(batches.iter().map(|b| &b.keys));
+        if total && let Some(prefixer) = cmp.prefixer(batches.iter().map(|b| &b.keys)) {
+            // Most comparisons are of the prefixes held with the rows, each
+            // row a (prefix, rank and batch, slot) of 16 bytes.
+            assert!(batches.len() < 1 << 30, "too many vectors held");
+            let mut rows: Vec<(u64, u32, u32)> = self
+                .rows
+                .iter()
+                .map(|&(b, slot)| {
+                    let p = prefixer.prefix(&batches[b as usize].keys, slot);
+                    (p.bits(), u32::from(p.rank()) << 30 | b, slot)
+                })
+                .collect();
+            const BATCH: u32 = (1 << 30) - 1;
+            rows.sort_by(|a, b| {
+                (a.1 >> 30, a.0).cmp(&(b.1 >> 30, b.0)).then_with(|| {
+                    cmp.compare_prefixed(
+                        &prefixer,
+                        &batches[(a.1 & BATCH) as usize].keys,
+                        a.2,
+                        &batches[(b.1 & BATCH) as usize].keys,
+                        b.2,
+                    )
+                })
+            });
+            for (row, (_, b, slot)) in self.rows.iter_mut().zip(rows) {
+                *row = (b & BATCH, slot);
+            }
+            return;
+        }
         sort_stably(&mut self.rows, total, |a, b| {
             cmp.compare(
                 &batches[a.0 as usize].keys,
@@ -143,7 +181,11 @@ impl Sort {
         self.rctx.err()?;
         self.sort_rows();
         if self.spiller.is_none() {
-            self.spiller = Some(MergeSort::new(&self.rctx, chunk_bytes(self.mem_max))?);
+            self.spiller = Some(MergeSort::new(
+                &self.rctx,
+                chunk_bytes(self.mem_max),
+                self.spill_dir.clone(),
+            ));
         }
         let sorted = self.gather_sorted();
         let row_bytes = self.nbytes / self.rows.len();
@@ -159,15 +201,33 @@ impl Sort {
         gather(&vecs, &self.rows)
     }
 
-    /// Returns the sorted values held in memory as one vector (Go's
-    /// `send`).
-    fn result(&mut self) -> Any {
-        self.sort_rows();
-        let out = self.gather_sorted();
-        self.batches.clear();
-        self.rows.clear();
-        self.nbytes = 0;
-        out
+    /// Returns the next vector of the values held in memory in sorted
+    /// order, sorting them first, or `None` once all have been returned.
+    /// The values go out a chunk at a time (as from a merge; see
+    /// [`chunk_rows`]), each a gather from the vectors held, so the
+    /// operators after the sort needn't take them all at once.
+    fn next_sorted(&mut self) -> Option<Any> {
+        if self.rows.is_empty() {
+            // No values came, so there may be no comparator.
+            self.reset();
+            return None;
+        }
+        if !self.sorted {
+            self.sort_rows();
+            self.sorted = true;
+            self.out_pos = 0;
+        }
+        let n = self.rows.len();
+        if self.out_pos >= n {
+            self.reset();
+            return None;
+        }
+        let row_bytes = self.nbytes / n;
+        let end = (self.out_pos + chunk_rows(chunk_bytes(self.mem_max), row_bytes)).min(n);
+        let vecs: Vec<&Any> = self.batches.iter().map(|b| &b.vec).collect();
+        let out = gather(&vecs, &self.rows[self.out_pos..end]);
+        self.out_pos = end;
+        Some(out)
     }
 
     /// Returns the next vector merged from the spilled runs, or EOS once
@@ -187,16 +247,15 @@ impl Sort {
 
 impl Puller for Sort {
     fn pull(&mut self, done: bool) -> Result<Option<Any>> {
-        if self.eos {
-            self.eos = false;
-            return Ok(None);
-        }
-        if self.merging {
+        if self.merging || self.sorted {
             if done {
                 self.reset();
                 return Ok(None);
             }
             self.rctx.err()?;
+            if self.sorted {
+                return Ok(self.next_sorted());
+            }
             return self.next_merged();
         }
         if done {
@@ -222,11 +281,7 @@ impl Puller for Sort {
             }
         }
         if self.spiller.is_none() {
-            if self.rows.is_empty() {
-                return Ok(None);
-            }
-            self.eos = true;
-            return Ok(Some(self.result()));
+            return Ok(self.next_sorted());
         }
         let res = self.spill().and_then(|()| {
             let spiller = self.spiller.as_mut().unwrap();
@@ -636,34 +691,43 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The files of the runs have no names, so they can't be left
+    /// behind, however the process ends.
     #[test]
-    fn spill_files_are_removed() {
+    fn spill_files_have_no_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "super-sort-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         let vals = random(2000, 100, 3);
         let parent = Streams::boxed(vec![pieces(&vals, 10), pieces(&vals, 10)]);
         let mut s = spilling(parent, Which::Asc, 100);
-        // Done while merging the runs removes them.
+        s.spill_dir = dir.clone();
         let first = s.pull(false).unwrap().unwrap();
         assert!(!first.is_empty());
-        let dir = s.spiller.as_ref().unwrap().dir().to_path_buf();
-        assert!(dir.exists());
+        assert!(s.spiller.as_ref().unwrap().nruns() > 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         assert!(s.pull(true).unwrap().is_none());
-        assert!(!dir.exists());
         // The next stream spills afresh.
         let mut want = vals.clone();
         want.sort();
-        let first = s.pull(false).unwrap().unwrap();
-        let dir = s.spiller.as_ref().unwrap().dir().to_path_buf();
-        let mut got = int_values(&first);
+        let mut got = int_values(&s.pull(false).unwrap().unwrap());
         got.extend(drain(&mut s).unwrap());
         assert_eq!(got, want);
-        assert!(!dir.exists());
-        // Dropping a sort that's merging removes them too.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A canceled query stops spilling.
+    #[test]
+    fn spill_stops_when_canceled() {
+        let vals = random(5000, 100, 3);
         let parent = Streams::boxed(vec![pieces(&vals, 10)]);
         let mut s = spilling(parent, Which::Asc, 100);
-        s.pull(false).unwrap().unwrap();
-        let dir = s.spiller.as_ref().unwrap().dir().to_path_buf();
-        drop(s);
-        assert!(!dir.exists());
+        s.rctx.cancel();
+        assert!(s.pull(false).is_err());
     }
 
     #[test]
@@ -787,5 +851,146 @@ mod tests {
         }
         assert_eq!(got.len(), 20_000);
         assert!(got.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    /// Sorting by the prefixes of the first sort key orders rows as
+    /// comparing them does, stably: for each class of key, with nulls,
+    /// ascending and descending, nulls first and last, and a second key.
+    #[test]
+    fn prefix_sort_orders_as_compare() {
+        let sctx = superdb::Context::new();
+        let classes: [&[&str]; 7] = [
+            &[
+                "\"\"",
+                "\"a\"",
+                "\"abcdefgh\"",
+                "\"abcdefghi\"",
+                "\"abcdefgh\\u0000\"",
+                "\"abcdefgg\"",
+                "\"b\"",
+                "\"\\u00ff\"",
+            ],
+            &[
+                "0x",
+                "0x00",
+                "0x0000000000000000",
+                "0x000000000000000001",
+                "0xff",
+                "0xffffffffffffffffff",
+            ],
+            &[
+                "0",
+                "-1",
+                "1",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "2::int8",
+                "-3::int32",
+            ],
+            &[
+                "0::uint64",
+                "1::uint8",
+                "18446744073709551615::uint64",
+                "7::uint16",
+            ],
+            &[
+                "0.",
+                "-0.",
+                "NaN",
+                "+Inf",
+                "-Inf",
+                "1.5",
+                "-1.5",
+                "2.::float32",
+                "5e-324",
+            ],
+            &["true", "false"],
+            &["1970-01-01T00:00:00Z", "2024-01-01T00:00:00Z", "1s", "-1s"],
+        ];
+        let mut seed = 7u64;
+        let mut next = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for (c, pool) in classes.iter().enumerate() {
+            // Several vectors of records {a,b}, one of them viewed.
+            let mut vecs = Vec::new();
+            for v in 0..4 {
+                let mut b = DynamicValueBuilder::new();
+                for _ in 0..200 {
+                    let a = if next(8) == 0 {
+                        "null"
+                    } else {
+                        pool[next(pool.len())]
+                    };
+                    let sup = format!("{{a:{a},b:{}}}", next(3));
+                    let val = superdb::sup::Reader::new(&sctx, sup.as_bytes())
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    b.write_value(&sctx, &val);
+                }
+                let vec = b.build(&sctx);
+                vecs.push(if v == 1 {
+                    pick(&vec, &(0..200).rev().collect::<Vec<u32>>())
+                } else {
+                    vec
+                });
+            }
+            for order in [Which::Asc, Which::Desc] {
+                for nulls in [Nulls::First, Nulls::Last] {
+                    for second in [false, true] {
+                        let field = |f: &str, order| {
+                            SortExpr::new(
+                                new_dotted_expr(
+                                    &rctx(),
+                                    &vec![ChainElem {
+                                        id: f.to_string(),
+                                        noneish: false,
+                                        nullish: false,
+                                    }],
+                                ),
+                                order,
+                                nulls,
+                            )
+                        };
+                        let mut exprs = vec![field("a", order)];
+                        if second {
+                            exprs.push(field("b", Which::Desc));
+                        }
+                        let mut s = Sort::new(&rctx(), Streams::boxed(vec![]), exprs, false);
+                        for v in &vecs {
+                            s.append(v.clone());
+                        }
+                        let cmp = s.cmp.as_ref().unwrap();
+                        let keys = s.batches.iter().map(|b| &b.keys);
+                        assert!(cmp.prefixer(keys).is_some(), "class {c}");
+                        let mut want = s.rows.clone();
+                        stable_sort(&mut want, |x, y| {
+                            let (bx, by) = (&s.batches[x.0 as usize], &s.batches[y.0 as usize]);
+                            cmp.compare(&bx.keys, x.1, &by.keys, y.1).is_lt()
+                        });
+                        s.sort_rows();
+                        assert!(
+                            s.rows == want,
+                            "class {c} {order:?} {nulls:?} second key {second}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A stream of no values, first or after others, ends at once.
+    #[test]
+    fn empty_streams() {
+        let parent = Streams::boxed(vec![vec![], vec![ints(&[2, 1])], vec![]]);
+        let mut s = sort(parent, Which::Asc);
+        assert!(s.pull(false).unwrap().is_none());
+        assert_eq!(int_values(&s.pull(false).unwrap().unwrap()), [1, 2]);
+        assert!(s.pull(false).unwrap().is_none());
+        assert!(s.pull(false).unwrap().is_none());
     }
 }

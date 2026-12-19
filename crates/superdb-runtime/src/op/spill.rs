@@ -1,14 +1,18 @@
 //! Spilling a sort to disk: an external merge sort (Go's
 //! `runtime/sam/op/spill`: `merge.go`, `file.go` and `peeker.go`).
 //!
-//! A [`MergeSort`] writes "runs", files of values in sorted order, to a
-//! temporary directory, then reads them back a chunk at a time and merges
-//! them.  As in Go, a run is BSUP, here of column frames: each chunk of a
+//! A [`MergeSort`] writes "runs", files of values in sorted order, then
+//! reads them back a chunk at a time and merges them.  Each run is a
+//! temporary file that's removed from its directory as soon as it's
+//! created, so the system frees it when the sort lets go of it or the
+//! process ends, however it ends (Go's runs are files in a temporary
+//! directory that its `Cleanup` removes).  As in Go, a run is BSUP, here of column frames: each chunk of a
 //! run is a frame, encoded from the sorted vector and read back as a
 //! vector.  The merge picks its output from the runs' chunks.
 
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, ErrorKind};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -16,7 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use superdb::bsup::Stream;
 use superdb_vector::bsup::{WriterOpts, new_writer};
-use superdb_vector::{Any, pick};
+use superdb_vector::types::{Type, TypeView, view};
+use superdb_vector::{Any, pick, type_at, type_at_is_dynamic};
 
 use crate::bsupio::{self, Pushdown};
 use crate::context::Context;
@@ -25,7 +30,8 @@ use crate::expr::sortcmp::{Comparator, SortKeys};
 use crate::op::sort::gather;
 use crate::vio::Puller;
 
-/// The prefix of the name of the temporary directory (Go's `TempPrefix`).
+/// The prefix of the name of a run's file (Go's `TempPrefix`, for its
+/// directory).
 const TEMP_PREFIX: &str = "super-spill-";
 
 /// The most values in a chunk of a run, and in a vector that
@@ -47,15 +53,23 @@ pub(crate) fn chunk_bytes(mem_max: usize) -> usize {
     (mem_max / 8).clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
 }
 
-/// An external merge sort (Go's `MergeSort`).  Dropping it removes its
+/// The number of values of about `row_bytes` each in a chunk of about
+/// `chunk_bytes`: at least one and at most [`CHUNK_VALUES`].
+pub(crate) fn chunk_rows(chunk_bytes: usize, row_bytes: usize) -> usize {
+    (chunk_bytes / row_bytes.max(1)).clamp(1, CHUNK_VALUES)
+}
+
+/// An external merge sort (Go's `MergeSort`).  Dropping it frees its
 /// files.
 pub(crate) struct MergeSort {
     rctx: Arc<Context>,
     /// About the most bytes of memory of a chunk.
     chunk_bytes: usize,
+    /// The directory the runs' files are created in.
     dir: PathBuf,
-    /// The number of runs written (Go's `nspill`).
-    nspill: usize,
+    /// The runs written and not yet opened for merging, whose files have
+    /// no names.
+    files: Vec<File>,
     runs: Vec<Run>,
     /// The runs with a value, as a binary heap ordered by [`less`].
     heap: Vec<usize>,
@@ -79,48 +93,62 @@ struct Run {
 }
 
 impl MergeSort {
-    /// Creates a temporary directory for the runs (Go's `NewMergeSort`),
-    /// whose chunks hold about `chunk_bytes` of values each.
-    pub(crate) fn new(rctx: &Arc<Context>, chunk_bytes: usize) -> Result<MergeSort> {
-        Ok(MergeSort {
+    /// A merge sort whose runs' chunks hold about `chunk_bytes` of
+    /// values each and whose runs' files are made in `dir` (Go's
+    /// `NewMergeSort`).
+    pub(crate) fn new(rctx: &Arc<Context>, chunk_bytes: usize, dir: PathBuf) -> MergeSort {
+        MergeSort {
             rctx: rctx.clone(),
             chunk_bytes,
-            dir: temp_dir()?,
-            nspill: 0,
+            dir,
+            files: Vec::new(),
             runs: Vec::new(),
             heap: Vec::new(),
-        })
+        }
     }
 
-    /// The temporary directory of the runs.
+    /// The number of runs written.
     #[cfg(test)]
-    pub(crate) fn dir(&self) -> &std::path::Path {
-        &self.dir
+    pub(crate) fn nruns(&self) -> usize {
+        self.files.len() + self.runs.len()
     }
 
     /// Writes the values of `vec`, which are in sorted order and take
-    /// about `row_bytes` of memory each, as a run of column frames, or,
-    /// if they can't be encoded as columns (e.g., values nested nearly as
-    /// deeply as values may be, whose vectors nest more deeply than a
-    /// column frame may), of row frames, as Go writes its runs.
+    /// about `row_bytes` of memory each, as a run of column frames, or of
+    /// row frames, as Go writes its runs, if they have more columns than
+    /// a frame has values (see [`leaf_columns`]) or can't be encoded as
+    /// columns (e.g., values nested nearly as deeply as values may be,
+    /// whose vectors nest more deeply than a column frame may).
     pub(crate) fn write_run(&mut self, vec: &Any, row_bytes: usize) -> Result<()> {
         if vec.is_empty() {
             return Ok(());
         }
-        let path = self.dir.join(self.nspill.to_string());
-        let chunk = (self.chunk_bytes / row_bytes.max(1)).clamp(1, CHUNK_VALUES);
-        if write_frames(&path, vec, chunk, false).is_err() {
-            write_frames(&path, vec, chunk, true)?;
+        let mut file = temp_file(&self.dir)?;
+        let chunk = chunk_rows(self.chunk_bytes, row_bytes);
+        // A column frame costs something for each column of each type of
+        // its values, a row frame for each value, so values of more
+        // columns than a frame has values (e.g., wide records of many
+        // types) go in row frames.
+        let rows = leaf_columns(vec, chunk) > chunk;
+        match write_frames(&self.rctx, &file, vec, chunk, rows) {
+            Ok(()) => {}
+            Err(e) if self.rctx.err().is_err() => return Err(e),
+            Err(_) if !rows => {
+                file.set_len(0).map_err(spill_err)?;
+                file.seek(SeekFrom::Start(0)).map_err(spill_err)?;
+                write_frames(&self.rctx, &file, vec, chunk, true)?;
+            }
+            Err(e) => return Err(e),
         }
-        self.nspill += 1;
+        file.seek(SeekFrom::Start(0)).map_err(spill_err)?;
+        self.files.push(file);
         Ok(())
     }
 
     /// Opens the runs to merge them.  The runs keep their sort keys as
     /// `cmp` evaluates them.
     pub(crate) fn start_merge(&mut self, cmp: &mut Comparator) -> Result<()> {
-        for ordinal in 0..self.nspill {
-            let file = File::open(self.dir.join(ordinal.to_string())).map_err(spill_err)?;
+        for (ordinal, file) in std::mem::take(&mut self.files).into_iter().enumerate() {
             let frames = Box::new(Stream::new(BufReader::new(file)));
             let mut reader = bsupio::Reader::from_frames(&self.rctx, frames, Pushdown::default());
             let Some(chunk) = next_chunk(&mut reader)? else {
@@ -258,19 +286,10 @@ impl MergeSort {
     }
 }
 
-impl Drop for MergeSort {
-    /// Go's `Cleanup`.
-    fn drop(&mut self) {
-        self.runs.clear();
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Writes the values of `vec` to a new file at `path` as BSUP, in frames
-/// of `chunk` values, each of which is a chunk read back: column frames,
-/// or row frames if `rows`.
-fn write_frames(path: &Path, vec: &Any, chunk: usize, rows: bool) -> Result<()> {
-    let file = File::create(path).map_err(spill_err)?;
+/// Writes the values of `vec` to `file` as BSUP, in frames of `chunk`
+/// values, each of which is a chunk read back: column frames, or row
+/// frames if `rows`.  Stops if the query is canceled.
+fn write_frames(rctx: &Context, file: &File, vec: &Any, chunk: usize, rows: bool) -> Result<()> {
     let opts = WriterOpts {
         frame_cap: chunk as u64,
         rows,
@@ -279,6 +298,7 @@ fn write_frames(path: &Path, vec: &Any, chunk: usize, rows: bool) -> Result<()> 
     let n = vec.len();
     let mut off = 0;
     while off < n {
+        rctx.err()?;
         let end = (off + chunk as u32).min(n);
         let index: Vec<u32> = (off..end).collect();
         w.push(&pick(vec, &index)).map_err(bsup_err)?;
@@ -287,6 +307,43 @@ fn write_frames(path: &Path, vec: &Any, chunk: usize, rows: bool) -> Result<()> 
     let w = w.close().map_err(bsup_err)?;
     w.into_inner().map_err(|e| spill_err(e.into_error()))?;
     Ok(())
+}
+
+/// The number of columns, counting the leaves of the types of the values
+/// of `vec` (each type once), or about it, up to more than `limit`.
+fn leaf_columns(vec: &Any, limit: usize) -> usize {
+    // A type's hash and equality don't change (its interior mutability is
+    // a cache).
+    #[allow(clippy::mutable_key_type)]
+    let mut types: HashSet<Type> = HashSet::new();
+    match vec {
+        Any::Dynamic(d) => types.extend(d.values.iter().map(|v| v.typ())),
+        _ if type_at_is_dynamic(vec) => types.extend((0..vec.len()).map(|i| type_at(vec, i))),
+        _ => {
+            types.insert(vec.typ());
+        }
+    }
+    let mut n = 0;
+    let mut todo: Vec<&Type> = types.iter().collect();
+    while let Some(t) = todo.pop() {
+        if n > limit {
+            break;
+        }
+        match view(t) {
+            TypeView::Record(fields) => todo.extend(fields.iter().map(|f| &f.ty)),
+            TypeView::Union(ts) => todo.extend(ts),
+            TypeView::Map(k, v) => todo.extend([k, v]),
+            TypeView::Array(t)
+            | TypeView::Set(t)
+            | TypeView::Error(t)
+            | TypeView::Named(_, t)
+            | TypeView::Ref(_, t)
+            | TypeView::Super(t)
+            | TypeView::Option(t) => todo.push(t),
+            _ => n += 1,
+        }
+    }
+    n
 }
 
 /// The next chunk of a run, or `None` at its end.
@@ -312,18 +369,27 @@ fn spill_err(e: io::Error) -> Error {
     Error::new(format!("sort spill: {e}"))
 }
 
-/// Creates a new temporary directory (Go's `TempDir`, `os.MkdirTemp`).
-fn temp_dir() -> Result<PathBuf> {
+/// Creates a file for a run in `dir`, open for writing and reading, and
+/// removes its name, so the file goes away once it's closed, even if the
+/// process is killed.
+fn temp_file(dir: &Path) -> Result<File> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
     loop {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let n = COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-        let dir = base.join(format!("{TEMP_PREFIX}{}-{n}-{nanos}", std::process::id()));
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+        let path = dir.join(format!("{TEMP_PREFIX}{}-{n}-{nanos}", std::process::id()));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                fs::remove_file(&path).map_err(spill_err)?;
+                return Ok(file);
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(spill_err(e)),
         }
