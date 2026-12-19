@@ -561,6 +561,28 @@ pub fn remove_from_list(path: &Path, ids: &BTreeSet<&str>) -> Result<(), String>
     fs::write(path, kept).map_err(|e| format!("{}: {}", path.display(), e))
 }
 
+/// Removes the entries of the list at `path` (a skip or pending list)
+/// that aren't in `all_ids`, and returns their ids.  A missing file has
+/// none.
+pub fn remove_stale(path: &Path, all_ids: &BTreeSet<&str>) -> Result<Vec<String>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {}", path.display(), e)),
+    };
+    let stale: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|id| !all_ids.contains(id))
+        .map(String::from)
+        .collect();
+    if !stale.is_empty() {
+        remove_from_list(path, &stale.iter().map(String::as_str).collect())?;
+    }
+    Ok(stale)
+}
+
 /// What the pass, skip and pending lists say of the examples: one on
 /// the pass list passes; one on the skip list (a divergence on purpose)
 /// or the pending list (waiting for another branch) fails.
@@ -1061,6 +1083,26 @@ mod list_tests {
         );
         fs::write(&path, "a:1 # no owner here\n").unwrap();
         assert!(read_pending_list(&path).is_err());
+    }
+
+    /// An edit that moves a book example's lines changes its id, so
+    /// `--update` takes skip and pending entries for ids that are gone.
+    #[test]
+    fn removes_stale_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip");
+        fs::write(&path, "# header\na.md:3 # why\nb.md:5 # why\n").unwrap();
+        let stale = remove_stale(&path, &["a.md:4", "b.md:5"].into()).unwrap();
+        assert_eq!(stale, ["a.md:3"]);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# header\nb.md:5 # why\n"
+        );
+        assert!(
+            remove_stale(&dir.path().join("none"), &BTreeSet::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

@@ -45,7 +45,7 @@ struct MdtestArgs {
     /// (checked against the pin).  The Go examples are vetted in
     /// $SUPER_SRC, a Go tree at the pin, and aren't run without it.
     /// [default: this repository]
-    #[arg(long, visible_alias = "super-src", value_name = "DIR")]
+    #[arg(long, value_name = "DIR")]
     tree: Option<PathBuf>,
     /// The super binary that runs the examples.  Its directory, as given
     /// (symlinks not resolved), goes first on the examples' PATH, so it
@@ -240,6 +240,10 @@ fn mdtest(args: MdtestArgs) -> Result<ExitCode, String> {
     let go_tree = std::env::var_os("SUPER_SRC")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
+    if let Some(t) = &go_tree {
+        // go vet checks the Go examples against this tree's API.
+        check_pin(t, &port_dir().join("SUPER_PIN"));
+    }
     let files = crate::mdtest::load(&root).map_err(|e| format!("{}: {}", root.display(), e))?;
     let all = crate::mdtest::cases(&files, &|_| true);
     let all_ids: BTreeSet<&str> = all.iter().map(|c| c.id.as_str()).collect();
@@ -399,6 +403,22 @@ fn mdtest(args: MdtestArgs) -> Result<ExitCode, String> {
                 moved.len(),
                 pending_path.display()
             );
+        }
+        if args.filters.is_empty() {
+            for path in [&skip_path, &pending_path] {
+                let stale = crate::mdtest::remove_stale(path, &all_ids)?;
+                if !stale.is_empty() {
+                    println!(
+                        "update: removed {} entries from {} that are no longer examples \
+                         (if their lines moved, list the new ids):",
+                        stale.len(),
+                        path.display()
+                    );
+                    for id in stale {
+                        println!("  {id}");
+                    }
+                }
+            }
         }
     }
     Ok(code)
@@ -700,19 +720,28 @@ fn check_and_update(
                 runner::SetResult::Unchanged => {}
             }
         }
-        if added.is_empty() && refreshed.is_empty() {
+        // Ids that are no longer tests (a file was removed, or for
+        // mdtest, lines moved) come off, unless filters hid the others.
+        let removed = if lists.filtered {
+            Vec::new()
+        } else {
+            new_pass.retain(|id| all_ids.contains(id))
+        };
+        if added.is_empty() && refreshed.is_empty() && removed.is_empty() {
             println!("update: no new passing tests");
         } else {
             new_pass
                 .write(pass_path)
                 .map_err(|e| format!("{}: {}", pass_path.display(), e))?;
-            println!(
-                "update: added {} tests to {}",
-                added.len(),
-                pass_path.display()
-            );
-            for id in added {
-                println!("  {id}");
+            if !added.is_empty() {
+                println!(
+                    "update: added {} tests to {}",
+                    added.len(),
+                    pass_path.display()
+                );
+                for id in added {
+                    println!("  {id}");
+                }
             }
             if !refreshed.is_empty() {
                 println!(
@@ -720,6 +749,15 @@ fn check_and_update(
                     refreshed.len()
                 );
                 for id in refreshed {
+                    println!("  {id}");
+                }
+            }
+            if !removed.is_empty() {
+                println!(
+                    "update: removed {} tests that no longer exist",
+                    removed.len()
+                );
+                for id in removed {
                     println!("  {id}");
                 }
             }
@@ -818,5 +856,45 @@ fn check_pin(root: &Path, pin_path: &Path) {
             root.display(),
             pin
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// An unfiltered --update takes ids that are no longer tests off the
+    /// pass list (a book edit moves examples' lines, and so their ids);
+    /// a filtered one can't tell, so it leaves them.
+    #[test]
+    fn update_removes_stale_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pass");
+        let text = "# header\na.md:3  0000000a\nb.md:5  0000000b\n";
+        let pass = Outcome::Pass;
+        let items = [Item {
+            id: "a.md:4",
+            outcome: &pass,
+            hash: Some("0000000c".into()),
+        }];
+        let all_ids: BTreeSet<&str> = ["a.md:4", "b.md:5"].into();
+        let run = |filtered| {
+            fs::write(&path, text).unwrap();
+            let lists = Lists {
+                check: false,
+                update: true,
+                filtered,
+                what: "book",
+            };
+            let list = runner::PassList::read(&path).unwrap();
+            assert!(check_and_update(&lists, &items, &all_ids, list, &path).unwrap());
+            fs::read_to_string(&path).unwrap()
+        };
+        assert_eq!(run(false), "# header\na.md:4  0000000c\nb.md:5  0000000b\n");
+        assert_eq!(
+            run(true),
+            "# header\na.md:3  0000000a\na.md:4  0000000c\nb.md:5  0000000b\n"
+        );
     }
 }
