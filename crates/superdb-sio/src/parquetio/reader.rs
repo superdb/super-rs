@@ -581,18 +581,34 @@ fn column_mask(meta: &ArrowReaderMetadata, paths: &[Vec<String>]) -> (Vec<usize>
     let descr = meta.metadata().file_metadata().schema_descr();
     let mut leaves = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
+    let mut add = |i: usize, leaves: &mut Vec<usize>| {
+        if !leaves.contains(&i) {
+            leaves.push(i);
+        }
+        let root = descr.get_column_root_idx(i);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
     for path in paths {
+        let mut found = false;
         for i in 0..descr.num_columns() {
             let col = descr.column(i);
             let parts = col.path().parts();
             let n = parts.len().min(path.len());
             if parts[..n] == path[..n] {
-                if !leaves.contains(&i) {
-                    leaves.push(i);
-                }
-                let root = descr.get_column_root_idx(i);
-                if !roots.contains(&root) {
-                    roots.push(root);
+                add(i, &mut leaves);
+                found = true;
+            }
+        }
+        if !found {
+            // The path goes through a list (whose leaves are under
+            // wrapper groups, e.g., `y.list.element` for `y.t`), or
+            // isn't there: read all of its top-level field, if any.
+            // (Go reads nothing for it, so the field is missing.)
+            for i in 0..descr.num_columns() {
+                if descr.column(i).path().parts().first() == path.first() {
+                    add(i, &mut leaves);
                 }
             }
         }

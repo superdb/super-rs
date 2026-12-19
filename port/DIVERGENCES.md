@@ -1354,9 +1354,14 @@ differences.
     other side too, as the error wraps the whole joined record (Go
     has the same hole with `rename right.x:=right.t`).
   - Put and rename give a value for each value, so when nothing reads
-    their output (e.g., `rename a:=t | count()`) they need no guard.
-  - Where a record lacks a guard's path, the projection's nodes for it
-    are dropped, so the loader doesn't give it as a missing field.
+    their output (e.g., `rename a:=t | count()`, or through `values` of
+    paths, `rename a:=t | values a | count()`) they need no guard.
+    This is decided beside the demand, which stays Go's.
+  - Where a guard needs no data, the projection's nodes for fields the
+    records lack are dropped, so the loader doesn't give them as
+    missing fields (which a rename from them, or a later rename to the
+    same field, would collide with), also under a guard below (a put's
+    into the record) and in each record member of a union.
   - The DAG carries the guards in `Pushdown::guard_projection`, which
     isn't marshaled, so the DAG and `-C` output are Go's.
   - A guarded projection is `Projection::is_all` to code that doesn't
@@ -1417,7 +1422,8 @@ differences.
   field (`put y:={z:1}` over `{y:{b:1}}` gives `{y:{b:1,z:1}}`, as
   its ztest `op/put-map.yaml` expects), but its demand analysis
   deletes the field's demand as for any LHS, so over BSUP it gives
-  `{y:{z:1}}`.  Here such an LHS keeps its demand.  (put.md reads as a
+  `{y:{z:1}}`.  Here such an LHS needs all of the field (a map's keys
+  are data even for `values typeof(a)`).  (put.md reads as a
   replacement; the runtime is Go's.)
 - Where: `demand_for_put` in
   `crates/superdb-compiler/src/optimizer/demand_analysis.rs`; tested by
@@ -1434,10 +1440,40 @@ differences.
   projected too, `values {x:x.y, a}` gives `{x:error("no such field
   x"),a:2}` where it should give `{x:error("cannot access field 'y' of
   int64"),a:2}`.  (Alone, nothing is projected and all is read.)
-- Why: a leaf on a path is the value there, so it's read.
+  Likewise a path through a list (`y.t` for a list column `y`, whose
+  leaf is `y.list.element`) matches no leaf, so `{x:1,y:[1,2]}` with
+  `put k:=x | values y.t` gives "no such field y".
+- Why: a leaf on a path is the value there, so it's read; a path that
+  matches no leaf reads all of its top-level field.
 - Where: `column_mask` in `crates/superdb-sio/src/parquetio/reader.rs`;
-  tested by `put_and_rename_over_parquet` in
+  tested by `put_and_rename_over_parquet` and
+  `parquet_path_through_a_list` in `crates/super/tests/put_demand.rs`.
+  Not fixed in Go.
+
+## BSUP loader: a projected union member that's a union (Go bug, fixed in Rust)
+
+- What: a projection of fields drops the name of a named type, since
+  it may change the type; for a named union (e.g., `N2=int64|string`)
+  that's a member of a union (a fused `a:N2|missing`), the member is
+  then a union, which the loader rejects: `cut a.t` over a fused
+  `{a:8::N2,t:1}`, `{x:1}` fails with "union member is a union" (Go
+  panics), where through `values this` it gives rows.
+- Why: such a member's members become the union's (`flatten_unions`,
+  then `merge_same_types`).
+- Where: `project_union` in `crates/superdb-vector/src/loader.rs`;
+  tested by `projected_named_union_member` in
   `crates/super/tests/put_demand.rs`.  Not fixed in Go.
+
+## demand: a type-only projection of a map has no keys (Go bug, not fixed)
+
+- What: a map projected for its type only has no data, so a key lookup
+  in it fails: `{b:map{"b":5}}` with `put a:=typeof(this) | values
+  typeof(b.b)` gives `<error(string)>` where through `values this` it
+  gives `<int64>` (`typeof(this)` makes the scan's projection type-only).
+  Go gives the same.
+- Why not fixed: loading maps whole under every type-only projection
+  would cost every `typeof(this)` over maps; the demand would need to
+  know a path goes through a map.
 
 ## compiler and runtime: regexps are parsed by a port of Go's `regexp/syntax`
 

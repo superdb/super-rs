@@ -849,7 +849,7 @@ impl FrameLoader {
                 match self.guard_needs_all(s, g)? {
                     Some(true) => return self.project_shadow(s, &Projection::all()),
                     Some(false) => {
-                        let inner = prune_absent(&g.inner, s, &g.has);
+                        let inner = prune_absent(&g.inner, s);
                         if inner.is_empty() && is_record(s) {
                             // No field is needed, only that the values are
                             // records (which an empty projection of a
@@ -915,9 +915,13 @@ impl FrameLoader {
     }
 
     /// Whether `vec`, the values of `s` projected with `projection`, may
-    /// not be of their type for a guarded projection, which projects each
-    /// member of a union for its own type: the type isn't the type of `s`.
-    fn guard_changed(&self, projection: &Projection, s: &Shadow, vec: &Any) -> Result<bool> {
+    /// not be of the type of `s`, so a name for that type doesn't apply:
+    /// a projection of fields changes a record's type, and a guarded one
+    /// projects each member of a union for its own type.
+    fn type_changed(&self, projection: &Projection, s: &Shadow, vec: &Any) -> Result<bool> {
+        if !projection.nodes().is_empty() && !projection.has_types() && !projection.has_asserts() {
+            return Ok(true);
+        }
         if projection.guard().is_none() {
             return Ok(false);
         }
@@ -1279,11 +1283,7 @@ impl FrameLoader {
             }
             Shadow::Named { name, values, .. } => {
                 let vec = self.project(values, projection)?;
-                if self.guard_changed(projection, values, &vec)?
-                    || (!projection.nodes().is_empty()
-                        && !projection.has_types()
-                        && !projection.has_asserts())
-                {
+                if self.type_changed(projection, values, &vec)? {
                     // The projection may change the underlying type, so the
                     // name doesn't apply.  Don't bind the name to the
                     // projected type since that would conflict with its
@@ -1299,11 +1299,7 @@ impl FrameLoader {
             }
             Shadow::Ref { table, values, .. } => {
                 let vec = self.project(values, projection)?;
-                if self.guard_changed(projection, values, &vec)?
-                    || (!projection.nodes().is_empty()
-                        && !projection.has_types()
-                        && !projection.has_asserts())
-                {
+                if self.type_changed(projection, values, &vec)? {
                     // As for a named type, the projection may change the
                     // key type.
                     return Ok(vec);
@@ -1475,7 +1471,15 @@ impl FrameLoader {
         };
         check_tags(&tags, node.length, &lens)?;
         if types.iter().any(|t| matches!(t, Type::Union(_))) {
-            return Err(loader_error("union member is a union"));
+            // A projection made a member a union (e.g., a named union of
+            // int64 and string, whose name a projection of fields drops),
+            // whose members become the union's.  (Go fails: see
+            // DIVERGENCES.md.)
+            let d = flatten_unions(&Arc::new(Dynamic::new(unwrap_or_clone(tags), vecs)));
+            return Ok(match merge_same_types(&Any::Dynamic(d)) {
+                Any::Dynamic(d) => Union::from_dynamic(&self.sctx, d).into(),
+                vec => vec,
+            });
         }
         if has_duplicates(&types) {
             // The projection made some member types the same (e.g., records
@@ -1714,30 +1718,47 @@ fn has_super(typ: &Type) -> bool {
     })
 }
 
-/// Returns `p` without the nodes of the fields on `paths` that the records
-/// of `s` don't have, which a projection of them would give as missing
-/// fields.  A rename of a field to one of the paths (see
-/// [`Projection::resolve_guard`]) would take such a field for one that's
-/// there.  (A node whose projection becomes empty then loads all of its
-/// field, which is more than is needed.)
-fn prune_absent(p: &Projection, s: &Shadow, paths: &[Vec<String>]) -> Projection {
+/// Returns `p` without the nodes of the fields that the records of `s`
+/// don't have, which a projection of them would give as missing fields:
+/// a rename from such a field, or of a field to one of the guard's paths
+/// (see [`Projection::resolve_guard`]), would take it for one that's
+/// there, and a later rename to the same field would collide with it.
+/// (A node whose projection becomes empty then loads all of its field,
+/// which is more than is needed.)
+fn prune_absent(p: &Projection, s: &Shadow) -> Projection {
     crate::stack::grow(|| {
+        if p.guard().is_some() {
+            // A guard below (e.g., a put's into a field) is pruned when
+            // its values are projected.
+            return p.clone();
+        }
         let (names, fields) = match s {
             Shadow::Record { names, fields, .. } => (names, fields),
-            Shadow::Named { values, .. } => return prune_absent(p, values, paths),
+            Shadow::Named { values, .. }
+            | Shadow::Ref { values, .. }
+            | Shadow::Option { values, .. } => return prune_absent(p, values),
+            // Each member's values are projected with the one projection,
+            // so a node stays if it does for any member that a projection
+            // of fields applies to (the others are loaded whole).
+            Shadow::Union { values, .. } | Shadow::Dynamic { values, .. } => {
+                let pruned: Vec<Projection> = values
+                    .iter()
+                    .filter(|v| !loaded_whole(v))
+                    .map(|v| prune_absent(p, v))
+                    .collect();
+                if pruned.is_empty() {
+                    return p.clone();
+                }
+                return merge_pruned(p, &pruned);
+            }
             _ => return p.clone(),
         };
-        if paths.is_empty() || p.nodes().is_empty() {
+        if p.nodes().is_empty() {
             return p.clone();
         }
         let mut nodes = Vec::with_capacity(p.len());
         for n in p.nodes() {
-            let tails: Vec<Vec<String>> = paths
-                .iter()
-                .filter(|path| !n.types && !n.assert && path.first() == Some(&n.name))
-                .map(|path| path[1..].to_vec())
-                .collect();
-            if tails.is_empty() {
+            if n.types || n.assert {
                 nodes.push(n.clone());
                 continue;
             }
@@ -1746,9 +1767,57 @@ fn prune_absent(p: &Projection, s: &Shadow, paths: &[Vec<String>]) -> Projection
                 continue;
             };
             let mut n = n.clone();
-            if tails.iter().all(|t| !t.is_empty()) {
-                n.proj = prune_absent(&n.proj, &fields[k], &tails);
+            n.proj = prune_absent(&n.proj, &fields[k]);
+            nodes.push(n);
+        }
+        Projection::of(nodes)
+    })
+}
+
+/// True if a projection of fields loads all of the values of `s` (they
+/// have no fields it could make up).
+fn loaded_whole(s: &Shadow) -> bool {
+    // Records, and what may hold them, may have fields; a constant or
+    // dictionary is left as it is (its projection isn't pruned).
+    !matches!(
+        s,
+        Shadow::Record { .. }
+            | Shadow::Named { .. }
+            | Shadow::Ref { .. }
+            | Shadow::Option { .. }
+            | Shadow::Union { .. }
+            | Shadow::Dynamic { .. }
+            | Shadow::Super { .. }
+            | Shadow::Const { .. }
+            | Shadow::Dict { .. }
+    )
+}
+
+/// The nodes of `p` (with their projections merged likewise) that are in
+/// any of `pruned`, each `p` pruned by [`prune_absent`] for a member of a
+/// union.
+fn merge_pruned(p: &Projection, pruned: &[Projection]) -> Projection {
+    crate::stack::grow(|| {
+        if p.guard().is_some() {
+            return p.clone();
+        }
+        if p.nodes().is_empty() {
+            return p.clone();
+        }
+        let mut nodes = Vec::with_capacity(p.len());
+        for n in p.nodes() {
+            let same = |m: &&ProjectionNode| {
+                m.name == n.name && m.types == n.types && m.assert == n.assert
+            };
+            let kept: Vec<Projection> = pruned
+                .iter()
+                .filter_map(|q| q.nodes().iter().find(same).map(|m| m.proj.clone()))
+                .collect();
+            if kept.is_empty() {
+                continue;
             }
+            let mut n = n.clone();
+            n.proj = merge_pruned(&n.proj, &kept);
             nodes.push(n);
         }
         Projection::of(nodes)

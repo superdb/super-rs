@@ -64,18 +64,31 @@ struct DemandAnalyzer {
     /// only for their types by other operators upstream of it or on other
     /// paths.
     materializing: bool,
+    /// True if the values out of the op being analyzed aren't read, only
+    /// counted (e.g., `values a | count()`), and `next_unread` if that's
+    /// so for its input too.  Put and rename need no guard then, since
+    /// the values their errors wrap aren't read.  (Rust only: the demand
+    /// itself, and so the scan's projection and `-C`, are Go's.)
+    output_unread: bool,
+    next_unread: bool,
 }
 
 impl DemandAnalyzer {
     fn demand_for_seq(&mut self, seq: &[Op], mut downstreams: Vec<Demand>) -> Vec<Demand> {
+        // A sequence analyzed within an op (e.g., a subquery's) starts
+        // with its output read, and leaves the op's flags as they were.
+        let save = (self.output_unread, self.next_unread);
+        self.next_unread = false;
         for op in seq.iter().rev() {
             downstreams = self.demand_for_op(op, downstreams);
         }
+        (self.output_unread, self.next_unread) = save;
         downstreams
     }
 
     fn demand_for_op(&mut self, op: &Op, downstreams: Vec<Demand>) -> Vec<Demand> {
         grow(|| {
+            self.output_unread = std::mem::take(&mut self.next_unread);
             let mut out = self.demand_for_op_input(op, downstreams);
             match op {
                 // The input values don't flow through these operators.
@@ -206,8 +219,12 @@ impl DemandAnalyzer {
             // of their output is needed (e.g., for count()), neither is
             // any of the values their errors would wrap: they need no
             // guard.
-            Op::PutOp(o) if dm::is_none(&downstream) => self.demand_for_put(&o.args, downstream),
-            Op::RenameOp(o) if dm::is_none(&downstream) => {
+            Op::PutOp(o) if self.output_unread || dm::is_none(&downstream) => {
+                self.next_unread = true;
+                self.demand_for_put(&o.args, downstream)
+            }
+            Op::RenameOp(o) if self.output_unread || dm::is_none(&downstream) => {
+                self.next_unread = true;
                 self.demand_for_assignments(&o.args, downstream)
             }
             Op::PutOp(o) => {
@@ -260,6 +277,13 @@ impl DemandAnalyzer {
             Op::UniqOp(_) => dm::all(),
             Op::UnnestOp(o) => self.demand_for_expr(o.expr.as_ref()),
             Op::ValuesOp(o) => {
+                // Paths of this give a value each for each value, so when
+                // their values aren't read, neither are their inputs.
+                if (self.output_unread || dm::is_none(&downstream))
+                    && o.exprs.iter().all(|e| matches!(e, Expr::ThisExpr(_)))
+                {
+                    self.next_unread = true;
+                }
                 let mut d = dm::none();
                 for e in &o.exprs {
                     d = dm::union2(d, self.demand_for_expr(Some(e)));
@@ -467,11 +491,17 @@ impl DemandAnalyzer {
     /// `demandForAssignments`, which lets a later LHS delete an earlier
     /// RHS's demand; see DIVERGENCES.md).  An RHS that's a record
     /// expression is put into the field (merged with it, as Go's runtime
-    /// does), so the field's demand is kept.
+    /// does), so all of the field is needed: its fields are the output's,
+    /// and a map's keys are data even when only its type is read.
     fn demand_for_put(&mut self, assignments: &[Assignment], downstream: Demand) -> Demand {
         let mut d = downstream;
         for a in assignments {
             if matches!(a.rhs, Some(Expr::RecordExpr(_))) {
+                if let Some(Expr::ThisExpr(this)) = &a.lhs {
+                    d = dm::union2(d, chain_demand(&this.chain, dm::all()));
+                } else {
+                    d = dm::union2(d, self.demand_for_expr(a.lhs.as_ref()));
+                }
                 continue;
             }
             let lhs = self.demand_for_expr(a.lhs.as_ref());

@@ -337,6 +337,12 @@ fn no_guard_when_nothing_is_read() {
         "{whole} vs {want}"
     );
     assert_eq!(loaded("rename a:=t | count()"), want);
+    // A value of a path isn't read either, only counted.
+    assert_eq!(loaded("rename a:=t | values a | count()"), want);
+    assert_eq!(
+        loaded("put t:=1 | values a, t | count()"),
+        loaded("values a | count()")
+    );
     assert_eq!(loaded("put a:=t | count()"), want);
 }
 
@@ -359,6 +365,80 @@ fn put_into_a_union_member_flattens() {
         assert!(ok, "{q}: {out}");
         assert_eq!(out, "3\n", "{q}");
     }
+}
+
+/// A field a rename renames from that isn't there isn't loaded (as a
+/// made-up missing field, which a later rename to the same field would
+/// collide with), under a put's guard into the record too, and in each
+/// member of a union.
+#[test]
+fn absent_fields_are_not_made_up() {
+    check_input(
+        "{x:{}}\n{x:{a:1}}\n",
+        MIXED,
+        &[
+            "rename x.b:=x.t, x.b:=x.a | put x.c:=1 | values y",
+            "rename x.b:=x.t, x.b:=x.a | put x.c:=1 | values x",
+        ],
+    );
+    check_input(
+        "{t:{a:1}::(missing|{a:int64})}\n{t:{q:1}::(missing|{a:int64}|{q:int64})}\n",
+        MIXED,
+        &[
+            "rename t.y:=t.b, t.y:=t.a | values x",
+            "rename t.y:=t.b, t.y:=t.a | values t",
+        ],
+    );
+    // A field a rename renames from (`x.b`) that a member of a fused
+    // union (a named record beside an ip) doesn't have.
+    let fused: &[(&str, &[&str])] = &[("fused.bsup", &["-f", "bsup", "-c", "fuse"])];
+    check_input(
+        "type N4={x:{y:int64}}\n{x:{x:{y:6}}::N4,a:1}\n{x:10.0.0.2}\n",
+        fused,
+        &[
+            "rename x.k:=x.y, x.k:=x.b | values a",
+            "rename x.k:=x.y, x.k:=x.b | count() by a | sort this",
+        ],
+    );
+}
+
+/// A put of a record into a map field puts its fields as keys, so the
+/// map's data is needed even when only its type is read.
+#[test]
+fn put_of_a_record_into_a_map_needs_its_keys() {
+    check_input(
+        "{a:map{\"x\":1}}\n{a:{x:1}}\n",
+        MIXED,
+        &[
+            "put a:={k:1} | values typeof(a)",
+            "put a:={k:1} | count() by typeof(this) | sort this",
+        ],
+    );
+}
+
+/// A projection of a named union's member makes it a union (its name
+/// doesn't apply to the projection), which the union of a fused field
+/// flattens (Go fails: "union member is a union").
+#[test]
+fn projected_named_union_member() {
+    let files: &[(&str, &[&str])] = &[("fused.bsup", &["-f", "bsup", "-c", "fuse"])];
+    check_input(
+        "type N2=int64|string\n{a:8::N2,t:1}\n{x:1}\n",
+        files,
+        &["cut a.t", "where a.t==1 | count()", "sort a.t | values x"],
+    );
+}
+
+/// A list column is under wrapper groups (`y.list.element`), so a path
+/// through it matches no leaf: all of its field is read.
+#[test]
+fn parquet_path_through_a_list() {
+    let files: &[(&str, &[&str])] = &[("in.parquet", &["-f", "parquet"])];
+    check_input(
+        "{x:1,y:[1,2]}\n",
+        files,
+        &["put k:=x | values y.t", "values {t:y.t, x}"],
+    );
 }
 
 /// Parquet holds records of one type, so the guard for values that aren't
