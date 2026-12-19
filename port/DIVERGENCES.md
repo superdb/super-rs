@@ -4996,7 +4996,12 @@ differences.
     Go's none is a zero of its first member, read as 0 by Rust (Go's
     reader panics on the file: see "a union child that's a union").
     Rust writes either none as a value of the outer union's Null child,
-    read as null.  A union with an option member and no Null child
+    read as null.  An option of a union outside a union
+    (`{b?:1::(int64|string)}`, `{b?:none::(int64|string)}`, alone or in
+    a list) is a union with a Null child added if it has none, and its
+    none is a value there, read as null (`int64|string|null`); Go writes
+    a zero of the union's first child (0, `""`, 1970-01-01), and Go's
+    reader panics on Rust's file ("a nullable or nested union").  A union with an option member and no Null child
     (none of null, missing or none among its members, as
     `bool|option(string)` or `timestamp|option(timestamp|null)`) gets
     one: its schema has a Null child Go's doesn't, so it reads back with
@@ -5441,20 +5446,27 @@ Go: `panic: interface conversion: vector.Any is *vector.Dynamic, not
 *vector.Union`.  Rust's `merge_same_types_in_dynamic` returns the one
 vector, and the output matches fusing the same values read from SUP.
 
-## Arrow writer: a map key of a nullable union (Go panics)
+## Arrow writer: a map key that can be null (Go panics or writes it)
 
-Arrow map keys can't be null, and Go's writer makes a dense union the
-key's type but builds the key as the union's member, with nulls:
+Arrow map keys can't be null.  For a key type that can hold one (null,
+an option, or a union with such a member), Go's writer panics or writes
+a file arrow-rs can't read:
 
-    echo '{a:map{1:1,null:2}}' | super -f arrows -
+    echo '{a:map{1:1,null:2}}' | super -f arrows -        # Go: slice bounds out of range [3:1]
+    echo '{a:map{null:2}}' | super -f arrows -            # Go: map array keys array should have no nulls
+    echo '{a:map{2:1,null:2,"a":3}}' | super -f arrows -  # Go writes a union key with a Null child
 
-Go: `panic: runtime error: slice bounds out of range [3:1]`.  Rust's
-Arrow writer fails with `arrowio: unsupported type: map key int64|null
-(an Arrow map key can't be null)`.  For Parquet both give Go's error,
-`parquetio: unsupported type: not implemented: support for
-DENSE_UNION`.
+Go reads its file of the last back, but arrow-rs's reader rejects it
+(`unmasked nulls for non-nullable StructArray field key`; a map's key
+field can't be made nullable to read it), so Rust can't read Go's file.
+Rust's Arrow writer fails on all of them with `arrowio: unsupported
+type: map key <type> (an Arrow map key can't be null)`.  For Parquet
+both give Go's errors (`not implemented: support for DENSE_UNION`, or
+`nulltype arrow field must be nullable` for a key of type null).
 
-- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`build_field`).
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`build_field`,
+  `can_be_null`), `crates/superdb-sio/src/parquetio/writer.rs`
+  (`check_field`).
 
 ## Arrow reader: union children of one type (Go bug, fixed in Rust)
 

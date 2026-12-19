@@ -732,7 +732,75 @@ fn fused_arrows_round_trip() {
             "{x:2025-01-01T00:00:00Z::(timestamp|option(timestamp|null))}\n{x:some(null::(timestamp|null))::(timestamp|option(timestamp|null))}\n{x:none::(timestamp|null)::(timestamp|option(timestamp|null))}\n",
             "{x:2025-01-01T00:00:00Z::(timestamp|null)}\n{x:null::(timestamp|null)}\n{x:null::(timestamp|null)}\n",
         ),
+        // An option of a union: its none is a value of the union's Null
+        // child, added if it has none (Go writes a zero of its first
+        // child, as Rust did: 0, "" or 1970-01-01).
+        (
+            "option of a union",
+            "{b?:1::(int64|string)}\n{b?:none::(int64|string)}\n",
+            "{b:1::(int64|string|null)}\n{b:null::(int64|string|null)}\n",
+        ),
+        (
+            "option of a union with null",
+            "{b?:1::(int64|string|null)}\n{b?:none::(int64|string|null)}\n{b?:null::(int64|string|null)}\n",
+            "{b:1::(int64|string|null)}\n{b:null::(int64|string|null)}\n{b:null::(int64|string|null)}\n",
+        ),
+        (
+            "option of a union of timestamp",
+            "{b?:\"s\"::(timestamp|string)}\n{b?:none::(timestamp|string)}\n",
+            "{b:\"s\"::(timestamp|string|null)}\n{b:null::(timestamp|string|null)}\n",
+        ),
     ];
+    let wide = |n: usize, opt: &str| {
+        let u: Vec<String> = (0..n).map(|i| format!("{{f{i}:int64}}")).collect();
+        let u = u.join("|");
+        format!(
+            "{{x{opt}:{{f0:1}}::({u})}}\n{{x{opt}:{{f{}:2}}::({u})}}\n",
+            n - 1
+        )
+    };
+    // A union of 128 Arrow children (the most type IDs), and an option of
+    // a union of 127, which gets a 128th, its Null child.
+    let wide_cases = [
+        ("union of 128 children".to_string(), wide(128, ""), 2),
+        ("option of a union of 127".to_string(), wide(127, "?"), 2),
+    ];
+    for (name, input, n) in &wide_cases {
+        let w = run(&rust, &["-f", "arrows", "-"], input.as_bytes());
+        let r = run(
+            &rust,
+            &["-s", "-i", "arrows", "-c", "count()", "-"],
+            &w.stdout,
+        );
+        if !w.ok || !r.ok || String::from_utf8_lossy(&r.stdout) != format!("{n}\n") {
+            failures.push(format!("{name}: {}{}", w.stderr, r.stderr));
+        }
+    }
+    // One more is an error.
+    let w = run(&rust, &["-f", "arrows", "-"], wide(129, "").as_bytes());
+    if w.ok
+        || !w
+            .stderr
+            .contains("arrowio: unsupported type: union with more than 128 Arrow types")
+    {
+        failures.push(format!("union of 129 children: {}", w.stderr));
+    }
+    // An option of a union in a list.
+    let w = run(
+        &rust,
+        &["-f", "arrows", "-c", "values {a:[b]}", "-"],
+        b"{b?:1::(int64|string)}\n{b?:none::(int64|string)}\n",
+    );
+    let r = run(&rust, &["-s", "-i", "arrows", "-"], &w.stdout);
+    let want = "{a:[1]::[int64|string|null]}\n{a:[null]::[int64|string|null]}\n";
+    if !w.ok || !r.ok || String::from_utf8_lossy(&r.stdout) != want {
+        failures.push(format!(
+            "option of a union in a list: {}{}got:\n{}",
+            w.stderr,
+            r.stderr,
+            String::from_utf8_lossy(&r.stdout)
+        ));
+    }
     for (name, input, want) in plain {
         let w = run(&rust, &["-f", "arrows", "-"], input.as_bytes());
         let r = run(&rust, &["-s", "-i", "arrows", "-"], &w.stdout);
@@ -744,18 +812,42 @@ fn fused_arrows_round_trip() {
             ));
         }
     }
-    // A map key of a nullable union is an error, not a panic, for Arrow
-    // and Parquet (Arrow map keys can't be null; Go panics).
-    for f in ["arrows", "parquet"] {
-        let w = run(&rust, &["-f", f, "-"], b"{a:map{1:1,null:2}}\n");
-        let want = if f == "arrows" {
-            "arrowio: unsupported type: map key int64|null (an Arrow map key can't be null)"
-        } else {
-            // Go's error.
-            "parquetio: unsupported type: not implemented: support for DENSE_UNION"
-        };
-        if w.ok || !w.stderr.contains(want) || w.stderr.contains("panic") {
-            failures.push(format!("nullable map key, {f}: {}", w.stderr));
+    // A map key that can be null is an error, not a panic or a file
+    // arrow-rs can't read, for Arrow and Parquet (Arrow map keys can't be
+    // null; Go panics or writes it).  Parquet's errors are Go's.
+    let keys = [
+        (
+            "{a:map{1:1,null:2}}\n",
+            "map key int64|null",
+            "not implemented: support for DENSE_UNION",
+        ),
+        (
+            "{a:map{null:2}}\n",
+            "map key null",
+            "nulltype arrow field must be nullable",
+        ),
+        (
+            "{a:[1,map{null:2}]}\n",
+            "map key null",
+            "not implemented: support for DENSE_UNION",
+        ),
+        (
+            "{a:map{2:1,null:2,\"a\":3}}\n",
+            "map key int64|string|null",
+            "not implemented: support for DENSE_UNION",
+        ),
+    ];
+    for (input, arrows, parquet) in keys {
+        for f in ["arrows", "parquet"] {
+            let w = run(&rust, &["-f", f, "-c", "fuse", "-"], input.as_bytes());
+            let want = if f == "arrows" {
+                format!("arrowio: unsupported type: {arrows} (an Arrow map key can't be null)")
+            } else {
+                format!("parquetio: unsupported type: {parquet}")
+            };
+            if w.ok || !w.stderr.contains(&want) || w.stderr.contains("panic") {
+                failures.push(format!("nullable map key {input}, {f}: {}", w.stderr));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

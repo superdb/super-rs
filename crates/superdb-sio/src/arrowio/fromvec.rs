@@ -67,6 +67,15 @@ pub(crate) fn nullable_union(typ: &Type) -> Option<usize> {
     which
 }
 
+/// Whether a value of `t` can be written as a null: a null type, an
+/// option, or a union with such a member.
+fn can_be_null(t: &Type) -> bool {
+    let t = t.under();
+    is_nullish(t)
+        || t.is_option_type()
+        || matches!(view(t), TypeView::Union(ms) if ms.iter().any(can_be_null))
+}
+
 /// Whether values of `a` and `b` make the same Arrow field.
 fn same_arrow_type(a: &Type, b: &Type) -> bool {
     a == b
@@ -105,7 +114,16 @@ pub(crate) fn arrow_field(name: &str, typ: &Type) -> Result<Field, Unsupported> 
         // pqarrow requires that a null field be nullable.
         nullable = is_nullish(typ) || opt;
     }
-    let dt = arrow_data_type(typ)?;
+    let mut dt = arrow_data_type(typ)?;
+    if opt && let DataType::Union(fs, mode) = &dt {
+        // An option's none is a null, which a dense union holds only as a
+        // value of a Null child (Go writes a zero of its first child).
+        let mut fields: Vec<Field> = fs.iter().map(|(_, f)| f.as_ref().clone()).collect();
+        if !fields.iter().any(|f| *f.data_type() == DataType::Null) {
+            fields.push(Field::new("", DataType::Null, true));
+            dt = DataType::Union(union_fields(fields)?, *mode);
+        }
+    }
     let mut f = Field::new(name, dt, nullable);
     if *typ.under() == Type::UUID {
         f = f.with_extension_type(arrow_schema::extension::Uuid);
@@ -243,11 +261,7 @@ pub(crate) fn arrow_data_type(typ: &Type) -> Result<DataType, Unsupported> {
                 return Err(Unsupported(format!("union with more than {} fields", 255)));
             }
             let (fields, _) = union_layout(types)?;
-            let ids: Vec<i8> = (0..fields.len() as i8).collect();
-            DataType::Union(
-                UnionFields::try_new(ids, fields).expect("union fields"),
-                arrow_schema::UnionMode::Dense,
-            )
+            DataType::Union(union_fields(fields)?, arrow_schema::UnionMode::Dense)
         }
         TypeView::Enum(_) | TypeView::Error(_) => DataType::Utf8,
         _ => return Err(Unsupported(superdb::sup::format_type(typ))),
@@ -277,13 +291,20 @@ fn union_layout(types: &[Type]) -> Result<(Vec<Field>, Vec<usize>), Unsupported>
     {
         fields.push(Field::new("", DataType::Null, true));
     }
+    Ok((fields, mapping))
+}
+
+/// The fields of a union of children `fields`, whose type IDs are their
+/// indexes: an error past 128, the most type IDs an Arrow union has.
+fn union_fields(fields: Vec<Field>) -> Result<UnionFields, Unsupported> {
     if fields.len() > 128 {
         return Err(Unsupported(format!(
             "union with more than {} Arrow types",
             128
         )));
     }
-    Ok((fields, mapping))
+    let ids = (0..fields.len()).map(|i| i as i8);
+    UnionFields::try_new(ids, fields).map_err(|e| Unsupported(e.to_string()))
 }
 
 /// Go's `isRecursive`: whether a named type refers to itself.
@@ -344,7 +365,7 @@ pub(crate) fn build_field(f: &Field, typ: &Type, vec: &Any) -> Result<ArrayRef, 
     }
     let len = vec.len() as usize;
     if *typ == Type::MISSING || *typ == Type::NONE {
-        return Ok(new_null_array(f.data_type(), len));
+        return null_array(f.data_type(), len);
     }
     if let TypeView::Option(inner) = view(typ.under()) {
         let o = match vector::under(vec) {
@@ -352,7 +373,7 @@ pub(crate) fn build_field(f: &Field, typ: &Type, vec: &Any) -> Result<ArrayRef, 
             v => panic!("option vector: {}", vector::format(v)),
         };
         return o.apply(|tags, some, _none| match some {
-            None => Ok(new_null_array(f.data_type(), len)),
+            None => null_array(f.data_type(), len),
             Some(some) if tags.is_empty() => build_field(f, inner, some),
             Some(some) => {
                 let arr = build_field(f, inner, some)?;
@@ -388,7 +409,7 @@ pub(crate) fn build_field(f: &Field, typ: &Type, vec: &Any) -> Result<ArrayRef, 
             .map(|(k, _)| k)
             .collect();
         if ks.is_empty() {
-            return Ok(new_null_array(f.data_type(), len));
+            return null_array(f.data_type(), len);
         }
         let arrays = ks
             .iter()
@@ -409,6 +430,12 @@ pub(crate) fn build_field(f: &Field, typ: &Type, vec: &Any) -> Result<ArrayRef, 
         return gather(f.data_type(), &refs, &picks);
     }
     build_value(f, typ, vector::under(vec))
+}
+
+/// `len` nulls of type `dt`, made as [`gather`] makes them (a union's in
+/// its Null child).
+fn null_array(dt: &DataType, len: usize) -> Result<ArrayRef, Error> {
+    gather(dt, &[], &vec![None; len])
 }
 
 /// [`build_field`] for a value that isn't null.
@@ -695,10 +722,11 @@ fn build_value(f: &Field, typ: &Type, vec: &Any) -> Result<ArrayRef, Error> {
             let D::Struct(ef) = entries.data_type() else {
                 panic!("map entries")
             };
-            // A key of a nullable union (`map{1:1,null:2}`) would be
-            // written as its member, with nulls, which a key can't hold,
-            // so it's an error.  (Go panics: port/DIVERGENCES.md.)
-            if nullable_union(kt).is_some() {
+            // A key that can be null (`map{null:2}`, `map{1:1,null:2}`,
+            // `map{2:1,null:2,"a":3}`) is an error: an Arrow map's keys
+            // can't be null, and arrow-rs's reader rejects the file.  (Go
+            // panics or writes it: port/DIVERGENCES.md.)
+            if can_be_null(kt) {
                 return Err(Error::new(format!(
                     "unsupported type: map key {} (an Arrow map key can't be null)",
                     superdb::sup::format_type(kt)

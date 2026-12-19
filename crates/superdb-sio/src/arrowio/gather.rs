@@ -31,7 +31,9 @@ pub(crate) type Pick = Option<(usize, usize)>;
 /// `dt`).  A null is made as arrow-go's `AppendNull` makes one: a null
 /// struct has nulls in its fields, a null list is empty, a null
 /// fixed-size list has nulls for its values, and a null dense union
-/// value is a null of its first child.  It fails, as arrow-rs's `concat`
+/// value is a value of its Null child, if it has one (Rust's writer gives
+/// a union that can hold a null one: port/DIVERGENCES.md), or else a
+/// null of its first child.  It fails, as arrow-rs's `concat`
 /// does, if a list's or union's offsets would overflow.
 pub(crate) fn gather(
     dt: &DataType,
@@ -45,7 +47,9 @@ pub(crate) fn gather(
     if picks.is_empty() {
         return Ok(new_empty_array(dt));
     }
-    if sources.is_empty() {
+    // Nulls of a type with a union in it are made below (see the union
+    // case).
+    if sources.is_empty() && !needs_gather(dt) {
         return Ok(new_null_array(dt, picks.len()));
     }
     let no_nulls = picks.iter().all(Option::is_some);
@@ -166,7 +170,11 @@ pub(crate) fn gather(
         }
         DataType::Union(fields, UnionMode::Dense) => {
             let unions: Vec<&UnionArray> = sources.iter().map(|s| s.as_union()).collect();
-            let first = fields.iter().next().map_or(0, |(id, _)| id);
+            let null_id = fields
+                .iter()
+                .find(|(_, f)| *f.data_type() == DataType::Null)
+                .or_else(|| fields.iter().next())
+                .map_or(0, |(id, _)| id);
             // The index in `fields` of each type ID.
             let mut index = [0usize; 128];
             for (k, (id, _)) in fields.iter().enumerate() {
@@ -181,7 +189,7 @@ pub(crate) fn gather(
                         let id = unions[s].type_id(i);
                         (id, Some((s, unions[s].value_offset(i))))
                     }
-                    None => (first, None),
+                    None => (null_id, None),
                 };
                 let c = &mut child_picks[index[id as usize]];
                 type_ids.push(id);
