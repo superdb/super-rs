@@ -166,12 +166,13 @@ impl Sources {
                 Buffer::read_from(std::io::stdin().lock()).map_err(|e| e.to_string())
             }
             Uri::File(file) => Buffer::read_from(open_file(file)?).map_err(|e| e.to_string()),
+            // Go's Source.buffer returns the engine's errors as they are.
             Uri::Remote(_) => {
                 use superdb_db::storage::Engine;
                 let r = superdb_db::storage::new_remote_engine()
                     .get(uri)
-                    .map_err(|e| format!("{path}: {e}"))?;
-                Buffer::read_from(r).map_err(|e| format!("{path}: {e}"))
+                    .map_err(|e| e.to_string())?;
+                Buffer::read_from(r).map_err(|e| e.to_string())
             }
         };
         buffers.insert(path.to_string(), b?);
