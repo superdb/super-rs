@@ -22,6 +22,9 @@
 //! harness can model (error line numbers, values discarded with an error),
 //! it computes Go's output from Rust's and expects exactly that.
 
+// xtask (the ztest reader) is Unix-only; see Cargo.toml.
+#![cfg(unix)]
+
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -55,7 +58,9 @@ fn env(test: &str) -> Option<Env> {
     };
     let src = std::env::var_os("SUPER_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("repo/super-pin")
+        });
     assert!(
         src.join("sio/jsonio").is_dir(),
         "SUPER_SRC: {} is not a super source tree",

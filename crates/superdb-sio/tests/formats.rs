@@ -50,7 +50,9 @@ fn env(test: &str) -> Option<Env> {
     };
     let src = std::env::var_os("SUPER_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("repo/super-pin")
+        });
     assert!(
         src.join("sio/zeekio").is_dir(),
         "SUPER_SRC: {} is not a super source tree",
@@ -1223,7 +1225,15 @@ fn readers_match_go() {
     tally.finish("readers_match_go");
 }
 
+/// No ztest inputs on Windows, where xtask (the ztest reader) isn't built
+/// (see Cargo.toml).
+#[cfg(not(unix))]
+fn ztest_inputs(_src: &Path) -> Vec<ReadCase> {
+    Vec::new()
+}
+
 /// Every ztest input (with the format of its test's `-i` flag, if any).
+#[cfg(unix)]
 fn ztest_inputs(src: &Path) -> Vec<ReadCase> {
     let mut out = Vec::new();
     for rel in xtask::runner::find_ztest_files(src).unwrap() {
@@ -1368,7 +1378,9 @@ fn reads_dont_depend_on_read_sizes() {
     }
     let src = std::env::var_os("SUPER_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("repo/super-pin")
+        });
     if src.join("sio/zeekio").is_dir() {
         cases.extend(ztest_inputs(&src));
     }

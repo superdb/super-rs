@@ -330,6 +330,8 @@ mod tests {
     }
 
     #[test]
+    // Unix paths (/j/HEAD is c:\\j\\HEAD on Windows).
+    #[cfg(unix)]
     fn fails_on_request() {
         let m = MockEngine::new();
         m.fail_when(|op, uri| {

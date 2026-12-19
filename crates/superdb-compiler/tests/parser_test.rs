@@ -16,7 +16,9 @@ use superdb_compiler::{ast, parser};
 fn super_src(test: &str) -> Option<PathBuf> {
     let src = std::env::var_os("SUPER_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("repo/super-pin")
+        });
     if !src.join("compiler/parser").is_dir() {
         let _ = writeln!(
             std::io::stderr(),

@@ -76,6 +76,7 @@ fn errors_match_go() {
     std::fs::create_dir(&dir).unwrap();
     let unreadable = t.join("unreadable");
     std::fs::write(&unreadable, "{a:1}\n").unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut paths = vec![t.join("missing.sup"), dir];
     #[cfg(unix)]
     {

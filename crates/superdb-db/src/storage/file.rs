@@ -588,10 +588,13 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
     };
     let (from, to) = (cstr(from)?, cstr(to)?);
+    // The system call rather than libc's renameat2, which musl (the static
+    // release builds' C library) gained only in 1.2.6.
     // SAFETY: both are NUL-terminated paths that outlive the call.
     #[cfg(target_os = "linux")]
     let r = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
@@ -727,6 +730,8 @@ mod tests {
         fs.put_if_not_exists(&u, b"first").unwrap();
         let e = fs.put_if_not_exists(&u, b"second").unwrap_err();
         assert!(e.is_exists());
+        // Unix's error text (Go's on Windows is the system's).
+        #[cfg(unix)]
         assert_eq!(e.to_string(), format!("open {}: file exists", p.display()));
         assert_eq!(get(&fs, &u).unwrap(), b"first");
     }
@@ -851,6 +856,8 @@ mod tests {
     }
 
     #[test]
+    // Unix's error texts (Go's on Windows are the system's).
+    #[cfg(unix)]
     fn errors_as_go() {
         let tmp = tempfile::tempdir().unwrap();
         let fs = FileSystem::new();
@@ -891,6 +898,8 @@ mod tests {
     }
 
     #[test]
+    // Unix's error texts (Go's on Windows are the system's).
+    #[cfg(unix)]
     fn deletes_as_go() {
         let tmp = tempfile::tempdir().unwrap();
         let fs = FileSystem::new();

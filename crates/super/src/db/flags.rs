@@ -148,8 +148,38 @@ fn username() -> String {
     s
 }
 
+/// The current user's login name as Go's `user.Current` gives it on
+/// Windows, `DOMAIN\user`.
+#[cfg(windows)]
+fn login_name() -> Option<String> {
+    let user = std::env::var("USERNAME").ok().filter(|s| !s.is_empty())?;
+    Some(match std::env::var("USERDOMAIN") {
+        Ok(d) if !d.is_empty() => format!("{d}\\{user}"),
+        _ => user,
+    })
+}
+
+/// The host name (Go's `os.Hostname`, the DNS host name on Windows).
+#[cfg(windows)]
+fn host_name() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    let mut buf = [0u16; 256];
+    let mut n = buf.len() as u32;
+    // SAFETY: GetComputerNameExW writes at most n UTF-16 units into buf
+    // and sets n to the number written.
+    let ok =
+        unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut n) };
+    if ok == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n as usize]))
+}
+
 /// The current user's login name, else their full name (Go's
 /// `user.Current`'s `Username`, then `Name`).
+#[cfg(unix)]
 fn login_name() -> Option<String> {
     // SAFETY: getpwuid_r writes into the buffers given, whose sizes are
     // passed, and the strings read are NUL-terminated within buf.
@@ -188,6 +218,7 @@ fn login_name() -> Option<String> {
 }
 
 /// The host name (Go's `os.Hostname`).
+#[cfg(unix)]
 fn host_name() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into buf.

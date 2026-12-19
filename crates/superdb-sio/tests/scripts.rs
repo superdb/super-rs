@@ -24,6 +24,9 @@
 //! `formats.rs` does, and is skipped without `SUPER`.  Run with
 //! `--nocapture` to see the prediction for each test.
 
+// xtask (the ztest reader) is Unix-only; see Cargo.toml.
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -756,7 +759,9 @@ fn script_io_matches_go() {
     };
     let src = std::env::var_os("SUPER_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("repo/super-pin")
+        });
     let mut verdicts: BTreeMap<String, Verdict> = BTreeMap::new();
     let mut mismatches = Vec::new();
     for rel in xtask::runner::find_ztest_files(&src).unwrap() {

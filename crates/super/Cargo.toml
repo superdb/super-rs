@@ -46,6 +46,11 @@ superdb-vector = { path = "../superdb-vector" }
 yaml-rust2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
+# The console (terminal.rs, signals.rs), the memory size (runtimeflags.rs)
+# and the host name (db/flags.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_SystemInformation"] }
+
 [dev-dependencies]
 # Gzipped responses of the HTTP test server (tests/robot_http.rs).
 flate2 = "1"

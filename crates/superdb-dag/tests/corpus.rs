@@ -47,7 +47,7 @@ const MODES: &[(&str, &[&str])] = &[
 fn super_src() -> PathBuf {
     match std::env::var("SUPER_SRC") {
         Ok(s) if !s.is_empty() => PathBuf::from(s),
-        _ => PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"),
+        _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("repo/super-pin"),
     }
 }
 

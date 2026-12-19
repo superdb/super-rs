@@ -897,6 +897,7 @@ impl Sub for Mcp {
         // A write to a closed standard output fails with EPIPE, which ends
         // the server as Go's SIGPIPE does, rather than killing it.
         // SAFETY: setting a signal's disposition to SIG_IGN.
+        #[cfg(unix)]
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }

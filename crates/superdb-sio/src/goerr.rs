@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 /// Go's text for an errno (its `syscall.Errno.Error`), e.g., "no such
 /// file or directory".  On macOS and Linux it comes from Go's own tables
 /// (an errno Go doesn't name is "errno N", as in Go); elsewhere, from the
-/// C library's message with a lowercase first letter.
+/// C library's message with a lowercase first letter, except on Windows,
+/// where Go's text is the system's message (FormatMessage), as Rust's is.
 pub fn errno_text(e: &io::Error) -> String {
     let Some(code) = e.raw_os_error() else {
         // Rust refuses a path with a NUL byte itself, where the system
@@ -37,6 +38,9 @@ pub fn errno_text(e: &io::Error) -> String {
         Some(i) => &s[..i],
         None => &s,
     };
+    if cfg!(windows) {
+        return s.to_string();
+    }
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
@@ -95,7 +99,13 @@ pub fn mkdir_all(path: &Path, perm: u32) -> Result<(), (io::Error, String)> {
         Ok(m) if m.is_dir() => return Ok(()),
         Ok(_) => {
             let e = errno(libc::ENOTDIR);
-            let msg = path_error("mkdir", path, &e);
+            // Go's syscall.ENOTDIR, which on Windows is Go's own errno with
+            // the Unix text (Windows reads the code as another error).
+            let msg = if cfg!(windows) {
+                format!("mkdir {}: not a directory", path.display())
+            } else {
+                path_error("mkdir", path, &e)
+            };
             return Err((e, msg));
         }
         Err(_) => {}
@@ -108,14 +118,18 @@ pub fn mkdir_all(path: &Path, perm: u32) -> Result<(), (io::Error, String)> {
     {
         mkdir_all(parent, perm)?;
     }
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(perm);
-    }
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(perm);
+        b
+    };
     #[cfg(not(unix))]
-    let _ = perm;
+    let builder = {
+        let _ = perm;
+        std::fs::DirBuilder::new()
+    };
     match builder.create(path) {
         Ok(()) => Ok(()),
         // Another process may have made it meanwhile, as Go allows.
@@ -149,6 +163,8 @@ mod tests {
         }
     }
 
+    // Unix's errnos and texts.
+    #[cfg(unix)]
     #[test]
     fn words_as_go() {
         let e = errno(libc::ENOENT);

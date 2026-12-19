@@ -103,7 +103,9 @@ fn setup(test: &str) -> Option<(std::ffi::OsString, Vec<corpus::Query>)> {
     };
     let src = std::env::var_os("SUPER_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("repo/super-pin"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("repo/super-pin")
+        });
     assert!(
         src.join("compiler/parser").is_dir(),
         "SUPER_SRC: {} is not a super source tree",

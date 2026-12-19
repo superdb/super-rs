@@ -24,7 +24,10 @@ use crate::error::{Error, Result};
 /// over the target, or drop it (or [`abort`](FileReplacer::abort) it),
 /// which removes the temporary file and leaves the target as it was.
 pub struct FileReplacer {
-    file: File,
+    /// The temporary file, open until close renames it (on Windows, which
+    /// refuses to rename a file that's open, it's closed first, as Go's
+    /// `Replacer.Close` closes it).
+    file: Option<File>,
     /// The temporary file, until it is renamed over the target.
     tmp: Option<PathBuf>,
     path: PathBuf,
@@ -72,7 +75,7 @@ impl FileReplacer {
     /// A replacement of `path` by the temporary file `tmp`.
     fn from_temp(file: File, tmp: PathBuf, path: &Path) -> FileReplacer {
         FileReplacer {
-            file,
+            file: Some(file),
             tmp: Some(tmp),
             path: path.to_path_buf(),
             write_name: path.to_path_buf(),
@@ -91,11 +94,12 @@ impl FileReplacer {
     #[cfg(unix)]
     pub(crate) fn keep_owner_and_mode(&self, old: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
-        let Ok(new) = self.file.metadata() else {
+        let file = self.file();
+        let Ok(new) = file.metadata() else {
             return false;
         };
         if (new.uid(), new.gid()) != (old.uid(), old.gid())
-            && std::os::unix::fs::fchown(&self.file, Some(old.uid()), Some(old.gid())).is_err()
+            && std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid())).is_err()
         {
             return false;
         }
@@ -104,10 +108,9 @@ impl FileReplacer {
         // (Linux) clears them too; writes then clear them as the kernel
         // clears them for Go's writes, so the file ends with the mode
         // Go's write in place leaves, whatever the system's rules.
-        self.file
-            .set_permissions(permissions(old.mode() & 0o7777))
+        file.set_permissions(permissions(old.mode() & 0o7777))
             .is_ok()
-            && self.file.set_len(0).is_ok()
+            && file.set_len(0).is_ok()
     }
 
     #[cfg(not(unix))]
@@ -120,6 +123,12 @@ impl FileReplacer {
     /// in a sticky directory), where Go's write in place succeeds.
     pub(crate) fn copy_if_rename_denied(&mut self) {
         self.copy_if_denied = true;
+    }
+
+    /// The temporary file, which is open until close.
+    #[cfg(unix)]
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("open temporary file")
     }
 
     /// The path of the file being replaced.
@@ -141,6 +150,8 @@ impl FileReplacer {
             std::fs::set_permissions(&tmp, permissions(perm))
                 .map_err(|e| Error::other(goerr::path_error("chmod", &tmp, &e)))?;
         }
+        #[cfg(windows)]
+        drop(self.file.take());
         match std::fs::rename(&tmp, &self.path) {
             Ok(()) => {}
             Err(e)
@@ -179,8 +190,9 @@ impl FileReplacer {
             })?;
         let path = &self.path;
         let werr = |e: io::Error| Error::other(goerr::path_error("write", path, &e));
-        self.file.seek(io::SeekFrom::Start(0)).map_err(werr)?;
-        io::copy(&mut self.file, &mut target).map_err(werr)?;
+        let file = self.file.as_mut().expect("open temporary file");
+        file.seek(io::SeekFrom::Start(0)).map_err(werr)?;
+        io::copy(file, &mut target).map_err(werr)?;
         Ok(())
     }
 
@@ -199,7 +211,8 @@ impl Drop for FileReplacer {
 
 impl Write for FileReplacer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf).map_err(|e| {
+        let file = self.file.as_mut().expect("open temporary file");
+        file.write(buf).map_err(|e| {
             let msg = goerr::path_error("write", &self.write_name, &e);
             self.failed = Some(msg.clone());
             io::Error::new(e.kind(), msg)
@@ -207,7 +220,7 @@ impl Write for FileReplacer {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.file.as_mut().expect("open temporary file").flush()
     }
 }
 
@@ -354,6 +367,8 @@ mod tests {
 
     /// Errors are Go's, with the OS error's text (not Rust's).
     #[test]
+    // Unix's error texts (Go's on Windows are the system's).
+    #[cfg(unix)]
     fn errors_as_go() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("nodir/x");

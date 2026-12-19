@@ -25,6 +25,10 @@
 //! checking anything, and without `$SUPER` the cross-checks do.  Every
 //! HOME is a temporary directory and every server binds 127.0.0.1.
 
+// The load tests signal super with kill(2), and the rustfs the tests
+// run is fetched for Linux and macOS only, so this is Unix-only.
+#![cfg(unix)]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
