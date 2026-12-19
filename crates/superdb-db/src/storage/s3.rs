@@ -43,6 +43,10 @@
 //!   to, as Go's does on a connection reset, but only from the same
 //!   version of the object (`If-Match` its ETag): an object replaced
 //!   meanwhile fails the read.
+//! * Reads go through a cache of blocks with read-ahead (see
+//!   [`S3Reader`]), so reading a whole object is a few large GETs.  Go's
+//!   reader makes a GET for every `ReadAt`, which the BSUP reader calls
+//!   for each small piece of a frame (port/DIVERGENCES.md).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -71,9 +75,6 @@ const PART_SIZE: usize = 5 << 20;
 /// How many parts of one upload may be in flight at once (Go's
 /// `s3manager.DefaultUploadConcurrency`).
 const UPLOAD_CONCURRENCY: usize = 5;
-
-/// How many chunks of a streaming read are buffered ahead of the reader.
-const READ_AHEAD: usize = 8;
 
 /// The S3 storage engine (Go's `S3Engine`).  It's cheap to make: it
 /// connects to a bucket the first time it's used.
@@ -390,14 +391,15 @@ impl Engine for S3Engine {
             run(async move { store.head(&path).await }).map_err(s3_error)?
         };
         Ok(Box::new(S3Reader {
-            store,
-            path,
-            size: meta.size,
-            etag: Mutex::new(None),
+            blocks: Arc::new(Blocks {
+                store,
+                path,
+                size: meta.size,
+                etag: Mutex::new(None),
+                state: Mutex::default(),
+                filled: std::sync::Condvar::new(),
+            }),
             pos: 0,
-            resumed_at: None,
-            body: None,
-            chunk: Bytes::new(),
         }))
     }
 
@@ -578,141 +580,361 @@ impl Engine for S3Engine {
     }
 }
 
-/// An object open for reading (Go's `s3io.Reader`).  Reads stream the
-/// object from the read position with one request, which a seek ends;
-/// `read_at` makes a ranged request of its own.  Once a response has
-/// named the object's version (its ETag), every later request is for that
-/// version (`If-Match`).  (Not `get`'s HEAD's: a small object such as a
-/// journal's `HEAD` is rewritten all the time, and a reader takes the
-/// version its first read finds, as Go's.)
+/// An object open for reading (Go's `s3io.Reader`).
+///
+/// Reads go through a cache of the object's blocks ([`BLOCK`] bytes each),
+/// which ranged GETs fill, so a reader that seeks back and forth over a
+/// small region (BSUP's frame headers ahead of the frame bodies its
+/// decoding threads read, Parquet's pages) asks for each byte once.  A
+/// read that follows on from cached blocks, or lands a little past them,
+/// is sequential: it fetches any gap with the blocks it needs, reads ahead
+/// of itself in the background, in one ranged GET at a time that doubles
+/// up to [`MAX_WINDOW`] blocks, so a whole object streams in a few large
+/// requests.  A read elsewhere (a footer at the end) fetches only the
+/// blocks it needs.  Once a response has named the object's version (its
+/// ETag), every later request is for that version (`If-Match`).  (Not
+/// `get`'s HEAD's: a small object such as a journal's `HEAD` is rewritten
+/// all the time, and a reader takes the version its first read finds, as
+/// Go's.)
 struct S3Reader {
+    blocks: Arc<Blocks>,
+    pos: u64,
+}
+
+/// The size of the blocks an [`S3Reader`] caches: the least a read that
+/// isn't sequential fetches.
+const BLOCK: u64 = 256 << 10;
+
+/// The most blocks a sequential read asks for at once, and how far ahead
+/// of the reader it keeps them (16 MiB).
+const MAX_WINDOW: u64 = 64;
+
+/// How far, in blocks, a read may skip ahead of the blocks cached and
+/// still be sequential, whatever the window (2 MiB).
+const NEAR: u64 = 8;
+
+/// The most bytes of blocks a reader keeps: those it read last go first.
+const CACHE_BYTES: usize = 4 * (MAX_WINDOW * BLOCK) as usize;
+
+/// The blocks of an object, shared by its reader and the requests that
+/// fill them.
+struct Blocks {
     store: Arc<AmazonS3>,
     path: Path,
     size: u64,
     /// The version read, once a response has named it.
     etag: Mutex<Option<String>>,
-    pos: u64,
-    /// The position the streaming request last resumed from, after its
-    /// connection failed.
-    resumed_at: Option<u64>,
-    /// The chunks of the streaming request, if one is open.
-    body: Option<tokio::sync::mpsc::Receiver<Chunk>>,
-    /// What's left of the chunk being read.
-    chunk: Bytes,
+    state: Mutex<BlockState>,
+    /// Signaled when requests finish.
+    filled: std::sync::Condvar,
 }
 
-/// What a streaming request delivers.
-enum Chunk {
-    /// The object's ETag, first, if the response has one.
-    Version(String),
-    Data(Bytes),
-    /// The request failed.
-    Refused(object_store::Error),
-    /// The response failed partway (after object_store's own retries).
-    Broken(object_store::Error),
+#[derive(Default)]
+struct BlockState {
+    blocks: HashMap<u64, Block>,
+    /// The bytes of the blocks that are filled.
+    bytes: usize,
+    /// Counts uses, to find the block used least recently.
+    tick: u64,
+    /// How many blocks the next sequential request asks for.
+    window: u64,
 }
 
-impl S3Reader {
-    fn options(&self, range: GetRange) -> GetOptions {
-        GetOptions {
-            range: Some(range),
-            if_match: self.etag.lock().unwrap().clone(),
-            ..Default::default()
+struct Block {
+    slot: Slot,
+    /// When it was last read, or asked for if it hasn't been read.
+    used: u64,
+    read: bool,
+}
+
+enum Slot {
+    /// Being fetched.
+    Pending,
+    Ready(Bytes),
+    /// The request failed; the reader that finds it reports it and drops
+    /// the block, so a later read asks again.
+    Failed(io::ErrorKind, String),
+}
+
+impl BlockState {
+    fn has(&self, b: u64) -> bool {
+        self.blocks.contains_key(&b)
+    }
+
+    /// Drops blocks until there are no more than [`CACHE_BYTES`]: those
+    /// read least recently, and then, if all the rest are yet to be read,
+    /// those asked for last (read-ahead furthest ahead).  Never one being
+    /// fetched.  (A reader with several cursors, such as BSUP's decoding
+    /// threads each on a frame of its own, reads blocks fetched ahead for
+    /// one cursor long after another cursor has read past them.)
+    fn evict(&mut self) {
+        while self.bytes > CACHE_BYTES {
+            let old = self
+                .blocks
+                .iter()
+                .filter(|(_, b)| !matches!(b.slot, Slot::Pending))
+                .min_by_key(|(_, b)| {
+                    if b.read {
+                        (0, b.used)
+                    } else {
+                        (1, u64::MAX - b.used)
+                    }
+                })
+                .map(|(&i, _)| i);
+            let Some(i) = old else { return };
+            if let Some(Block {
+                slot: Slot::Ready(b),
+                ..
+            }) = self.blocks.remove(&i)
+            {
+                self.bytes -= b.len();
+            }
+        }
+    }
+}
+
+impl Blocks {
+    fn count(&self) -> u64 {
+        self.size.div_ceil(BLOCK)
+    }
+
+    /// Fetches blocks `first..last` with one ranged GET in the background.
+    fn fetch(self: &Arc<Self>, st: &mut BlockState, first: u64, last: u64) {
+        st.tick += 1;
+        for i in first..last {
+            st.blocks.insert(
+                i,
+                Block {
+                    slot: Slot::Pending,
+                    used: st.tick,
+                    read: false,
+                },
+            );
+        }
+        let blocks = self.clone();
+        runtime().spawn(async move {
+            let start = first * BLOCK;
+            let end = blocks.size.min(last * BLOCK);
+            let got = blocks.get_range(start, end).await;
+            let mut st = blocks.state.lock().unwrap();
+            for i in first..last {
+                let slot = match &got {
+                    Ok(b) => {
+                        let lo = ((i - first) * BLOCK) as usize;
+                        let hi = b.len().min(lo + BLOCK as usize);
+                        st.bytes += hi - lo;
+                        Slot::Ready(b.slice(lo..hi))
+                    }
+                    Err(e) => Slot::Failed(e.kind(), e.to_string()),
+                };
+                if let Some(b) = st.blocks.get_mut(&i) {
+                    b.slot = slot;
+                }
+            }
+            st.evict();
+            drop(st);
+            blocks.filled.notify_all();
+        });
+    }
+
+    /// The bytes `start..end` of the object, with one ranged GET unless its
+    /// response breaks partway (after object_store's own retries): then
+    /// it asks again from where it got to, as Go's reader does after a
+    /// connection reset, unless the last try made no progress.
+    async fn get_range(&self, start: u64, end: u64) -> io::Result<Bytes> {
+        let mut buf = Vec::with_capacity((end - start) as usize);
+        let mut resumed_at = None;
+        loop {
+            let pos = start + buf.len() as u64;
+            let opts = GetOptions {
+                range: Some(GetRange::Bounded(pos..end)),
+                if_match: self.etag.lock().unwrap().clone(),
+                ..Default::default()
+            };
+            let r = self
+                .store
+                .get_opts(&self.path, opts)
+                .await
+                .map_err(|e| self.refused(e))?;
+            if let Some(etag) = &r.meta.e_tag {
+                let mut known = self.etag.lock().unwrap();
+                match &*known {
+                    // Requests made before the first response named the
+                    // version found another.
+                    Some(k) if k != etag => return Err(self.changed()),
+                    Some(_) => {}
+                    None => *known = Some(etag.clone()),
+                }
+            }
+            let mut stream = r.into_stream();
+            let broken = loop {
+                match stream.next().await {
+                    Some(Ok(b)) => buf.extend_from_slice(&b),
+                    Some(Err(e)) => break io_err(s3_error(e)),
+                    None if start + buf.len() as u64 >= end => return Ok(buf.into()),
+                    None => {
+                        break io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("{}: unexpected end of object", self.path),
+                        );
+                    }
+                }
+            };
+            if resumed_at == Some(buf.len()) {
+                return Err(broken);
+            }
+            resumed_at = Some(buf.len());
         }
     }
 
-    /// Starts streaming the object from the read position.  A task pumps
-    /// the response into a bounded channel; dropping the channel's
-    /// receiver ends the task and the request.
-    fn start(&mut self) -> tokio::sync::mpsc::Receiver<Chunk> {
-        let (tx, rx) = tokio::sync::mpsc::channel(READ_AHEAD);
-        let (store, path) = (self.store.clone(), self.path.clone());
-        let opts = self.options(GetRange::Offset(self.pos));
-        runtime().spawn(async move {
-            let mut stream = match store.get_opts(&path, opts).await {
-                Ok(r) => {
-                    if let Some(etag) = r.meta.e_tag.clone()
-                        && tx.send(Chunk::Version(etag)).await.is_err()
-                    {
-                        return;
-                    }
-                    r.into_stream()
-                }
-                Err(e) => {
-                    let _ = tx.send(Chunk::Refused(e)).await;
-                    return;
-                }
-            };
-            while let Some(chunk) = stream.next().await {
-                let (chunk, more) = match chunk {
-                    Ok(b) => (Chunk::Data(b), true),
-                    Err(e) => (Chunk::Broken(e), false),
-                };
-                if tx.send(chunk).await.is_err() || !more {
-                    return;
-                }
-            }
-        });
-        rx
+    fn changed(&self) -> io::Error {
+        io::Error::other(format!("{}: object changed while it was read", self.path))
     }
 
     /// The error of a failed request: a changed object, or the request's.
     fn refused(&self, e: object_store::Error) -> io::Error {
         match e {
-            object_store::Error::Precondition { .. } => {
-                io::Error::other(format!("{}: object changed while it was read", self.path))
-            }
+            object_store::Error::Precondition { .. } => self.changed(),
             e => io_err(s3_error(e)),
         }
+    }
+
+    /// Reads into `buf` at `off`, which is in the object, filling `buf`
+    /// unless the object ends first or `buf` is larger than a window.
+    fn read_at(self: &Arc<Self>, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        let len = (buf.len() as u64).min(MAX_WINDOW * BLOCK);
+        let end = self.size.min(off + len);
+        let (b0, b1) = (off / BLOCK, (end - 1) / BLOCK + 1);
+        let count = self.count();
+        let mut st = self.state.lock().unwrap();
+        // Most reads are small ones in blocks already read: they skip
+        // this.  Others are sequential if they're near blocks before them
+        // that are cached or coming (within a window, or NEAR blocks: a
+        // reader may skip ahead a little, as BSUP's reads the next
+        // frame's header before the decoding threads read the frame), and
+        // then fetch from the first block missing after those, gap and
+        // all, and a window more.
+        let missing = (b0..b1).any(|i| !st.has(i));
+        let first = st.blocks.get(&(b1 - 1)).is_some_and(|b| !b.read);
+        if missing || first {
+            let near = st.window.max(NEAR);
+            let prev = (b0.saturating_sub(near)..b0).rev().find(|&i| st.has(i));
+            if prev.is_none() {
+                st.window = 1;
+            }
+            let mut b = prev.map_or(b0, |p| p + 1);
+            while b < b1 {
+                if st.has(b) {
+                    b += 1;
+                    continue;
+                }
+                let limit = match prev {
+                    Some(_) => (b + st.window).max(b1),
+                    None => b1,
+                };
+                let mut e = b + 1;
+                while e < limit.min(count) && !st.has(e) {
+                    e += 1;
+                }
+                self.fetch(&mut st, b, e);
+                if prev.is_some() {
+                    st.window = (st.window * 2).min(MAX_WINDOW);
+                }
+                b = e;
+            }
+            // Read ahead: once the blocks fetched ahead run down to half
+            // a window, ask for the next window.
+            let w = st.window;
+            if prev.is_some()
+                && let Some(m) = (b1..count.min(b1 + w)).find(|&i| !st.has(i))
+                && m - b1 <= (w / 2).max(1)
+            {
+                let mut e = m + 1;
+                while e < count.min(m + w) && !st.has(e) {
+                    e += 1;
+                }
+                self.fetch(&mut st, m, e);
+                st.window = (w * 2).min(MAX_WINDOW);
+            }
+        }
+        // Wait for the blocks, taking their bytes.
+        let mut got = Vec::new();
+        for i in b0..b1 {
+            loop {
+                st.tick += 1;
+                let tick = st.tick;
+                match st
+                    .blocks
+                    .get_mut(&i)
+                    .map(|b| (&mut b.used, &mut b.read, &b.slot))
+                {
+                    Some((used, read, Slot::Ready(b))) => {
+                        (*used, *read) = (tick, true);
+                        // One block (most reads): copied here, under the
+                        // lock, rather than cloned.
+                        if b1 - b0 == 1 {
+                            let from = (off - b0 * BLOCK) as usize;
+                            let n = (b.len() - from).min(buf.len());
+                            buf[..n].copy_from_slice(&b[from..from + n]);
+                            return Ok(n);
+                        }
+                        got.push(b.clone());
+                        break;
+                    }
+                    Some((_, _, Slot::Pending)) => st = self.filled.wait(st).unwrap(),
+                    Some((_, _, Slot::Failed(kind, msg))) => {
+                        let e = io::Error::new(*kind, msg.clone());
+                        st.blocks.remove(&i);
+                        return Err(e);
+                    }
+                    // Dropped for room since it was asked for.
+                    None => self.fetch(&mut st, i, i + 1),
+                }
+            }
+        }
+        drop(st);
+        let mut n = 0;
+        for (i, b) in (b0..b1).zip(got) {
+            let from = if i == b0 {
+                (off - b0 * BLOCK) as usize
+            } else {
+                0
+            };
+            let k = (b.len() - from).min(buf.len() - n);
+            buf[n..n + k].copy_from_slice(&b[from..from + k]);
+            n += k;
+        }
+        Ok(n)
+    }
+}
+
+/// An object's blocks read at offsets, by any number of threads at once
+/// ([`Reader::shared`]).
+struct SharedBlocks(Arc<Blocks>);
+
+impl superdb::bsup::ReadAt for SharedBlocks {
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+        if off
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.0.size)
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut n = 0;
+        while n < buf.len() {
+            n += self.0.read_at(&mut buf[n..], off + n as u64)?;
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.0.size)
     }
 }
 
 impl Read for S3Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        while self.chunk.is_empty() {
-            if self.pos >= self.size {
-                return Ok(0);
-            }
-            if self.body.is_none() {
-                self.body = Some(self.start());
-            }
-            let rx = self.body.as_mut().expect("body was just started");
-            // Not the receiver's blocking_recv, which panics on a thread
-            // of another runtime (a task of the service).
-            let broken = match futures::executor::block_on(rx.recv()) {
-                Some(Chunk::Version(etag)) => {
-                    *self.etag.lock().unwrap() = Some(etag);
-                    continue;
-                }
-                Some(Chunk::Data(c)) => {
-                    self.chunk = c;
-                    continue;
-                }
-                Some(Chunk::Refused(e)) => {
-                    self.body = None;
-                    return Err(self.refused(e));
-                }
-                Some(Chunk::Broken(e)) => io_err(s3_error(e)),
-                None => io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("{}: unexpected end of object", self.path),
-                ),
-            };
-            // The response ended before the object did.  Ask again from
-            // here, as Go's reader does after a connection reset, unless
-            // the last try made no progress.
-            self.body = None;
-            if self.resumed_at == Some(self.pos) {
-                return Err(broken);
-            }
-            self.resumed_at = Some(self.pos);
-        }
-        let n = buf.len().min(self.chunk.len());
-        buf[..n].copy_from_slice(&self.chunk[..n]);
-        self.chunk = self.chunk.slice(n..);
+        let n = self.read_at(buf, self.pos)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -720,36 +942,22 @@ impl Read for S3Reader {
 
 impl Reader for S3Reader {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        if buf.is_empty() || offset >= self.size {
+        if buf.is_empty() || offset >= self.blocks.size {
             return Ok(0);
         }
-        let end = self.size.min(offset + buf.len() as u64);
-        let (store, path) = (self.store.clone(), self.path.clone());
-        let opts = self.options(GetRange::Bounded(offset..end));
-        let (etag, b) = run(async move {
-            let r = store.get_opts(&path, opts).await?;
-            let etag = r.meta.e_tag.clone();
-            Ok::<_, object_store::Error>((etag, r.bytes().await?))
-        })
-        .map_err(|e| self.refused(e))?;
-        if let Some(etag) = etag {
-            self.etag.lock().unwrap().get_or_insert(etag);
-        }
-        let n = b.len().min(buf.len());
-        buf[..n].copy_from_slice(&b[..n]);
-        Ok(n)
+        self.blocks.read_at(buf, offset)
     }
 
     fn size(&self) -> Result<u64> {
-        Ok(self.size)
+        Ok(self.blocks.size)
+    }
+
+    fn shared(&self) -> Option<Arc<dyn superdb::bsup::ReadAt>> {
+        Some(Arc::new(SharedBlocks(self.blocks.clone())))
     }
 
     fn seek_to(&mut self, offset: u64) -> io::Result<()> {
-        if offset != self.pos {
-            self.pos = offset;
-            self.body = None;
-            self.chunk = Bytes::new();
-        }
+        self.pos = offset;
         Ok(())
     }
 }

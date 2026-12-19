@@ -539,3 +539,148 @@ fn replace_if_on_etag() {
     let gone = e.replace_if(&tail, b"10 9", &v3).unwrap_err();
     assert_eq!(gone.kind(), ErrorKind::Changed, "{gone}");
 }
+
+/// What a [`counting_proxy`] has seen: the GET requests, and the bytes of
+/// the responses.
+#[derive(Default)]
+struct Counts {
+    gets: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl Counts {
+    fn take(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.gets.swap(0, SeqCst), self.bytes.swap(0, SeqCst))
+    }
+}
+
+/// A TCP proxy to `upstream` that counts GET requests and response bytes.
+/// Only requests without bodies may go through it (it finds requests by
+/// their request lines).
+fn counting_proxy(upstream: u16) -> (u16, Arc<Counts>) {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::Ordering::SeqCst;
+    let counts = Arc::new(Counts::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let c = counts.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(mut client) = client else { return };
+            let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                return;
+            };
+            let (mut cr, mut sw) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let up = c.clone();
+            std::thread::spawn(move || {
+                // The requests' bytes, scanned for request lines (which
+                // may be split across reads).
+                let (mut buf, mut tail) = (vec![0; 16 << 10], Vec::new());
+                loop {
+                    let n = match cr.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    tail.extend_from_slice(&buf[..n]);
+                    let mut lines = tail.split(|&b| b == b'\n').peekable();
+                    let mut rest = Vec::new();
+                    while let Some(line) = lines.next() {
+                        if lines.peek().is_none() {
+                            rest = line.to_vec();
+                        } else if line.starts_with(b"GET ") {
+                            up.gets.fetch_add(1, SeqCst);
+                        }
+                    }
+                    tail = rest;
+                    if sw.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = sw.shutdown(Shutdown::Write);
+            });
+            let down = c.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 64 << 10];
+                loop {
+                    let n = match server.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    down.bytes.fetch_add(n, SeqCst);
+                    if client.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (port, counts)
+}
+
+/// A whole object read in order streams in a few large ranged GETs, read
+/// ahead; a reader that reads frame headers ahead of the frame bodies it
+/// then goes back for (BSUP's seekable reader) asks for each byte once;
+/// and a read of the end of an object (a footer) fetches little.
+#[test]
+fn sequential_reads_make_few_requests() {
+    let Some((fs, e)) = server() else { return };
+    let size = 40 << 20;
+    let data = pattern(size);
+    put(&*e, &u("big"), &data).unwrap();
+    let (port, counts) = counting_proxy(fs.port());
+    let counted = S3Engine::with_config(S3Config {
+        endpoint: Some(format!("http://127.0.0.1:{port}")),
+        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
+        region: Some(rustfs::REGION.into()),
+        retry: None,
+    });
+    // Headroom for the responses' heads.
+    let slack = |n: usize| n + (64 << 10);
+
+    // Read in order, a little at a time.
+    let mut r = counted.get(&u("big")).unwrap();
+    let (mut got, mut buf) = (Vec::with_capacity(size), vec![0; 8 << 10]);
+    loop {
+        match r.read(&mut buf).unwrap() {
+            0 => break,
+            n => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    assert!(got == data);
+    let (gets, bytes) = counts.take();
+    assert!(gets <= 12, "{gets} GETs for a sequential read");
+    assert!(bytes <= slack(size), "{bytes} bytes for a sequential read");
+
+    // Frames of 1 MiB: each body is read after the next frame's header.
+    let mut s = SeekableReader::new(counted.get(&u("big")).unwrap()).unwrap();
+    let frame = 1 << 20;
+    let (mut head, mut body) = ([0u8; 16], vec![0; frame]);
+    s.read_exact(&mut head).unwrap();
+    for off in (0..size).step_by(frame) {
+        if off + frame < size {
+            s.seek(SeekFrom::Start((off + frame) as u64)).unwrap();
+            s.read_exact(&mut head).unwrap();
+            assert_eq!(head[..], data[off + frame..off + frame + 16]);
+        }
+        s.seek(SeekFrom::Start(off as u64)).unwrap();
+        s.read_exact(&mut body).unwrap();
+        assert!(body == data[off..off + frame]);
+    }
+    let (gets, bytes) = counts.take();
+    assert!(gets <= 12, "{gets} GETs for reading frames");
+    assert!(bytes <= slack(size), "{bytes} bytes for reading frames");
+
+    // A footer: the end's last bytes, then a little more before them.
+    let r = counted.get(&u("big")).unwrap();
+    let mut b = [0u8; 8];
+    assert_eq!(r.read_at(&mut b, (size - 8) as u64).unwrap(), 8);
+    assert_eq!(b[..], data[size - 8..]);
+    let mut b = vec![0u8; 4000];
+    assert_eq!(r.read_at(&mut b, (size - 4008) as u64).unwrap(), 4000);
+    assert!(b == data[size - 4008..size - 8]);
+    let (gets, bytes) = counts.take();
+    assert_eq!(gets, 1, "GETs for a footer");
+    assert!(bytes <= slack(256 << 10), "{bytes} bytes for a footer");
+}

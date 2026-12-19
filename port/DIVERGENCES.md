@@ -4507,6 +4507,31 @@ differences.
   test `s3_tests::concurrent_commits_to_one_branch_all_land` (fails with
   a plain put); Go's `pkg/storage/s3.go`, `db/journal/queue.go`.
 
+## S3 reads: a request per read (Go bug, fixed in Rust)
+
+- What: Go's `s3io.Reader.ReadAt` makes a ranged GET for every call,
+  and the BSUP seekable reader reads an object in many small pieces
+  (each frame header, typedef section, locator and vector), so a full
+  read of a BSUP object on S3 is tens of thousands of GETs of a few
+  bytes to a few KB each.  With rustfs on 127.0.0.1 and the 91 MB
+  `e100k.bsup` (100,000 values) in a bucket:
+
+      super -s -c 'values this | count()' s3://bucket/e100k.bsup
+
+  takes 411 s in Go (1.0 s from the local file); its first 6.7 MB took
+  about 9,800 GETs.  Rust's takes 0.56 s (0.42 s locally) with 16 GETs
+  and 91,038,840 bytes, each byte fetched once.
+- Why: Rust's S3 reader (`S3Reader`) reads through a cache of 256 KiB
+  blocks filled by ranged GETs, reading ahead of a sequential reader in
+  requests that double up to 16 MiB; a read elsewhere (a footer) fetches
+  only its blocks.  S3 inputs and lake scans read it at offsets from the
+  decoding threads at once (`Reader::shared`), without a lock.  Before
+  this fix the Rust reader streamed from the read position with an
+  open-ended GET that every seek abandoned, so the BSUP reader's seeks
+  made it worse than Go's: 8,136 GETs and 9.5 GB in 180 s, unfinished.
+- Where: `crates/superdb-db/src/storage/s3.rs` (`Blocks`); test
+  `s3_tests::sequential_reads_make_few_requests`; Go's `pkg/s3io/reader.go`.
+
 ## storage: the S3 engine
 
 - What:

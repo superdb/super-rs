@@ -47,6 +47,7 @@ mod stdio;
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 pub use file::FileSystem;
 pub use inputs::EngineInputs;
@@ -190,6 +191,12 @@ pub trait Reader: Read + Send {
             io::ErrorKind::Unsupported,
             Error::not_supported().message(),
         ))
+    }
+
+    /// The object read at offsets from any number of threads at once,
+    /// if the engine's readers can be (see [`Reader::read_at`]).
+    fn shared(&self) -> Option<Arc<dyn superdb::bsup::ReadAt>> {
+        None
     }
 
     /// The object's size in bytes (Go's `storage.Size` of a reader).

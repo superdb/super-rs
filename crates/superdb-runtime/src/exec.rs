@@ -272,8 +272,9 @@ impl std::io::Seek for GoFile {
 /// A seekable input, from its current position, as bytes the BSUP reader
 /// reads at offsets.  A local file is read with positional reads (as Go
 /// reads it with `ReadAt`), so the reader's threads don't take turns, and
-/// bytes in memory are read in place; any other input seeks and reads
-/// under a lock.
+/// bytes in memory are read in place, an input made from a [`ReadAt`]
+/// (a remote object: [`superdb::bsup::ReadAtReader`]) is read through
+/// it; any other input seeks and reads under a lock.
 pub(crate) fn read_at(r: Box<dyn ReadSeek>) -> std::io::Result<Arc<dyn ReadAt>> {
     use std::any::Any;
     use std::io::{Cursor, Seek, SeekFrom};
@@ -297,6 +298,18 @@ pub(crate) fn read_at(r: Box<dyn ReadSeek>) -> std::io::Result<Arc<dyn ReadAt>> 
             start,
             bytes: c.into_inner(),
         }));
+    }
+    if any.is::<superdb::bsup::ReadAtReader>() {
+        let r: Box<dyn Any> = r;
+        let (r, start) = r
+            .downcast::<superdb::bsup::ReadAtReader>()
+            .expect("a ReadAtReader")
+            .into_parts();
+        if start == 0 {
+            return Ok(r);
+        }
+        let size = r.size()?.saturating_sub(start);
+        return Ok(Arc::new(superdb::bsup::Section::new(r, start, size)));
     }
     Ok(Arc::new(superdb::bsup::SeekReadAt::new(r)?))
 }
