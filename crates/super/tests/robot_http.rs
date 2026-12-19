@@ -156,13 +156,11 @@ fn serve(conn: TcpStream, files: &HashMap<String, Vec<u8>>, port: u16) {
     for (k, v) in &headers {
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
-    out.extend_from_slice(
-        format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .as_bytes(),
-    );
+    // A route's own Content-Length may promise more than its body.
+    if !headers.iter().any(|(k, _)| k == "Content-Length") {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
     out.extend_from_slice(&body);
     let mut conn = conn;
     let _ = conn.write_all(&out);
@@ -251,6 +249,12 @@ fn respond(
                 vec![],
             )
         }
+        // A body cut short.
+        "trunc" => (
+            200,
+            vec![("Content-Length".into(), "100".into())],
+            b"{a:1}\n{a:2".to_vec(),
+        ),
         "noloc" => (arg.parse().unwrap_or(302), vec![], b"{noloc:1}\n".to_vec()),
         "loop" => {
             let k: u32 = arg.parse().unwrap_or(0);
@@ -455,6 +459,27 @@ fn http_inputs_match_go() {
             "-s".into(),
             "-c".into(),
             s("from 'U/echo' (method 'BAD METHOD')"),
+        ],
+        // A body cut short, a port out of range, and basic auth from the
+        // URL of a redirect to another host, which drops an Authorization
+        // header.
+        vec!["-s".into(), s("U/trunc")],
+        vec!["-s".into(), "-c".into(), s("from 'U/trunc'")],
+        vec!["-s".into(), "http://127.0.0.1:99999/x".into()],
+        vec![
+            "-s".into(),
+            "-c".into(),
+            "from 'http://127.0.0.1:99999/x' (method 'POST')".into(),
+        ],
+        vec![
+            "-s".into(),
+            "-c".into(),
+            s("from 'U/redir/302?to=http://u:p@localhost:PORT/echo' (headers {Authorization:'x'})"),
+        ],
+        vec![
+            "-s".into(),
+            "-c".into(),
+            s("from 'U/redir/302?to=http://u:p@127.0.0.1:PORT/echo' (headers {Authorization:'x'})"),
         ],
         vec![
             "-s".into(),
@@ -817,5 +842,260 @@ fn proxies_match_go() {
     if std::env::var_os("ROBOT_HTTP_SHOW").is_some() {
         eprintln!("{want}");
     }
+    assert_eq!(got, want, "Rust (left) and Go (right) differ");
+}
+
+/// A server that sends each request's head, as the bytes it got, to its
+/// channel, and answers with an empty 200.
+fn raw_server() -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut head = Vec::new();
+            let mut b = [0u8];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut b).is_ok_and(|n| n == 1) {
+                head.push(b[0]);
+            }
+            let _ = tx.send(head);
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (port, rx)
+}
+
+/// The bytes of requests reach the server as Go's do: the request line,
+/// with the path escaped as Go escapes it and a query's bytes that the
+/// http crate doesn't take in a request target (e.g., a space, `"` or
+/// `<>`), which Go sends as they are, percent-encoded (see
+/// port/DIVERGENCES.md), and header values with non-ASCII bytes as they
+/// are.
+#[test]
+fn request_bytes_match_go() {
+    let Some(go) = go_super() else {
+        eprintln!("SUPER not set: skipping");
+        return;
+    };
+    let (port, heads) = raw_server();
+    let head = |bin: &str, query: &str| -> Vec<u8> {
+        let query = query.replace("PORT", &port.to_string());
+        let out = Command::new(bin)
+            .args(["-s", "-c", &query])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run super");
+        assert!(
+            out.status.success(),
+            "{bin} -c {query}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        heads.try_recv().expect("a request")
+    };
+    // The request line and the X-A header's value of a head.  (Rust's
+    // header names are lowercase; see port/DIVERGENCES.md.)
+    let parts = |h: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        let mut lines = h
+            .split(|&b| b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+        let line = lines.next().unwrap().to_vec();
+        let xa = lines
+            .find_map(|l| {
+                (l.len() >= 4 && l[..4].eq_ignore_ascii_case(b"X-A:")).then(|| l[4..].to_vec())
+            })
+            .unwrap_or_default();
+        (line, xa)
+    };
+    let decode = |b: &[u8]| unescape(&String::from_utf8_lossy(b)).into_bytes();
+    let cases = [
+        "from 'http://127.0.0.1:PORT/x?q=a b'",
+        "from 'http://127.0.0.1:PORT/x?q=x\"y&r=<>'",
+        "from 'http://127.0.0.1:PORT/x?q=é{|}^`\\\\'",
+        "from 'http://127.0.0.1:PORT/a b/é\"<>[]?x=%41+%20'",
+        "from 'http://127.0.0.1:PORT/x' (headers {'X-A':['é ü']})",
+        "from 'http://127.0.0.1:PORT/x' (method 'POST' headers {'X-A':'a\\tb'})",
+    ];
+    let mut failures = Vec::new();
+    for q in cases {
+        let (want_line, want_xa) = parts(&head(&go, q));
+        let (got_line, got_xa) = parts(&head(env!("CARGO_BIN_EXE_super"), q));
+        // The path's bytes are Go's; the query's decode to Go's.
+        let path = |l: &[u8]| l.split(|&b| b == b'?').next().unwrap().to_vec();
+        let same_line = if want_line.contains(&b'?') {
+            path(&got_line) == path(&want_line) && decode(&got_line) == decode(&want_line)
+        } else {
+            got_line == want_line
+        };
+        if !same_line || got_xa != want_xa {
+            failures.push(format!(
+                "{q}\n=== Go\n{:?}\n{:?}\n=== Rust\n{:?}\n{:?}",
+                String::from_utf8_lossy(&want_line),
+                String::from_utf8_lossy(&want_xa),
+                String::from_utf8_lossy(&got_line),
+                String::from_utf8_lossy(&got_xa),
+            ));
+        }
+    }
+    check(failures);
+}
+
+/// The CA of the HTTPS test server's certificate (see tests/data/tls).
+const TLS_CA: &str = include_str!("data/tls/ca.pem");
+
+/// An HTTPS server on 127.0.0.1 whose certificate [`TLS_CA`] signed,
+/// answering every request with a record.
+fn tls_server() -> u16 {
+    use rustls::pki_types::pem::PemObject as _;
+    let certs = rustls_pki_types_certs(include_bytes!("data/tls/leaf.pem"));
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(include_bytes!("data/tls/leaf.key"))
+        .unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            let config = config.clone();
+            std::thread::spawn(move || {
+                let tls = rustls::ServerConnection::new(config).unwrap();
+                let mut s = rustls::StreamOwned::new(tls, conn);
+                let mut head = Vec::new();
+                let mut b = [0u8];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).is_ok_and(|n| n == 1) {
+                    head.push(b[0]);
+                }
+                let body = b"{tls:true}\n";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(body);
+                s.conn.send_close_notify();
+                let _ = s.flush();
+            });
+        }
+    });
+    port
+}
+
+fn rustls_pki_types_certs(pem: &[u8]) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    use rustls::pki_types::pem::PemObject;
+    rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The roots HTTPS trusts are Go's: with `SSL_CERT_FILE` or
+/// `SSL_CERT_DIR` set, the certificates of that file (else of Go's bundle
+/// files) and of the files in those directories (else Go's), else the
+/// system's.  Errors differ (see port/DIVERGENCES.md), so a request is
+/// reported as trusted or not.
+#[test]
+fn tls_roots_match_go() {
+    let Some(go) = go_super() else {
+        eprintln!("SUPER not set: skipping");
+        return;
+    };
+    let port = tls_server();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("ca.pem"), TLS_CA).unwrap();
+    fs::write(d.join("other.pem"), include_str!("data/tls/other.pem")).unwrap();
+    for sub in ["cadir", "cadir2", "empty"] {
+        fs::create_dir(d.join(sub)).unwrap();
+    }
+    fs::write(d.join("cadir/x.crt"), TLS_CA).unwrap();
+    fs::write(d.join("cadir2/junk"), "not a certificate").unwrap();
+    // A same-directory symlink (as c_rehash makes), which Go skips.
+    std::os::unix::fs::symlink("../ca.pem", d.join("cadir2/up.0")).unwrap();
+    std::os::unix::fs::symlink("x.crt", d.join("cadir/abcd.0")).unwrap();
+    let p = |s: &str| d.join(s).display().to_string();
+    let cases: Vec<(Option<String>, Option<String>)> = vec![
+        (None, None),
+        (Some(p("ca.pem")), None),
+        (None, Some(p("cadir"))),
+        (None, Some(format!("{}:{}", p("empty"), p("cadir")))),
+        (None, Some(p("cadir2"))),
+        (None, Some(p("empty"))),
+        (Some(p("missing")), None),
+        (Some(p("other.pem")), None),
+        (Some(p("other.pem")), Some(p("cadir"))),
+        (Some(p("ca.pem")), Some(p("empty"))),
+        (Some(p("missing")), Some(p("cadir"))),
+        (Some(String::new()), Some(p("cadir"))),
+    ];
+    let url = format!("https://127.0.0.1:{port}/x");
+    let trusted = |bin: &str, file: &Option<String>, dirs: &Option<String>| -> String {
+        let mut cmd = Command::new(bin);
+        cmd.args(["-s", &url])
+            .stdin(Stdio::null())
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR");
+        if let Some(f) = file {
+            cmd.env("SSL_CERT_FILE", f);
+        }
+        if let Some(d) = dirs {
+            cmd.env("SSL_CERT_DIR", d);
+        }
+        let out = cmd.output().expect("run super");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() && stdout == "{tls:true}\n" {
+            "trusted".into()
+        } else {
+            format!(
+                "not trusted: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        }
+    };
+    let mut failures = Vec::new();
+    for (file, dirs) in &cases {
+        let want = trusted(&go, file, dirs);
+        let got = trusted(env!("CARGO_BIN_EXE_super"), file, dirs);
+        if std::env::var_os("ROBOT_HTTP_SHOW").is_some() {
+            eprintln!("SSL_CERT_FILE={file:?} SSL_CERT_DIR={dirs:?}: {want}");
+        }
+        if want.starts_with("trusted") != got.starts_with("trusted") {
+            failures.push(format!(
+                "SSL_CERT_FILE={file:?} SSL_CERT_DIR={dirs:?}\n=== Go\n{want}\n=== Rust\n{got}"
+            ));
+        }
+    }
+    check(failures);
+}
+
+/// A TLS handshake that gets no answer fails after Go's 10 seconds, with
+/// Go's error.
+#[test]
+fn tls_handshake_timeout_matches_go() {
+    let Some(go) = go_super() else {
+        eprintln!("SUPER not set: skipping");
+        return;
+    };
+    // A server that accepts connections and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming() {
+            held.extend(conn.ok());
+        }
+    });
+    let args = vec!["-s".to_string(), format!("https://127.0.0.1:{port}/x")];
+    let want = run(&go, port, &args, &[]);
+    let got = run(env!("CARGO_BIN_EXE_super"), port, &args, &[]);
+    assert!(want.contains("net/http: TLS handshake timeout"), "{want}");
     assert_eq!(got, want, "Rust (left) and Go (right) differ");
 }

@@ -28,9 +28,15 @@ ureq = "3"
 # The uuid function.
 uuid = { version = "1", features = ["v7"] }
 
+# On macOS and Windows, HTTPS trusts the system's store, through the
+# platform's verifier, as Go does (see src/http/tls.rs).
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+ureq = { version = "3", features = ["platform-verifier"] }
+
 [dev-dependencies]
 # The scale of the randomized tests (SUPER_TEST_SCALE).
 superdb-testutil = { path = "../superdb-testutil" }
 # Tests that compile queries with the Rust compiler, where Go's DAG has a
 # compiler bug.
 superdb-compiler = { path = "../superdb-compiler" }
+tempfile = "3"

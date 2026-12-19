@@ -131,7 +131,7 @@ impl Environment {
                     return Err(Error::new("scheme \"stdio\" not allowed"));
                 }
                 Uri::Remote(r) if r.scheme == "http" || r.scheme == "https" => {
-                    Input::from_reader(crate::http::get(path).map_err(Error::new)?)
+                    Input::from_reader(crate::http::get(Some(rctx), path).map_err(Error::new)?)
                 }
                 Uri::Remote(r) => {
                     return Err(unsupported_error(&format!("{} input", r.scheme)));
@@ -219,12 +219,15 @@ impl Environment {
         body: Option<&[u8]>,
         pushdown: &Pushdown,
     ) -> Result<BoxPuller> {
-        let resp = crate::http::send(&crate::http::Request {
-            url,
-            method,
-            headers,
-            body,
-        })
+        let resp = crate::http::send(
+            Some(rctx),
+            &crate::http::Request {
+                url,
+                method,
+                headers,
+                body,
+            },
+        )
         .map_err(Error::new)?;
         if !(200..=299).contains(&resp.status) {
             return Err(Error::new(format!("{url}: {}", resp.status_text)));

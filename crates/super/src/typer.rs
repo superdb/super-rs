@@ -178,7 +178,7 @@ impl Sources {
                     .map_err(|e| e.to_string())?;
             }
             Uri::Remote(_) => {
-                superdb_runtime::http::get(path)?
+                superdb_runtime::http::get(None, path)?
                     .read_to_end(&mut b)
                     .map_err(|e| e.to_string())?;
             }

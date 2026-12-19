@@ -25,11 +25,15 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use superdb_sio::httpopts::Headers;
 use superdb_sio::uri::Url;
 use ureq::http;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{ConnectProxyConnector, Connector};
+
+use crate::context::Context;
 
 /// The most requests Go's client sends for one request, following
 /// redirects (its `defaultCheckRedirect`).
@@ -57,48 +61,106 @@ pub struct Response {
 }
 
 mod proxy;
+mod tls;
 
-/// The client of requests through `proxy` (or none), shared by them so
-/// they share its connections (as Go's `http.DefaultClient` does).
-fn agent(proxy: Option<String>) -> Result<ureq::Agent, String> {
-    static AGENTS: OnceLock<Mutex<HashMap<Option<String>, ureq::Agent>>> = OnceLock::new();
-    let mut agents = AGENTS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(a) = agents.get(&proxy) {
-        return Ok(a.clone());
+/// The client of a query's requests: its agents, one per proxy (or none),
+/// which share their connections (as Go's `http.DefaultClient` does), and
+/// which the query's cancellation shuts down, closing their connections
+/// (as Go's request context does).
+#[derive(Default)]
+pub(crate) struct Client {
+    /// Whether the query has been canceled, and the agents.
+    state: Mutex<(bool, HashMap<Option<String>, ureq::Agent>)>,
+}
+
+impl Client {
+    /// The client of the query of `rctx`, made with its first request.
+    fn of(rctx: &Arc<Context>) -> Arc<Client> {
+        rctx.http
+            .get_or_init(|| {
+                let c = Arc::new(Client::default());
+                let weak = Arc::downgrade(&c);
+                rctx.on_cancel(Box::new(move || {
+                    if let Some(c) = weak.upgrade() {
+                        c.shutdown();
+                    }
+                }));
+                c
+            })
+            .clone()
     }
-    let p = match &proxy {
-        Some(p) => Some(ureq::Proxy::new(p).map_err(|e| e.to_string())?),
-        None => None,
-    };
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        // Redirects are followed by send, with Go's rules.
-        .max_redirects(0)
-        // Go sends no Accept header.
-        .accept("")
-        // Go sends any method that's a token.
-        .allow_non_standard_methods(true)
-        // Go's choice of proxy (see proxy.rs), not ureq's.
-        .proxy(p)
-        .build()
-        .new_agent();
-    agents.insert(proxy, agent.clone());
-    Ok(agent)
+
+    /// The client of requests no query cancels (e.g., the typer's).
+    fn uncanceled() -> Arc<Client> {
+        static CLIENT: OnceLock<Arc<Client>> = OnceLock::new();
+        CLIENT.get_or_init(Arc::default).clone()
+    }
+
+    /// Shuts down every agent, closing its connections, and every agent
+    /// made after.
+    fn shutdown(&self) {
+        let agents = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 = true;
+            std::mem::take(&mut state.1)
+        };
+        for a in agents.into_values() {
+            a.shutdown();
+        }
+    }
+
+    /// The agent of requests through `proxy` (or none).
+    fn agent(&self, proxy: Option<String>) -> Result<ureq::Agent, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = state.1.get(&proxy) {
+            return Ok(a.clone());
+        }
+        let p = match &proxy {
+            Some(p) => Some(ureq::Proxy::new(p).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            // Redirects are followed by send, with Go's rules.
+            .max_redirects(0)
+            // Go sends no Accept header.
+            .accept("")
+            // Go sends any method that's a token.
+            .allow_non_standard_methods(true)
+            // Go's choice of proxy (see proxy.rs), not ureq's.
+            .proxy(p)
+            .tls_config(tls::config())
+            // Go's IdleConnTimeout in http.DefaultTransport.
+            .max_idle_age(std::time::Duration::from_secs(90))
+            .build();
+        let connector =
+            ().chain(ConnectProxyConnector::default())
+                .chain(tls::GoConnector::default());
+        let agent = ureq::Agent::with_parts(config, connector, DefaultResolver::default());
+        if state.0 {
+            // Canceled: the agent fails its requests.
+            agent.clone().shutdown();
+        } else {
+            state.1.insert(proxy, agent.clone());
+        }
+        Ok(agent)
+    }
 }
 
 /// Go's `storage.HTTPEngine.Get`: the body of a GET of `url`, which must
 /// respond with status 200.  The error of any other status is its status
-/// text (e.g., "404 Not Found").
-pub fn get(url: &str) -> Result<Box<dyn Read + Send>, String> {
-    let resp = send(&Request {
-        url,
-        method: "GET",
-        headers: None,
-        body: None,
-    })?;
+/// text (e.g., "404 Not Found").  Canceling the query of `rctx` stops
+/// the request and the read of the body.
+pub fn get(rctx: Option<&Arc<Context>>, url: &str) -> Result<Box<dyn Read + Send>, String> {
+    let resp = send(
+        rctx,
+        &Request {
+            url,
+            method: "GET",
+            headers: None,
+            body: None,
+        },
+    )?;
     if resp.status != 200 {
         return Err(resp.status_text);
     }
@@ -106,8 +168,10 @@ pub fn get(url: &str) -> Result<Box<dyn Read + Send>, String> {
 }
 
 /// Sends `req`, following redirects, and returns the response (Go's
-/// `http.NewRequest` and `http.DefaultClient.Do`).
-pub fn send(req: &Request) -> Result<Response, String> {
+/// `http.NewRequest` and `http.DefaultClient.Do`).  Canceling the query of
+/// `rctx` stops the request and the read of the body.
+pub fn send(rctx: Option<&Arc<Context>>, req: &Request) -> Result<Response, String> {
+    let client = rctx.map_or_else(Client::uncanceled, Client::of);
     let method = if req.method.is_empty() {
         "GET"
     } else {
@@ -135,13 +199,15 @@ pub fn send(req: &Request) -> Result<Response, String> {
             "{}://{}{}",
             url.scheme(),
             host_port(&url),
-            url.request_uri()
+            encode_rejected(&url.request_uri())
         );
         let mut b = http::Request::builder()
             .method(method.clone())
             .uri(target.as_str());
+        // (An Authorization header dropped by a redirect to another host
+        // doesn't stop basic auth from the new URL, as in Go.)
         if let Some((user, password)) = url.userinfo()
-            && header_value(headers, "Authorization").is_none()
+            && (strip_sensitive || header_value(headers, "Authorization").is_none())
         {
             let mut cred = user.to_vec();
             cred.push(b':');
@@ -156,7 +222,9 @@ pub fn send(req: &Request) -> Result<Response, String> {
                 continue;
             }
             for v in values {
-                b = b.header(name.as_str(), v.as_str());
+                let v =
+                    http::HeaderValue::from_bytes(v.as_bytes()).map_err(|e| uerr(e.to_string()))?;
+                b = b.header(name.as_str(), v);
             }
         }
         if let Some(r) = &referer
@@ -174,9 +242,12 @@ pub fn send(req: &Request) -> Result<Response, String> {
         };
         let hp = host_port(&url);
         let (host, port) = split_host(&hp);
-        let agent = proxy::proxy_for(url.scheme(), host, port)
-            .and_then(agent)
-            .map_err(uerr)?;
+        let proxy = proxy::proxy_for(url.scheme(), host, port).map_err(uerr)?;
+        if proxy.is_none() && port.parse::<u32>().is_ok_and(|p| p > 65535) {
+            // Go's dialer's error (ureq would take the port modulo 2^16).
+            return Err(uerr(format!("dial tcp: address {port}: invalid port")));
+        }
+        let agent = client.agent(proxy).map_err(uerr)?;
         let result = match body_bytes {
             Some(bytes) => b
                 .body(bytes)
@@ -245,8 +316,74 @@ fn response(resp: http::Response<ureq::Body>) -> Response {
     Response {
         status: status.as_u16(),
         status_text,
-        body: Box::new(resp.into_body().into_reader()),
+        body: Box::new(GoBody(resp.into_body().into_reader())),
     }
+}
+
+/// A response's body whose errors are Go's: a body cut short is Go's
+/// `io.ErrUnexpectedEOF` (ureq's is "Peer disconnected").
+struct GoBody<R>(R);
+
+impl<R: Read> Read for GoBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => {
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected EOF")
+            }
+            _ => e,
+        })
+    }
+}
+
+/// `uri` (a request's path and query) with the bytes the http crate
+/// doesn't take in a request target percent-encoded.  Go sends a query's
+/// bytes as they are (e.g., a space or `"`), which ureq can't: they are
+/// sent encoded, as a server decoding the query reads them the same.
+fn encode_rejected(uri: &str) -> String {
+    /// Whether the http crate takes each ASCII byte in a path and in a
+    /// query, and any non-ASCII bytes.
+    struct Taken {
+        path: [bool; 128],
+        query: [bool; 128],
+        non_ascii: (bool, bool),
+    }
+    static TAKEN: OnceLock<Taken> = OnceLock::new();
+    let taken = TAKEN.get_or_init(|| {
+        let ok = |s: String| http::uri::PathAndQuery::try_from(s).is_ok();
+        let mut t = Taken {
+            path: [false; 128],
+            query: [false; 128],
+            non_ascii: (ok("/\u{e9}".into()), ok("/?\u{e9}".into())),
+        };
+        for c in 0..128u8 {
+            let c = char::from(c);
+            t.path[c as usize] = c != '?' && c != '#' && ok(format!("/a{c}"));
+            t.query[c as usize] = c != '#' && ok(format!("/?a{c}"));
+        }
+        t
+    });
+    let mut out = String::with_capacity(uri.len());
+    let mut in_query = false;
+    for c in uri.chars() {
+        let ok = match (c.is_ascii(), in_query) {
+            (true, false) => taken.path[c as usize],
+            (true, true) => taken.query[c as usize],
+            (false, false) => taken.non_ascii.0,
+            (false, true) => taken.non_ascii.1,
+        };
+        if c == '?' {
+            in_query = true;
+        }
+        if ok || c == '?' {
+            out.push(c);
+        } else {
+            let mut buf = [0; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
 }
 
 /// Go's transport's checks of a request's URL.
@@ -265,6 +402,7 @@ fn check_url(url: &Url) -> Result<(), String> {
 fn request_error(e: ureq::Error) -> String {
     match e {
         ureq::Error::Io(e) if e.raw_os_error().is_some() => superdb_sio::goerr::errno_text(&e),
+        ureq::Error::Io(e) if e.get_ref().is_some_and(|e| e.is::<tls::GoError>()) => e.to_string(),
         e => e.to_string(),
     }
 }
@@ -296,7 +434,7 @@ fn check_headers(headers: &Headers) -> Result<(), String> {
             ));
         }
         for v in values {
-            if http::HeaderValue::from_str(v).is_err() {
+            if http::HeaderValue::from_bytes(v.as_bytes()).is_err() {
                 return Err(format!(
                     "net/http: invalid header field value for {}",
                     go_quote(name)

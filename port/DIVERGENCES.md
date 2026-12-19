@@ -4835,25 +4835,72 @@ differences.
   `transfer-encoding` and `trailer` are dropped as Go drops `Host` and
   the rest, and an `authorization` field stops basic auth.
 - Why: Go's behavior sends malformed requests; Rust's is what the
-  canonical names do in Go.
+  canonical names do in Go.  On the wire, Rust's header names are
+  lowercase (`x-a: 1` where Go sends `X-A: 1`), as the http crate keeps
+  them; HTTP header names are case-insensitive.
 - Where: `crates/superdb-runtime/src/http.rs` (`is_excluded`,
   `header_value`); Go's `http.Header.Write` and `reqWriteExcludeHeader`.
 
-## HTTP inputs: TLS roots, proxies and cancellation
+## HTTP inputs: proxies
 
-- What: HTTPS inputs trust the Mozilla roots built into ureq
-  (webpki-roots), not the system's roots or `SSL_CERT_FILE` as Go does.
-  The proxy is chosen as Go chooses it (`HTTP_PROXY`, `HTTPS_PROXY`,
-  `NO_PROXY`, never for loopback hosts; see `http/proxy.rs`), but ureq
-  reaches an http URL through an HTTP proxy with a CONNECT tunnel where
-  Go sends the request to the proxy with the absolute URL, and the
-  errors of a proxy that can't be reached read as ureq's (`connection
-  refused` where Go says `proxyconnect tcp: dial tcp ...`).  A request in
-  flight isn't interrupted when its query is canceled (Go's request has
-  the query's context), so a cancel takes effect when the response
-  arrives.
-- Why: ureq, the client the repo uses (P4-PLAN.md decision 2), as
-  `superdb-client` does.
-- Where: `crates/superdb-runtime/src/http.rs` (`agent`) and
+- What: the proxy is chosen as Go chooses it (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `NO_PROXY`, never for loopback hosts; see
+  `http/proxy.rs`), but Rust reaches an http URL through an HTTP proxy
+  with a CONNECT tunnel, where Go sends the request to the proxy in
+  absolute form (`GET http://host/path HTTP/1.1`).  The errors of a proxy
+  that can't be reached read as ureq's (`connection refused` where Go
+  says `proxyconnect tcp: dial tcp ...`).
+- Why: ureq 3.6 always tunnels: its `ConnectProxyConnector` sends
+  CONNECT for every proxied request, and although ureq-proto can write a
+  request in absolute form, ureq never asks it to, so no connector or
+  configuration of ureq's can send Go's request.  ureq is the client the
+  repo uses (P4-PLAN.md decision 2).  A proxy that tunnels sees the same
+  request; one that refuses CONNECT to port 80 fails it.
+- Where: `crates/superdb-runtime/src/http.rs` (`Client::agent`) and
   `crates/superdb-runtime/src/http/proxy.rs`.  `proxies_match_go` in
   `crates/super/tests/robot_http.rs` checks the choice against Go.
+
+## HTTP inputs: query bytes a request target can't hold
+
+- What: Go sends the bytes of a URL's query as they are, even those not
+  allowed in a URL (a space, `"`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `|`,
+  `}`): `from 'http://h/x?q=a b'` sends `GET /x?q=a b HTTP/1.1`.  Rust
+  percent-encodes exactly the bytes the http crate rejects in a request
+  target (`GET /x?q=a%20b HTTP/1.1`) and sends the rest as Go does (the
+  path escaped as Go escapes it, non-ASCII query bytes raw).
+- Why: ureq takes requests as the http crate's `Request`, whose URI
+  can't hold those bytes, so they can't be sent raw.  A server that
+  decodes the query reads the same values; Go's raw space makes a
+  malformed request line that many servers reject.
+- Where: `crates/superdb-runtime/src/http.rs` (`encode_rejected`).
+  `request_bytes_match_go` in `crates/super/tests/robot_http.rs` checks
+  the bytes against Go's.
+
+## HTTP inputs: hosts Go dials and Rust doesn't
+
+- What: a host with non-ASCII characters (`http://exämple.com/`) fails
+  in Rust with `invalid authority`, where Go dials its punycode form
+  (`xn--exmple-cua.com`).  An IPv6 literal with a zone
+  (`http://[fe80::1%25eth0]:80/`) fails in Rust with a lookup error,
+  where Go dials the address on that interface.
+- Why: the http crate's URI takes neither.  Matching the first needs
+  IDNA mapping (the idna crate, with ICU normalization tables, isn't in
+  the build); the second needs a resolver and connector of our own for a
+  rare form.
+- Where: `crates/superdb-runtime/src/http.rs` (`send`).
+
+## HTTPS: a certificate trusted as its own root
+
+- What: Go accepts a server whose certificate is itself one of the
+  trusted roots (e.g., a self-signed server certificate in
+  `SSL_CERT_FILE`); Rust requires a chain to a root that signed it, so
+  that server's certificate isn't trusted (a self-signed CA in the roots
+  and a server certificate it signed is trusted by both).  The roots are
+  otherwise Go's: `SSL_CERT_FILE` and `SSL_CERT_DIR` as Go reads them on
+  any system, else the system's bundle at Go's paths on Linux and the
+  BSDs, else the platform's verifier on macOS and Windows (as Go
+  verifies there).
+- Why: rustls's verifier (webpki) builds a path from the certificate's
+  issuer and has no exact-match rule; ureq takes no verifier of our own.
+- Where: `crates/superdb-runtime/src/http/tls.rs`.  `tls_roots_match_go`
+  in `crates/super/tests/robot_http.rs` checks the roots against Go.
