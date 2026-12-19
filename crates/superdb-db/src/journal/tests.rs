@@ -1803,3 +1803,73 @@ fn move_deletes_orphaned_bases() {
     let fresh = Store::<Config>::open(inner, dir).unwrap();
     assert_eq!(names(&fresh).len(), 12);
 }
+
+/// A move whose listing of the journal fails still deletes the old base.
+#[test]
+fn move_deletes_old_base_without_a_listing() {
+    let inner: Arc<dyn Engine> = Arc::new(MockEngine::new());
+    let dir = Uri::parse("/j").unwrap();
+    let store = Store::<Config>::create(inner.clone(), dir.clone()).unwrap();
+    for i in 1..=12 {
+        store.insert(branch(&format!("b{i}"), i)).unwrap();
+    }
+    store.move_tail(3).unwrap();
+    let unlisted: Arc<dyn Engine> = Arc::new(
+        storage::faulty::Faulty::new(inner.clone(), |_, _, _| None)
+            .failing_lists(|_| Some(Error::other("lstat /j/x: no such file or directory"))),
+    );
+    Store::<Config>::open(unlisted, dir.clone())
+        .unwrap()
+        .move_tail(9)
+        .unwrap();
+    assert!(!inner.exists(&dir.join("2.base.bsup")).unwrap());
+    assert!(inner.exists(&dir.join("8.base.bsup")).unwrap());
+}
+
+/// Moves on the file engine while other files come and go in the
+/// journal's directory: each move's listing skips a file removed after
+/// it was read, and the orphaned bases below the new base go.
+#[test]
+fn file_moves_with_directory_churn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Uri::parse(tmp.path().to_str().unwrap()).unwrap();
+    let fs: Arc<dyn Engine> = Arc::new(FileSystem::new());
+    let store = Store::<Config>::create(fs.clone(), dir.clone()).unwrap();
+    let n: Id = 120;
+    for i in 0..n {
+        store.insert(branch(&format!("b{i}"), i as u8)).unwrap();
+    }
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = {
+        let (path, done) = (tmp.path().to_path_buf(), done.clone());
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let f = path.join(format!("churn-{}", i % 64));
+                let _ = std::fs::write(&f, b"x");
+                let _ = std::fs::remove_file(&f);
+                i += 1;
+            }
+        })
+    };
+    for t in 2..n {
+        // An orphan below the current base (`t - 1`).
+        let orphan = dir.join(&format!("{}.base.bsup", t - 2));
+        if t % 2 == 0 && t > 2 {
+            storage::put(&*fs, &orphan, b"").unwrap();
+        }
+        store.move_tail(t + 1).unwrap();
+        let bases: Vec<_> = fs
+            .list(&dir)
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.name.ends_with(".base.bsup"))
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(bases, [format!("{t}.base.bsup")]);
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    churn.join().unwrap();
+    let fresh = Store::<Config>::open(fs, dir).unwrap();
+    assert_eq!(fresh.all().unwrap().len(), n as usize);
+}

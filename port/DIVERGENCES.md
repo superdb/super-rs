@@ -4564,9 +4564,14 @@ differences.
 - What: Go's move of a journal's tail (`vacate`, `TruncateHistory`)
   writes `TAIL` with a plain overwrite.  Go reads the journal's bounds
   before it takes the tail lock (`MoveTail`, store.go), so a move whose
-  bounds went stale while another held the lock can write an older
-  tail, on a base the other deleted (it fails instead if the other's
-  deletes of the entries succeeded).  On S3 Go can't move a tail at all
+  bounds went stale while another moved the tail runs from them.  It
+  writes its own new base before `TAIL`, from its old base and entries:
+  if the other deleted that old base, it fails at `loadBase`.  It gets
+  through only when its old base is Nil (the journal's first move) and
+  the entries it reads are still there, and then sets `TAIL` back to an
+  older tail, on the consistent base it just wrote: changes the other
+  move folded in stay, but entries it deleted come back into the
+  history only if still present.  On S3 Go can't move a tail at all
   (its lock is a `PutIfNotExists`, which Go's S3 engine doesn't
   support), and its file writes aren't retried, so a late write is a
   Rust exposure: the S3 client retries a plain put that timed out, and
@@ -4595,16 +4600,24 @@ differences.
   Support: AWS S3 has `If-Match` on `PutObject` (since 2024), rustfs
   honors it (`s3_tests::replace_if_on_etag`), as do MinIO and R2.  The
   file engine is atomic between local processes too: it takes an
-  exclusive `flock` on `TAIL`, checks that the locked file is still the
-  one at the path, compares, and renames a new file over it (a crash
-  leaves the old or the new content).  Go's file writes of `TAIL` don't
+  exclusive `flock` on `TAIL` (opened for writing: on Linux NFS, flock
+  is an fcntl lock, which needs that), checks that the locked file is
+  still the one at the path, compares, and renames a new file over it
+  (a crash leaves the old or the new content).  On Windows the file ID
+  isn't on stable Rust's metadata, so that check is skipped, and as an
+  open file can be renamed over there, a waiter can compare a replaced
+  file: the file engine's replace isn't atomic on Windows, which relies
+  on the tail lock to keep movers apart.  Go's file writes of `TAIL` don't
   take the `flock`, but a Go move holds the tail lock, which a Rust move
   respects.
   A mover that loses the race can leave its new base file behind (its
   put came before the failed `TAIL` write); each move deletes the base
-  files below the new base (`delete_old_bases`), which nothing reads
-  again, so such a file goes with the next move past it.  Go deletes
-  only the old base.
+  files below the new base (`delete_old_bases`, after deleting the old
+  base by name, which doesn't depend on the listing), which nothing
+  reads again, so such a file goes with the next move past it.  Go
+  deletes only the old base.  The file engine's listing skips an entry
+  removed between reading the directory and its `lstat` (Go's `List`
+  fails on it).
 - Where: `crates/superdb-db/src/storage/{mod,s3,file,mock}.rs`
   (`get_versioned`, `replace_if`), `crates/superdb-db/src/journal/
   queue.rs` (`read_tail_versioned`, `move_tail`), `journal/store.rs`
@@ -4612,7 +4625,9 @@ differences.
   delayed_tail_write_cant_move_tail_back, move_fails_if_tail_changed,
   move_whose_tail_write_landed_succeeds,
   move_with_unreadable_tail_after_412_is_uncertain,
-  file_movers_without_the_lock_keep_tail, move_deletes_orphaned_bases}`,
+  file_movers_without_the_lock_keep_tail, move_deletes_orphaned_bases,
+  move_deletes_old_base_without_a_listing,
+  file_moves_with_directory_churn}`,
   `s3_tests::replace_if_on_etag`; Go's `db/journal/store.go`
   (`MoveTail`), `queue.go` (`MoveTail`), `pkg/storage/s3.go`
   (`PutIfNotExists`).

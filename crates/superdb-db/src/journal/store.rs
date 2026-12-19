@@ -644,6 +644,9 @@ impl<E: Entry> Store<E> {
         // `LAG` below the tail (those within `LAG` of the old tail were
         // kept by the last move).  Errors leave garbage behind but no
         // inconsistency, so they're ignored, as in Go.
+        // The old base by name, then any others below the new base by a
+        // listing (which can fail).
+        let _ = self.engine().delete(&self.base_uri(base));
         let _ = self.delete_old_bases();
         let _ = self
             .journal

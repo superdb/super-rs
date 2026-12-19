@@ -46,7 +46,6 @@ fn path_of(uri: &Uri) -> Result<&Path> {
     }
 }
 
-/// Go's `fileErr` over the path error of `op` on `path`.
 /// Whether two stats are of one file.
 #[cfg(unix)]
 fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
@@ -54,13 +53,16 @@ fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
-/// Elsewhere a file that's open can't be renamed over, so the locked one
-/// is the one at the path.
+/// Elsewhere (Windows) the file ID isn't on stable Rust's metadata, and
+/// an open file can be renamed over, so a waiter may compare a replaced
+/// file: there the file engine's conditional replace relies on the tail
+/// lock (port/DIVERGENCES.md).
 #[cfg(not(unix))]
 fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
     true
 }
 
+/// Go's `fileErr` over the path error of `op` on `path`.
 fn file_error(op: &str, path: &Path, e: &io::Error) -> Error {
     if e.kind() == io::ErrorKind::NotFound {
         return Error::not_exist();
@@ -94,7 +96,9 @@ impl Engine for FileSystem {
     fn replace_if(&self, uri: &Uri, data: &[u8], version: &super::Version) -> Result<()> {
         let path = path_of(uri)?;
         loop {
-            let mut file = match File::open(path) {
+            // Writable, though it's only read: on Linux NFS, flock is an
+            // fcntl lock, which takes a descriptor open for writing.
+            let mut file = match OpenOptions::new().read(true).write(true).open(path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(super::changed(uri)),
                 Err(e) => return Err(file_error("open", path, &e)),
@@ -220,9 +224,12 @@ impl Engine for FileSystem {
         for entry in entries {
             let entry = entry.map_err(|e| file_error("readdirent", path, &e))?;
             // Like Go's DirEntry.Info, this doesn't follow symbolic links.
-            let m = entry
-                .metadata()
-                .map_err(|e| Error::other(goerr::path_error("lstat", entry.path(), &e)))?;
+            // An entry removed since it was read is skipped (Go fails).
+            let m = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::other(goerr::path_error("lstat", entry.path(), &e))),
+            };
             infos.push((entry.file_name(), m.len()));
         }
         // Go's os.ReadDir sorts by name, byte by byte.

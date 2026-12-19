@@ -21,6 +21,7 @@ pub(crate) struct Faulty {
     write: Box<WriteHook>,
     delete: Box<WriteHook>,
     replace: Box<ReplaceHook>,
+    list: Box<WriteHook>,
 }
 
 impl Faulty {
@@ -35,6 +36,7 @@ impl Faulty {
             write: Box::new(|_| None),
             delete: Box::new(|_| None),
             replace: Box::new(|_, _, _, _| None),
+            list: Box::new(|_| None),
         }
     }
 
@@ -72,6 +74,15 @@ impl Faulty {
         + 'static,
     ) -> Faulty {
         self.replace = Box::new(f);
+        self
+    }
+
+    /// Fails the lists `f` picks.
+    pub(crate) fn failing_lists(
+        mut self,
+        f: impl Fn(&Uri) -> Option<Error> + Send + Sync + 'static,
+    ) -> Faulty {
+        self.list = Box::new(f);
         self
     }
 
@@ -175,6 +186,9 @@ impl Engine for Faulty {
         self.inner.size(uri)
     }
     fn list(&self, uri: &Uri) -> Result<Vec<Info>> {
+        if let Some(e) = (self.list)(uri) {
+            return Err(e);
+        }
         self.inner.list(uri)
     }
 }
