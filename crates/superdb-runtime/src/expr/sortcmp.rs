@@ -70,6 +70,32 @@ impl SortKeys {
     pub fn mem_size(&self) -> usize {
         self.cols.iter().map(SortCol::mem_size).sum()
     }
+
+    /// Reports whether the rows of all of `keys`, which a comparator
+    /// evaluated, are in a total order by its comparisons, so that every
+    /// stable sort orders them the same way.  Numbers of different types
+    /// compare as floats when one is a float, which isn't transitive
+    /// (2^53+1 equals 2^53 as a float, which equals 2^53), and arrays,
+    /// sets and 128-bit integers may hold or be such numbers.
+    pub fn total_order<'a>(keys: impl IntoIterator<Item = &'a SortKeys>) -> bool {
+        let mut masks: Vec<u32> = Vec::new();
+        for k in keys {
+            masks.resize(k.cols.len(), 0);
+            for (m, col) in masks.iter_mut().zip(&k.cols) {
+                for p in &col.parts {
+                    // Values compared bytewise are in a total order.
+                    if p.class != Class::Other || !p.bytewise {
+                        *m |= 1 << p.class as u32;
+                    }
+                }
+            }
+        }
+        let bit = |c: Class| 1u32 << c as u32;
+        masks.iter().all(|&m| {
+            m & bit(Class::Other) == 0
+                && !(m & bit(Class::Float) != 0 && m & (bit(Class::Int) | bit(Class::Uint)) != 0)
+        })
+    }
 }
 
 impl Comparator {
@@ -137,19 +163,17 @@ impl Comparator {
         if aid != bid && !numbers {
             return superdb::compare_types(&a.typ, &b.typ);
         }
-        match a.class {
-            Class::Bool => return a.bools[i as usize].cmp(&b.bools[j as usize]),
+        match (a.class, b.class) {
+            (Class::Bool, _) => a.bools[i as usize].cmp(&b.bools[j as usize]),
             // Go compares bytes with bytes.Compare and strings with
-            // cmp.Compare, both bytewise.
-            Class::Body => return a.body(i).cmp(b.body(j)),
-            _ => {}
+            // cmp.Compare, both bytewise, and other values of the same
+            // type whose order is their bodies' bytewise.
+            (Class::Body, _) => a.body(i).cmp(b.body(j)),
+            (Class::Other, Class::Other) if a.bytewise && b.bytewise => a.body(i).cmp(b.body(j)),
+            // Other types, and 128-bit integers compared with other
+            // numbers, compare as values, from the bodies kept.
+            _ => compare_values((&a.typ, a.body(i)), (&b.typ, b.body(j)), nulls_max).cmp(&0),
         }
-        // Other types, and 128-bit integers compared with other numbers,
-        // are uncommon as sort keys so compare them as values.
-        let (mut ba, mut bb) = (Builder::new(), Builder::new());
-        let (ta, va) = value_at(&mut ba, &a.vec, i);
-        let (tb, vb) = value_at(&mut bb, &b.vec, j);
-        compare_values((&ta, va), (&tb, vb), nulls_max).cmp(&0)
     }
 }
 
@@ -222,6 +246,8 @@ struct SortPart {
     /// The underlying type of `vec`.
     typ: Type,
     class: Class,
+    /// Values of class Other compare as their bodies do, bytewise.
+    bytewise: bool,
     ints: Vec<i64>,
     uints: Vec<u64>,
     floats: Vec<f64>,
@@ -242,6 +268,7 @@ impl SortPart {
             vec,
             typ,
             class: Class::Other,
+            bytewise: false,
             ints: Vec::new(),
             uints: Vec::new(),
             floats: Vec::new(),
@@ -264,8 +291,14 @@ impl SortPart {
         } else if id == Type::BOOL.id() {
             p.class = Class::Bool;
             p.bools = (0..n).map(|i| bool_value(vec, i)).collect();
-        } else if id == Type::BYTES.id() || id == Type::STRING.id() {
-            p.class = Class::Body;
+        } else {
+            // Bytes and strings, and the bodies of values of other types,
+            // which are compared often in a sort, so they're read once.
+            if id == Type::BYTES.id() || id == Type::STRING.id() {
+                p.class = Class::Body;
+            } else {
+                p.bytewise = compares_bytewise(&p.typ);
+            }
             let mut b = Builder::new();
             p.ends.reserve(n as usize);
             for i in 0..n {
@@ -304,6 +337,22 @@ impl SortPart {
             _ => self.floats[slot],
         }
     }
+}
+
+/// Reports whether [`compare_values`] compares two values of type `typ`,
+/// an underlying type of class Other, as their bodies compare bytewise:
+/// true of all but numbers, IPs, nets, types and arrays and sets.
+fn compares_bytewise(typ: &Type) -> bool {
+    use superdb_vector::types::{TypeView, view};
+    let id = typ.id();
+    if crate::expr::coerce::is_number(id)
+        || id == Type::IP.id()
+        || id == Type::NET.id()
+        || id == Type::TYPE.id()
+    {
+        return false;
+    }
+    !matches!(view(typ), TypeView::Array(_) | TypeView::Set(_))
 }
 
 /// Go's `compareNumbers`: compares numbers of any types as

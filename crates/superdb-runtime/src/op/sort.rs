@@ -15,16 +15,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use superdb_dag::{ChainElem, Nulls, Which};
-use superdb_vector::scode::Builder;
 use superdb_vector::types::{Type, TypeView, view};
-use superdb_vector::{Any, Dynamic, DynamicValueBuilder, pick, stitch_vec, type_at, value_at};
+use superdb_vector::vbuild::DynamicBuilder;
+use superdb_vector::{Any, Dynamic, Empty, pick, stitch_vec, type_at, type_at_is_dynamic};
 
 use crate::context::Context;
 use crate::error::Result;
 use crate::expr::coerce::{is_float, is_integer};
 use crate::expr::dot::new_dotted_expr;
 use crate::expr::sortcmp::{Comparator, SortExpr, SortKeys};
-use crate::op::spill::MergeSort;
+use crate::op::spill::{MergeSort, chunk_bytes};
 use crate::vio::{BoxPuller, Puller};
 
 /// The most bytes of values that a sort holds in memory before it spills
@@ -100,26 +100,20 @@ impl Sort {
         self.merging = false;
     }
 
-    /// Copies the values of `vec`, which isn't empty, into memory (Go's
-    /// `append`).
-    fn append(&mut self, vec: &Any) {
-        let mut b = DynamicValueBuilder::new();
-        let mut scratch = Builder::new();
-        for slot in 0..vec.len() {
-            let (typ, body) = value_at(&mut scratch, vec, slot);
-            self.nbytes += body.len();
-            b.write(&typ, body);
-        }
-        let vec = b.build(&self.rctx.sctx);
+    /// Holds `vec`, which isn't empty, and its sort keys (Go's `append`,
+    /// which copies the values; this keeps the vector as it came).
+    fn append(&mut self, vec: Any) {
+        let vec = unwrap_dynamic(vec);
         if self.cmp.is_none() {
             let exprs = self.exprs.take().unwrap_or_default();
             self.cmp = Some(new_comparator(&self.rctx, exprs, &vec, self.guess_reverse));
         }
         let keys = self.cmp.as_mut().unwrap().eval(&vec);
-        // The copies of the keys and the rows count toward the limit as
-        // well (Go counts only the values, and keys of short strings can
-        // take more memory than their values).
-        self.nbytes += keys.mem_size() + vec.len() as usize * size_of::<(u32, u32)>();
+        // The vector's memory, the copies of its keys and its rows count
+        // toward the limit (Go counts only the values' bodies, and keys of
+        // short strings can take more memory than their values).
+        self.nbytes +=
+            vec.heap_size() + keys.mem_size() + vec.len() as usize * size_of::<(u32, u32)>();
         let n = self.batches.len() as u32;
         self.rows.extend((0..vec.len()).map(|slot| (n, slot)));
         self.batches.push(Batch { vec, keys });
@@ -129,9 +123,14 @@ impl Sort {
     fn sort_rows(&mut self) {
         let cmp = self.cmp.as_ref().unwrap();
         let batches = &self.batches;
-        stable_sort(&mut self.rows, |a, b| {
-            let (ka, kb) = (&batches[a.0 as usize].keys, &batches[b.0 as usize].keys);
-            cmp.compare(ka, a.1, kb, b.1).is_lt()
+        let total = SortKeys::total_order(batches.iter().map(|b| &b.keys));
+        sort_stably(&mut self.rows, total, |a, b| {
+            cmp.compare(
+                &batches[a.0 as usize].keys,
+                a.1,
+                &batches[b.0 as usize].keys,
+                b.1,
+            )
         });
     }
 
@@ -141,47 +140,34 @@ impl Sort {
         if self.rows.is_empty() {
             return Ok(());
         }
+        self.rctx.err()?;
         self.sort_rows();
         if self.spiller.is_none() {
-            self.spiller = Some(MergeSort::new()?);
+            self.spiller = Some(MergeSort::new(&self.rctx, chunk_bytes(self.mem_max))?);
         }
-        let spiller = self.spiller.as_mut().unwrap();
-        let mut scratch = Builder::new();
-        for &(batch, slot) in &self.rows {
-            self.rctx.err()?;
-            let (typ, body) = value_at(&mut scratch, &self.batches[batch as usize].vec, slot);
-            spiller.write(&typ, body)?;
-        }
-        spiller.end_run()?;
+        let sorted = self.gather_sorted();
+        let row_bytes = self.nbytes / self.rows.len();
         self.batches.clear();
         self.rows.clear();
         self.nbytes = 0;
-        Ok(())
+        self.spiller.as_mut().unwrap().write_run(&sorted, row_bytes)
+    }
+
+    /// The values held in memory in the order of the rows, as one vector.
+    fn gather_sorted(&self) -> Any {
+        let vecs: Vec<&Any> = self.batches.iter().map(|b| &b.vec).collect();
+        gather(&vecs, &self.rows)
     }
 
     /// Returns the sorted values held in memory as one vector (Go's
     /// `send`).
     fn result(&mut self) -> Any {
         self.sort_rows();
-        let mut tags = Vec::with_capacity(self.rows.len());
-        let mut indexes: Vec<Vec<u32>> = vec![Vec::new(); self.batches.len()];
-        for &(batch, slot) in &self.rows {
-            tags.push(batch);
-            indexes[batch as usize].push(slot);
-        }
-        let views: Vec<Any> = self
-            .batches
-            .iter()
-            .zip(&indexes)
-            .map(|(b, index)| pick(&b.vec, index))
-            .collect();
+        let out = self.gather_sorted();
         self.batches.clear();
         self.rows.clear();
         self.nbytes = 0;
-        if views.len() == 1 {
-            return views.into_iter().next().unwrap();
-        }
-        stitch_vec(&Dynamic::new(tags, views).into())
+        out
     }
 
     /// Returns the next vector merged from the spilled runs, or EOS once
@@ -189,7 +175,7 @@ impl Sort {
     fn next_merged(&mut self) -> Result<Option<Any>> {
         let spiller = self.spiller.as_mut().unwrap();
         let cmp = self.cmp.as_mut().unwrap();
-        match spiller.next(cmp, &self.rctx.sctx) {
+        match spiller.next(cmp) {
             Ok(Some(vec)) => Ok(Some(vec)),
             res => {
                 self.reset();
@@ -227,7 +213,7 @@ impl Puller for Sort {
             if vec.is_empty() {
                 continue;
             }
-            self.append(&vec);
+            self.append(vec);
             if self.nbytes >= self.mem_max
                 && let Err(err) = self.spill()
             {
@@ -244,7 +230,7 @@ impl Puller for Sort {
         }
         let res = self.spill().and_then(|()| {
             let spiller = self.spiller.as_mut().unwrap();
-            spiller.start_merge(self.cmp.as_mut().unwrap(), &self.rctx.sctx)
+            spiller.start_merge(self.cmp.as_mut().unwrap())
         });
         if let Err(err) = res {
             self.reset();
@@ -252,6 +238,67 @@ impl Puller for Sort {
         }
         self.merging = true;
         self.next_merged()
+    }
+}
+
+/// The values at `rows`, each a (vector, slot) of `vecs`, in the order of
+/// `rows`, as one vector: a pick of each vector a row is in and, if
+/// there's more than one, a Dynamic of the picks.  The values aren't
+/// copied: the result is views of `vecs`.
+pub(crate) fn gather(vecs: &[&Any], rows: &[(u32, u32)]) -> Any {
+    let mut tag_of = vec![u32::MAX; vecs.len()];
+    let mut used: Vec<usize> = Vec::new();
+    let mut indexes: Vec<Vec<u32>> = Vec::new();
+    let mut tags = Vec::with_capacity(rows.len());
+    for &(vec, slot) in rows {
+        let t = &mut tag_of[vec as usize];
+        if *t == u32::MAX {
+            *t = used.len() as u32;
+            used.push(vec as usize);
+            indexes.push(Vec::new());
+        }
+        tags.push(*t);
+        indexes[*t as usize].push(slot);
+    }
+    let mut picks: Vec<Any> = used
+        .iter()
+        .zip(&indexes)
+        .map(|(&v, index)| pick(vecs[v], index))
+        .collect();
+    if picks.len() == 1 {
+        return picks.pop().unwrap();
+    }
+    if picks.is_empty() {
+        return Empty::new(Type::NULL).into();
+    }
+    stitch_vec(&Dynamic::new(tags, picks).into())
+}
+
+/// `vec`, or, if it wraps a Dynamic (a view, constant or no-rip wrapper
+/// of one, which expressions can't evaluate), its values built into a
+/// Dynamic.
+pub(crate) fn unwrap_dynamic(vec: Any) -> Any {
+    if matches!(vec, Any::Dynamic(_)) || !type_at_is_dynamic(&vec) {
+        return vec;
+    }
+    let mut b = DynamicBuilder::new();
+    b.write(&vec);
+    b.build()
+}
+
+/// Sorts `rows` stably by `cmp`.  If their sort keys are in a `total`
+/// order (see [`SortKeys::total_order`]), any stable sort gives the same
+/// order, so Rust's is used; otherwise Go's algorithm ([`stable_sort`])
+/// gives Go's order.
+pub(crate) fn sort_stably<T>(
+    rows: &mut [T],
+    total: bool,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) {
+    if total {
+        rows.sort_by(cmp);
+    } else {
+        stable_sort(rows, |a, b| cmp(a, b).is_lt());
     }
 }
 
@@ -447,7 +494,7 @@ fn first_matching_field(typ: &Type, pred: &dyn Fn(u32) -> bool) -> Option<Vec<St
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use superdb_vector::{Any, pick};
+    use superdb_vector::{Any, DynamicValueBuilder, pick};
 
     use super::*;
     use crate::expr::This;
@@ -695,7 +742,7 @@ mod tests {
             assert_eq!(guess_sort_key(&typ), ["x"], "{}", vec.go_type());
             let _ = new_comparator(&rctx, Vec::new(), &vec, false);
             let mut s = sort(Streams::boxed(vec![]), Which::Asc);
-            s.append(&vec);
+            s.append(vec.clone());
             assert_eq!(s.rows.len(), vec.len() as usize);
         }
     }
@@ -727,13 +774,13 @@ mod tests {
             .collect();
         // 20,000 values of 1 byte each, which alone never reach the limit.
         let mut s = spilling(Streams::boxed(vec![vecs.clone()]), Which::Asc, 100_000);
-        s.append(&vecs[0]);
+        s.append(vecs[0].clone());
         // A value's byte, its key's byte and end offset, and its row.
         assert!(s.nbytes >= 1000 * (1 + 1 + 8 + 8), "{}", s.nbytes);
         let mut s = spilling(Streams::boxed(vec![vecs]), Which::Asc, 100_000);
         let first = s.pull(false).unwrap().unwrap();
         assert!(s.spiller.is_some(), "didn't spill");
-        assert_eq!(first.len(), 1024);
+        assert_eq!(first.len(), 8192);
         let mut got = sup(&first);
         while let Some(vec) = s.pull(false).unwrap() {
             got.extend(sup(&vec));

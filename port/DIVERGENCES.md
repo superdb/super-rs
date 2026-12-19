@@ -2219,25 +2219,48 @@ differences.
 - Why: performance; the output is the same.
 - Where: `Top::consume` in `crates/superdb-runtime/src/op/top.rs`.
 
-## sort: done passes upstream, and runs spill without BSUP
+## sort: done passes upstream, vectors held as they come, runs of column frames
 
 - What: Go's sort runs on a goroutine and, told done, reads the rest of
   its input and discards it; Rust's runs on the puller's thread and
   passes done to its parent, which stops it sooner with the same
-  output.  Go writes the runs it spills to disk as BSUP; Rust writes each
-  value's body with the index of its type in a table held in memory
-  (the files are private to the process), which needs no type encoding
-  and so holds values of any depth.  A sort spills when the memory it
-  holds reaches `MEM_MAX_BYTES` (Go's `MemMaxBytes`, 128 MiB; Go's
-  `super` sets it from `-sortmem`).  Go counts only the bodies of the
-  values; Rust also counts its copies of the sort keys and its index of
+  output.  Go copies each value into memory; Rust holds the vectors it
+  receives, sorts a permutation of their rows, and returns picks of
+  them.  Go writes the runs it spills as BSUP row frames; Rust writes
+  them as BSUP column frames (each a chunk the merge reads back as a
+  vector, of at most 8192 values and about `MEM_MAX_BYTES`/8 bytes,
+  between 4 and 16 MiB), or as row frames if the values can't be
+  columns (nested nearly `MAX_DEPTH` deep, their vectors nest deeper
+  than a column frame may), and merges picks of the chunks.  A sort
+  spills when the memory it holds reaches `MEM_MAX_BYTES` (Go's
+  `MemMaxBytes`, which `super` sets from `-sortmem`).  Go counts only
+  the bodies of the values; Rust counts the memory of the vectors it
+  holds (`Any::heap_size`), its copies of the sort keys and its index of
   rows, which for short string keys can take more memory than the
-  values, so it spills sooner than Go.
-  Like Go's, a merge keeps a file open per run.
-- Why: simpler, with no thread per sort, and memory bounded by the
-  limit.
+  values, so it may spill sooner than Go.  Like Go's, a merge keeps a
+  file open per run.
+- Why: no per-value copying, with no thread per sort, and memory
+  bounded by the limit.  Frames of a few values cost much more per value
+  for values of many columns, hence chunks of megabytes.
 - Where: `crates/superdb-runtime/src/op/sort.rs`, `op/spill.rs`,
   `SortKeys::mem_size` in `expr/sortcmp.rs`.
+
+## sort: spilled sorts order values of different types differently (Go bug)
+
+- What: Go's `MergeSort` reads its runs back into a new type context
+  (`super.NewContext()` in `runtime/sam/op/spill/merge.go`), and
+  `super.CompareTypes` orders some types of different kinds by their
+  IDs, so a sort that spills can order keys of different types (e.g., a
+  record, a map and an int) differently from the same sort in memory.
+  With `-sortmem 1B`, `sort a desc` puts `{seq:95,a:0::uint8,...}`
+  after values that it precedes in memory.  Rust's runs are read back
+  into the query's context, so a spilled sort gives the order of a sort
+  in memory.
+- Why: Go bug; the order of a sort shouldn't depend on its memory.
+- Where: `crates/superdb-runtime/src/op/spill.rs`; the
+  `fuzz_sort_top_uniq_spilled` test in
+  `crates/superdb-runtime/tests/sort.rs` checks spilled sorts against
+  Go's sorts in memory.
 
 ## optimizer: `sort | tail` becomes a `top` that returns other values (Go bug)
 
@@ -3023,14 +3046,14 @@ differences.
   samply).  Accepting the flags keeps scripts that pass them working.
 - Where: `crates/super/src/cli/mod.rs` (`Flags`).
 
-## super: -aggmem and -sortmem are checked but not enforced
+## super: -aggmem is checked but not enforced
 
-- What: `-aggmem` and `-sortmem` parse and validate as in Go ("aggmem
-  value must be greater than zero"), but the Rust runtime ignores the
-  limits: aggregate and sort hold their state in memory with no limit
-  and never spill.
-- Why: the Rust runtime doesn't spill to disk yet.  When it does, the
-  limits should be passed to it.
+- What: `-aggmem` parses and validates as in Go ("aggmem value must be
+  greater than zero"), but the Rust runtime ignores the limit:
+  aggregates hold their state in memory with no limit and never spill.
+  `-sortmem` sets the sort's limit, as in Go.
+- Why: the Rust aggregate doesn't spill to disk yet.  When it does, the
+  limit should be passed to it.
 - Where: `crates/super/src/cli/runtimeflags.rs`.
 
 ## super: queries run with parallelism 1
