@@ -4493,7 +4493,10 @@ differences.
 - What: Go's Arrow reader builds each fixed-size list from the child
   array's first values, as many as the batch has lists, instead of from
   the list's own offset, so every row of a batch but the first reads
-  wrong.  (Go's Parquet reader gets this right.)
+  wrong.  (Go's Parquet reader gets this right.)  For example, Go
+  reads `[1,2]`, `[3,4]` and `[5,6]` of `arrow_fixed_size_list_2` from
+  an Arrow stream (its own or Rust's) as `[1,2,3]` three times: the
+  first values of the child, as many as there are lists.
 - Why: Rust reads each list's own values.
 - Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`FixedSizeList`);
   Go's `sio/arrowio/reader.go`.
@@ -4537,8 +4540,13 @@ differences.
   - In a dense union with an option member (`missing|option(int64)`,
     from `fuse` of `{x?:2}`, `{x?:none::int64}` and `{}`), Go writes an
     option's none as a zero in the option's child, which every reader
-    reads as 0 (`""` for strings).  Rust writes it as a value of the
-    union's Null child, read as null.  A union with no Null child (none
+    reads as 0 (`""` for strings).  An option of a union
+    (`missing|option(int64|string)`, from `{x?:1}`, `{x?:"s"}`,
+    `{x?:none::int64}` and `{}`) is a child that's itself a union, and
+    Go's none is a zero of its first member, read as 0 by Rust (Go's
+    reader panics on the file: see "a union child that's a union").
+    Rust writes either none as a value of the outer union's Null child,
+    read as null.  A union with no Null child (none
     of null, missing or none among its members) has nowhere else to put
     it: Rust writes a null in the option's child, which Go's reader and
     Rust's read as the zero beneath it (both ignore the validity of a
@@ -4964,3 +4972,18 @@ differences.
   Go's `bsup/seekable.go`.  Tests: `filtered_super_frames_in_file_order`
   in `crates/superdb-vector/tests/loader.rs`, and
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
+
+## Vector merge: a Dynamic of one vector (Go bug, fixed in Rust)
+
+Go's `vbuild.MergeSameTypesInDynamic` returns a Dynamic of one vector
+as it is, and `upcast`'s `deunionAndUpcast` hands the result to a
+builder of the target type.  When a set or array's elements are a
+union with one vector (as after reading a fused Arrow union with a set
+member), fuse panics in the union builder:
+
+    printf '{a:null::([int64]|int64|null)}\n{b?:false,a:set["é",error({m:1})]}\n' |
+      super -f arrows -c fuse - | super -i arrows -s -c fuse -
+
+Go: `panic: interface conversion: vector.Any is *vector.Dynamic, not
+*vector.Union`.  Rust's `merge_same_types_in_dynamic` returns the one
+vector, and the output matches fusing the same values read from SUP.

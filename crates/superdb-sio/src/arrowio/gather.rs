@@ -134,6 +134,12 @@ pub(crate) fn gather(
         }
         DataType::Map(entries, sorted) => {
             let maps: Vec<&MapArray> = sources.iter().map(|s| s.as_map()).collect();
+            let total: usize = picks
+                .iter()
+                .flatten()
+                .map(|&(s, i)| maps[s].value_length(i) as usize)
+                .sum();
+            offset(total)?;
             let mut offsets = Vec::with_capacity(picks.len() + 1);
             offsets.push(0i32);
             let mut child = Vec::new();
@@ -218,16 +224,24 @@ fn gather_lists<O: OffsetSizeTrait>(
     picks: &[Pick],
     child: &FieldRef,
 ) -> Result<(OffsetBuffer<O>, ArrayRef), Error> {
+    // The values' count is checked first, so an overflow fails before
+    // anything is made of them.
+    let total: usize = picks
+        .iter()
+        .flatten()
+        .map(|&(s, i)| lists[s].value_length(i).as_usize())
+        .sum();
+    O::from_usize(total).ok_or_else(offset_overflow)?;
     let mut offsets = Vec::with_capacity(picks.len() + 1);
     offsets.push(O::zero());
-    let mut values = Vec::new();
+    let mut values = Vec::with_capacity(total);
     for p in picks {
         if let Some((s, i)) = *p {
             let o = lists[s].value_offsets();
             let (start, end) = (o[i].as_usize(), o[i + 1].as_usize());
             values.extend((start..end).map(|k| Some((s, k))));
         }
-        offsets.push(O::from_usize(values.len()).ok_or_else(offset_overflow)?);
+        offsets.push(O::usize_as(values.len()));
     }
     let sources: Vec<&dyn Array> = lists.iter().map(|l| l.values().as_ref()).collect();
     let values = gather(child.data_type(), &sources, &values)?;
@@ -314,4 +328,34 @@ fn is_concatenation(sources: &[&dyn Array], picks: &[Pick]) -> bool {
         .iter()
         .enumerate()
         .all(|(s, src)| (0..src.len()).all(|i| it.next().is_some_and(|p| *p == Some((s, i)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, GenericListArray, NullArray};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{DataType, Field};
+
+    use super::{gather, offset};
+
+    #[test]
+    fn offsets_past_i32_max_fail() {
+        assert_eq!(offset(i32::MAX as usize).unwrap(), i32::MAX);
+        assert!(offset(i32::MAX as usize + 1).is_err());
+        // A list of i32::MAX nulls (a Null array holds no buffers), picked
+        // twice: its values would overflow a list's offsets.
+        let n = i32::MAX as usize;
+        let f = Arc::new(Field::new("", DataType::Null, true));
+        let list: ArrayRef = Arc::new(GenericListArray::<i32>::new(
+            f.clone(),
+            OffsetBuffer::from_lengths([n]),
+            Arc::new(NullArray::new(n)),
+            None,
+        ));
+        let dt = DataType::List(f);
+        let err = gather(&dt, &[list.as_ref()], &[Some((0, 0)), Some((0, 0))]).unwrap_err();
+        assert!(err.to_string().contains("offset overflow"), "{err}");
+    }
 }

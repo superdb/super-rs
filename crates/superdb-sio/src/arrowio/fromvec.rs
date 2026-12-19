@@ -16,7 +16,9 @@ use arrow_array::{
     GenericListArray, GenericStringArray, MapArray, NullArray, PrimitiveArray, StructArray,
     UnionArray, new_null_array,
 };
-use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano, OffsetBuffer, ScalarBuffer, i256};
+use arrow_buffer::{
+    IntervalDayTime, IntervalMonthDayNano, NullBuffer, OffsetBuffer, ScalarBuffer, i256,
+};
 use arrow_schema::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields};
 use superdb::Type;
 use superdb_vector::types::{OPTION_SOME_TAG, TypeView, view};
@@ -453,9 +455,7 @@ fn build_value(f: &Field, typ: &Type, vec: &Any) -> Result<ArrayRef, Error> {
                 let (offsets, bytes) = offsets_and_bytes(s.table())?;
                 Arc::new(GenericStringArray::<i32>::new(offsets, bytes.into(), None))
             }
-            _ => Arc::new(GenericStringArray::<i32>::from_iter_values(
-                (0..len as u32).map(|i| format_as_string(typ, vec, i)),
-            )),
+            _ => utf8_array(len, |i, buf| format_as_string(typ, vec, i as u32, buf))?,
         },
         D::LargeUtf8 => {
             let Any::String(s) = vec else {
@@ -729,12 +729,21 @@ fn build_union(ufields: &UnionFields, typ: &Type, vec: &Any) -> Result<ArrayRef,
     let mut offsets = Vec::with_capacity(d.tags.len());
     // For each child, the (array, slot) of each of its values in order.
     let mut picks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); fields.len()];
+    // The nones of each option member's array: its logical nulls, as an
+    // option of a union is a union array, whose nulls are its children's
+    // (`is_null` of a union is always false).
+    let nones: Vec<Option<NullBuffer>> = (0..arrays.len())
+        .map(|k| {
+            (null_code.is_some() && types[member_of[k]].is_option_type())
+                .then(|| arrays[k].logical_nulls())
+                .flatten()
+        })
+        .collect();
     for (i, &k) in d.tags.iter().enumerate() {
         let (k, slot) = (k as usize, forward[i] as usize);
         let mut code = mapping[member_of[k]];
-        if let Some(nc) = null_code
-            && types[member_of[k]].is_option_type()
-            && arrays[k].is_null(slot)
+        if let (Some(nc), Some(n)) = (null_code, &nones[k])
+            && n.is_null(slot)
         {
             code = nc;
         }
@@ -780,16 +789,38 @@ fn build_union(ufields: &UnionFields, typ: &Type, vec: &Any) -> Result<ArrayRef,
     }))
 }
 
-/// The string Go writes for a value of an IP, net, type, enum or error
-/// type.
-fn format_as_string(typ: &Type, vec: &Any, slot: u32) -> String {
+/// Appends to `buf` the string Go writes for a value of an IP, net, type,
+/// enum or error type.
+fn format_as_string(typ: &Type, vec: &Any, slot: u32, buf: &mut String) {
     let v = superdb_vector::to_value(vec, slot).expect("value");
     match (&v, view(typ)) {
         (superdb::Value::Enum(_, k), TypeView::Enum(symbols)) => {
-            symbols.get(*k as usize).cloned().unwrap_or_default()
+            if let Some(s) = symbols.get(*k as usize) {
+                buf.push_str(s);
+            }
         }
-        _ => superdb::sup::format_value(&v),
+        _ => buf.push_str(&superdb::sup::format_value(&v)),
     }
+}
+
+/// A string array of `len` strings, each appended to a buffer by
+/// `write`: an error if their bytes overflow its offsets (where arrow-rs's
+/// `from_iter_values` panics).
+fn utf8_array(len: usize, mut write: impl FnMut(usize, &mut String)) -> Result<ArrayRef, Error> {
+    let mut buf = String::new();
+    let mut offsets = Vec::with_capacity(len + 1);
+    offsets.push(0i32);
+    for i in 0..len {
+        write(i, &mut buf);
+        offsets.push(offset(buf.len())?);
+    }
+    // The offsets start at 0, never decrease, and are at the ends of
+    // strings, so `new` can't fail its checks.
+    Ok(Arc::new(GenericStringArray::<i32>::new(
+        OffsetBuffer::new(offsets.into()),
+        buf.into_bytes().into(),
+        None,
+    )))
 }
 
 fn offsets_and_bytes(t: &vector::BytesTable) -> Result<(OffsetBuffer<i32>, Vec<u8>), Error> {

@@ -623,6 +623,13 @@ fn fused_arrows_round_trip() {
             "{x?:\"a\"}\n{x?:none::string}\n{}\n",
             "{x:\"a\"::(string|null)}\n{x:null::(string|null)}\n{x:null::(string|null)}\n",
         ),
+        // An option of a union: its none is a null of the outer union's
+        // Null child too (its own array is a union, with no nulls of its
+        // own).
+        (
+            "{x?:1}\n{x?:\"s\"}\n{x?:none::int64}\n{}\n",
+            "{x:1::(int64|string|null)}\n{x:\"s\"::(int64|string|null)}\n{x:null::(int64|string|null)}\n{x:null::(int64|string|null)}\n",
+        ),
         // An option of a type of the same Arrow type as the union's other
         // member: still a nullable list.
         (
@@ -677,6 +684,24 @@ fn fused_arrows_round_trip() {
     );
     if !w.ok || String::from_utf8_lossy(&r.stdout) != "2100\n" {
         failures.push(format!("multi-batch: {}{}", w.stderr, r.stderr));
+    }
+    // fuse after reading a fused union with a set member: the set's
+    // elements upcast from a union of one vector, which merging left a
+    // Dynamic (Go's MergeSameTypesInDynamic does too, and Go panics).
+    let w = run(
+        &rust,
+        &["-f", "arrows", "-c", "fuse", "-"],
+        b"{a:null::([int64]|int64|null)}\n{b?:false,a:set[\"\xc3\xa9\",error({m:1})]}\n",
+    );
+    let r = run(&rust, &["-s", "-i", "arrows", "-c", "fuse", "-"], &w.stdout);
+    let want = "{b:null::(bool|null),a:null::(int64|null|[int64|string])}\n{b:false::(bool|null),a:[\"\u{e9}\",\"error({m:1})\"]::[int64|string]::(int64|null|[int64|string])}\n";
+    if !w.ok || !r.ok || String::from_utf8_lossy(&r.stdout) != want {
+        failures.push(format!(
+            "fuse after read: {}{}got:\n{}",
+            w.stderr,
+            r.stderr,
+            String::from_utf8_lossy(&r.stdout)
+        ));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
