@@ -94,18 +94,28 @@ const CASES: &[&str] = &[
 ];
 
 /// Queries on which Rust differs from Go because of a Go bug that
-/// port/DIVERGENCES.md lists, by its section title.  Rust must differ
-/// from Go, without panicking.
-const GO_BUGS: &[(&str, &str)] = &[
+/// port/DIVERGENCES.md lists, by its section title, and what Rust must
+/// do instead.
+const GO_BUGS: &[(&str, &str, Fixed)] = &[
     (
         "type T = (values {x:1} | values a) values <T>",
         "semantic: compile-time evaluation reports the runtime's error where Go's panics (Go bug)",
+        Fixed::Differs,
     ),
     (
         "type T = (values upcast(<int64>, <any>)) values <T>",
         "semantic: a type query yielding a type value of type any fails (Go bug)",
+        Fixed::Succeeds,
     ),
 ];
+
+/// What Rust does with a query of [`GO_BUGS`].
+enum Fixed {
+    /// It exits 0 where Go fails.
+    Succeeds,
+    /// Its output, errors or status differ from Go's, without a panic.
+    Differs,
+}
 
 /// The errors of runtime operators that other work is porting (a robot
 /// scan is what `from` makes of an f-string that isn't a string), which
@@ -125,7 +135,7 @@ fn const_eval_matches_go() {
     let home = tempfile::tempdir().unwrap();
     make_db(go, home.path());
     let mut queries: Vec<String> = CASES.iter().map(|s| s.to_string()).collect();
-    queries.extend(GO_BUGS.iter().map(|(q, _)| q.to_string()));
+    queries.extend(GO_BUGS.iter().map(|(q, ..)| q.to_string()));
     let n = superdb_testutil::scaled(40, 400);
     for seed in 0..n {
         queries.push(random_query(&mut Rng::new(seed)));
@@ -157,8 +167,12 @@ fn const_eval_matches_go() {
             }
             let r = run(rust, dir.path(), home.path(), mode, q);
             let (gs, rs) = (summary(&g), summary(&r));
-            if let Some((_, why)) = GO_BUGS.iter().find(|(b, _)| b == q) {
-                if gs == rs || rs.2.contains("panicked") {
+            if let Some((_, why, fixed)) = GO_BUGS.iter().find(|(b, ..)| b == q) {
+                let ok = match fixed {
+                    Fixed::Succeeds => gs.0 != Some(0) && rs.0 == Some(0),
+                    Fixed::Differs => gs != rs && !rs.2.contains("panicked"),
+                };
+                if !ok {
                     mismatches.push(format!(
                         "{args:?} {q:?}: pinned as {why:?}, but\n  go:   {gs:?}\n  rust: {rs:?}"
                     ));

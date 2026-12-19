@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::path::Path;
 use superdb::{Context, Fuser, Type};
 use superdb_compiler::compiler::FileTyper;
-use superdb_runtime::exec::Buffers;
+use superdb_runtime::exec::{Buffer, Buffers};
 use superdb_sio::anyio::{self, Input, ReaderOpts};
 use superdb_sio::uri::Uri;
 
@@ -141,7 +141,7 @@ impl Sources {
         let buffered = self.buffers.lock().unwrap().get(path).cloned();
         if let Some(b) = buffered {
             let gz = b.starts_with(&[0x1f, 0x8b]);
-            let input = anyio::gunzip(Input::from_bytes(b)).map_err(sio_err)?;
+            let input = anyio::gunzip(Input::from_seekable(b.reader())).map_err(sio_err)?;
             return Ok((input, gz));
         }
         let Uri::File(file) = uri else {
@@ -158,28 +158,21 @@ impl Sources {
     /// Go's `Source.buffer`: reads a source that can be read only once
     /// into memory.
     fn buffer(&self, path: &str, uri: &Uri) -> Result<(), String> {
-        if self.buffers.lock().unwrap().contains_key(path) {
+        // The lock is held while the input is read, so the input is read
+        // once even if inputs were typed on several threads.
+        let mut buffers = self.buffers.lock().unwrap();
+        if buffers.contains_key(path) {
             return Ok(());
         }
-        let mut b = Vec::new();
-        match uri {
+        let b = match uri {
             Uri::Stdio { path, uri } => {
                 Uri::stdio_input(path, uri)?;
-                std::io::stdin()
-                    .read_to_end(&mut b)
-                    .map_err(|e| e.to_string())?;
+                Buffer::read_from(std::io::stdin().lock())
             }
-            Uri::File(file) => {
-                open_file(file)?
-                    .read_to_end(&mut b)
-                    .map_err(|e| e.to_string())?;
-            }
+            Uri::File(file) => Buffer::read_from(open_file(file)?),
             Uri::Remote(_) => unreachable!("remote inputs aren't typed"),
-        }
-        self.buffers
-            .lock()
-            .unwrap()
-            .insert(path.to_string(), b.into());
+        };
+        buffers.insert(path.to_string(), b.map_err(|e| e.to_string())?);
         Ok(())
     }
 }
