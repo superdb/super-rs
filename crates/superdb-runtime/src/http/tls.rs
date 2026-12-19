@@ -1,16 +1,19 @@
 //! The connections of HTTP requests: the TCP dial and TLS handshake with
 //! the timeouts of Go's `http.DefaultTransport` (30 s to dial, 10 s for
-//! the handshake), and the roots TLS trusts, which are Go's
+//! the handshake), and the roots TLS trusts, which are Go 1.27's
 //! (`crypto/x509`'s `loadSystemRoots`):
 //!
 //! * With `SSL_CERT_FILE` or `SSL_CERT_DIR` set, on any system: the
-//!   certificates of the file (else of the first of Go's bundle files
-//!   that reads) and of every file in the directories (else in Go's
-//!   directories), as Go's `loadOnDiskRoots` reads them.
-//! * Else on macOS and Windows: the system's trust store and settings,
-//!   through the platform's verifier (rustls-platform-verifier, which uses
-//!   Security.framework on macOS), as Go verifies with the platform.
-//! * Else: the system's bundle at Go's paths, the same way.
+//!   certificates of the file (else of the first of Go's bundle files for
+//!   the system that reads) and of every file in the directories (else in
+//!   Go's directories for the system), as Go's `loadOnDiskRoots` reads
+//!   them.  macOS and Windows have no such files or directories.
+//! * Else on Linux and the BSDs: the system's bundle at Go's paths, the
+//!   same way.
+//! * Else (macOS and Windows): Mozilla's roots, built in, where Go asks
+//!   the platform's verifier, whose frameworks would slow every start of
+//!   `super` (see port/DIVERGENCES.md).  The S3 engine uses these roots
+//!   too.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,20 +31,33 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Go's `TLSHandshakeTimeout` in `http.DefaultTransport`.
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The TLS configuration of every request, with the roots read once (as
-/// Go reads the system's roots once).
+/// The TLS configuration of every request.
 pub(super) fn config() -> TlsConfig {
+    TlsConfig::builder().root_certs(roots()).build()
+}
+
+/// The roots TLS trusts, read once (as Go reads the system's roots once).
+pub(super) fn roots() -> RootCerts {
     static ROOTS: OnceLock<RootCerts> = OnceLock::new();
-    let roots = ROOTS.get_or_init(|| {
-        roots_from(
-            std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()),
-            std::env::var_os("SSL_CERT_DIR").filter(|v| !v.is_empty()),
-        )
-    });
-    TlsConfig::builder().root_certs(roots.clone()).build()
+    ROOTS
+        .get_or_init(|| {
+            roots_from(
+                std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()),
+                std::env::var_os("SSL_CERT_DIR").filter(|v| !v.is_empty()),
+            )
+        })
+        .clone()
 }
 
 /// Go's bundle files (`certFiles`), of which the first that reads is used.
+#[cfg(not(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "windows"
+)))]
 const CERT_FILES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -49,13 +65,51 @@ const CERT_FILES: &[&str] = &[
     "/etc/pki/tls/cacert.pem",
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
     "/etc/ssl/cert.pem",
-    // Go's root_bsd.go.
-    "/usr/local/etc/ssl/cert.pem",
-    "/usr/local/share/certs/ca-root-nss.crt",
 ];
 
 /// Go's directories of certificate files (`certDirectories`), all read.
+#[cfg(not(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "windows"
+)))]
 const CERT_DIRS: &[&str] = &["/etc/ssl/certs", "/etc/pki/tls/certs"];
+
+/// Go's root_bsd.go.
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const CERT_FILES: &[&str] = &[
+    "/usr/local/etc/ssl/cert.pem",
+    "/etc/ssl/cert.pem",
+    "/usr/local/share/certs/ca-root-nss.crt",
+    "/etc/openssl/certs/ca-certificates.crt",
+];
+
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const CERT_DIRS: &[&str] = &[
+    "/etc/ssl/certs",
+    "/usr/local/share/certs",
+    "/etc/openssl/certs",
+];
+
+/// Go's root_darwin.go and root_windows.go: none.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const CERT_FILES: &[&str] = &[];
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const CERT_DIRS: &[&str] = &[];
 
 /// Go's `loadSystemRoots` for the values of `SSL_CERT_FILE` and
 /// `SSL_CERT_DIR`.
@@ -123,14 +177,9 @@ fn platform_roots() -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// The roots where Go verifies with the platform: Mozilla's.
 fn platform_verifier() -> RootCerts {
-    RootCerts::PlatformVerifier
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn platform_verifier() -> RootCerts {
-    unreachable!("the platform's verifier is for macOS and Windows")
+    RootCerts::WebPki
 }
 
 /// Dials TCP and shakes hands for TLS with Go's timeouts and errors.  A

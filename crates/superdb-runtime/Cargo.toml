@@ -23,15 +23,15 @@ superdb-regexp = { path = "../superdb-regexp" }
 superdb-sio = { path = "../superdb-sio" }
 superdb-vector = { path = "../superdb-vector" }
 # HTTP and HTTPS inputs (P4-PLAN.md, decision 2: the client the repo
-# already uses; synchronous, no async runtime).
-ureq = "3"
+# already uses; synchronous, no async runtime).  Without ureq's gzip, which
+# would decode every crate's responses (features unify), where Go's
+# transport decodes only the gzip it asked for (see src/http.rs), and the
+# S3 engine and superdb-client want bodies as they are.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Go's transparent gzip of HTTP inputs.
+flate2 = "1"
 # The uuid function.
 uuid = { version = "1", features = ["v7"] }
-
-# On macOS and Windows, HTTPS trusts the system's store, through the
-# platform's verifier, as Go does (see src/http/tls.rs).
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-ureq = { version = "3", features = ["platform-verifier"] }
 
 [dev-dependencies]
 # The scale of the randomized tests (SUPER_TEST_SCALE).

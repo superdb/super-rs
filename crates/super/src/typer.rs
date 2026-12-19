@@ -89,12 +89,6 @@ impl Sources {
         // as "stdio:stdin"), so buffers are keyed by them.
         let path = superdb_sio::uri::input_path(path);
         let uri = Uri::parse(path)?;
-        if let Uri::Remote(r) = &uri
-            && r.scheme == "s3"
-        {
-            // S3 inputs aren't supported yet: the runtime says so.
-            return Ok(None);
-        }
         let seekable = is_seekable(&uri);
         if !seekable {
             if !self.static_ {
@@ -177,10 +171,18 @@ impl Sources {
                     .read_to_end(&mut b)
                     .map_err(|e| e.to_string())?;
             }
-            Uri::Remote(_) => {
+            // Go's HTTP engine, through the port's HTTP client.
+            Uri::Remote(r) if r.scheme == "http" || r.scheme == "https" => {
                 superdb_runtime::http::get(None, path)?
                     .read_to_end(&mut b)
                     .map_err(|e| e.to_string())?;
+            }
+            Uri::Remote(_) => {
+                use superdb_db::storage::Engine;
+                let mut r = superdb_db::storage::new_remote_engine()
+                    .get(uri)
+                    .map_err(|e| format!("{path}: {e}"))?;
+                r.read_to_end(&mut b).map_err(|e| format!("{path}: {e}"))?;
             }
         }
         self.buffers.borrow_mut().insert(path.to_string(), b);

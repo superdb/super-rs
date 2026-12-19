@@ -463,6 +463,24 @@ fn http_inputs_match_go() {
         // A body cut short, a port out of range, and basic auth from the
         // URL of a redirect to another host, which drops an Authorization
         // header.
+        // Go asks for gzip, and decodes it, only without Accept-Encoding
+        // or Range of the request's own, and not for HEAD.
+        vec![
+            "-s".into(),
+            "-c".into(),
+            s("from 'U/echo' (headers {Range:'bytes=0-'})"),
+        ],
+        vec![
+            "-s".into(),
+            "-c".into(),
+            s("from 'U/echo' (headers {'Accept-Encoding':''})"),
+        ],
+        vec!["-s".into(), "-c".into(), s("from 'U/echo' (method 'HEAD')")],
+        vec![
+            "-s".into(),
+            "-c".into(),
+            s("from 'U/gz/a.sup' (headers {'Accept-Encoding':'gzip'})"),
+        ],
         vec!["-s".into(), s("U/trunc")],
         vec!["-s".into(), "-c".into(), s("from 'U/trunc'")],
         vec!["-s".into(), "http://127.0.0.1:99999/x".into()],

@@ -63,6 +63,12 @@ pub struct Response {
 mod proxy;
 mod tls;
 
+/// The roots HTTPS trusts, Go's (see `http/tls.rs`), for the S3 engine's
+/// client too.
+pub fn tls_roots() -> ureq::tls::RootCerts {
+    tls::roots()
+}
+
 /// The client of a query's requests: its agents, one per proxy (or none),
 /// which share their connections (as Go's `http.DefaultClient` does), and
 /// which the query's cancellation shuts down, closing their connections
@@ -232,6 +238,14 @@ pub fn send(rctx: Option<&Arc<Context>>, req: &Request) -> Result<Response, Stri
         {
             b = b.header("Referer", r.as_str());
         }
+        // Go's transport asks for gzip, and then decodes it, unless the
+        // request has its own Accept-Encoding or a Range, or is a HEAD.
+        let requested_gzip = header_value(headers, "Accept-Encoding").is_none_or(str::is_empty)
+            && header_value(headers, "Range").is_none_or(str::is_empty)
+            && method != http::Method::HEAD;
+        if requested_gzip {
+            b = b.header("Accept-Encoding", "gzip");
+        }
         requests += 1;
         let body_bytes = match body {
             Some(b) if !b.is_empty() => Some(b),
@@ -277,7 +291,7 @@ pub fn send(rctx: Option<&Arc<Context>>, req: &Request) -> Result<Response, Stri
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
             .filter(|l| !l.is_empty());
         let (Some(redirect_method), Some(location)) = (redirect_method, location) else {
-            return Ok(response(resp));
+            return Ok(response(resp, requested_gzip));
         };
         let next = resolve(&url, &location).map_err(|e| {
             uerr(format!(
@@ -307,16 +321,27 @@ pub fn send(rctx: Option<&Arc<Context>>, req: &Request) -> Result<Response, Stri
     }
 }
 
-fn response(resp: http::Response<ureq::Body>) -> Response {
+fn response(resp: http::Response<ureq::Body>, requested_gzip: bool) -> Response {
     let status = resp.status();
     let status_text = match status.canonical_reason() {
         Some(r) => format!("{} {r}", status.as_u16()),
         None => status.as_u16().to_string(),
     };
+    let gzipped = requested_gzip
+        && resp
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let body = GoBody(resp.into_body().into_reader());
     Response {
         status: status.as_u16(),
         status_text,
-        body: Box::new(GoBody(resp.into_body().into_reader())),
+        body: if gzipped {
+            // Go's gzipReader: multistream, as gzip.Reader is.
+            Box::new(flate2::read::MultiGzDecoder::new(body))
+        } else {
+            Box::new(body)
+        },
     }
 }
 
