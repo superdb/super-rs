@@ -1011,6 +1011,7 @@ runtime/ztests/expr/function/optionize.yaml/1  a2f0d6dd
 runtime/ztests/expr/function/optionize.yaml/2  33b6ab49
 runtime/ztests/expr/function/parse-sup.yaml/1  4dbeff0b
 runtime/ztests/expr/function/parse-sup.yaml/2  453e3fee
+runtime/ztests/expr/function/parse-uri.yaml  94e5bba7
 runtime/ztests/expr/function/paths.yaml/1  c6e809b9
 runtime/ztests/expr/function/paths.yaml/2  38184777
 runtime/ztests/expr/function/paths.yaml/3  80fc24eb
@@ -1764,6 +1765,7 @@ service/ztests/default-format.yaml  74527423
 service/ztests/delete-where-invalid.yaml  69d62925
 service/ztests/delete-where.yaml  c93c3d48
 service/ztests/delete.yaml  f1a7ac2a
+service/ztests/drop.yaml  7a9737c3
 service/ztests/from-pattern.yaml  1c5be256
 service/ztests/get-empty-pool.yaml  583cf55a
 service/ztests/ignore-trailing-slash.yaml  c5a8b2a0
@@ -1782,6 +1784,7 @@ service/ztests/mcp.yaml  8744164b
 service/ztests/merge.yaml  aea2a040
 service/ztests/meta-empty-pool.yaml  93e5462b
 service/ztests/offline-config-updates.yaml  90a695d4
+service/ztests/orphaned-by-zui.yaml  ade81074
 service/ztests/query-bad-commit.yaml  0c7eef17
 service/ztests/query-csv-error.yaml  f20984d8
 service/ztests/query-csv.yaml  19758a2b

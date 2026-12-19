@@ -54,6 +54,53 @@ pub(crate) fn http_error(e: ureq::Error) -> Error {
     }
 }
 
+/// Whether `e` is an error connect(2) gives and a read or write on a
+/// connection doesn't, so the request failed dialing.
+fn is_connect_error(e: &io::Error) -> bool {
+    e.raw_os_error().is_some()
+        && matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+        )
+}
+
+/// The address Go's dialer names in an error for `host_url`: its host
+/// and port (by default the scheme's), with a host name resolved to its
+/// first address, as Go reports the first address's error.
+fn dial_addr(host_url: &str) -> Option<String> {
+    let (scheme, rest) = host_url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => 443,
+        _ => 80,
+    };
+    // A bracketed IPv6 host, or a host with an optional port.
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let (h, after) = r.split_once(']')?;
+        (h, after.strip_prefix(':'))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    let port: u16 = match port {
+        Some(p) if !p.is_empty() => p.parse().ok()?,
+        _ => default_port,
+    };
+    let ip = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => {
+            use std::net::ToSocketAddrs;
+            (host, port).to_socket_addrs().ok()?.next()?.ip()
+        }
+    };
+    Some(std::net::SocketAddr::new(ip, port).to_string())
+}
+
 fn io_error_text(e: &io::Error) -> String {
     if e.raw_os_error().is_some() {
         superdb_sio::goerr::errno_text(e)
@@ -375,12 +422,21 @@ impl Connection {
     }
 
     /// Go's `url.Error` for a request that got no response, e.g., `Get
-    /// "http://localhost:1/status": connection refused`.
+    /// "http://127.0.0.1:1/status": dial tcp 127.0.0.1:1: connect:
+    /// connection refused`.
     fn request_error(&self, method: &http::Method, path: &str, e: ureq::Error) -> Error {
         let m = method.as_str();
         let op = m[..1].to_string() + &m[1..].to_ascii_lowercase();
         let url = format!("{}{}", self.host_url, path);
-        Error::Other(format!("{op} {url:?}: {}", http_error(e)))
+        let text = match &e {
+            ureq::Error::Io(io) if is_connect_error(io) => match dial_addr(&self.host_url) {
+                // Go's net.OpError for a failed connect(2).
+                Some(addr) => format!("dial tcp {addr}: connect: {}", io_error_text(io)),
+                None => http_error(e).to_string(),
+            },
+            _ => http_error(e).to_string(),
+        };
+        Error::Other(format!("{op} {url:?}: {text}"))
     }
 
     /// Sends `req` and decodes the first value of the BSUP response (Go's
@@ -1174,6 +1230,51 @@ mod tests {
     use super::*;
     use crate::auth0::Tokens;
     use crate::testserver::{Reply, TestServer};
+
+    #[test]
+    fn dial_addrs() {
+        assert_eq!(
+            dial_addr("http://127.0.0.1:1").as_deref(),
+            Some("127.0.0.1:1")
+        );
+        assert_eq!(
+            dial_addr("http://127.0.0.1").as_deref(),
+            Some("127.0.0.1:80")
+        );
+        assert_eq!(
+            dial_addr("https://10.0.0.1/x").as_deref(),
+            Some("10.0.0.1:443")
+        );
+        assert_eq!(
+            dial_addr("http://[::1]:9867").as_deref(),
+            Some("[::1]:9867")
+        );
+        assert_eq!(
+            dial_addr("http://u:p@127.0.0.1:2/").as_deref(),
+            Some("127.0.0.1:2")
+        );
+        assert_eq!(dial_addr("http://127.0.0.1:x"), None);
+    }
+
+    /// Go's `url.Error` for a refused connection names the address dialed
+    /// (service/ztests/drop.yaml).
+    #[test]
+    fn refused_connection_error() {
+        // A port nothing listens on: bind one, then close it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let conn = Connection::new(&format!("http://127.0.0.1:{port}"));
+        let err = conn.ping().unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Get \"http://127.0.0.1:{port}/status\": dial tcp 127.0.0.1:{port}: connect: connection refused"
+            )
+        );
+    }
 
     #[test]
     fn url_paths() {

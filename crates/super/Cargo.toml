@@ -18,6 +18,13 @@ name = "gentoken"
 path = "src/bin/gentoken.rs"
 test = false
 
+# Go's cmd/mockzui, which starts the service as Zui does, for
+# service/ztests/orphaned-by-zui.yaml.
+[[bin]]
+name = "mockzui"
+path = "src/bin/mockzui.rs"
+test = false
+
 [dependencies]
 crossbeam-channel = "0.5"
 libc = "0.2"

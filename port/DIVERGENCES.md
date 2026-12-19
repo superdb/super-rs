@@ -389,7 +389,10 @@ differences.
   longer than its 64KB read size, e.g.
   `python3 -c "print('0x'+'ab'*40000)" | super -i sup -s -`.  Its
   `fill` asks for the token's remaining length rather than its total.
-  Rust reads it (up to the lexer's 50MB buffer limit, as Go's).
+  Rust reads it (up to the lexer's 50MB buffer limit, as Go's).  So
+  for /dev/zero, a token of NULs without end, Go's SUP error is
+  `short buffer` and Rust's `SUP scanner buffer size exceeded`
+  (`sio/anyio/ztests/detector-dev-zero.yaml`).
 - Where: `crates/superdb/src/sup/lexer.rs` (`Lexer::fill`); Go's
   `sup/lexer.go`.  Not yet fixed in Go.
 
@@ -2299,7 +2302,10 @@ differences.
   on a 4096-byte bufio.Reader, so a CSV whose header is longer isn't
   detected (`csv: line 1: bufio: buffer full` in the detection error):
   a 1000-column header such as `c0,c1,...,c999` fails in Go.  Rust
-  looks at the whole first line.
+  looks at the whole first line, up to 16 MiB (the size of the record
+  that replays a stream), and fails with Go's `bufio: buffer full`
+  beyond that, so an endless input without a newline, such as
+  /dev/zero, fails quickly whether it seeks or not.
 - Where: `crates/superdb-sio/src/anyio/reader.rs` (`is_csv_stream`);
   Go's `sio/anyio/reader.go`.  The format harness checks it
   (`detects_wide_csv`).  Not yet fixed in Go.
@@ -2312,6 +2318,22 @@ differences.
   ("jsonio: invalid UTF-8 in strings becomes U+FFFD when read").
 - Why: `superdb::Value::String` must be valid UTF-8.
 - Where: `crates/superdb-sio/src/lineio.rs`.
+
+## parse_uri: non-UTF-8 bytes become U+FFFD
+
+- What: a percent escape in a URI can decode to bytes that aren't
+  UTF-8 (e.g., `parse_uri("http://h/%ff").path`).  Go keeps them in its
+  string, and its SUP formatter writes each as the escape `\ufffd`.
+  Rust replaces each such byte with U+FFFD (one per byte, as Go
+  decodes them), which SUP writes as the character: the same string
+  when read back, but different bytes in BSUP.  In query keys, two keys
+  that differ only in such bytes stay apart in Go and merge in Rust,
+  and they can sort differently.
+- Why: `superdb::Value::String` must be valid UTF-8.
+- Where: `crates/superdb-runtime/src/expr/function/string.rs`
+  (`ParseUri`, `go_lossy`).  `crates/superdb-runtime/tests/parse_uri.rs`
+  compares with Go over random and malformed URIs, reading `\ufffd` and
+  U+FFFD as the same and keeping such escapes out of query keys.
 
 ## csvio, tsv and zeekio: values formatted with Go's SUP formatter bugs
 
@@ -3482,7 +3504,7 @@ differences.
   `-stats` against a service double counts (e.g., `values_scanned 7`
   for a query over 2 values).  Rust reports only the service's stats.
 - Where: `crates/superdb-client/src/queryio.rs` (`Scanner`); Go's
-  `api/queryio/scanner.go`.  Checked by
+  `api/queryio/client.go`.  Checked by
   `database_calls_against_go_service`.  Not yet fixed in Go.
 
 ## client: event stream parsing (Go bug, fixed in Rust)
@@ -4198,14 +4220,19 @@ differences.
   rotation.
 - Where: `crates/super/src/db/logger.rs`; Go's `service/logger/file.go`.
 
-## client: the text of a connection error
+## client: the address in a connection error
 
-- What: when the service can't be reached, Go says
-  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`
-  and Rust says `Post "http://localhost:1/query?ctrl=T": connection refused`.
+- What: when the service can't be reached, Rust gives Go's error, e.g.
+  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`.
+  For a host name, the address is the first that the system resolver
+  returns, where Go names the first after its own resolver's RFC 6724
+  sort, so for a name with several addresses they can differ.  Errors
+  other than a refused or unreachable connect have the cause's text
+  without Go's `dial tcp ...` or `read tcp ...` prefix.
 - Why: the HTTP client's error text; the request and the cause are the
   same.
-- Where: `crates/superdb-client/src/client.rs`.
+- Where: `crates/superdb-client/src/client.rs` (`request_error`,
+  `dial_addr`).
 
 ## super db manage: YAML errors
 
