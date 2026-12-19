@@ -249,11 +249,6 @@ impl Url {
         split_host_port(&self.host).1
     }
 
-    /// The query as written, without the `?` (Go's `RawQuery`).
-    pub fn raw_query(&self) -> &str {
-        &self.raw_query
-    }
-
     /// The decoded fragment (Go's `Fragment`).
     pub fn fragment(&self) -> &[u8] {
         &self.fragment
