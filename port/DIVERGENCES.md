@@ -4569,21 +4569,15 @@ differences.
   - `list` returns names sorted, as the engine trait asks; Go returns
     objects in key order and then the common prefixes.
   - TLS trusts Go 1.27's roots, read as the HTTP inputs read them
-    (`crates/superdb-runtime/src/http/tls.rs`; see "HTTPS: the roots on
-    macOS and Windows"): `SSL_CERT_FILE` and `SSL_CERT_DIR` if either is
-    set, else the system's bundle at Go's paths; on macOS and Windows
-    without the variables, Mozilla's roots, built in, where Go asks the
-    system (Keychain trust settings, so a root a company adds to the
-    Keychain is trusted by Go and has to be named with `SSL_CERT_FILE`
-    for Rust).  Why: the platform verifier (reqwest's, which
-    object_store uses) links Security.framework and CoreFoundation,
-    which macOS loads at every start of `super`, S3 or not (4.6 ms to
-    6.2 ms for `super -c 'values 1'`).  So the engine's HTTP client is
-    ureq (storage/s3_http.rs), as `superdb-client` uses, and chrono's
-    iana-time-zone, which links CoreFoundation for a local time zone
-    nothing in `super` asks for, is replaced by a stand-in
-    (port/patches/iana-time-zone, a `[patch]`) that reads the
-    `/etc/localtime` link.   ureq is built without gzip (every crate:
+    (`crates/superdb-runtime/src/http/tls.rs`): `SSL_CERT_FILE` and
+    `SSL_CERT_DIR` if either is set, else the system's bundle at Go's
+    paths, else (macOS and Windows) the system's store through the
+    platform's verifier, as Go.  The engine's HTTP client is ureq
+    (storage/s3_http.rs), as `superdb-client` uses, not object_store's
+    reqwest.  (chrono's iana-time-zone, which links CoreFoundation for a
+    local time zone nothing in `super` asks for, is replaced by a
+    stand-in, port/patches/iana-time-zone, a `[patch]`, that reads the
+    `/etc/localtime` link.)  ureq is built without gzip (every crate:
     features unify), so S3 objects stored with `Content-Encoding: gzip`
     read as stored, as Go's, and the client and service ask for no
     compression.  (HTTP inputs ask for gzip and decode it themselves, as
@@ -5454,26 +5448,9 @@ differences.
   and a server certificate it signed is trusted by both).  The roots are
   otherwise Go's: `SSL_CERT_FILE` and `SSL_CERT_DIR` as Go reads them on
   any system, else the system's bundle at Go's paths on Linux and the
-  BSDs (on macOS and Windows, see "HTTPS: the roots on macOS and
-  Windows").
+  BSDs, else the platform's verifier on macOS and Windows (as Go
+  verifies there).
 - Why: rustls's verifier (webpki) builds a path from the certificate's
   issuer and has no exact-match rule; ureq takes no verifier of our own.
 - Where: `crates/superdb-runtime/src/http/tls.rs`.  `tls_roots_match_go`
   in `crates/super/tests/robot_http.rs` checks the roots against Go.
-
-## HTTPS: the roots on macOS and Windows
-
-- What: on macOS and Windows, without `SSL_CERT_FILE` and
-  `SSL_CERT_DIR`, Go verifies a server's certificate with the system
-  (Security.framework on macOS, with the Keychain's roots and trust
-  settings); Rust trusts Mozilla's roots, built in.  With either
-  variable set, both read the certificates they name, and nothing else
-  (Go 1.27 has no default files or directories there).  A root a company
-  adds to the Keychain or the Windows store is trusted by Go and has to
-  be named with `SSL_CERT_FILE` for Rust.
-- Why: the platform verifier (rustls-platform-verifier) links
-  Security.framework and CoreFoundation, which macOS then loads at every
-  start of `super` (4.6 ms to 6.2 ms for `super -c 'values 1'`, measured
-  for the S3 engine, which made the same choice).
-- Where: `crates/superdb-runtime/src/http/tls.rs` (`platform_verifier`),
-  used by HTTP inputs and the S3 engine.

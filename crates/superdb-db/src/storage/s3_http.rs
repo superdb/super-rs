@@ -1,13 +1,11 @@
 //! The S3 engine's HTTP client: object_store's requests made with ureq on
 //! tokio's blocking threads.
 //!
-//! object_store's own client is reqwest, whose TLS (rustls with
-//! rustls-platform-verifier) links Security.framework and CoreFoundation on
-//! macOS, which dyld then loads at every start of `super`, S3 or not
-//! (≈1.6 ms of a 4.6 ms start).  ureq, which the client crate uses
-//! already, verifies with roots it's given: Go's, as the HTTP inputs'
-//! client reads them (`superdb_runtime::http::tls_roots`); see
-//! port/DIVERGENCES.md.
+//! ureq, which the client crate and the HTTP inputs use already, rather
+//! than object_store's own client, reqwest.  It verifies with Go's roots,
+//! as the HTTP inputs' client reads them
+//! (`superdb_runtime::http::tls_roots`): on macOS and Windows without
+//! `SSL_CERT_FILE` or `SSL_CERT_DIR`, the platform's verifier.
 
 use std::io::Read;
 use std::time::Duration;

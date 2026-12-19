@@ -10,10 +10,11 @@
 //!   them.  macOS and Windows have no such files or directories.
 //! * Else on Linux and the BSDs: the system's bundle at Go's paths, the
 //!   same way.
-//! * Else (macOS and Windows): Mozilla's roots, built in, where Go asks
-//!   the platform's verifier, whose frameworks would slow every start of
-//!   `super` (see port/DIVERGENCES.md).  The S3 engine uses these roots
-//!   too.
+//! * Else (macOS and Windows): the system's trust store and settings,
+//!   through the platform's verifier (rustls-platform-verifier, which uses
+//!   Security.framework on macOS), as Go verifies with the platform.
+//!
+//! The S3 engine uses these roots too.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -177,9 +178,17 @@ fn platform_roots() -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
-/// The roots where Go verifies with the platform: Mozilla's.
+/// The roots where Go verifies with the platform: the platform's
+/// verifier.  (It links Security.framework and CoreFoundation on macOS,
+/// which load at every start of `super`; see port/RUST-DEV-PLAN.md.)
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn platform_verifier() -> RootCerts {
-    RootCerts::WebPki
+    RootCerts::PlatformVerifier
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_verifier() -> RootCerts {
+    unreachable!("the platform's verifier is for macOS and Windows")
 }
 
 /// Dials TCP and shakes hands for TLS with Go's timeouts and errors.  A
