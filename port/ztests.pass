@@ -874,6 +874,7 @@ runtime/ztests/expr/date_part.yaml/4  8bd8c7fc
 runtime/ztests/expr/date_part.yaml/5  17da4317
 runtime/ztests/expr/date_part.yaml/6  8311f9d5
 runtime/ztests/expr/date_part.yaml/7  8b36b203
+runtime/ztests/expr/defuse-empty-list.yaml  7945051b
 runtime/ztests/expr/derive-name-noneish.yaml/1  03322bdb
 runtime/ztests/expr/derive-name-noneish.yaml/2  69c0aed9
 runtime/ztests/expr/dot-const.yaml  4c3b6463
@@ -1666,6 +1667,7 @@ runtime/ztests/op/unnest-empty-array.yaml/4  6524ba32
 runtime/ztests/op/unnest-fork-head.yaml  bee21510
 runtime/ztests/op/unnest-fork-sort-outer.yaml  46daf3a2
 runtime/ztests/op/unnest-fork-sort.yaml  7e67e734
+runtime/ztests/op/unnest-fused.yaml  1909ee86
 runtime/ztests/op/unnest-head.yaml  c1f9d61f
 runtime/ztests/op/unnest-inner-scope.yaml  238f75fe
 runtime/ztests/op/unnest-mixed-types.yaml/1  d184070d

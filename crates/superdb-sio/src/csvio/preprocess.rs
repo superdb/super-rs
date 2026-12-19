@@ -7,6 +7,13 @@ use std::io::{self, BufRead, Read};
 
 use crate::util::{decode_rune, is_space};
 
+/// The longest line the preprocessor reads, as the Zeek reader's
+/// (`zeekio::MAX_LINE_SIZE`): a line of this many bytes or more, newline
+/// not counted, fails with "line N: line too long", as Zeek's does.
+/// Go's has no limit, so an endless input without a newline, such as
+/// /dev/zero, is read forever (port/DIVERGENCES.md).
+pub const MAX_LINE_SIZE: usize = crate::zeekio::MAX_LINE_SIZE;
+
 pub struct Preprocess<R> {
     delimiter: u8,
     scanner: R,
@@ -15,6 +22,9 @@ pub struct Preprocess<R> {
     pos: usize,
     /// Set at the end of the input.
     eof: bool,
+    /// The bytes read since the last newline, and the newlines read.
+    line_len: usize,
+    lines: usize,
 }
 
 impl<R: BufRead> Preprocess<R> {
@@ -32,6 +42,8 @@ impl<R: BufRead> Preprocess<R> {
             leftover: Vec::new(),
             pos: 0,
             eof: false,
+            line_len: 0,
+            lines: 0,
         }
     }
 
@@ -41,6 +53,18 @@ impl<R: BufRead> Preprocess<R> {
             return Ok(None);
         };
         self.scanner.consume(1);
+        if c == b'\n' {
+            self.line_len = 0;
+            self.lines += 1;
+        } else {
+            self.line_len += 1;
+            if self.line_len >= MAX_LINE_SIZE {
+                return Err(io::Error::other(format!(
+                    "line {}: line too long",
+                    self.lines + 1
+                )));
+            }
+        }
         Ok(Some(c))
     }
 
@@ -171,6 +195,38 @@ impl<R: BufRead> Read for Preprocess<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input that never ends and has no newline, as /dev/zero.
+    struct Zeros;
+
+    impl Read for Zeros {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            b.fill(0);
+            Ok(b.len())
+        }
+    }
+
+    /// A line of MAX_LINE_SIZE bytes fails, quickly, rather than being
+    /// read forever; a line one byte shorter reads, and the line number
+    /// counts the lines before it.
+    #[test]
+    fn line_too_long() {
+        let read = |input: Box<dyn Read>| {
+            let mut out = Vec::new();
+            Preprocess::new(io::BufReader::new(input), ',')
+                .read_to_end(&mut out)
+                .map(|_| out.len())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(Box::new(Zeros)), Err("line 1: line too long".into()));
+        let quoted = io::Cursor::new(b"a\nb\n\"".to_vec()).chain(Zeros);
+        assert_eq!(read(Box::new(quoted)), Err("line 3: line too long".into()));
+        let mut ok = vec![b'x'; MAX_LINE_SIZE - 1];
+        ok.push(b'\n');
+        assert_eq!(read(Box::new(io::Cursor::new(ok))), Ok(MAX_LINE_SIZE));
+        let long = io::Cursor::new(vec![b'x'; MAX_LINE_SIZE]);
+        assert_eq!(read(Box::new(long)), Err("line 1: line too long".into()));
+    }
 
     fn preprocess(input: &str) -> String {
         let mut out = String::new();
