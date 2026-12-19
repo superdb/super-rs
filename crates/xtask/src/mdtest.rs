@@ -12,12 +12,13 @@
 //!   `bash -e -o pipefail`, fed on standard input, whose combined standard
 //!   output and standard error must match the output block (or, with
 //!   `head`, start with it, less a trailing `...` line).  It runs in the
-//!   temporary directory, or with `dir=`, in that directory of the super
+//!   temporary directory, or with `dir=`, in that directory of the
 //!   tree.  With `fails` it must exit nonzero, and otherwise zero.
 //! - `mdtest-spq [fails] [flags]`: three `#`-headed sections, an SPQ
 //!   query, its input, and its expected output, run as
 //!   `super -i=auto <flags> -c <query> [-]`; see [`spq_args`].
-//! - `mdtest-go-example`: a Go program that must pass `go vet`.
+//! - `mdtest-go-example`: a Go program that must pass `go vet` in a Go
+//!   super tree ([`Config::go_tree`]), and isn't run without one.
 //!
 //! The tests of one Markdown file run in order and share its temporary
 //! directory, which is also their home directory.  Files run in
@@ -42,7 +43,7 @@ use crate::ztest::shell::{self, Stdin};
 /// A Markdown file and the tests it contains.
 #[derive(Debug)]
 pub struct File {
-    /// The path relative to the super tree, with `/` separators.
+    /// The path relative to the tree (`book/...`), with `/` separators.
     pub rel: String,
     pub inputs: BTreeMap<String, String>,
     /// The tests, or why the file didn't parse (Go fails the whole run;
@@ -76,8 +77,10 @@ impl File {
     }
 }
 
-/// Finds the Markdown files (named `*.md`) under `root` that hold tests,
-/// as Go's `mdtest.Load` does, sorted by path.
+/// Finds the Markdown files (named `*.md`) under `root/book` that hold
+/// tests, as Go's `mdtest.Load` does under its whole tree, sorted by
+/// path relative to `root`.  Go's tree has no other examples, and this
+/// one's other directories (target/, ztests/, node_modules/) are large.
 pub fn load(root: &Path) -> io::Result<Vec<File>> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
@@ -94,7 +97,7 @@ pub fn load(root: &Path) -> io::Result<Vec<File>> {
         Ok(())
     }
     let mut rels = Vec::new();
-    walk(root, root, &mut rels)?;
+    walk(root, &root.join("book"), &mut rels)?;
     rels.sort();
     let mut files = Vec::new();
     for rel in rels {
@@ -315,8 +318,11 @@ pub fn spq_args(flags: &[String]) -> Result<Vec<String>, String> {
 
 /// How to run tests.
 pub struct Config {
-    /// The super tree, for `dir=` tests and `go vet`.
+    /// The tree holding book/, for `dir=` tests.
     pub root: PathBuf,
+    /// A Go super tree at the pin, the module `go vet` checks the Go
+    /// examples in.  Without it they aren't run.
+    pub go_tree: Option<PathBuf>,
     /// The `super` binary SPQ tests run.  Its directory is first in
     /// `path`.
     pub super_bin: PathBuf,
@@ -330,7 +336,8 @@ pub struct Config {
 /// `t.dir` is set, its working directory.
 pub fn run_test(t: &Test, dir: &Path, cfg: &Config) -> Result<(), String> {
     if !t.go_example.is_empty() {
-        return vet_go_example(&t.go_example, cfg);
+        let tree = cfg.go_tree.as_deref().ok_or(GO_UNAVAILABLE)?;
+        return vet_go_example(&t.go_example, tree, cfg);
     }
     let mut stdin = None;
     let mut cmd;
@@ -398,14 +405,17 @@ fn check_output(
     Ok(())
 }
 
-/// Go's `vetGoExample`: runs `go vet` on the example in the super tree,
-/// whose module its imports name.
-fn vet_go_example(src: &str, cfg: &Config) -> Result<(), String> {
+/// What a Go example reports without a Go tree to vet it in.
+pub const GO_UNAVAILABLE: &str = "the Go examples need a Go super tree to vet in: set SUPER_SRC";
+
+/// Go's `vetGoExample`: runs `go vet` on the example in `go_tree`, the
+/// module its imports name.
+fn vet_go_example(src: &str, go_tree: &Path, cfg: &Config) -> Result<(), String> {
     let tmp = crate::cleanup::TempDir::new("mdtest-go").map_err(|e| e.to_string())?;
     let path = tmp.path().join("main.go");
     fs::write(&path, src).map_err(|e| e.to_string())?;
     let mut cmd = Command::new("go");
-    cmd.arg("vet").arg(&path).current_dir(&cfg.root);
+    cmd.arg("vet").arg(&path).current_dir(go_tree);
     let res = shell::run_command(cmd, None, cfg.timeout)?;
     match res.error {
         None => Ok(()),
@@ -498,6 +508,11 @@ fn run_file<'a>(
     let tmp = setup();
     let mut outcomes = Vec::new();
     for c in cases {
+        if c.test.is_some_and(|t| !t.go_example.is_empty()) && cfg.go_tree.is_none() {
+            outcomes.push(Outcome::Unavailable(GO_UNAVAILABLE.into()));
+            progress();
+            continue;
+        }
         let res = match (&file.tests, c.test, &tmp) {
             (Err(e), _, _) => Err(e.clone()),
             (_, _, Err(e)) => Err(e.clone()),
@@ -1103,6 +1118,7 @@ hello
         }
         let cfg = Config {
             root: tmp.path().to_path_buf(),
+            go_tree: None,
             super_bin: "super".into(),
             path: std::env::var("PATH").unwrap(),
             jobs: 1,
@@ -1123,5 +1139,50 @@ hello
         let e = res[4].clone().unwrap_err();
         assert!(e.starts_with("expected and actual output differ:"), "{e}");
         assert!(e.contains("-hello\n+bye\n"), "{e}");
+    }
+
+    /// Only book/ is searched, so the repository's other Markdown files
+    /// aren't examples, and ids are relative to the root.
+    #[test]
+    fn loads_only_the_book() {
+        let tmp = tempfile::tempdir().unwrap();
+        let example = "```mdtest-command\necho hi\n```\n```mdtest-output\nhi\n```\n";
+        for dir in ["book/src", "ztests", "target/doc"] {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            fs::write(tmp.path().join(dir).join("a.md"), example).unwrap();
+        }
+        fs::write(tmp.path().join("README.md"), example).unwrap();
+        let files = load(tmp.path()).unwrap();
+        let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(rels, ["book/src/a.md"]);
+    }
+
+    /// Without a Go tree to vet in, a Go example isn't run (and doesn't
+    /// fail), and the file's other examples still run.
+    #[test]
+    fn go_examples_need_a_go_tree() {
+        let src = "```mdtest-go-example\npackage main\n```\n\
+                   ```mdtest-command\necho hi\n```\n```mdtest-output\nhi\n```\n";
+        let (inputs, tests) = parse_markdown(src).unwrap();
+        let file = File {
+            rel: "book/a.md".into(),
+            inputs,
+            tests: Ok(tests),
+        };
+        let files = [file];
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            root: tmp.path().to_path_buf(),
+            go_tree: None,
+            super_bin: "super".into(),
+            path: std::env::var("PATH").unwrap(),
+            jobs: 1,
+            timeout: Duration::from_secs(60),
+        };
+        let outcomes = run_all(&cases(&files, &|_| true), &cfg, &|| {});
+        assert_eq!(
+            outcomes,
+            [Outcome::Unavailable(GO_UNAVAILABLE.into()), Outcome::Pass]
+        );
     }
 }
