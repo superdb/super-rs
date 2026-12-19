@@ -28,8 +28,6 @@ superdb-vector = { path = "../superdb-vector" }
 # transport decodes only the gzip it asked for (see src/http.rs), and the
 # S3 engine and superdb-client want bodies as they are.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-# Go's transparent gzip of HTTP inputs.
-flate2 = "1"
 # The uuid function.
 uuid = { version = "1", features = ["v7"] }
 

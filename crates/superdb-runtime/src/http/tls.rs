@@ -307,6 +307,8 @@ Ae0Qbq2NvXZ7SJsCIQCqD30wH3ao7njVhyf2CTxuJJQKBeXLcpL5gFulCoEsNQ==
         std::fs::create_dir(p("d")).unwrap();
         std::fs::write(p("d/c.pem"), CERT).unwrap();
         std::fs::write(p("d/junk"), "not a cert").unwrap();
+        // A same-directory symlink, as c_rehash makes (Unix only).
+        #[cfg(unix)]
         std::os::unix::fs::symlink("c.pem", p("d/1234.0")).unwrap();
         // The first file that reads, then every file of the directories
         // (but not a same-directory symlink).

@@ -140,6 +140,7 @@ fn reason(code: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        406 => "Not Acceptable",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Other",
@@ -182,6 +183,11 @@ fn gzip(b: &[u8]) -> Vec<u8> {
 ///   the server's port).
 /// * `/noloc/N`: status N with no Location.
 /// * `/loop/K`: a 302 to `/loop/K+1`, forever.
+/// * `/gzgz/NAME`: the file NAME gzipped twice, with "Content-Encoding:
+///   gzip" (so it's still gzipped once decoded).
+/// * `/noae`: 200 for a request without Accept-Encoding, else 406, so
+///   that a HEAD's headers show in its result.
+/// * `/bad/CASE`: a body that fails to read (see [`bad_body`]).
 fn respond(
     req: &Request,
     files: &HashMap<String, Vec<u8>>,
@@ -249,12 +255,23 @@ fn respond(
                 vec![],
             )
         }
-        // A body cut short.
-        "trunc" => (
-            200,
-            vec![("Content-Length".into(), "100".into())],
-            b"{a:1}\n{a:2".to_vec(),
-        ),
+        "gzgz" => match file(arg) {
+            Some(b) => (
+                200,
+                vec![("Content-Encoding".into(), "gzip".into())],
+                gzip(&gzip(&b)),
+            ),
+            None => (404, vec![], vec![]),
+        },
+        "noae" => {
+            let code = if req.header("Accept-Encoding").is_empty() {
+                200
+            } else {
+                406
+            };
+            (code, vec![], b"{noae:1}\n".to_vec())
+        }
+        "bad" => bad_body(arg),
         "noloc" => (arg.parse().unwrap_or(302), vec![], b"{noloc:1}\n".to_vec()),
         "loop" => {
             let k: u32 = arg.parse().unwrap_or(0);
@@ -264,6 +281,58 @@ fn respond(
                 vec![],
             )
         }
+        _ => (404, vec![], vec![]),
+    }
+}
+
+/// Bodies that fail to read: cut short (a Content-Length the body
+/// doesn't reach, or a gzip stream ending early) or bad gzip.
+const BAD_BODIES: &[&str] = &[
+    "empty",
+    "cut1",
+    "cutcsv",
+    "notgzip",
+    "gzhead",
+    "gzcut",
+    "gznotrailer",
+    "gzcrc",
+    "gzgarbage",
+];
+
+fn bad_body(case: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    // One value, without a newline, so no value reads before the error
+    // (Go's SUP reader drops values it read before one; Rust's outputs
+    // them).
+    let g = gzip(b"{a:1}");
+    let short = |b: &[u8]| {
+        (
+            200,
+            vec![("Content-Length".into(), "100".into())],
+            b.to_vec(),
+        )
+    };
+    let gz = |b: &[u8]| {
+        (
+            200,
+            vec![("Content-Encoding".into(), "gzip".into())],
+            b.to_vec(),
+        )
+    };
+    match case {
+        "empty" => short(b""),
+        "cut1" => short(b"{"),
+        "cutcsv" => short(b"a"),
+        "notgzip" => gz(b"not gzip at all\n"),
+        "gzhead" => gz(&g[..5]),
+        "gzcut" => gz(&g[..g.len() - 12]),
+        "gznotrailer" => gz(&g[..g.len() - 8]),
+        "gzcrc" => {
+            let mut b = g.clone();
+            let n = b.len();
+            b[n - 8] ^= 1;
+            gz(&b)
+        }
+        "gzgarbage" => gz(&[g.clone(), b"garbage".to_vec()].concat()),
         _ => (404, vec![], vec![]),
     }
 }
@@ -460,7 +529,7 @@ fn http_inputs_match_go() {
             "-c".into(),
             s("from 'U/echo' (method 'BAD METHOD')"),
         ],
-        // A body cut short, a port out of range, and basic auth from the
+        // A port out of range, and basic auth from the
         // URL of a redirect to another host, which drops an Authorization
         // header.
         // Go asks for gzip, and decodes it, only without Accept-Encoding
@@ -481,8 +550,12 @@ fn http_inputs_match_go() {
             "-c".into(),
             s("from 'U/gz/a.sup' (headers {'Accept-Encoding':'gzip'})"),
         ],
-        vec!["-s".into(), s("U/trunc")],
-        vec!["-s".into(), "-c".into(), s("from 'U/trunc'")],
+        // Go asks for gzip only once, so a body gzipped twice is decoded
+        // once by the transport and once as a gzipped input.
+        vec!["-s".into(), s("U/gzgz/a.sup")],
+        vec!["-s".into(), "-c".into(), s("from 'U/gzgz/b.json'")],
+        vec!["-s".into(), "-c".into(), s("from 'U/noae' (method 'HEAD')")],
+        vec!["-s".into(), "-c".into(), s("from 'U/noae'")],
         vec!["-s".into(), "http://127.0.0.1:99999/x".into()],
         vec![
             "-s".into(),
@@ -598,6 +671,83 @@ fn http_inputs_match_go() {
             compare(&go, server.port, &args, &[])
         })
         .collect();
+    check(failures);
+}
+
+/// Bodies that fail to read fail the query as Go's do: a read error
+/// isn't taken for the body's end, though format detection reads the body
+/// again after it.  Where Go outputs nothing and succeeds (Go bugs,
+/// port/DIVERGENCES.md), Rust's error is checked instead.
+#[test]
+fn bad_bodies_match_go() {
+    let Some(go) = go_super() else {
+        eprintln!("SUPER not set: skipping");
+        return;
+    };
+    let server = Server::start();
+    let mut failures = Vec::new();
+    for case in BAD_BODIES {
+        let url = format!("{U}/bad/{case}");
+        for args in [
+            vec!["-s".to_string(), "-i".into(), "sup".into(), url.clone()],
+            vec!["-s".into(), url.clone()],
+            vec![
+                "-s".into(),
+                "-c".into(),
+                format!("from '{url}' (headers {{X:'1'}})"),
+            ],
+        ] {
+            let p = server.port.to_string();
+            let a: Vec<String> = args.iter().map(|a| a.replace("PORT", &p)).collect();
+            let auto = a.len() == 2 || a[2].starts_with("from");
+            // Where Go succeeds with no output (Go bugs), Rust fails
+            // with each format's error, and where Go fails at bytes after
+            // a gzip member, Rust ends the input there.
+            let want = match (*case, auto) {
+                ("empty" | "gzhead", true) => Some(format!(
+                    "status Some(1)\n--- stdout\n--- stderr\n{U}/bad/{case}: format detection error\n{}\n",
+                    [
+                        "arrows: unexpected EOF",
+                        "bsup: short file",
+                        "csv: line 1: unexpected EOF",
+                        "json: unexpected EOF",
+                        "line: auto-detection not supported",
+                        "parquet: unexpected EOF",
+                        "sup: unexpected EOF",
+                        "tsv: line 1: unexpected EOF",
+                        "zeek: line 1: unexpected EOF",
+                    ]
+                    .map(|e| format!("\t{e}"))
+                    .join("\n")
+                )),
+                ("gzgarbage", _) => Some("status Some(0)\n--- stdout\n{a:1}\n--- stderr\n".into()),
+                _ => None,
+            };
+            // Otherwise Go's result, except for the errors of the JSON and
+            // zeek detectors, which Go words in ways of their own (as bad
+            // syntax, say) for a read error.
+            let detectors = |out: String| {
+                out.lines()
+                    .map(|l| match l.strip_prefix('\t') {
+                        Some(e) if e.starts_with("json: ") || e.starts_with("zeek: ") => {
+                            format!("\t{}: (read error)\n", &e[..4])
+                        }
+                        _ => format!("{l}\n"),
+                    })
+                    .collect::<String>()
+            };
+            let want = want.unwrap_or_else(|| detectors(run(&go, server.port, &a, &[])));
+            let got = run(env!("CARGO_BIN_EXE_super"), server.port, &a, &[]);
+            let got = if want.contains("(read error)") {
+                detectors(got)
+            } else {
+                got
+            };
+            if got != want {
+                failures.push(format!("super {a:?}\n=== want\n{want}=== Rust\n{got}"));
+            }
+        }
+    }
     check(failures);
 }
 

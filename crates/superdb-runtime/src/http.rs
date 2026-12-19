@@ -337,8 +337,8 @@ fn response(resp: http::Response<ureq::Body>, requested_gzip: bool) -> Response 
         status: status.as_u16(),
         status_text,
         body: if gzipped {
-            // Go's gzipReader: multistream, as gzip.Reader is.
-            Box::new(flate2::read::MultiGzDecoder::new(body))
+            // Go's gzipReader, with gzip.Reader's errors.
+            Box::new(superdb_sio::anyio::gzip_decoder(body))
         } else {
             Box::new(body)
         },
@@ -346,7 +346,9 @@ fn response(resp: http::Response<ureq::Body>, requested_gzip: bool) -> Response 
 }
 
 /// A response's body whose errors are Go's: a body cut short is Go's
-/// `io.ErrUnexpectedEOF` (ureq's is "Peer disconnected").
+/// `io.ErrUnexpectedEOF` (ureq's is "Peer disconnected").  (ureq's body
+/// returns `Ok(0)` after an error, which an input's `Track` turns back
+/// into the error, as Go's body would return it.)
 struct GoBody<R>(R);
 
 impl<R: Read> Read for GoBody<R> {

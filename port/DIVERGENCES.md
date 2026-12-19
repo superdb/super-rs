@@ -1349,6 +1349,9 @@ differences.
   `stdio:stdin: EOF`.  The Rust runtime returns `{x:1}` and `{x:2}`,
   then the error.  (Without `-dynamic`, the static compile reads the
   input first and fails with the same error, so no values are read.)
+  So does a read error, as a body cut short (`{a:1}\n{a:2` with
+  `Content-Length: 100`) or a gzip stream with a bad checksum: Go prints
+  only the error, Rust `{a:1}` and then the error.
 - Why: as for jsonio above: the values before an error are good, and
   the other readers return them.
 - Where: `ValuesReader` in `crates/superdb-runtime/src/exec.rs`; Go's
@@ -2445,6 +2448,10 @@ differences.
   complete;
   Rust fails with `unexpected EOF`.  Rust's error for corrupt deflate
   data is `flate: corrupt input`, without the offset Go's has.
+  The same reader decodes an HTTP body with `Content-Encoding: gzip`
+  (`gzip_decoder`), with Go's errors (`gzip: invalid header`, `gzip:
+  invalid checksum`, `unexpected EOF`), so bytes after a member end such
+  a body too, where Go's transport fails (`unexpected EOF`).
 - Where: `crates/superdb-sio/src/anyio/gzip.rs`; Go's
   `sio/anyio/gzip.go` and `compress/gzip`.  Not yet fixed in Go.
 
@@ -4420,20 +4427,39 @@ differences.
 - Where: `crates/superdb-service/src/query.rs`; Go's
   `sio/jsonio/writer.go`.
 
-## service: load errors from a corrupt gzip body
+## anyio: format detection of an input that fails to read
 
-- What: Go's format detection gives a read error to each format's
-  detector in turn, and each words the error its own way.  So a
-  truncated or corrupt gzip body that is loaded gets "format detection
-  error" followed by a line per format.  A body with a gzip header and
-  bad deflate data gets "no records in request".  Rust's detection
-  stops at the first read error, so both get the gzip reader's
-  "unexpected EOF".  Matching these means changing
-  superdb-sio's shared format detection (its `Track` replays data but
-  not errors), which is left for the owners of that crate.
-- Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`) and
-  `anyio/input.rs` (`Track`); Go's `sio/anyio/reader.go` and
-  `track.go`.
+- What: as in Go, a read error during format detection fails each
+  format's detection in turn, each with the error in its own words
+  ("format detection error" and a line per format), and an input that
+  fails to read fails again on every later read.  (ureq's bodies and
+  flate2's decoders return the end of the input after an error, so a
+  failed download replayed after detection read as an empty, successful
+  input: Rust's `Track` returns the first error again, as Go's readers
+  do.)  These differences remain:
+  - Go's JSON and zeek detectors word some read errors as bad syntax
+    (`json: line 1: invalid JSON value`, `zeek: line 1: bad
+    types/fields definition in zeek header`) or as another error (`zeek:
+    line 1: unexpected EOF` for a gzip checksum error); Rust's give the
+    read error.
+  - Go bug, fixed in Rust: with the format detected, Go succeeds with no
+    output for an input that fails before it yields a byte, as an HTTP
+    body with `Content-Length: 100` and none sent, or with
+    `Content-Encoding: gzip` and five bytes of a gzip header (with `-i
+    sup`, Go fails with `unexpected EOF`).  Rust fails with format
+    detection error and each format's `unexpected EOF`.
+  - Rust's gzip decoder may yield more of a truncated or corrupt
+    stream's bytes before its error than Go's, so the BSUP detector,
+    which reads only a header, may say `unknown header magic` where Go's
+    says `short file`.
+- Why: an input's error is the error of each format that reads it; Go's
+  detectors that swallow it, and its empty success, are bugs.  How many
+  bytes a decoder yields before its error is its own.
+- Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`,
+  `read_bsup_header`), `anyio/input.rs` (`Sticky`, `Track`); Go's
+  `sio/anyio/reader.go`, `track.go` and `recorder.go`.
+  `bad_bodies_match_go` in `crates/super/tests/robot_http.rs` checks
+  bodies that fail to read against Go.  Not yet fixed in Go.
 
 ## service: a slow event subscriber is dropped
 
@@ -5439,18 +5465,20 @@ differences.
   rare form.
 - Where: `crates/superdb-runtime/src/http.rs` (`send`).
 
-## HTTPS: a certificate trusted as its own root
+## HTTPS: a server certificate that is itself a root
 
 - What: Go accepts a server whose certificate is itself one of the
-  trusted roots (e.g., a self-signed server certificate in
-  `SSL_CERT_FILE`); Rust requires a chain to a root that signed it, so
-  that server's certificate isn't trusted (a self-signed CA in the roots
-  and a server certificate it signed is trusted by both).  The roots are
-  otherwise Go's: `SSL_CERT_FILE` and `SSL_CERT_DIR` as Go reads them on
-  any system, else the system's bundle at Go's paths on Linux and the
-  BSDs, else the platform's verifier on macOS and Windows (as Go
-  verifies there).
+  trusted roots.  Rust accepts one only if it's self-signed and not a CA
+  (no `CA:TRUE` basic constraint): a self-signed `CA:TRUE` server
+  certificate in `SSL_CERT_FILE` fails with `CaUsedAsEndEntity`, and a
+  server certificate in the roots without the CA that signed it fails
+  with `UnknownIssuer`.  (A CA in the roots and a server certificate it
+  signed is trusted by both.)  The roots are otherwise Go's:
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` as Go reads them on any system, else
+  the system's bundle at Go's paths on Linux and the BSDs, else the
+  platform's verifier on macOS and Windows (as Go verifies there).
 - Why: rustls's verifier (webpki) builds a path from the certificate's
-  issuer and has no exact-match rule; ureq takes no verifier of our own.
+  issuer to a root, has no exact-match rule, and rejects a CA as a
+  server's certificate; ureq takes no verifier of our own.
 - Where: `crates/superdb-runtime/src/http/tls.rs`.  `tls_roots_match_go`
   in `crates/super/tests/robot_http.rs` checks the roots against Go.
