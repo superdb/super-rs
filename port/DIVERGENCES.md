@@ -389,7 +389,10 @@ differences.
   longer than its 64KB read size, e.g.
   `python3 -c "print('0x'+'ab'*40000)" | super -i sup -s -`.  Its
   `fill` asks for the token's remaining length rather than its total.
-  Rust reads it (up to the lexer's 50MB buffer limit, as Go's).
+  Rust reads it (up to the lexer's 50MB buffer limit, as Go's).  So
+  for /dev/zero, a token of NULs without end, Go's SUP error is
+  `short buffer` and Rust's `SUP scanner buffer size exceeded`
+  (`sio/anyio/ztests/detector-dev-zero.yaml`).
 - Where: `crates/superdb/src/sup/lexer.rs` (`Lexer::fill`); Go's
   `sup/lexer.go`.  Not yet fixed in Go.
 
@@ -1320,6 +1323,162 @@ differences.
   `projection_tree.rs`; `sort_projections` in
   `crates/superdb-compiler/tests/dag_corpus.rs`.
 
+## optimizer: put and rename over projected scans (Go bug, fixed in Rust)
+
+- What: put wraps a value that isn't a record in an error, and rename
+  wraps a record whose field it renames to is already there, but Go's
+  demand analysis asks the scan only for the fields the rest of the
+  query needs.
+  - On BSUP, `put x:=1 | values x` gives
+    `error({message:"put: not a record",on:null})` for every record:
+    with no field needed the reader gives nulls.  `{"t":0,"q":1}` and
+    `[{"y":"s"}]` through `put t:=1 | count() by t` give one error
+    group of count 2.
+  - On JSON and SUP input (whose Go readers project into arrays), the
+    error is `on:[{}]` where it should be `on:[{y:"s"}]`.
+  - `put t:=typeof(this) | count() by t` over BSUP with an array
+    panics ("data of type-only vector ... bad demand analysis").
+  - `rename x:=t | values x` over `{t:1,x:2}` in BSUP gives `1`, not
+    the duplicate-field error, as `x` isn't loaded.  So does a rename
+    to a nested path (`rename a.y:=a.x`).
+  - `put y.y:=1 | values typeof(y)` over `{y:map{"x":2}}` in BSUP puts
+    into a new record, not into the map, which isn't loaded.
+- Why: Rust's demand has a guard (`Demand::Guarded`), which Go doesn't:
+  the scan loads all of a value that isn't a record (for put, and for
+  each value a put's path goes through), or all of a record that may
+  have a path a rename renames to, and otherwise only what the query
+  needs.
+  - The guard's paths are rewritten through the puts and renames
+    upstream of it: through a put, a path through an LHS goes to its
+    RHS only (every RHS reads the input); through a rename, back
+    through its assignments last to first.  The field each rename of
+    several renames to is checked for where the renames before it
+    put it (e.g., `rename y:=a, y:=b` over `{a:1,t:2}`).
+  - After a join, a path through one side's alias needs all of the
+    other side too, as the error wraps the whole joined record (Go
+    has the same hole with `rename right.x:=right.t`).
+  - Put and rename give a value for each value, so when nothing reads
+    their output (e.g., `rename a:=t | count()`, or through `values` of
+    paths, `rename a:=t | values a | count()`) they need no guard.
+    This is decided beside the demand, which stays Go's.
+  - Where a guard needs no data, the projection's nodes for fields the
+    records lack are dropped, so the loader doesn't give them as
+    missing fields (which a rename from them, or a later rename to the
+    same field, would collide with), also under a guard below (a put's
+    into the record) and in each record member of a union.
+  - The DAG carries the guards in `Pushdown::guard_projection`, which
+    isn't marshaled, so the DAG and `-C` output are Go's.
+  - A guarded projection is `Projection::is_all` to code that doesn't
+    resolve guards, so such a reader loads the value whole: slower but
+    correct.  The BSUP loader resolves guards from its shadows (and a
+    union or option that needs all of a member's values loads all of
+    its own).  The Parquet reader resolves them for its rows' record
+    type.  The JSON vector builder checks each value before building
+    it, skipping what no guard looks at (for put's usual guard, only
+    the value's first byte; for rename's, first a search of its bytes
+    for the quoted names), and builds the whole value if a guard
+    fires.  Arrays pass through these checks, so a value in an array
+    may be built whole when it didn't need to be.
+  - Records that need no field come out as empty records, as cheap as
+    the nulls they replace.
+  - A named type keeps its name under a guard when its values are
+    loaded whole, and superfused values for which no guard fires are
+    projected as without a guard (so a type-only consumer sees their
+    own types).
+- Where: `crates/superdb-compiler/src/optimizer/demand.rs` (`Guarded`,
+  `map_has`, and `guard_paths`) and `demand_analysis.rs` (the `PutOp`
+  and `RenameOp` cases, `put_guards` and `rename_guards`);
+  `crates/superdb-vector/src/projection.rs` (`Guard`,
+  `insert_guard` and `resolve_guard`); `crates/superdb-vector/src/loader.rs`
+  (`project`, `guard_needs_all` and `prune_absent`);
+  `crates/superdb-sio/src/parquetio/reader.rs` (`Reader::open`);
+  `crates/superdb-sio/src/jsonio/vector.rs` (`Guards`).
+  Tested by `crates/super/tests/put_demand.rs`, which compares each
+  query over BSUP, Parquet, SUP and JSON with the query through
+  `values this`, on fixed cases and on random puts and renames, and by
+  the `guards` test in `jsonio/vector.rs`.  Not fixed in Go.
+
+## optimizer: putting a field loses the type of its record (Go bug, fixed in Rust)
+
+- What: Go's `demand.Delete` drops a field whose demand becomes
+  types-only, even where its parent needs keys, where that means the
+  field isn't needed.  So `put a.z:=t | values typeof(a)` doesn't load
+  `a`, and over `{t:5,a:{x:1}}` in BSUP gives `<{z:int64}>` where it
+  should be `<{x:int64,z:int64}>`.
+- Why: a types-only field is dropped only where its parent needs types,
+  which imply it.
+- Where: `delete` in `crates/superdb-compiler/src/optimizer/demand.rs`;
+  tested by `put_and_rename_over_mixed_values` in
+  `crates/super/tests/put_demand.rs`.  Not fixed in Go.
+
+## optimizer: a put's later LHS drops an earlier RHS's field (Go bug, fixed in Rust)
+
+- What: put evaluates every RHS on its input before it assigns any,
+  but Go's `demandForAssignments` deletes each LHS from the demand
+  after adding the RHSs before it.  So `put x:=y, y:=z | values x`
+  over `{y:1,z:2}` in BSUP doesn't load `y` and gives an error ("no such field y")
+  where it should give `1`; so does
+  `put b:=typeof(t), t:=1 | values b`.
+- Why: put's demand deletes every LHS before it adds any RHS's demand
+  (`demand_for_put`).  Rename's assignments do apply one after
+  another, so its demand is still Go's.
+- Also: Go's put merges an RHS that's a record expression into the
+  field (`put y:={z:1}` over `{y:{b:1}}` gives `{y:{b:1,z:1}}`, as
+  its ztest `op/put-map.yaml` expects), but its demand analysis
+  deletes the field's demand as for any LHS, so over BSUP it gives
+  `{y:{z:1}}`.  Here such an LHS needs all of the field (a map's keys
+  are data even for `values typeof(a)`).  (put.md reads as a
+  replacement; the runtime is Go's.)
+- Where: `demand_for_put` in
+  `crates/superdb-compiler/src/optimizer/demand_analysis.rs`; tested by
+  `put_assignments_read_the_input` and
+  `put_of_a_record_merges_into_the_field` in
+  `crates/super/tests/put_demand.rs`.
+  Not fixed in Go.
+
+## parquetio: a scalar column on a projected path isn't read (Go bug, fixed in Rust)
+
+- What: Go's `columnIndexes` reads the leaf columns under each
+  projected path, but not a leaf on one: for the path `x.y` and a
+  scalar column `x`, it reads nothing for `x`.  With another column
+  projected too, `values {x:x.y, a}` gives `{x:error("no such field
+  x"),a:2}` where it should give `{x:error("cannot access field 'y' of
+  int64"),a:2}`.  (Alone, nothing is projected and all is read.)
+  Likewise a path through a list (`y.t` for a list column `y`, whose
+  leaf is `y.list.element`) matches no leaf, so `{x:1,y:[1,2]}` with
+  `put k:=x | values y.t` gives "no such field y".
+- Why: a leaf on a path is the value there, so it's read; a path that
+  matches no leaf reads all of its top-level field.
+- Where: `column_mask` in `crates/superdb-sio/src/parquetio/reader.rs`;
+  tested by `put_and_rename_over_parquet` and
+  `parquet_path_through_a_list` in `crates/super/tests/put_demand.rs`.
+  Not fixed in Go.
+
+## BSUP loader: a projected union member that's a union (Go bug, fixed in Rust)
+
+- What: a projection of fields drops the name of a named type, since
+  it may change the type; for a named union (e.g., `N2=int64|string`)
+  that's a member of a union (a fused `a:N2|missing`), the member is
+  then a union, which the loader rejects: `cut a.t` over a fused
+  `{a:8::N2,t:1}`, `{x:1}` fails with "union member is a union" (Go
+  panics), where through `values this` it gives rows.
+- Why: such a member's members become the union's (`flatten_unions`,
+  then `merge_same_types`).
+- Where: `project_union` in `crates/superdb-vector/src/loader.rs`;
+  tested by `projected_named_union_member` in
+  `crates/super/tests/put_demand.rs`.  Not fixed in Go.
+
+## demand: a type-only projection of a map has no keys (Go bug, not fixed)
+
+- What: a map projected for its type only has no data, so a key lookup
+  in it fails: `{b:map{"b":5}}` with `put a:=typeof(this) | values
+  typeof(b.b)` gives `<error(string)>` where through `values this` it
+  gives `<int64>` (`typeof(this)` makes the scan's projection type-only).
+  Go gives the same.
+- Why not fixed: loading maps whole under every type-only projection
+  would cost every `typeof(this)` over maps; the demand would need to
+  know a path goes through a map.
+
 ## compiler and runtime: regexps are parsed by a port of Go's `regexp/syntax`
 
 - What: patterns are parsed as Go 1.27's
@@ -2222,25 +2381,58 @@ differences.
 - Why: performance; the output is the same.
 - Where: `Top::consume` in `crates/superdb-runtime/src/op/top.rs`.
 
-## sort: done passes upstream, and runs spill without BSUP
+## sort: done passes upstream, vectors held as they come, runs without names
 
 - What: Go's sort runs on a goroutine and, told done, reads the rest of
   its input and discards it; Rust's runs on the puller's thread and
   passes done to its parent, which stops it sooner with the same
-  output.  Go writes the runs it spills to disk as BSUP; Rust writes each
-  value's body with the index of its type in a table held in memory
-  (the files are private to the process), which needs no type encoding
-  and so holds values of any depth.  A sort spills when the memory it
-  holds reaches `MEM_MAX_BYTES` (Go's `MemMaxBytes`, 128 MiB; Go's
-  `super` sets it from `-sortmem`).  Go counts only the bodies of the
-  values; Rust also counts its copies of the sort keys and its index of
-  rows, which for short string keys can take more memory than the
-  values, so it spills sooner than Go.
-  Like Go's, a merge keeps a file open per run.
-- Why: simpler, with no thread per sort, and memory bounded by the
-  limit.
+  output.  Go copies each value into memory; Rust holds the vectors it
+  receives, sorts a permutation of their rows (comparing a 64-bit
+  prefix of the first key held with each row, when the keys allow,
+  before the keys themselves), and returns picks of them a chunk at a
+  time (at most 8192 values and about `MEM_MAX_BYTES`/8 bytes, between
+  4 and 16 MiB) where Go returns them all at once.  Go writes the runs
+  it spills as BSUP row frames in a temporary directory that its
+  `Cleanup` removes, so a killed `super` leaves it behind; Rust's runs
+  are temporary files whose names it removes as it creates them, so the
+  system frees them however the process ends.  Rust writes a run as
+  BSUP column frames, each a chunk the merge reads back as a vector, or
+  as row frames if its values have more columns (the leaves of their
+  types) than a frame has values, which column frames encode slowly
+  (e.g., wide records of many types), or if the values can't be columns
+  (nested nearly `MAX_DEPTH` deep, their vectors nest deeper than a
+  column frame may), and merges picks of the chunks.  A sort spills
+  when the memory it holds reaches `MEM_MAX_BYTES` (Go's
+  `MemMaxBytes`, which `super` sets from `-sortmem`).  Go counts only
+  the bodies of the values; Rust counts the memory of the vectors it
+  holds (`Any::heap_size`), its sort keys and its index of rows, which
+  for short string keys can take more memory than the values, so it may
+  spill sooner than Go.  Like Go's, a merge keeps a file open per run.
+- Why: no per-value copying, with no thread per sort, and memory
+  bounded by the limit, including the memory of the operators after the
+  sort, which take its values a chunk at a time.  Frames of a few values
+  cost much more per value for values of many columns, hence chunks of
+  megabytes.
 - Where: `crates/superdb-runtime/src/op/sort.rs`, `op/spill.rs`,
-  `SortKeys::mem_size` in `expr/sortcmp.rs`.
+  `SortKeys::mem_size` and `Prefixer` in `expr/sortcmp.rs`.  Tests:
+  `crates/super/tests/sort_vectors.rs`.
+
+## sort: spilled sorts order values of different types differently (Go bug)
+
+- What: Go's `MergeSort` reads its runs back into a new type context
+  (`super.NewContext()` in `runtime/sam/op/spill/merge.go`), and
+  `super.CompareTypes` orders some types of different kinds by their
+  IDs, so a sort that spills can order keys of different types (e.g., a
+  record, a map and an int) differently from the same sort in memory.
+  With `-sortmem 1B`, `sort a desc` puts `{seq:95,a:0::uint8,...}`
+  after values that it precedes in memory.  Rust's runs are read back
+  into the query's context, so a spilled sort gives the order of a sort
+  in memory.
+- Why: Go bug; the order of a sort shouldn't depend on its memory.
+- Where: `crates/superdb-runtime/src/op/spill.rs`; the
+  `fuzz_sort_top_uniq_spilled` test in
+  `crates/superdb-runtime/tests/sort.rs` checks spilled sorts against
+  Go's sorts in memory.
 
 ## optimizer: `sort | tail` becomes a `top` that returns other values (Go bug)
 
@@ -2410,7 +2602,10 @@ differences.
   on a 4096-byte bufio.Reader, so a CSV whose header is longer isn't
   detected (`csv: line 1: bufio: buffer full` in the detection error):
   a 1000-column header such as `c0,c1,...,c999` fails in Go.  Rust
-  looks at the whole first line.
+  looks at the whole first line, up to 16 MiB (the size of the record
+  that replays a stream), and fails with Go's `bufio: buffer full`
+  beyond that, so an endless input without a newline, such as
+  /dev/zero, fails quickly whether it seeks or not.
 - Where: `crates/superdb-sio/src/anyio/reader.rs` (`is_csv_stream`);
   Go's `sio/anyio/reader.go`.  The format harness checks it
   (`detects_wide_csv`).  Not yet fixed in Go.
@@ -2423,6 +2618,22 @@ differences.
   ("jsonio: invalid UTF-8 in strings becomes U+FFFD when read").
 - Why: `superdb::Value::String` must be valid UTF-8.
 - Where: `crates/superdb-sio/src/lineio.rs`.
+
+## parse_uri: non-UTF-8 bytes become U+FFFD
+
+- What: a percent escape in a URI can decode to bytes that aren't
+  UTF-8 (e.g., `parse_uri("http://h/%ff").path`).  Go keeps them in its
+  string, and its SUP formatter writes each as the escape `\ufffd`.
+  Rust replaces each such byte with U+FFFD (one per byte, as Go
+  decodes them), which SUP writes as the character: the same string
+  when read back, but different bytes in BSUP.  In query keys, two keys
+  that differ only in such bytes stay apart in Go and merge in Rust,
+  and they can sort differently.
+- Why: `superdb::Value::String` must be valid UTF-8.
+- Where: `crates/superdb-runtime/src/expr/function/string.rs`
+  (`ParseUri`, `go_lossy`).  `crates/superdb-runtime/tests/parse_uri.rs`
+  compares with Go over random and malformed URIs, reading `\ufffd` and
+  U+FFFD as the same and keeping such escapes out of query keys.
 
 ## csvio, tsv and zeekio: values formatted with Go's SUP formatter bugs
 
@@ -2455,6 +2666,25 @@ differences.
   a body too, where Go's transport fails (`unexpected EOF`).
 - Where: `crates/superdb-sio/src/anyio/gzip.rs`; Go's
   `sio/anyio/gzip.go` and `compress/gzip`.  Not yet fixed in Go.
+
+## csvio and tsv: an endless line of NUL bytes is read forever (Go bug, fixed in Rust)
+
+- What: Go's CSV and TSV readers have no limit on the length of a
+  line, so `super -i csv /dev/zero` (or `-i tsv`) reads forever,
+  growing a field in memory.  Rust fails on any line whose first
+  16 MiB are all NUL bytes, as soon as it has read them, with `line N:
+  line of NUL bytes too long` (Go has no message for it), so /dev/zero
+  fails in a tenth of a second.  Such a line fails even if other bytes
+  follow the NULs, where Go reads it: e.g., 17,000,000 NULs followed
+  by `x,b`, a newline, and `1,2` is read by Go as one record and fails
+  in Rust.  Any other line reads up to 4 GiB, the most a string
+  vector's 32-bit offsets hold, as in Go (whose offsets are 32-bit
+  too), and fails beyond with `line N: line too long`.  A quoted field
+  that spans lines counts by line.
+- Where: `crates/superdb-sio/src/csvio/preprocess.rs`
+  (`MAX_NUL_LINE_SIZE`, `MAX_LINE_SIZE`, `Preprocess::read_byte`); Go's
+  `sio/csvio/preprocess.go`.  Pinned by `line_limits` and
+  `endless_nul_line_fails` there.  Not yet fixed in Go.
 
 ## csvio, tsv and zeekio: a duplicate flattened column panics (Go bug, fixed in Rust)
 
@@ -2730,6 +2960,17 @@ differences.
   `crates/superdb-runtime/tests/unnest.rs` keeps every fork or switch in
   a subquery body free of done after the merge.  Not yet fixed in Go or
   Rust.
+
+## slice: fused bounds over fused JSON take other rows' elements (Go bug, fixed in Rust)
+
+- What: on JSON input fused with `fuse`, where the bounds `i` and `j`
+  are fused (union) values too, Go's `x[i:j]` sometimes returns
+  elements from other rows' `x`.  Rust's result for each row is what
+  Go gives when that row is run alone.  Found by a differential run of
+  random slice queries; there's no small repro yet.
+- Where: `crates/superdb-runtime/src/expr/slice.rs`; Go's
+  `runtime/expr/slice.go`.
+  Not yet fixed in Go.
 
 ## slice: a start past the end panics (Go bug, fixed in Rust)
 
@@ -3030,14 +3271,14 @@ differences.
   samply).  Accepting the flags keeps scripts that pass them working.
 - Where: `crates/super/src/cli/mod.rs` (`Flags`).
 
-## super: -aggmem and -sortmem are checked but not enforced
+## super: -aggmem is checked but not enforced
 
-- What: `-aggmem` and `-sortmem` parse and validate as in Go ("aggmem
-  value must be greater than zero"), but the Rust runtime ignores the
-  limits: aggregate and sort hold their state in memory with no limit
-  and never spill.
-- Why: the Rust runtime doesn't spill to disk yet.  When it does, the
-  limits should be passed to it.
+- What: `-aggmem` parses and validates as in Go ("aggmem value must be
+  greater than zero"), but the Rust runtime ignores the limit:
+  aggregates hold their state in memory with no limit and never spill.
+  `-sortmem` sets the sort's limit, as in Go.
+- Why: the Rust aggregate doesn't spill to disk yet.  When it does, the
+  limit should be passed to it.
 - Where: `crates/super/src/cli/runtimeflags.rs`.
 
 ## super: queries run with parallelism 1
@@ -3236,7 +3477,9 @@ differences.
     where Rust fails with an error.
   - The other 68 (72) fail in both with different words, e.g. Go's
     `unknown header magic: "\u0000UPC"` for Rust's `malformed BSUP:
-    unknown frame magic "\0UPC"`, and Go's "malformed BSUP locators:
+    unknown frame magic "\0UPC"` (and for `-i bsup /dev/zero`, which
+    Rust reads as a stream because a device has no size, Rust's
+    "malformed BSUP: bad frame size"), and Go's "malformed BSUP locators:
     BSUP loader: extra bytes in locator section" for Rust's "malformed
     BSUP: bad type ID 48".
 - Why: Rust's readers check each section they decode (sizes, type IDs,
@@ -3610,7 +3853,7 @@ differences.
   `-stats` against a service double counts (e.g., `values_scanned 7`
   for a query over 2 values).  Rust reports only the service's stats.
 - Where: `crates/superdb-client/src/queryio.rs` (`Scanner`); Go's
-  `api/queryio/scanner.go`.  Checked by
+  `api/queryio/client.go`.  Checked by
   `database_calls_against_go_service`.  Not yet fixed in Go.
 
 ## client: event stream parsing (Go bug, fixed in Rust)
@@ -4326,14 +4569,44 @@ differences.
   rotation.
 - Where: `crates/super/src/db/logger.rs`; Go's `service/logger/file.go`.
 
-## client: the text of a connection error
+## client: the address in a connection error
 
-- What: when the service can't be reached, Go says
-  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`
-  and Rust says `Post "http://localhost:1/query?ctrl=T": connection refused`.
-- Why: the HTTP client's error text; the request and the cause are the
-  same.
-- Where: `crates/superdb-client/src/client.rs`.
+- What: when the service can't be reached, Rust gives Go's error, e.g.
+  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`.
+  For a host name, the address is the first that the system resolver
+  returns, where Go names the first after its own resolver's RFC 6724
+  sort, so for a name with several addresses they can differ.  As in
+  Go, an IPv4-mapped IPv6 address is named as IPv4, a password in the
+  URL is shown as `***` (with the user name percent-decoded), an empty
+  port isn't shown (`http://localhost:` reads `http://localhost/...`),
+  a port over 65535 gives `dial tcp: address 65536: invalid port`, and
+  a host that is neither an IP address nor a domain name by Go's
+  `isDomainName` (net/dnsclient.go) gives `dial tcp: lookup HOST: no
+  such host` without being dialed.  That includes any name of only
+  digits and dots (`0`, `127.1`, `127.0.0.1.`, `1.2.3.4.5`), which the
+  system resolver might read as an IPv4 address, and malformed names
+  (`1..2`, `-1`, `a_b.-x`).  Differences that remain:
+  - A host that inet_aton(3) reads as hexadecimal (`0x7f.1`) is
+    refused with `dial tcp: lookup 0x7f.1: no such host` and never
+    dialed; Go looks it up in DNS and says `lookup 0x7f.1 on
+    127.0.0.53:53: no such host`, naming its DNS server.
+  - A name DNS doesn't know gives the system resolver's text
+    (`failed to lookup address information: Name or service not
+    known`) in place of Go's `dial tcp: lookup NAME on SERVER: no such
+    host`.
+  - An empty host (`http://:1`) gives the system resolver's lookup
+    error; Go dials the local system (`dial tcp :1: connect:
+    connection refused`).
+  - Other errors than these and a refused or unreachable connect have
+    the cause's text without Go's `dial tcp ...` or `read tcp ...`
+    prefix.
+- Why: the HTTP client's error text and the system resolver; the
+  request and the cause are the same.
+- Where: `crates/superdb-client/src/client.rs` (`request_error`,
+  `dial_error`, `dial_addr`, `redacted`; tests `dial_errors` and
+  `redacts_passwords`) and `crates/superdb-runtime/src/dial.rs`
+  (`dial_error`, `is_domain_name`, `is_inet_aton`), which HTTP inputs
+  share.
 
 ## super db manage: YAML errors
 
@@ -4533,6 +4806,63 @@ differences.
 - Where: `crates/superdb-db/src/storage/s3.rs` (`put_if_not_exists`);
   test `s3_tests::concurrent_commits_to_one_branch_all_land` (fails with
   a plain put); Go's `pkg/storage/s3.go`, `db/journal/queue.go`.
+
+## S3 reads: a request per read (Go bug, fixed in Rust)
+
+- What: Go's `s3io.Reader.ReadAt` makes a ranged GET for every call,
+  and the BSUP seekable reader reads an object in many small pieces
+  (each frame header, typedef section, locator and vector), so a full
+  read of a BSUP object on S3 is tens of thousands of GETs of a few
+  bytes to a few KB each.  With rustfs on 127.0.0.1 and the 91 MB
+  `e100k.bsup` (100,000 values) in a bucket:
+
+      super -s -c 'values this | count()' s3://bucket/e100k.bsup
+
+  takes 411 s in Go (1.0 s from the local file); its first 6.7 MB took
+  about 9,800 GETs.  Rust's takes 0.77 s (0.66 s locally, both the best
+  of three on a loaded machine) with 36 GETs and 91,038,840 bytes, each
+  byte fetched once; the same file four times over (364 MB) takes 2.1 s
+  (1.7 s locally) with 91 GETs.  Reads that need little fetch little:
+  a zone-map range query on the 364 MB file fetches 12.9 MB in 1,271
+  GETs (Go: 3.4 MB in 2,486 GETs, 1.18 s; Rust 1.14 s), and one column
+  of a 388 MB Parquet file of 2,400 row groups 54 MB in 2,346 GETs, a
+  GET a column chunk (Go: 34.8 MB in 2,347 GETs, 4.6 s; Rust 1.2 s).
+  Where Rust uses more than Go: bytes fetched by sparse reads (8 KiB
+  blocks round up reads of a few bytes to a few KB; the numbers above,
+  and a projection of one field of a 24-object table, 513 MB in 43,872
+  GETs, 6-21 s, against Go's 88 MB in 85,132 GETs, 28 s) and memory
+  (that projection peaks at 664 MB, Go's at 477 MB: blocks cached,
+  128 MiB shared by the open objects, but at least 2 MiB each, so more
+  than 64 open objects cache 2 MiB times their number).  Matching Go's bytes
+  would mean a GET per read, the bug above; Rust's time and request
+  count are below Go's in every case measured.
+- Why: Rust's S3 reader (`S3Reader`) reads through a cache of 8 KiB
+  blocks filled by ranged GETs.  A read that misses fetches the blocks it
+  needs, and reads ahead only if at least 64 KiB just before it is
+  cached (as the kernel's page cache tells sequential reads), in windows
+  that double up to 16 MiB as readers reach a marked block in each; a
+  read that skips ahead (a footer, a column chunk, the vectors a filter
+  or projection picks) fetches only its own blocks.  The cache is shared
+  by the open objects: each gets 128 MiB divided by the number open,
+  but at least 2 MiB and at most 64 MiB, so past 64 open objects the
+  total grows by 2 MiB an object.  A block a
+  reader waits for isn't dropped before it takes it, and read-ahead no
+  reader came for ages out.  S3 inputs, lake scans and Parquet's row
+  groups read it at offsets from their threads at once
+  (`Reader::shared`), without a lock, and the Parquet reader reads a row
+  group's column chunks whole before decoding it.  Before this fix the
+  Rust reader streamed from the read position with an open-ended GET that
+  every seek abandoned (8,136 GETs and 9.5 GB in 180 s for the 91 MB
+  file, unfinished), and a first version of the cache (256 KiB blocks
+  that filled any gap within 16 MiB) livelocked on objects over 64 MiB
+  and fetched whole files for projections.
+- Where: `crates/superdb-db/src/storage/s3.rs` (`Blocks`),
+  `crates/superdb-sio/src/parquetio/reader.rs` (`Prefetched`); tests
+  `s3_tests::sequential_reads_make_few_requests`,
+  `s3_tests::large_objects_read_by_many_cursors_and_sparsely`,
+  `s3_tests::reads_that_skip_fetch_only_their_blocks` and
+  `super/tests/s3.rs::reads_fetch_what_they_need`; Go's
+  `pkg/s3io/reader.go`.
 
 ## storage: the S3 engine
 
@@ -4963,7 +5293,10 @@ differences.
 - What: Go's Arrow reader builds each fixed-size list from the child
   array's first values, as many as the batch has lists, instead of from
   the list's own offset, so every row of a batch but the first reads
-  wrong.  (Go's Parquet reader gets this right.)
+  wrong.  (Go's Parquet reader gets this right.)  For example, Go
+  reads `[1,2]`, `[3,4]` and `[5,6]` of `arrow_fixed_size_list_2` from
+  an Arrow stream (its own or Rust's) as `[1,2,3]` three times: the
+  first values of the child, as many as there are lists.
 - Why: Rust reads each list's own values.
 - Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`FixedSizeList`);
   Go's `sio/arrowio/reader.go`.
@@ -4983,6 +5316,90 @@ differences.
   calls `NullableUnionTagsAndType` on the result, which panics.  Rust
   gives the field the flattened union type and reads its values.
 - Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`field`).
+
+## Arrow writer: an option member of a nullable union (Go bug, fixed in Rust)
+
+- What: Go's `nullableUnion` skips option members, so a union of one
+  type, nulls and options (`int64|option(int64)`, `bool|option(string)|
+  missing`, as `fuse` makes from `{x:1}` and `{x?:2}`) is written as a
+  nullable field of the one type.  Go then writes each option value
+  with that type's builder: `some(2)` in an int64 column is 131200,
+  `none` is -128 or `true`, and an option of a string, float or record
+  panics the writer (`unexpected type for StringBuilder:
+  option(int64)`, an index out of range, a nil dereference), for Arrow
+  and Parquet alike.
+  - Rust writes an option of the one type (or of a type with the same
+    Arrow type, as `option([int64])` beside `set[int64]`) as its values:
+    `some(2)` is 2 and `none` is null.  The schema is Go's.
+  - A union with an option of another Arrow type (`bool|option(string)`)
+    is no nullable union in Rust: it's written as a dense union, as
+    other unions are (`x:bool|string` read back), so Parquet fails with
+    Go's error for unions (`parquetio: unsupported type: not
+    implemented: support for DENSE_UNION`) where Go panics or writes
+    garbage.
+  - In a dense union with an option member (`missing|option(int64)`,
+    from `fuse` of `{x?:2}`, `{x?:none::int64}` and `{}`), Go writes an
+    option's none as a zero in the option's child, which every reader
+    reads as 0 (`""` for strings).  An option of a union
+    (`missing|option(int64|string)`, from `{x?:1}`, `{x?:"s"}`,
+    `{x?:none::int64}` and `{}`) is a child that's itself a union, and
+    Go's none is a zero of its first member, read as 0 by Rust (Go's
+    reader panics on the file: see "a union child that's a union").
+    Rust writes either none as a value of the outer union's Null child,
+    read as null.  An option of a union outside a union
+    (`{b?:1::(int64|string)}`, `{b?:none::(int64|string)}`, alone or in
+    a list) is a union with a Null child added if it has none, and its
+    none is a value there, read as null (`int64|string|null`); Go writes
+    a zero of the union's first child (0, `""`, 1970-01-01), and Go's
+    reader panics on Rust's file ("a nullable or nested union").  So
+    does a nullable union whose one other member is a union (or an
+    option of it), as `fuse` makes of a named union field that's
+    sometimes absent (`type u=int64|string`, `{x:"a"::u}`, `{}`), or
+    `u|null`, `u|missing` or `u|option(u)`: its null, missing or none is
+    a value of an added Null child, where Go writes the first child's
+    zero (`{x:0}`, `false` or `0x`).  A union with an option member and no Null child
+    (none of null, missing or none among its members, as
+    `bool|option(string)` or `timestamp|option(timestamp|null)`) gets
+    one: its schema has a Null child Go's doesn't, so it reads back with
+    `null` among its types, and an option's none or `some(null)` is a
+    null there.  (Go writes zeros, and readers read a null in another
+    child as the zero beneath it: `some(null)` of a timestamp was
+    1970-01-01.)
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`nullable_union`,
+  `build_field`); Go's `sio/arrowio/writer.go` (`nullableUnion`,
+  `buildArrowValue`).  `crates/super/tests/arrow_fused.rs` counts these
+  cases and checks that Rust's files read the same in Go and Rust.
+
+## Arrow reader: a union child that's a union panics in Go (Go bug, fixed in Rust)
+
+- What: Go and Rust write an option of a union inside a union
+  (`missing|option(int64|string)`, from `fuse` of `{a?:1}`, `{a?:"s"}`
+  and `{}`) as a dense union with a child that's a dense union.  Go's
+  reader panics on it (`MustLookupTypeUnion` of a union in a union),
+  on its own files as on Rust's.  Rust reads the child's members as
+  members of the outer union (`a:1::(int64|string|null)`).
+- Where: `crates/superdb-sio/src/arrowio/types.rs` (`data_type`),
+  `tovec.rs` (`union`, `ChildSlots`); Go's `sio/arrowio/reader.go`
+  (`newUnionType`).
+
+## Arrow reader: two unions of one super type, children in different orders (Go bug)
+
+- What: Go's Arrow reader keeps the mapping from a dense union's
+  children to its super type's members in a map keyed by the super type
+  (`unionTagMappings`), so when two union fields map to the same super
+  type with their children in different orders, every field of that
+  type is read with the last mapping made.  Go's writer orders children
+  by the super type's members, so it never writes such a file; Rust's
+  writer does when a union has an option of another type: from
+  `{a:1,b:"s"}` and `{a:"t",b?:2}`, `fuse` gives `a:int64|string`
+  (children int64, utf8) and `b:string|option(int64)` (children utf8,
+  int64, both read as `int64|string`).  Go reads `a` as `"\u0002"` and
+  `58`; Rust reads `1` and `"t"`.  Rust's reader keeps each union's own
+  mapping.
+- Where: Go's `sio/arrowio/reader.go` (`newUnionType`,
+  `buildScodeUnion`); Rust's `crates/superdb-sio/src/arrowio/tovec.rs`
+  (`union`).  `crates/super/tests/arrow_fused.rs` recognizes it from
+  the file's schema (`permuted_unions`).
 
 ## Parquet reader: an empty fixed-size binary array panics in Go (Go bug, fixed in Rust)
 
@@ -5370,6 +5787,72 @@ differences.
   in `crates/superdb-vector/tests/loader.rs`, and
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
 
+## Vector merge: a Dynamic of one vector (Go bug, fixed in Rust)
+
+Go's `vbuild.MergeSameTypesInDynamic` returns a Dynamic of one vector
+as it is, and `upcast`'s `deunionAndUpcast` hands the result to a
+builder of the target type.  When a set or array's elements are a
+union with one vector (as after reading a fused Arrow union with a set
+member), fuse panics in the union builder:
+
+    printf '{a:null::([int64]|int64|null)}\n{b?:false,a:set["é",error({m:1})]}\n' |
+      super -f arrows -c fuse - | super -i arrows -s -c fuse -
+
+Go: `panic: interface conversion: vector.Any is *vector.Dynamic, not
+*vector.Union`.  Rust's `merge_same_types_in_dynamic` returns the one
+vector, and the output matches fusing the same values read from SUP.
+
+## Arrow writer: a map key that can be null (Go panics or writes it)
+
+Arrow map keys can't be null.  For a key type that can hold one (null,
+an option, or a union with such a member), Go's writer panics or writes
+a file arrow-rs can't read:
+
+    echo '{a:map{1:1,null:2}}' | super -f arrows -        # Go: slice bounds out of range [3:1]
+    echo '{a:map{null:2}}' | super -f arrows -            # Go: map array keys array should have no nulls
+    echo '{a:map{2:1,null:2,"a":3}}' | super -f arrows -  # Go writes a union key with a Null child
+
+Go reads its file of the last back, but arrow-rs's reader rejects it
+(`unmasked nulls for non-nullable StructArray field key`; a map's key
+field can't be made nullable to read it), so Rust can't read Go's file.
+Rust's Arrow writer fails on all of them with `arrowio: unsupported
+type: map key <type> (an Arrow map key can't be null)`.  For Parquet
+both give Go's errors (`not implemented: support for DENSE_UNION`, or
+`nulltype arrow field must be nullable` for a key of type null).
+
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`build_field`,
+  `can_be_null`), `crates/superdb-sio/src/parquetio/writer.rs`
+  (`check_field`).
+
+## Arrow reader: union children of one type (Go bug, fixed in Rust)
+
+An Arrow union whose children all have one super type (or that has one
+child), as Go and Rust write for `num|int64` (with `type num=int64`) or
+`net|error(string)` (both Utf8), is read by Go as a union of one type,
+which prints as `([int64]|[int64])` or `"10.0.0.0/8"::(string)`.
+super can't read that back (`duplicate type in union`), and fuse of it
+fails (`cannot upcast to {b:string}`):
+
+    echo '{b:10.0.0.0/8::(net|error(string))}' | super -f arrows - |
+      super -s -i arrows -c fuse -
+
+Rust reads such a union as its one type (`{d:[1]}`, `{b:"10.0.0.0/8"}`),
+merging duplicate members.
+
+- Where: `crates/superdb-sio/src/arrowio/types.rs` (`data_type`) and
+  `tovec.rs` (the `Union` case of `build`); Go's
+  `sio/arrowio/reader.go`.
+
+## demand: a drop that empties a projected record (Go bug, not fixed)
+
+- What: `{x:{b:2,y:{a:1}}}` with `drop x.y.a | values x.y` gives "no
+  such field x" where through `values this` it gives "no such field y":
+  the projection loads only `x.y`, so the drop empties `x` (and drops
+  it), where the whole `x` keeps `b`.  Go gives the same.
+- Why not fixed: the drop's demand would need the fields beside each
+  dropped path (all of `x`) to know whether its record empties, which
+  costs every `drop` over wide records for the error's wording.
+
 ## HTTP inputs: the reason phrase of an error status
 
 - What: Go's error for an HTTP input whose response has an error status
@@ -5391,7 +5874,14 @@ differences.
   cause in ureq's words, or Go's errno text for a system error:
   `Get "http://127.0.0.1:1/x": connection refused` where Go says
   `Get "http://127.0.0.1:1/x": dial tcp 127.0.0.1:1: connect: connection refused`
-  (as in "client: the text of a connection error").
+  (as in "client: the address in a connection error").  As in Go, a port
+  over 65535 or a host that is neither an IP address nor a domain name
+  (`http://0:1/x`, `http://127.1:1/x`) fails with Go's `dial tcp:
+  address 65536: invalid port` or `dial tcp: lookup 0: no such host`
+  and isn't dialed (`crates/superdb-runtime/src/dial.rs`, test
+  `refuses_hosts_go_refuses` in http.rs); a hexadecimal host
+  (`0x7f.1`) is refused too, where Go asks DNS, as for the service
+  client ("client: the address in a connection error").
 - Why: the HTTP client.  Every other header Go sends is matched (no
   `Accept`, `Accept-Encoding: gzip`, `Content-Length: 0` on a POST, PUT
   or PATCH without a body, basic auth from a URL's user information,
@@ -5483,3 +5973,20 @@ differences.
   server's certificate; ureq takes no verifier of our own.
 - Where: `crates/superdb-runtime/src/http/tls.rs`.  `tls_roots_match_go`
   in `crates/super/tests/robot_http.rs` checks the roots against Go.
+
+## vam: field access and `under` fail on dict-encoded type values (Go bug, fixed in Rust)
+
+- What: a BSUP file dict-encodes a column of few distinct values,
+  type values included.  Go's `DotExpr` and `under` have no case for a
+  `vector.Dict`, so on such a column `values k` gives
+  `error("cannot access field 'k' of type")` where the same data as SUP
+  gives `error({message:"no such field 'k'",on:<int64>})`, and
+  `under(<[string]>)` gives `<[string]>` where SUP gives `<string>`.
+  E.g., `printf '{k:1}\n<{a:int64}>\n<int64>\n<int64>\n'` written as BSUP.
+- Why: an encoding must not change a query's results.  Rust evaluates
+  both on the dict's distinct values and picks the results.
+- Where: `crates/superdb-runtime/src/expr/dot.rs` (`DotExpr::eval1`),
+  `expr/function/types.rs` (`Under::call1`); Go's
+  `runtime/expr/dot.go` and `runtime/expr/function/under.go`.  Tests:
+  `dict_encoded_type_values` in `crates/super/tests/sort_vectors.rs`.
+  Not yet fixed in Go.

@@ -449,11 +449,22 @@ impl std::io::Seek for GoFile {
     }
 }
 
+/// Whether `r` is a local file that isn't a regular file, such as a
+/// device (e.g., /dev/zero), whose size reads as 0 however much it holds.
+pub(crate) fn is_special_file(r: &dyn ReadSeek) -> bool {
+    use std::any::Any;
+    let any: &dyn Any = r;
+    any.downcast_ref::<GoFile>()
+        .and_then(|f| f.file.metadata().ok())
+        .is_some_and(|m| !m.is_file())
+}
+
 /// A seekable input, from its current position, as bytes the BSUP reader
 /// reads at offsets.  A local file is read with positional reads (as Go
 /// reads it with `ReadAt`), so the reader's threads don't take turns, and
-/// bytes in memory are read in place; any other input seeks and reads
-/// under a lock.
+/// bytes in memory are read in place, an input made from a [`ReadAt`]
+/// (a remote object: [`superdb::bsup::ReadAtReader`]) is read through
+/// it; any other input seeks and reads under a lock.
 pub(crate) fn read_at(r: Box<dyn ReadSeek>) -> std::io::Result<Arc<dyn ReadAt>> {
     use std::any::Any;
     use std::io::{Cursor, Seek, SeekFrom};
@@ -477,6 +488,18 @@ pub(crate) fn read_at(r: Box<dyn ReadSeek>) -> std::io::Result<Arc<dyn ReadAt>> 
             start,
             bytes: c.into_inner(),
         }));
+    }
+    if any.is::<superdb::bsup::ReadAtReader>() {
+        let r: Box<dyn Any> = r;
+        let (r, start) = r
+            .downcast::<superdb::bsup::ReadAtReader>()
+            .expect("a ReadAtReader")
+            .into_parts();
+        if start == 0 {
+            return Ok(r);
+        }
+        let size = r.size()?.saturating_sub(start);
+        return Ok(Arc::new(superdb::bsup::Section::new(r, start, size)));
     }
     if any.is::<BufferReader>() {
         let r: Box<dyn Any> = r;
