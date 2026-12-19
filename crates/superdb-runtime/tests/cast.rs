@@ -1402,6 +1402,85 @@ const TIMES: &[&str] = &[
     "\"Feb 30, 2020 1:00 PM\"",
 ];
 
+/// A random date string of the month-first layouts whose times
+/// cast/dateparse.rs ports (`Jan 2, 2006 15:04 PM`, `1/2/2006 3:04pm`
+/// and their variants), with fields and suffixes sometimes out of range
+/// or of a shape the port refuses, so the comparison with Go covers
+/// failures and unsupported shapes too.
+fn month_first_time(r: &mut Rng) -> String {
+    const MONTHS: &[&str] = &["Jan", "may", "OCT", "Feb", "June", "September", "Sept"];
+    const SUFFIXES: &[&str] = &[
+        "", "", "", " PM", " AM", "PM", "AM", " pm", " am", "pm", "am", " P", " Pm", "Am", "  PM",
+        " PM ", " UTC", " +0100", "x",
+    ];
+    let mut pick = |n: &[i64]| n[r.below(n.len())];
+    let day = pick(&[0, 1, 2, 9, 12, 28, 29, 30, 31, 32]);
+    let month = pick(&[0, 1, 2, 5, 9, 10, 12, 13]);
+    let year = match r.below(3) {
+        0 => format!("{:02}", r.below(100)),
+        _ => format!("{}", 1960 + r.below(80)),
+    };
+    let date = match r.below(4) {
+        0 => format!("{month}/{day}/{year}"),
+        1 => format!("{month:02}/{day:02}/{year}"),
+        2 => format!("{} {day}, {year}", MONTHS[r.below(MONTHS.len())]),
+        _ => format!("{} {day} {year}", MONTHS[r.below(MONTHS.len())]),
+    };
+    if r.below(5) == 0 {
+        return date;
+    }
+    let hour = [0, 1, 5, 9, 11, 12, 13, 23, 24][r.below(9)];
+    let hour = if r.below(2) == 0 {
+        format!("{hour}")
+    } else {
+        format!("{hour:02}")
+    };
+    let min = [0, 5, 30, 59, 60][r.below(5)];
+    let mut time = if r.below(3) == 0 {
+        format!("{hour}:{min}")
+    } else {
+        format!("{hour}:{min:02}")
+    };
+    if r.below(2) == 0 {
+        time += &format!(":{:02}", [0, 7, 59, 60][r.below(4)]);
+        if r.below(3) == 0 {
+            time += [".5", ".123", ".1234567891"][r.below(3)];
+        }
+    }
+    let sep = if date.contains(',') && r.below(3) == 0 {
+        ", "
+    } else {
+        " "
+    };
+    format!("{date}{sep}{time}{}", SUFFIXES[r.below(SUFFIXES.len())])
+}
+
+/// Casts random month-first date strings with times
+/// ([`month_first_time`]) to timestamps, as Go does.  Rows whose layout
+/// the port refuses are left out, as in [`timestamps`].
+#[test]
+fn random_month_first_times() {
+    let Some(sup) = go_super() else {
+        eprintln!("SUPER not set; skipping");
+        return;
+    };
+    let query = "values {t:a::timestamp,u:a::(timestamp|ip)}".to_string();
+    let main = compile(&sup, &query).unwrap();
+    let mut r = Rng(0x5eed_da7e);
+    let mut input: Vec<String> = (0..superdb_testutil::scaled(2000, 10000))
+        .map(|_| format!("{{a:\"{}\"}}", month_first_time(&mut r)))
+        .collect();
+    let n = input.len();
+    input.retain(|row| run(&main, &format!("{PRELUDE}{row}")).is_ok());
+    // Most of the strings have a ported shape.
+    assert!(
+        input.len() * 2 > n,
+        "{} of {n} rows are supported",
+        input.len()
+    );
+    report(check(&sup, &[query], &input));
+}
+
 /// Casts to timestamps, of every atom and of random values.  Casting a
 /// string to a timestamp uses a partial port of Go's dateparse, which
 /// refuses strings in layouts it doesn't port as "not yet supported"
