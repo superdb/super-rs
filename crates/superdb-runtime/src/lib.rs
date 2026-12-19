@@ -43,9 +43,11 @@ pub mod context;
 pub mod error;
 pub mod exec;
 pub mod expr;
+pub mod jsonio;
 pub mod op;
 pub mod projection;
 pub mod rungen;
+pub mod search;
 pub mod vhash;
 pub mod vio;
 

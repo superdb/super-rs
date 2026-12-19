@@ -363,6 +363,12 @@ impl TypeDefsBuilder {
         self.defs.bytes()
     }
 
+    /// Returns the table built, without copying it as
+    /// [`TypeDefsBuilder::snapshot`] does.
+    pub fn into_type_defs(self) -> TypeDefs {
+        self.defs
+    }
+
     /// Returns the number of typedefs in the table.
     pub fn n_types(&self) -> usize {
         self.defs.n_types()
@@ -870,6 +876,11 @@ impl TypeDefsMapper {
                 for _ in 0..n {
                     let cid = c.uvarint_u32().ok()?;
                     types.push(self.child(id, cid)?);
+                }
+                if crate::types::has_duplicates(&types) {
+                    // A malformed table (Go makes the union, whose vectors
+                    // then can't be built).
+                    return None;
                 }
                 self.sctx.lookup_type_union(&types)
             }

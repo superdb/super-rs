@@ -451,18 +451,6 @@ differences.
   `pkg/nano/duration.go` and `sup/builder.go`.  The SUP harness lists
   the cases as known differences.  Not yet fixed in Go.
 
-## Column frames lose a -0 that shares a dict with 0 (Go bug)
-
-- What: Go's column-frame encoder makes a dict of float values keyed
-  by Go's `==`, which equates 0 and -0, so a -0 after a 0 becomes 0:
-  `{x:0.}` then `{x:-0.}` round-trips through `-f bsup` as two 0s
-  (`-f bsup -rows` keeps the -0).  With a NaN in the same set,
-  `set[NaN,-0.,0.]` round-trips as `set[0.,NaN]`, losing an element
-  too.  Rust's column writer keys a dict of floats by their bits.
-- Where: `crates/superdb/src/bsup/colwriter.rs`; Go's `csup` dict
-  encoding.  The SUP harness reads Go's values from `-f bsup -rows`.
-  Not yet fixed in Go.
-
 ## BSUP root vector order (allowed to vary)
 
 - What: a column frame whose values have more than one type is a
@@ -669,10 +657,117 @@ differences.
   their own for map detection.
 - Why: Go parses a whole batch before returning any of it.  Other
   readers return the values before an error.
-- Where: `crates/superdb-sio/src/jsonio/reader.rs` (`pull`, `build`)
-  and `stream.rs`; Go's `sio/jsonio/reader.go` and `stream.go`.  The
-  interop harness expects Go to return only the values before the
-  error's batch.  Not yet fixed in Go.
+- Where: `crates/superdb-sio/src/jsonio/reader.rs` (`pull`, `build`),
+  `vector.rs` (`VectorBuilder::build`) and `stream.rs`; Go's
+  `sio/jsonio/reader.go` and `stream.go`.  The interop harness expects
+  Go to return only the values before the error's batch.  Not yet
+  fixed in Go.
+
+## jsonio: batches are parsed in parallel and delivered in input order
+
+- What: Go's JSON reader parses batches on several goroutines and takes
+  them in whatever order they finish.  The Rust runtime parses them on
+  up to 4 threads too, with the same fused vectors (`jsonvec`, ported:
+  super vectors with per-value subtypes, and projection pushdown that
+  skips the values of keys a query doesn't use), but delivers the
+  batches in input order, so the order is the input's, as with one
+  reader.  Values, types, and `-f sup`, JSON and BSUP output (with
+  `-superfused` too) are the same as Go's.  As in Go, with a projection
+  the values of keys that aren't projected aren't checked further than
+  splitting the input checks them: `{"a":1,"b":{"\x":1}}` or
+  `{"a":1,"b":1,"b":2}` gives `1` for `values a`, where the value
+  reader (and main before this port) reports an invalid escape or a
+  duplicate field.
+- Why: in-order delivery keeps results the same from run to run.
+- Where: `crates/superdb-sio/src/jsonio/vector.rs` (`VectorBuilder`),
+  `crates/superdb-sio/src/sonic/visitor.rs` (`skip_container_fast`) and
+  `crates/superdb-runtime/src/jsonio.rs`; Go's `sio/jsonio/jsonvec`
+  and `sio/jsonio/reader.go`.  The vector builder's tests check it
+  against the value reader, with and without projections.
+
+## Ripping a super vector gives each value as it is (Go bug)
+
+- What: Go's `vector.Apply` with `RipSupers` replaces a super vector
+  with its fused values (`vector.Fused`), whose type is the fused type,
+  and evaluators then return, index or group by those values or show
+  them in errors.  So on JSON input, whose vectors are fused (super
+  vectors, and records with a super field for a field some values lack),
+  Go gives each value in the fused layout rather than as it is: with
+  `{"c":{"x":1,"y":2}} {"c":{"y":3,"x":4}}`, `values c ?? 1` gives
+  `{x:4,y:3}` for the second; with `{"c":3,"d":1} {"a":1,"c":2}`,
+  `values this[0]` gives `missing` for the second; `aggregate union(c)`
+  and grouping by `c` give records in the fused field order; and errors
+  show `on:` values in that order.  Rust rips a super vector into its
+  values downcast to their own types (its subtypes), and a record with
+  super fields into its defused values, everywhere but field access by
+  name (`dot`), which takes a field from the fused values, as Go does,
+  since the field keeps its own super vector.  JSON input then gives what
+  the same text read as SUP gives.
+- Why: a value's own type is its type; the fused layout is a way of
+  storing values, not a change to them.
+- Where: `rip_super` in `crates/superdb-runtime/src/expr/superdefuse.rs`,
+  used by `apply_all` and `apply_own` in `crates/superdb-runtime/src/expr/mod.rs`
+  (and `apply_ripping` in `crates/superdb-vector/src/apply.rs`);
+  `apply_fused` in `dot.rs`; Go's `vector/apply.go`.  Tested by
+  `crates/super/tests/json_super.rs`.  Not yet fixed in Go.
+
+## uniq compares super values in their fused layout (Go bug)
+
+- What: Go's `uniq` compares each value with the last by its type and
+  bytes as `vector.ValueAt` gives them, which for a super vector (JSON
+  input) are the fused type and layout, which depend on the other values
+  of the vector.  So two equal values in different vectors can differ:
+  with `{"a":1} 100 100 {"b":2}` and `-inputcap 2`, `uniq -c` gives
+  `{value:100,count:1}` twice.  Rust compares the values defused, each
+  with its own type, so it gives `{value:100,count:2}`, as the same text
+  read as SUP does.
+- Why: a value's own type is its type; the fused layout is a way of
+  storing values.
+- Where: `crates/superdb-runtime/src/op/uniq.rs`; tested in
+  `crates/super/tests/json_super.rs` (at `-inputcap` 1, 2 and 3).
+
+## distinct passes the first row of a key inserted, not the first row (Go bug)
+
+- What: Go's `distinct` inserts the keys of a vector of mixed types
+  (a Dynamic) a type at a time and passes the row of each new key that
+  it inserts first.  A Dynamic may hold two vectors of one type, e.g., a
+  key that's null where the value is null and where its field is null,
+  so a later row can pass instead of the first: with
+  `{"a":1} null {"b":null}`, `distinct b` gives `{a:1} {b:null}`.  Rust
+  passes the first row with each new key, so it gives `{a:1} null`, as
+  the same text read as SUP does.
+- Why: distinct keeps the first value with each key, in input order.
+- Where: `insert` in `crates/superdb-runtime/src/op/distinct.rs`; tested
+  in `crates/super/tests/json_super.rs`.
+
+## The mux buffers small vectors
+
+- What: Go's output operators send each vector to the mux on an
+  unbuffered channel, so a leaf waits until the mux receives it.  Rust's
+  waits for vectors of 64 or more values, but a smaller vector is sent
+  without waiting, into a channel that holds up to 64 vectors.  Vectors
+  still arrive in the order each leaf sends them, and a leaf's end after
+  them.
+- Why: Go switches goroutines in well under a microsecond, but handing
+  a vector between threads costs a few microseconds of wakeups, which at
+  `-inputcap 1` was most of the time of a query that outputs its input
+  (6-10 s for 1M values, against 1.3-2 s now).  Large vectors still wait,
+  so the channel holds at most 64 vectors of up to 63 values each: few
+  values, though their size in bytes isn't bounded (a value may be
+  large).
+- Where: `Outputs::send` in `crates/superdb-runtime/src/op/mux.rs`.
+
+## jsonio: projection finds keys with invalid UTF-8 by their names (Go bug)
+
+- What: Go's JSON projection builder looks up each key's bytes as read
+  in the projection's paths, which are names, so a key with invalid UTF-8
+  (whose name has U+FFFD in its place) is never projected:
+  `{"a\xff":1,"b":2}` gives `error("no such field \"a\ufffd\"")` for
+  `values this["a\ufffd"]`.  Rust looks up the key's name, converted as
+  the builder converts it, and gives `1`, as the value reader does.
+- Why: the key's name is what the query names.
+- Where: `on_object_key` in `crates/superdb-sio/src/jsonio/vector.rs`;
+  Go's `sio/jsonio/jsonvec` projection builder.  Not yet fixed in Go.
 
 ## jsonio: invalid UTF-8 in strings becomes U+FFFD when read
 
@@ -697,7 +792,7 @@ differences.
 - Why: `superdb::Value::String` holds a Rust `String`, which must be
   valid UTF-8, and a record can't have two fields with one name.
 - Where: `crates/superdb-sio/src/jsonio/builder.rs` (`to_string`,
-  `on_object_key`).
+  `on_object_key`) and `vector.rs` (`on_object_key`, `push_str`).
 
 ## jsonio: Unicode tables for NFC and the duplicate field message
 
@@ -2949,6 +3044,68 @@ differences.
   Go's own order varies from run to run.
 - Where: `crates/super/src/query.rs` (`PARALLELISM`).
 
+## BSUP reader: frames decoded on several threads for every query, in order
+
+- What: Rust reads a BSUP file with up to `concurrent_readers` threads,
+  which decode frames at once and return their vectors in frame order.
+  Go decodes frames concurrently only on the paths of a scatter, which
+  its optimizer adds where order doesn't matter, and each path gets
+  whichever frame is next, so its frames arrive in any order; other
+  queries (`pass`, `sort`, `head`) read one frame at a time.
+  - Order: results are those of reading the frames one at a time.
+    Names of named types are bound when the query pulls the frame that
+    binds them (a frame that would bind a new name earlier is decoded
+    again then), so in frame order, and in pull order across inputs
+    that share a type context; and the first error in frame order
+    wins.  Go's
+    parallel paths bind names in whatever order they decode frames, so
+    a file that defines a name differently in two frames (`type "id"
+    redefined`, or a column frame losing the name) fails or not from run
+    to run.
+  - Threads: `super` and the files of `super db` queries default to the
+    number of physical cores (Linux: of the process's CPU affinity;
+    macOS: `hw.physicalcpu`), not Go's `GOMAXPROCS` (logical CPUs).
+    Decoding gains no wall time from a core's second hyper-thread and
+    takes more CPU time: on 8 cores with 16 hyper-threads, 16 readers
+    took 50% more CPU than 8 for the same wall time.  Threads start only
+    when the query waits for a frame and every thread is busy, so a
+    query that consumes slowly starts few; a seekable file of one frame
+    is decoded on the query's thread, and starts none.  A pipe or other
+    stream is read by a thread of its own, which a query that stops
+    early (`head 1` of a slow producer, or `tail -f`) doesn't wait for,
+    as Go's reader doesn't.
+  - Memory: the frames read ahead are bounded by number (one more than
+    the threads started, as each of Go's readers holds one decoded
+    frame) and by bytes (`DEFAULT_BUDGET`, 256 MiB, of frames being
+    decoded and vectors not yet taken).  Go bounds them only by number.
+  - Table scans read each data object on one thread, as Go's table
+    scanner does (`tablescanner.go` passes 1): a query's parallelism
+    comes from scanning partitions on parallel paths.
+- Why: Rust queries run with parallelism 1 (see "super: queries run
+  with parallelism 1"), so without this the reader would decode on one
+  thread, at about 3x Go's wall time on row frames.
+- Where: `crates/superdb-runtime/src/bsupio.rs` (`Concurrent`,
+  `decode_in_order`), `superdb::with_declare_check`,
+  `superdb_sio::anyio::default_concurrent_readers`; Go's
+  `sio/bsupio/reader.go`.  Checked by `concurrent_same_as_serial`,
+  `frames_in_flight_are_bounded_by_bytes`,
+  `stopping_doesnt_wait_for_a_stalled_stream`,
+  `readers_sharing_a_context_bind_names_in_pull_order` and the other
+  tests in `bsupio::tests`.
+
+## fork: a failing branch can panic Go's Mux (Go bug)
+
+- What: when one branch of a `fork` fails as another finishes (e.g.
+  `from '/dev/fd/3' | fork (pass) (from '/dev/fd/4')` with no format for
+  the pipe), Go sometimes panics with `sync: WaitGroup is reused before
+  previous Wait has returned` in `runtime.(*Context).Cancel`, called
+  from `op.(*Mux).Pull` (1 run in 40).  Rust returns the error.
+- Why: Go's Mux cancels the query's context, whose WaitGroup another
+  goroutine is still waiting on.
+- Where: Go's `runtime/context.go` and `runtime/op/mux.go`.  Found
+  while checking the BSUP reader (see above); Rust returned the error in
+  40 runs of 40.
+
 ## super: -color applies only to JSON output
 
 - What: `-color` (on by default on a terminal) colors JSON output as in
@@ -2985,8 +3142,11 @@ differences.
   /dev/stdout: broken pipe"), and exits 1.
 - Why: dying by SIGPIPE is the conventional Unix behavior for a filter
   whose reader has gone away, and it keeps pipelines like `| head`
-  free of spurious errors.
-- Where: `crates/super/src/main.rs` (`main`).
+  free of spurious errors.  `super db serve` ignores SIGPIPE, as Go's
+  does, so a write to a connection its client reset fails with EPIPE
+  rather than kill the service.
+- Where: `crates/super/src/main.rs` (`main`), `crates/super/src/dbserve.rs`
+  (`serve`).
 
 ## super: -h with an unknown command name panics (Go bug, fixed in Rust)
 
@@ -4093,28 +4253,40 @@ differences.
 - Where: `crates/superdb-vector/src/bsup/writer.rs`; Go's
   `bsup/writer.go`.
 
-## vbuild: -0 becomes 0 (Go bug, fixed in Rust)
+## vbuild and BSUP: -0 becomes 0 (Go bug, fixed in Rust)
 
-- What: Go's vector builders (`vector/vbuild`) key float constants and
-  dict entries with a Go `map[float64]` and `==`, where 0 and -0 are
-  equal, so a -0 that follows a 0 in a constant or dict is built as 0.
-  `collect` and the BSUP writer build vectors this way.  Two files with
-  constant columns, one of 0 and one of -0:
+- What: Go's vector builders (`vector/vbuild`) and its BSUP column
+  encoder key float constants and dict entries with a Go `map[float64]`,
+  where 0 and -0 are the same key, so a -0 that shares a constant or a
+  dict with 0 (or a 0 with -0) is built or written as the first of
+  them.  `collect`, everything that merges vectors, and `-f bsup` lose
+  the sign this way; `-f bsup -rows` keeps it.  (Go's SUP formats -0 as
+  `0.`, so `1./x` shows the sign.)  In one column:
+
+      printf '{x:0.}\n{x:-0.}\n' | super -f bsup - | super -s -c "values 1./x" -
+      # Go: +Inf +Inf; Rust: +Inf -Inf
+
+  Across constant columns of two files:
 
       echo '{x:0.} {x:0.}' | super -f bsup -o z1.bsup -
       echo '{x:-0.} {x:-0.}' | super -f bsup -o z2.bsup -
       cat z1.bsup z2.bsup > z.bsup
-      super -s -c "values 1./x" z.bsup                              # +Inf +Inf -Inf -Inf
+      super -s -c "values 1./x" z.bsup                                # +Inf +Inf -Inf -Inf
       super -s -c "collect(x) | unnest this | values 1./this" z.bsup  # Go: +Inf +Inf +Inf +Inf
-      super -f bsup z.bsup | super -s -c "values 1./x" -            # Go: +Inf +Inf +Inf +Inf
 
-  (Go's SUP formats -0 as `0.`, so `1./x` shows the sign.)  Rust gives
-  `+Inf +Inf -Inf -Inf` for all three.
-- Why: Rust keys floats by their bits, with every NaN still a key of its
-  own as in Go, so a value's bits are kept and the BSUP bytes are Go's
-  for every input without both 0 and -0.
-- Where: `crates/superdb-vector/src/vbuild.rs` (`FloatKey`); Go's
-  `vector/vbuild/generic.go`.
+  With a NaN in the same set, Go's `set[NaN,-0.,0.]` round-trips through
+  `-f bsup` as `set[0.,NaN]`, losing an element too.  Rust gives the
+  values unchanged in all of these.
+- Why: Rust keys floats with one `FloatKey`, shared by vbuild and the
+  column encoder: equal when neither is a NaN and their bits match.
+  Every NaN is still a key of its own, as in Go, so the BSUP bytes are
+  Go's for every input that doesn't hold both 0 and -0 (g.bsup's are).
+  (`superdb::bsup`'s value writer, `colwriter.rs`, already keyed its
+  float dicts by bits.)
+- Where: `crates/superdb-vector/src/vbuild.rs` (`FloatKey`) and
+  `crates/superdb-vector/src/bsup/encoder.rs`; Go's
+  `vector/vbuild/generic.go` and the dict encoding of `csup`.  The SUP
+  harness reads Go's values from `-f bsup -rows`.  Not yet fixed in Go.
 
 ## super db load: no progress display
 
@@ -4256,9 +4428,7 @@ differences.
   error" followed by a line per format.  A body with a gzip header and
   bad deflate data gets "no records in request".  Rust's detection
   stops at the first read error, so both get the gzip reader's
-  "unexpected EOF".  A BSUP body (`Content-Type: application/x-bsup`)
-  that ends inside a frame is "unexpected EOF" in Go and "malformed
-  BSUP: truncated frame" in Rust.  Matching these means changing
+  "unexpected EOF".  Matching these means changing
   superdb-sio's shared format detection (its `Track` replays data but
   not errors), which is left for the owners of that crate.
 - Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`) and
@@ -4748,3 +4918,434 @@ differences.
   `s3_tests::{lost_journal_responses, stale_journal_head,
   journal_head_behind_tail, put_if_not_exists_errors}`; Go's
   `db/journal/queue.go`, `db/root.go`, `db/branch.go`.
+
+## Arrow day-time intervals: Go writes and reads the milliseconds wrong (Go bug, fixed in Rust)
+
+- What: Go types `arrow_day_time_interval.milliseconds` as uint32, but
+  its Arrow writer decodes the field with `DecodeInt` (a zig-zag varint
+  where the value is a uint32), so the Arrow array holds the wrong
+  number (half of it for small values), and its Arrow reader encodes
+  the field back with `EncodeInt`.  Go's round trip of a top-level
+  value comes out right; Go's file read by any other Arrow reader is
+  wrong, a file another writer made reads wrong in Go, and inside lists
+  Go's own round trip is wrong (`{days:-3,milliseconds:1}` in an array
+  reads back as `milliseconds:0`).
+- Why: Rust writes and reads the milliseconds as the Arrow int32 they
+  are, holding the bits of the uint32 field, so Rust's files are right
+  for every Arrow reader.  Rust reading Go's file gives what's in it.
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` and `tovec.rs`;
+  Go's `sio/arrowio/writer.go` (`buildArrowValue`) and `reader.go`
+  (`buildScode`).  The cross test `crates/superdb-sio/tests/arrowparquet.rs`
+  checks that only the milliseconds differ.
+
+## Arrow reader: every fixed-size list gets the first lists' values (Go bug, fixed in Rust)
+
+- What: Go's Arrow reader builds each fixed-size list from the child
+  array's first values, as many as the batch has lists, instead of from
+  the list's own offset, so every row of a batch but the first reads
+  wrong.  (Go's Parquet reader gets this right.)
+- Why: Rust reads each list's own values.
+- Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`FixedSizeList`);
+  Go's `sio/arrowio/reader.go`.
+
+## Parquet writer: Arrow decimals panic in Go (Go bug, fixed in Rust)
+
+- What: `arrow_decimal128` and `arrow_decimal256` values are written
+  as Arrow decimals of precision 0, which pqarrow rejects with a panic.
+  Rust fails with `parquetio: unsupported type: parquet: precision must
+  be greater than or equal to 1 for decimal logical type`, the error
+  pqarrow's schema check would have returned.
+- Where: `crates/superdb-sio/src/parquetio/writer.rs` (`check_field`).
+
+## Arrow reader: a nullable union field panics in Go (Go bug, fixed in Rust)
+
+- What: Go's `Nullable` flattens a union with null, and Go's reader then
+  calls `NullableUnionTagsAndType` on the result, which panics.  Rust
+  gives the field the flattened union type and reads its values.
+- Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`field`).
+
+## Parquet reader: an empty fixed-size binary array panics in Go (Go bug, fixed in Rust)
+
+- What: Go's Parquet reader builds a fixed-size binary vector from
+  `Value(0)` of the array, which panics when the array is empty, as it
+  is under a column of empty lists in a row group (Go can't read back
+  its own file of `{ts:[]::[arrow_fixed_size_binary_3]}`).  Rust reads
+  an empty vector.
+- Where: `crates/superdb-sio/src/arrowio/tovec.rs`; Go's
+  `sio/parquetio/reader.go` (`FIXED_SIZE_BINARY`).
+
+## Arrow IPC output isn't byte-identical to Go's
+
+- What: Rust's Arrow IPC streams hold the same schema, record batches
+  (1,024 records each, as in Go) and buffers as Go's, but arrow-rs lays
+  out the flatbuffer metadata of each message differently from arrow-go
+  (the order of tables, vtables and vectors), so the bytes differ from
+  the first message on.  Go and Rust each read the other's streams to
+  the same values.
+- Why: matching would mean a flatbuffer encoder that replays
+  arrow-go's builder calls, for no difference any reader sees.
+- Where: `crates/superdb-sio/src/arrowio/writer.rs` (arrow-rs's
+  `StreamWriter`).
+
+## Parquet output isn't byte-identical to Go's
+
+- What: Rust writes Parquet as pqarrow does with its default properties
+  (no compression, dictionaries and statistics on, no stored Arrow
+  schema, a row group per 1,024 records, root "schema", lists of
+  "element", maps of "key_value", seconds as milliseconds, Date64 as
+  Date32, and arrow-go's choice of plain encoding when a dictionary
+  wouldn't save space), and Go and Rust each read the other's files to
+  the same values.  What differs:
+  - `created_by` is "parquet-rs version 60.2.0", not "parquet-go
+    version 18.8.0".
+  - Parquet's INT64 columns have no `Int(64, signed)` logical type
+    annotation (arrow-rs writes none; it's the default meaning).
+  - Page headers, statistics and the page index differ in their
+    details (arrow-rs writes a column and offset index), so files are
+    a little larger (0.3% on 5M rows of `{k,s,v}`).
+  - arrow-go decides on plain encoding after each 1,024 levels of a
+    column chunk; Rust decides on each 1,024 values of its leaf array,
+    which is the same for columns not under lists.
+- Where: `crates/superdb-sio/src/parquetio/writer.rs`.
+
+## Parquet reader: no meta filter
+
+- What: Go skips row groups whose column statistics rule out the scan's
+  filter (`sio/parquetio/metadata.go`).  Rust reads every row group and
+  filters their values.  Results are the same.
+- Why: not ported yet; follow-up.
+- Where: `crates/superdb-sio/src/parquetio/reader.rs`.
+
+## Parquet reader: row groups are decoded in parallel, delivered in order
+
+- What: Go's `ConcurrentPull` hands row groups to the scan's workers,
+  which may emit them in any order.  Rust decodes row groups on up to
+  8 threads (fewer with fewer cores) and delivers their vectors in file
+  order to the scan, a batch (of Go's 16,184 rows) at a time as each is
+  decoded.
+  Threads read ahead only while the row groups being decoded fit 16 MB
+  (uncompressed, of the columns read) and their decoded batches waiting
+  to be delivered fit 4 MB, so a file of large row groups is decoded on
+  fewer threads; the row group being delivered is always read.
+- Why: the same parallelism without depending on the scan's workers;
+  output order is deterministic; memory and an early stop (`head 1`)
+  don't grow with the row-group size.
+- Where: `crates/superdb-sio/src/parquetio/reader.rs` (`Pipeline`),
+  `crates/superdb-runtime/src/exec.rs` (`parquet_readers`).
+
+## Parquet reader: INTERVAL columns inside other types
+
+- What: pqarrow reads a column of Parquet's (deprecated) INTERVAL type
+  as 12-byte fixed-size binary (bytes).  arrow-rs reads it as an Arrow
+  interval, losing bytes, and can't be told otherwise, so Rust reads a
+  top-level INTERVAL column itself (with parquet's column reader) as
+  Go's bytes.  One inside a struct, list or map is still rejected
+  (`unimplemented Parquet type "day_time_interval"`).
+- Why: top-level columns are what files have (DuckDB writes them);
+  splicing a nested one into arrow-rs's nested arrays isn't worth it.
+- Where: `crates/superdb-sio/src/parquetio/reader.rs`
+  (`interval_columns`, `read_interval`).
+
+## Parquet reader: a stored Arrow schema
+
+- What: Rust takes a Parquet file's types from its Parquet schema only,
+  never from an Arrow schema a writer stored in the file (ARROW:schema,
+  which arrow-rs and pyarrow write).  pqarrow applies parts of a stored
+  schema by default (`applyOriginalStorageMetadata`), and Go then fails
+  on files Rust reads:
+  - a large binary: `unimplemented Parquet type "large_binary"`
+    (Rust: bytes);
+  - a large list: `unimplemented Parquet type "large_list"` (Rust: an
+    array);
+  - a dictionary: `unimplemented Parquet type "dictionary"` (Rust: its
+    values);
+  - a duration: `no support for reading columns of type: duration`
+    (Rust: int64);
+  - a fixed-size list of size 0: `arrow/ipc: unknown error while
+    reading: arrow: invalid size` (Rust: empty arrays);
+  - an `arrow.uuid` extension on storage other than 16-byte binary
+    (int32, say): `invalid storage type for UUIDType: int32` (Rust: the
+    storage type's values).
+  Types the stored schema would change without failing in Go
+  (Timestamp(s), Time32(s), Date64, uuid on 16 bytes, string_view,
+  binary_view, decimal32/64) read as in Go.
+- Why: reading these is better than failing, and taking only the
+  Parquet schema keeps every other type as Go's.
+- Where: `crates/superdb-sio/src/parquetio/reader.rs` (`Reader::open`).
+
+## Arrow reader: a uuid extension on the wrong storage
+
+- What: for an Arrow IPC field marked `arrow.uuid` whose storage isn't
+  16-byte fixed-size binary (int32, say), Go fails reading the schema
+  (`arrow/ipc: could not decode schema from message schema: ...:
+  invalid storage type for UUIDType: int32`); Rust reads the storage
+  type's values.  A size-0 fixed-size list in an Arrow stream fails in
+  Rust as in Go.
+- Why: arrow-rs ignores an extension that doesn't fit its storage, and
+  the values are readable.
+- Where: `crates/superdb-sio/src/arrowio/types.rs`.
+
+## Parquet and Arrow readers: corrupt input
+
+- What: where arrow-rs or parquet panic on corrupt input, Rust catches
+  the panic and fails with its message (prefixed `parquet: ` or
+  `arrow/ipc: `), so Rust's errors for corrupt files can differ from
+  Go's (for example `column start and length should not be negative`
+  where Go has `dictionary page must be before data page`).  Rows read
+  before the corruption are output first, as in Go.
+- Where: `crates/superdb-sio/src/lib.rs` (`catch_panic`), its callers in
+  `parquetio/reader.rs` and `arrowio/reader.rs`;
+  `crates/superdb-sio/tests/fuzz_arrow_parquet.rs`.
+
+## Arrow IPC: the error for metadata that isn't a flatbuffer message
+
+- What: for a stream whose first message's metadata isn't a valid
+  flatbuffer, Go's error ends in the text of the panic arrow-go
+  recovered from (`invalid message metadata: runtime error: slice
+  bounds out of range [...]`); Rust's ends in arrow-rs's description of
+  what's wrong.  The rest of the error, and the errors for streams cut
+  short, are Go's.
+- Where: `crates/superdb-sio/src/arrowio/reader.rs` (`schema_error`,
+  `schema_frame`).
+
+## mcp: SIGINT or SIGTERM stops an idle stdio server (Go bug)
+
+- What: Go's `super db mcp` cancels its context on SIGINT, SIGTERM or
+  SIGPIPE, but its read loop checks the context only after it reads a
+  line, so a signal that arrives while the client is idle (standard
+  input open, nothing sent) does nothing until the next line or EOF.
+  Rust's stops immediately: pending tool calls are canceled and
+  finished, and the command exits 1 without a message, as on a signal
+  elsewhere.  A write to a closed standard output (EPIPE) cancels the
+  server the same way (Go's SIGPIPE), rather than killing the process.
+- Why: an agent or a user stopping the server shouldn't have to close
+  its input too.
+- Where: `crates/superdb-service/src/mcp/stdio.rs` (`serve`, which
+  reads standard input on a thread of its own and selects on the lines
+  and the context); `crates/super/src/db/cmds.rs` (`Mcp::run`); test
+  `sigint_stops_idle_stdio_server` in `crates/super/tests/mcp.rs`.  Go's
+  `service/mcp/stdio.go` (`Serve`).
+
+## mcp: the read-only check names the first write in the query (Go bug)
+
+- What: for a query with more than one kind of write (e.g.,
+  `CREATE TABLE a; values 1 | load b`), Go's read-only rejection names
+  one of them, picked by Go's random map iteration order, so the
+  message varies from run to run.  Rust walks the AST depth first in
+  field order and names the first write it finds.
+- Why: the result should be deterministic.
+- Where: `crates/superdb-service/src/mcp/readonly.rs` (`find_write`);
+  Go's `findWrite` in `service/mcp/readonly.go`.
+
+## mcp: format "table" keeps vertical tabs and form feeds in values (Go bug)
+
+- What: Go's `renderTable` escapes newlines, carriage returns and tabs
+  in values before handing them to `text/tabwriter`, but not `\v` or
+  `\f`, which tabwriter treats as a cell terminator and a line break.
+  So `values {a:'x\vy',b:1}` renders as `x  y  1` (a value split into
+  two columns) and a `\f` breaks a row in two.  Rust's table renderer
+  keeps them as characters of the value (JSON-escaped in the result
+  like any control character).
+- Why: the table should show the values as they are.
+- Where: `crates/superdb-service/src/mcp/tools.rs` (`render_table`);
+  Go's `renderTable` in `service/mcp/tools.go`.
+
+## mcp: include files that aren't UTF-8
+
+- What: Go includes a file's bytes as they are; Rust replaces invalid
+  UTF-8 in an include file with U+FFFD before compiling it, since its
+  source text is UTF-8.  A query that depends on such bytes (e.g., in
+  a string literal) sees U+FFFD in Rust.
+- Why: the Rust compiler takes `&str` source.
+- Where: `crates/superdb-service/src/mcp/include.rs` (`read_in_root`).
+
+## mcp: a truncated load's "after N values" counts the values before the error
+
+- What: the load tool's error for data that ends mid-value ("load:
+  unexpected end of data after N values ...") counts the values read
+  before the error.  For `{a:1}\n{a:2}\n{a:`, Rust says "after 2 values"
+  and Go "after 0 values".  Go counts the values of the batches its
+  reader returned, and its readers drop the batch (up to 100 values or
+  512 KiB) that the error is in, so Go's N is the values of the batches
+  before it.  Nothing is committed in either.
+- Why: it follows from "runtime: a SUP read error discards its batch's
+  earlier values" (and the same for jsonio): Rust's readers return the
+  values before an error, so the counting puller can't tell which of
+  them Go would have dropped without re-creating Go's batch boundaries,
+  which would only make the count less accurate.
+- Where: `crates/superdb-service/src/mcp/tools.rs` (`CountingPuller`);
+  Go's `countingPuller` in `service/mcp/tools.go`; test
+  `truncated_load_counts_values_read` in `crates/super/tests/mcp.rs`.
+
+## super db -stats against a service counts the response's frames (Go bug)
+
+- What: Go's client reads a query's response from the service, which is
+  BSUP, with the BSUP vector reader and passes it the progress that the
+  service's `QueryStats` are added to (`api/queryio/client.go`,
+  `NewScanner`).  So `super db -stats` against a service also counts the
+  frames, values and bytes of the response itself.  For
+  `from test | count()` on babble.sup, the local query reports 1 frame
+  and 1000 values, and the same query through a service reports 5
+  frames and 1004 values in Go.  Rust's client counts only the
+  service's `QueryStats`, so the two agree.
+- Why: the stats describe what the query scanned.  Reading the response
+  isn't part of the query.
+- Where: `crates/superdb-client/src/queryio.rs`; Go's
+  `api/queryio/client.go`.  The ztest service/ztests/query-stats.yaml
+  expects Go's numbers, so Rust doesn't pass it.  Not yet fixed in Go.
+
+## optimizer: zone-map pruning skips frames holding a matching bool (Go bug, fixed in Rust)
+
+- What: a BSUP column frame's zone map bounds only the values of the
+  types its writer gives bounds to: numbers, strings, bytes, UUIDs,
+  IPs and nets.  Bools, nulls and type values (except a column of one
+  value) get none, in Go's writer and Rust's.  Go's pruner
+  (`compiler/optimizer/pruner.go`) builds a meta filter on any literal,
+  so a frame whose column holds bools and ints, bounded by the ints, is
+  skipped for `x == true`.  The comparison of `true` with those bounds
+  orders across types, and the bool matching `true` isn't in them.  So
+  `printf '{x:true}\n{x:5}\n' | super -f bsup -o t.bsup -`, then
+  `super -dynamic -s -c "from 't.bsup' | where x == true"` gives
+  nothing in Go.  With `head 9 |` before the `where` it gives
+  `{x:true}`.  The same happens with `x in [true]`, `x <= true`, and
+  `x == <int64>`.
+- Why: pruning must never change a query's results.  Rust's pruner
+  builds a meta filter only on literals of the types zone maps bound
+  (`bounded_literal`).  A comparison of different types is an error,
+  except among numbers, so only values of those types can match such a
+  literal.  This also covers files that Go writes.
+- Where: `crates/superdb-compiler/src/optimizer/pruner.rs`
+  (`metadata_pruner_pred`, `bounded_literal`); Go's
+  `compiler/optimizer/pruner.go` (`newMetadataPruner`).  Tests:
+  `unbounded_literals_dont_prune` in pruner.rs, and
+  `crates/super/tests/bsup_pruning.rs`.  The DAG corpus pins the meta
+  filter of `where a.b.c >= 1.5 and x == null`, which Rust builds of
+  the first comparison only.  Not yet fixed in Go.
+
+## bsup: zone-map pruning skips frames holding a matching value of super(all) (Go bug, fixed in Rust)
+
+- What: a value of `super(all)` (e.g., `7::any`) has no zone-map
+  bounds, in Go's writers and Rust's.  The other values at its path do
+  have bounds, so a frame holding both is bounded by the other values
+  only.  Go's reader prunes on those bounds, so `super -f bsup -o a.bsup
+  -c "values {x:7::any}, {x:1}"`, then `from 'a.bsup' | where x == 7`,
+  gives nothing in Go.  With `head 9 |` before the `where` it gives
+  `{x:7}`.  The same happens with `x > 5`, `x == 'zz'`, `like` and
+  `in`, whoever wrote the file.  It's the bool bug above again, from
+  the same cause: the pruner trusts a path's bounds without knowing
+  whether they bound every value there.  Since the literal here is an
+  int, the pruner's check of the literal can't catch it.
+- Why: pruning must never change a query's results.  Rust's reader
+  uses only the bounds of the paths whose bounds cover every value
+  that might match.  It checks each super frame's fused type, which
+  its footer holds, so the check costs no read of a frame.  A path that
+  may hold a value of `super(all)`, or of a primitive type it doesn't
+  know to be bounded, has its bounds left out of the meta filter's
+  zone-map records.  A missing bound never rules a frame out.  The
+  lake's key lookup ignores such a path's bounds too.  The fused type
+  is per super frame, so a super frame with such a value at a path
+  isn't pruned on that path in any of its frames.  The column frames'
+  own types would be finer, but they'd cost a read of each frame's
+  header.
+- Where: `crates/superdb/src/bsup/zonemap.rs` (`bounds_cover`),
+  `crates/superdb-runtime/src/bsupio.rs` (`covered_projection`),
+  `crates/superdb-db/src/ops/lookup.rs` (`read_frame_stats`); Go's
+  `sio/bsupio/reader.go` (`evalMetaFilter`).  Tests: `bounds_cover_paths`
+  in zonemap.rs, and `pruning_cases` and `pruning_matches_full_scan` in
+  `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
+
+## optimizer: an unordered scan changes the results of head, tail, uniq, distinct and sort (Go bug, fixed in Rust)
+
+- What: a scan whose values the query needs in no particular order is
+  "unordered".  When the root vector of a BSUP column frame is dynamic
+  (it holds values of several types), Go's reader returns that frame's
+  values one type at a time.  Go's optimizer decides which scans are
+  unordered by walking the query backward from its end.  Below a sort,
+  top, distinct or aggregate, it marks the scan unordered, even with
+  head, tail or uniq in between, whose results depend on the order of
+  their input.  A sort also marks its input unordered, so ties lose
+  their input order, though sort is stable.
+  - Repros, from Go-written files:
+    - `printf '{x:1,s:"a"}\n{x:"b",s:"c"}\n' | super -f bsup -o m.bsup -`,
+      then `from m.bsup | head 1 | sort s` gives `{x:"b",s:"c"}`.
+    - `uniq | count()` over `{x:1,s:"a"} {x:"b",s:"c"} {x:1,s:"a"}`
+      gives 2.
+    - `sort k` over `{k:1,x:1} {k:1,x:"a"} {k:1,x:2}` gives the `"a"`
+      record first.
+  - From SUP, each gives what the values in order give.
+- Why: a scan's order mustn't change a query's results.  Rust marks a
+  scan unordered only when every operator below it is known not to
+  depend on the order of its input:
+  - Operators that map each value to its own outputs, plus combine,
+    joins and sort (which is stable), depend on their input's order
+    only if their output's order matters.
+  - Fork, switch and scatter pass their output's needs down each path.
+  - Aggregations of count, sum, avg, min, max, dcount, and, or, union,
+    quantile and median don't depend on order at all.
+  - Every other operator needs its input in order: head, tail, skip,
+    uniq, distinct, top, count, infer, fuse, debug, merge, other
+    aggregate functions (collect, array_agg, collect_map, any, fuse),
+    and any operator not listed.
+  - The rule, as a table, is in the comment of `set_pushdown_unordered`.
+
+  Rust never marks a scan unordered that Go doesn't, so the DAG corpus
+  test accepts the differences in `pushdown.unordered` where Rust has
+  `false` and Go `true`.  (The unordered reading itself is Go's, and
+  skips the tags of a dynamic root: `where s=='a' | count()` over m.bsup
+  loads 34 bytes of data, not 50.)
+- Where: `crates/superdb-compiler/src/optimizer/mod.rs`
+  (`set_pushdown_unordered`), `crates/superdb-runtime/src/bsupio.rs`
+  (`load_unordered`); Go's `compiler/optimizer/optimizer.go`
+  (`setPushdownUnordered`).  Tests: `crates/super/tests/bsup_ordering.rs`
+  (`bsup_order_matches_sup` and `unordered_scans_skip_the_tags`).  Not
+  yet fixed in Go.
+
+## bsup: zone-map pruning skips frames whose container equals an `in` literal (Go bug, fixed in Rust)
+
+- What: `x in [1,2]` is true when `x` is `1` or `2`, and also when it's
+  `[1,2]`.  Likewise `x in {a:1}` is true when `x` is `{a:1}`.  The
+  pruner prunes on the elements only, and a record, array, set or map
+  has no bounds of its own.  So a frame whose other values at the path
+  bound it away from the elements is skipped.
+  - Repros: `printf '{x:5}\n{x:[1,2]}\n' | super -f bsup -o c.bsup -`,
+    then `from c.bsup | where x in [1,2]` gives nothing in Go, where
+    `head 9 |` before the `where` gives `{x:[1,2]}`.
+  - The same happens with `{x:{a:1}}` and `where x in {a:1}`.
+  - The lake's key lookup (`get`, `deref`) has the same cause. In a table
+    keyed by `x` whose frame holds `{a:1}`, `[1]` and primitive keys,
+    `get(t, {a:1})` and `get(t, [1])` find nothing in Go. The frame's
+    zone map bounds only its primitive keys, so the lookup skips it.
+- Why: pruning must never change a query's results.  Rust's reader
+  finds, in the scan's data filter, the paths an `in` compares with a
+  container literal.  It doesn't count such a path as covered by its
+  bounds (see the `super(all)` entry above) if the path may hold a
+  record, array, set or map.  Other comparisons of the path are
+  unaffected, since a container never compares true with a primitive
+  literal.  The cost is no pruning on paths that mix containers with
+  primitive values, and only for those `in`s.  The lake's key lookup
+  always applies the rule, since a key may be a container.
+- Where: `crates/superdb/src/bsup/zonemap.rs` (`bounds_cover`),
+  `crates/superdb-runtime/src/rungen/mod.rs` (`in_container_paths`), and
+  the lookup's `read_frame_stats` too.  Tests: `bounds_cover_paths`,
+  `writes_match_go` in `crates/superdb-db/tests/go_ops.rs`, and
+  `pruning_cases` and
+  `pruning_matches_full_scan` in `crates/super/tests/bsup_pruning.rs`.
+  Not yet fixed in Go.
+
+## bsup: a pushed-down filter reads the super frames of a file backward (Go bug, fixed in Rust)
+
+- What: a BSUP file of several super frames (e.g., BSUP files
+  concatenated) read with a meta filter goes through Go's
+  `Seekable.FilterFrames`, which finds the super frames by their
+  footers from the end of the file.  It returns the frames they select
+  in that order, last super frame first.  So for three single-value
+  files concatenated, `where x > 0` gives 3, 2, 1 in Go, and
+  `where x > 0 | head 1` gives `{x:3}`.  Without the filter, the frames
+  are read in file order.
+- Why: a filter must not reorder a file's values.  Rust reads the
+  footers backward, then filters the zone maps and returns the frames
+  from the first super frame to the last.
+- Where: `crates/superdb/src/bsup/frame.rs` (`Seekable::filter_frames`);
+  Go's `bsup/seekable.go`.  Tests: `filtered_super_frames_in_file_order`
+  in `crates/superdb-vector/tests/loader.rs`, and
+  `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.

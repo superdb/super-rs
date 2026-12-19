@@ -232,6 +232,16 @@ pub struct TypeValueShadow {
 }
 
 impl TypeValueShadow {
+    /// The node of the vector.
+    pub fn node(&self) -> Node {
+        self.node
+    }
+
+    /// The segment of the type IDs.
+    pub fn values(&self) -> Segment {
+        self.values
+    }
+
     fn new(node: Node, values: Segment) -> Arc<TypeValueShadow> {
         Arc::new(TypeValueShadow {
             node,
@@ -1366,7 +1376,7 @@ impl FrameLoader {
                 }
             }
             let d = Dynamic::new(unwrap_or_clone(tags), vecs);
-            return Ok(match merge_same_types(&self.sctx, &d.into()) {
+            return Ok(match merge_same_types(&d.into()) {
                 Any::Dynamic(d) => Union::from_dynamic(&self.sctx, d).into(),
                 vec => vec,
             });

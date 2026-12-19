@@ -54,15 +54,20 @@ impl SuperChecker {
 
 /// Defuses the super values of a vector (Go's `SuperDefuse`).
 pub struct SuperDefuse {
-    pub(super) rctx: Arc<Context>,
+    pub(super) sctx: superdb_vector::types::Context,
     has_super: SuperChecker,
 }
 
 impl SuperDefuse {
     /// Go's `NewSuperDefuse`.
     pub fn new(rctx: &Arc<Context>) -> SuperDefuse {
+        SuperDefuse::with_sctx(&rctx.sctx)
+    }
+
+    /// A defuser whose types are in `sctx`.
+    pub fn with_sctx(sctx: &superdb_vector::types::Context) -> SuperDefuse {
         SuperDefuse {
-            rctx: rctx.clone(),
+            sctx: sctx.clone(),
             has_super: SuperChecker::default(),
         }
     }
@@ -132,7 +137,7 @@ impl SuperDefuse {
         let mut vecs: Vec<Any> = rec.fields.iter().map(|f| self.eval1(f)).collect();
         // Append the length so this still works with empty records.
         vecs.push(Null::new(rec.len()).into());
-        let sctx = &self.rctx.sctx;
+        let sctx = &self.sctx;
         let rfields = superdb_vector::types::record_fields(&rec.typ);
         apply_all(
             APPLY_NONE,
@@ -170,13 +175,13 @@ impl SuperDefuse {
             _ => return input.clone(),
         };
         let otyp = option.typ.clone();
-        let sctx = self.rctx.sctx.clone();
+        let sctx = self.sctx.clone();
         let sctx = &sctx;
         option.apply(|tags, some, none| {
             let mut vecs: Vec<Any> = Vec::new();
             let mut some_tags: Option<Vec<u32>> = None;
             if let Some(some) = some {
-                let some = merge_same_types(sctx, &self.eval1(some));
+                let some = merge_same_types(&self.eval1(some));
                 let somes = match &some {
                     Any::Dynamic(d) => {
                         some_tags = Some(d.tags.clone());
@@ -222,7 +227,7 @@ impl SuperDefuse {
                     }
                 })
                 .collect();
-            merge_same_types(sctx, &Dynamic::new(out_tags, vecs).into())
+            merge_same_types(&Dynamic::new(out_tags, vecs).into())
         })
     }
 
@@ -234,7 +239,7 @@ impl SuperDefuse {
             return Some(typ.clone());
         }
         superdb_vector::stack::grow(|| {
-            let sctx = self.rctx.sctx.clone();
+            let sctx = self.sctx.clone();
             Some(match view(typ) {
                 TypeView::Super(inner) => {
                     if *inner == Type::ALL {
@@ -281,7 +286,7 @@ impl SuperDefuse {
             Any::Set(s) => (s.offsets.clone(), s.values.clone(), true),
             _ => return input.clone(),
         };
-        let sctx = self.rctx.sctx.clone();
+        let sctx = self.sctx.clone();
         let new = |inner: Any, offsets: Vec<u32>| -> Any {
             if is_set {
                 Set::new(sctx.lookup_type_set(&inner.typ()), offsets, inner).into()
@@ -289,7 +294,7 @@ impl SuperDefuse {
                 Array::new(sctx.lookup_type_array(&inner.typ()), offsets, inner).into()
             }
         };
-        let inner = merge_same_types(&sctx, &self.eval1(&values));
+        let inner = merge_same_types(&self.eval1(&values));
         let (tags, inners, offs) = split_list_by_types(&sctx, &offsets, &inner, false);
         let mut vals: Vec<Any> = inners
             .into_iter()
@@ -314,7 +319,7 @@ impl SuperDefuse {
             };
             self.defuse_list(&one)
         };
-        apart_empties(&sctx, out, &offsets, &alone)
+        apart_empties(out, &offsets, &alone)
     }
 
     fn defuse_map(&mut self, input: &Any) -> Any {
@@ -323,7 +328,7 @@ impl SuperDefuse {
         };
         let keys = self.eval1(&vmap.keys);
         let vals = self.eval1(&vmap.values);
-        let out = split_map(&self.rctx.sctx, &vmap.offsets, &keys, &vals, false);
+        let out = split_map(&self.sctx, &vmap.offsets, &keys, &vals, false);
         if !has_empty_beside_others(&vmap.offsets) {
             return out;
         }
@@ -335,7 +340,7 @@ impl SuperDefuse {
         )
         .into();
         let alone = self.defuse_map(&one);
-        apart_empties(&self.rctx.sctx, out, &vmap.offsets, &alone)
+        apart_empties(out, &vmap.offsets, &alone)
     }
 
     fn defuse_error(&mut self, input: &Any) -> Any {
@@ -343,7 +348,7 @@ impl SuperDefuse {
             return input.clone();
         };
         let vals = self.eval1(&err.vals);
-        let sctx = &self.rctx.sctx;
+        let sctx = &self.sctx;
         apply_all(
             APPLY_NONE,
             |vecs| {
@@ -372,7 +377,7 @@ impl SuperDefuse {
     }
 
     fn types_here(&mut self, input: &Any) -> Any {
-        let sctx = self.rctx.sctx.clone();
+        let sctx = self.sctx.clone();
         if !self.has_super.check(&input.typ()) {
             return Const::new_type(&sctx, &input.typ(), input.len()).into();
         }
@@ -410,7 +415,7 @@ impl SuperDefuse {
     }
 
     fn record_types(&mut self, input: &Any) -> Any {
-        let sctx = self.rctx.sctx.clone();
+        let sctx = self.sctx.clone();
         let Any::Record(rec) = push_view_or_const(input) else {
             return Const::new_type(&sctx, &input.typ(), input.len()).into();
         };
@@ -442,7 +447,7 @@ impl SuperDefuse {
     /// Go's `typesVector`: a vector of type values for `types` with a
     /// constant for each distinct type.
     fn types_vector(&self, types: &[Type]) -> Any {
-        let sctx = &self.rctx.sctx;
+        let sctx = &self.sctx;
         if types.is_empty() {
             return TypeValue::new_empty(sctx).into();
         }
@@ -520,12 +525,7 @@ fn has_empty_beside_others(offsets: &[u32]) -> bool {
 /// its neighbors: only its super types become none, while its other
 /// element, key and value types are kept.  (Go gives it the type the
 /// neighbors' elements defuse to; see DIVERGENCES.md.)
-fn apart_empties(
-    sctx: &superdb_vector::types::Context,
-    out: Any,
-    offsets: &[u32],
-    alone: &Any,
-) -> Any {
+fn apart_empties(out: Any, offsets: &[u32], alone: &Any) -> Any {
     let n = offsets.len() - 1;
     let (tags, pieces) = match &out {
         Any::Dynamic(d) => (d.tags.clone(), d.values.clone()),
@@ -573,7 +573,7 @@ fn apart_empties(
             }
         })
         .collect();
-    merge_same_types(sctx, &Dynamic::new(tags, values).into())
+    merge_same_types(&Dynamic::new(tags, values).into())
 }
 
 /// The vector defuser of the writers of `superdb_sio::anyio::new_writer`
@@ -584,4 +584,54 @@ pub fn writer_defuse() -> superdb_sio::anyio::NewDefuse {
         let mut defuse = SuperDefuse::new(&Context::new(sctx.clone()));
         Box::new(move |vec: &Any| super::Evaluator::eval(&mut defuse, vec))
     }))
+}
+
+/// Rips a vector for an evaluator that takes its values as they are
+/// (see [`super::apply_all`]): a super vector's values are downcast to
+/// their own types (a Dynamic if they differ), and a record with super
+/// fields is defused, so that its values have only their own fields.
+/// Super vectors deeper in the values are left as they are.  Any other
+/// vector is returned unchanged.
+///
+/// `APPLY_RIP_SUPERS` rips a super vector into its fused values (Go's
+/// `Fused`), which have the fused type: a record's fields are the union
+/// of its values' fields, in the fused order, and a field a value lacks is
+/// missing.  JSON input's records also have a super field for a field
+/// some of their values lack.  Field access (`dot`) takes a field by name,
+/// and its result keeps the field's own super vector, so it rips this
+/// way, but an evaluator that returns, indexes, compares or groups by the
+/// values, or shows them in an error, would see fields in the fused order
+/// and fields a value lacks (Go bug, see DIVERGENCES.md).
+pub(crate) fn rip_super(vec: &Any) -> Any {
+    match vec.kind() {
+        Kind::Super => match push_view_or_const(vec) {
+            Any::Super(sup) if sup.typ.is_super_all() => defuse_any(&sup),
+            Any::Super(sup) => {
+                let types = sup.subtypes.types();
+                SuperDefuse::with_sctx(sup.subtypes.sctx()).downcast_types(&sup.values, &types)
+            }
+            _ => vec.clone(),
+        },
+        Kind::Record => {
+            let Any::Record(rec) = under_view(vec) else {
+                return vec.clone();
+            };
+            let Some(sctx) = rec.fields.iter().find_map(|f| match under_view(f) {
+                Any::Super(s) => Some(s.subtypes.sctx().clone()),
+                _ => None,
+            }) else {
+                return vec.clone();
+            };
+            SuperDefuse::with_sctx(&sctx).eval_all(vec)
+        }
+        _ => vec.clone(),
+    }
+}
+
+/// The vector under a view, if `vec` is one.
+fn under_view(vec: &Any) -> &Any {
+    match vec {
+        Any::View(v) => under_view(&v.any),
+        _ => vec,
+    }
 }

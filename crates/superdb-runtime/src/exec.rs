@@ -10,8 +10,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use superdb::bsup::ReadAt;
 use superdb_dag::Main;
-use superdb_sio::anyio::{self, Input, ReaderOpts};
+use superdb_sio::anyio::{self, Input, ReadSeek, ReaderOpts};
 use superdb_vector::{Any, DynamicValueBuilder};
 
 use crate::bsupio::Pushdown;
@@ -147,7 +148,7 @@ impl Environment {
                 },
                 Uri::Stdio { path, uri } if self.stream_stdin => {
                     Uri::stdio_input(&path, &uri).map_err(Error::new)?;
-                    Input::from_reader(std::io::stdin())
+                    stdin_input()
                 }
                 Uri::Stdio { .. } => {
                     // Without streaming (as in tests), standard input has
@@ -168,6 +169,10 @@ impl Environment {
         if let Some(&c) = delim.as_bytes().first() {
             opts.csv.delim = char::from(c);
         }
+        // The Parquet reader reads only the columns the query needs, on
+        // several threads (its own count: concurrent_readers is BSUP's).
+        opts.projection = pushdown.projection.clone();
+        opts.parquet_readers = parquet_readers();
         let input = anyio::gunzip(input).map_err(sio_error)?;
         // Go's anyio.NewReader sets the batch size of value readers
         // (sbuf.PullerBatchValues) to -inputcap when it detects the
@@ -179,11 +184,21 @@ impl Environment {
         };
         match anyio::open(&rctx.sctx, input, &opts).map_err(sio_error)? {
             anyio::Opened::Values(reader) => Ok(Box::new(ValuesReader::new(rctx, reader, batch))),
+            anyio::Opened::Vectors(reader) => Ok(Box::new(VectorsReader {
+                reader: Some(reader),
+            })),
             anyio::Opened::Bsup(input) => Ok(Box::new(crate::bsupio::Reader::new(
                 rctx,
                 input,
                 pushdown.clone(),
             )?)),
+            anyio::Opened::Json(input) => Ok(Box::new(crate::jsonio::Reader::new(
+                rctx,
+                input,
+                opts.input_cap,
+                &opts.json,
+                &pushdown.projection,
+            ))),
         }
     }
 }
@@ -251,6 +266,83 @@ impl std::io::Read for GoFile {
 impl std::io::Seek for GoFile {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         self.file.seek(pos).map_err(|e| self.error("seek", e))
+    }
+}
+
+/// A seekable input, from its current position, as bytes the BSUP reader
+/// reads at offsets.  A local file is read with positional reads (as Go
+/// reads it with `ReadAt`), so the reader's threads don't take turns, and
+/// bytes in memory are read in place; any other input seeks and reads
+/// under a lock.
+pub(crate) fn read_at(r: Box<dyn ReadSeek>) -> std::io::Result<Arc<dyn ReadAt>> {
+    use std::any::Any;
+    use std::io::{Cursor, Seek, SeekFrom};
+    let any: &dyn Any = &*r;
+    if any.is::<GoFile>() {
+        let r: Box<dyn Any> = r;
+        let mut f = *r.downcast::<GoFile>().expect("a GoFile");
+        let start = f.stream_position()?;
+        let end = f.seek(SeekFrom::End(0))?;
+        return Ok(Arc::new(GoFileAt {
+            size: end.saturating_sub(start),
+            start,
+            f,
+        }));
+    }
+    if any.is::<Cursor<Arc<[u8]>>>() {
+        let r: Box<dyn Any> = r;
+        let c = *r.downcast::<Cursor<Arc<[u8]>>>().expect("a Cursor");
+        let start = (c.position() as usize).min(c.get_ref().len());
+        return Ok(Arc::new(BytesAt {
+            start,
+            bytes: c.into_inner(),
+        }));
+    }
+    Ok(Arc::new(superdb::bsup::SeekReadAt::new(r)?))
+}
+
+/// A [`GoFile`] read at offsets from `start`, for `size` bytes.
+struct GoFileAt {
+    f: GoFile,
+    start: u64,
+    size: u64,
+}
+
+impl ReadAt for GoFileAt {
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        if off
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        ReadAt::read_exact_at(&self.f.file, buf, self.start + off).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                e
+            } else {
+                self.f.error("read", e)
+            }
+        })
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.size)
+    }
+}
+
+/// Bytes in memory from `start`.
+struct BytesAt {
+    bytes: Arc<[u8]>,
+    start: usize,
+}
+
+impl ReadAt for BytesAt {
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        self.bytes[self.start..].read_exact_at(buf, off)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok((self.bytes.len() - self.start) as u64)
     }
 }
 
@@ -340,6 +432,64 @@ impl Puller for ValuesReader {
     }
 }
 
+/// Standard input: seekable if it's a regular file (as Go's `os.Stdin`
+/// is, so `-i parquet < f.parquet` reads), else a stream.
+fn stdin_input() -> Input {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        // A duplicate of descriptor 0 shares its offset, from which the
+        // reader starts.
+        if let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() {
+            let f = std::fs::File::from(fd);
+            if f.metadata().is_ok_and(|m| m.is_file()) {
+                return Input::from_seekable(f);
+            }
+        }
+    }
+    Input::from_reader(std::io::stdin())
+}
+
+/// The threads a Parquet reader decodes row groups on: the CPUs, up to 8.
+/// (Go decodes a row group's columns concurrently and, under the
+/// optimizer's parallel paths, several row groups at once.)
+fn parquet_readers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+}
+
+/// A puller of the vectors of a reader of vectors (the Parquet and Arrow
+/// readers), built in the query's context.
+struct VectorsReader {
+    /// The reader, until it's read to its end or failed.
+    reader: Option<anyio::BoxVecReader>,
+}
+
+impl Puller for VectorsReader {
+    fn pull(&mut self, done: bool) -> Result<Option<Any>> {
+        if done {
+            self.reader = None;
+            return Ok(None);
+        }
+        let Some(reader) = &mut self.reader else {
+            return Ok(None);
+        };
+        match reader.read_vec() {
+            Ok(Some(v)) => Ok(Some(v)),
+            Ok(None) => {
+                self.reader = None;
+                Ok(None)
+            }
+            Err(e) => {
+                self.reader = None;
+                Err(sio_error(e))
+            }
+        }
+    }
+}
+
 /// Prefixes a puller's errors with a path (Go's
 /// `errorPrefixConcurrentPuller`).
 struct ErrorPrefix {
@@ -373,6 +523,8 @@ pub struct Query {
     /// What the query's functions and materialized queries build, which
     /// they refer to weakly (see [`QueryState`]).
     _state: Option<QueryState>,
+    /// What the query's scans have read and skipped.
+    progress: Arc<superdb::progress::Meter>,
 }
 
 impl Query {
@@ -386,7 +538,14 @@ impl Query {
             mux: Mux::new(rctx, outputs, leaves),
             deletes: b.deletes().clone(),
             _state: b.take_state(),
+            progress: b.progress().clone(),
         })
+    }
+
+    /// What the query's scans have read and skipped so far (Go's
+    /// `Meter.Progress`).
+    pub fn progress(&self) -> superdb::progress::Progress {
+        self.progress.progress()
     }
 
     /// The data objects that the query's deleters matched (Go's

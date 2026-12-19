@@ -118,7 +118,13 @@ impl Environment {
             dynamic: false,
             fuse_input: std::env::var_os("SUPER_FUSEINPUT").is_some_and(|v| !v.is_empty()),
             ignore_open_errors: false,
-            reader_opts: ReaderOpts::default(),
+            // Go's queries read BSUP files with as many concurrent
+            // readers as the compiler's parallelism (table scans read each
+            // object on one thread; see `object_reader`).
+            reader_opts: ReaderOpts {
+                concurrent_readers: superdb_sio::anyio::default_concurrent_readers(),
+                ..ReaderOpts::default()
+            },
             static_: false,
             stream_stdin: false,
             file_typer: None,
@@ -326,10 +332,9 @@ impl Puller for RunningQuery {
 }
 
 impl Query for RunningQuery {
-    /// The runtime doesn't meter its scans yet (Go's `vio.Meter`), so a
-    /// query reports no progress.
+    /// Go's `Meter.Progress`.
     fn progress(&self) -> Progress {
-        Progress::default()
+        self.query.progress()
     }
 }
 

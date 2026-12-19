@@ -39,6 +39,7 @@ mod kind;
 mod labeled;
 pub mod loader;
 mod map;
+mod memsize;
 mod merge;
 mod missing;
 mod named;
@@ -73,7 +74,7 @@ pub use any::{Any, from_values, to_value, to_values, type_at, type_at_is_dynamic
 pub(crate) use apply::stitch;
 pub use apply::{
     APPLY_DEFUSE_MISSINGS, APPLY_NONE, APPLY_RIP_OPTIONS, APPLY_RIP_SUPERS, APPLY_RIP_UNIONS,
-    ApplyOpt, NoRip, add_no_rip, apply, stitch_vec,
+    ApplyOpt, NoRip, add_no_rip, apply, apply_ripping, rip_fused, stitch_vec,
 };
 pub use array::{Array, container_offset, inner};
 pub use bool::{Bool, bool_value, not, or};
@@ -110,5 +111,7 @@ pub use typevalue::{TypeValue, TypesLoader, type_value_value};
 pub use uint::{Uint, uint_value};
 pub use union::{Rle, Union, deunion, flatten_unions, tags_from_rle};
 pub use uuid::{Uuid, uuid_value};
-pub use valuebuilder::{DynamicValueBuilder, ValueBuilder, defuse_any, new_value_builder};
+pub use valuebuilder::{
+    DynamicValueBuilder, ValueBuilder, defuse_any, new_value_builder, unbuildable,
+};
 pub use view::{View, push_view_or_const, unwrap_view, unwrap_view_or_const};

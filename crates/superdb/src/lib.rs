@@ -59,6 +59,7 @@ mod error;
 mod fuser;
 pub mod marshal;
 mod nfc;
+pub mod progress;
 pub mod schema;
 pub mod ser;
 mod stack;
@@ -69,7 +70,10 @@ mod typevalue;
 mod value;
 mod varint;
 
-pub use context::{check_decimal, has_any, Context, NamedPatch, TypeCache, MAX_DECIMAL_PRECISION};
+pub use context::{
+    check_decimal, has_any, with_declare_check, Context, DeclareCheck, NamedPatch, TypeCache,
+    MAX_DECIMAL_PRECISION,
+};
 pub use error::{Error, Result};
 pub use fuser::Fuser;
 pub use marshal::{marshal, Marshal, Marshaler};
@@ -78,7 +82,8 @@ pub use schema::type_of;
 pub use ser::{Duration, Timestamp};
 pub use typedefs::{
     TypeDefs, TypeDefsBuilder, TypeDefsEncoder, TypeDefsMapper, TypeIdMap, MAX_ENUM_SYMBOLS,
-    MAX_RECORD_FIELDS, MAX_UNION_TYPES,
+    MAX_RECORD_FIELDS, MAX_UNION_TYPES, TYPEDEF_ARRAY, TYPEDEF_MAP, TYPEDEF_RECORD, TYPEDEF_SUPER,
+    TYPEDEF_UNION,
 };
 pub use types::{
     compare_types, unique_types, Field, Interned, Kind, NamedType, Primitive, Type, TypeDecimal,
