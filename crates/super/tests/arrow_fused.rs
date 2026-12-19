@@ -292,8 +292,9 @@ fn panicked(stderr: &str) -> bool {
 /// one type, and writes each option's value as a value of that type:
 /// garbage, or a panic.  In other unions with an option member
 /// (`missing|option(int64)`, `bool|string|null|option(int64)`), it writes
-/// an option's none as a zero.
-const OPTION_IN_UNION: &str = "Go writes an option member of a union wrong";
+/// an option's none as a zero, as it does the none of an option of a union
+/// (`option(int64|{y:int64})`), a zero of the union's first child.
+const OPTION_IN_UNION: &str = "Go writes an option in or of a union wrong";
 
 /// A known Go bug (port/DIVERGENCES.md): Go's Arrow reader keeps one
 /// mapping of union children to members per super type, so of two dense
@@ -363,9 +364,8 @@ fn option_in_union(t: &Type) -> bool {
             members.iter().any(Type::is_option_type) || members.iter().any(option_in_union)
         }
         TypeView::Record(fields) => fields.iter().any(|f| option_in_union(&f.ty)),
-        TypeView::Array(t) | TypeView::Set(t) | TypeView::Option(t) | TypeView::Named(_, t) => {
-            option_in_union(t)
-        }
+        TypeView::Option(t) => matches!(view(t.under()), TypeView::Union(_)) || option_in_union(t),
+        TypeView::Array(t) | TypeView::Set(t) | TypeView::Named(_, t) => option_in_union(t),
         TypeView::Map(k, v) => option_in_union(k) || option_in_union(v),
         _ => false,
     }
