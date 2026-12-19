@@ -153,7 +153,7 @@ impl Track {
 
     fn record(r: Box<dyn Read + Send>) -> Track {
         Track(TrackSrc::Record {
-            r,
+            r: Box::new(Sticky { r, err: None }),
             buf: Vec::new(),
             cap: INIT_BUFFER_SIZE,
             eof: false,
@@ -183,6 +183,30 @@ impl Track {
                 Input(Src::Stream(Box::new(Cursor::new(buf).chain(r))))
             }
         })
+    }
+}
+
+/// A reader that, once it has failed, fails again on every read, as Go's
+/// readers do.  Without it, a stream whose reader returns an error and
+/// then `Ok(0)` (as flate2's decoders and ureq's bodies do) would read as
+/// ending cleanly when replayed after format detection.
+struct Sticky {
+    r: Box<dyn Read + Send>,
+    err: Option<(io::ErrorKind, String)>,
+}
+
+impl Read for Sticky {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if let Some((kind, msg)) = &self.err {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        match self.r.read(b) {
+            Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                self.err = Some((e.kind(), e.to_string()));
+                Err(e)
+            }
+            res => res,
+        }
     }
 }
 
@@ -259,10 +283,21 @@ pub(crate) fn read_up_to(r: &mut impl Read, n: usize) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
-/// Reads through the first newline, or to the end of the input.
+/// The longest first line [`read_line`] reads: as much as a stream's
+/// record holds, so a seekable input is held to the same bound.
+pub(crate) const MAX_LINE_SIZE: usize = MAX_BUFFER_SIZE;
+
+/// Reads through the first newline, or to the end of the input.  A line
+/// longer than [`MAX_LINE_SIZE`] fails with Go's `bufio: buffer full`
+/// (Go's 4 KiB `ReadSlice` buffer is smaller; see port/DIVERGENCES.md),
+/// so an endless input without a newline, such as /dev/zero, fails
+/// rather than being read forever.
 pub(crate) fn read_line(r: impl Read) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
-    BufReader::new(r).read_until(b'\n', &mut line)?;
+    BufReader::new(r.take(MAX_LINE_SIZE as u64)).read_until(b'\n', &mut line)?;
+    if line.len() == MAX_LINE_SIZE && line.last() != Some(&b'\n') {
+        return Err(io::Error::other("bufio: buffer full"));
+    }
     Ok(line)
 }
 
@@ -273,6 +308,55 @@ mod tests {
     /// A stream of `n` bytes that can't seek.
     fn stream(n: usize) -> Input {
         Input::from_reader(io::repeat(b'x').take(n as u64))
+    }
+
+    /// A seekable input that never ends, as /dev/zero.
+    struct Zeros;
+
+    impl Read for Zeros {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            b.fill(0);
+            Ok(b.len())
+        }
+    }
+
+    impl Seek for Zeros {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// The first line of an input without a newline fails once it's
+    /// longer than MAX_LINE_SIZE, whether the input seeks or not and
+    /// whether it ends or not (as /dev/zero doesn't).
+    #[test]
+    fn read_line_of_endless_input_fails() {
+        // Bounded inputs first, so that without the limit this fails
+        // rather than hangs: a line of MAX_LINE_SIZE + 1 bytes, seekable
+        // and not.
+        let n = MAX_LINE_SIZE + 1;
+        for input in [
+            Input::from_bytes(vec![0u8; n]),
+            Input::from_reader(io::repeat(0).take(n as u64)),
+            Input::from_seekable(Zeros),
+            Input::from_reader(Zeros),
+        ] {
+            let mut t = Track::new(input);
+            // Not unwrap_err, which would print a line it read.
+            let Err(err) = read_line(t.attempt().unwrap()) else {
+                panic!("read a line longer than MAX_LINE_SIZE");
+            };
+            assert_eq!(err.to_string(), "bufio: buffer full");
+        }
+        // A line of exactly MAX_LINE_SIZE bytes, newline included, reads.
+        let mut b = vec![b'x'; MAX_LINE_SIZE];
+        b[MAX_LINE_SIZE - 1] = b'\n';
+        b.extend_from_slice(b"more");
+        let mut t = Track::new(Input::from_bytes(b));
+        assert_eq!(
+            read_line(t.attempt().unwrap()).unwrap().len(),
+            MAX_LINE_SIZE
+        );
     }
 
     #[test]
@@ -305,7 +389,9 @@ mod tests {
                 .len(),
             16 << 20
         );
-        let err = read_up_to(&mut t.attempt().unwrap(), (16 << 20) + 1).unwrap_err();
+        let Err(err) = read_up_to(&mut t.attempt().unwrap(), (16 << 20) + 1) else {
+            panic!("read more than 16 MiB of a stream");
+        };
         assert_eq!(err.to_string(), BUFFER_OVERFLOW);
         // A seekable input isn't bounded.
         let mut t = Track::new(Input::from_bytes(vec![b'x'; 20 << 20]));
@@ -314,6 +400,52 @@ mod tests {
                 .unwrap()
                 .len(),
             20 << 20
+        );
+    }
+
+    /// A stream's error is returned again on every read, in each attempt
+    /// and after, though its reader returns `Ok(0)` after the error.
+    #[test]
+    fn stream_errors_are_sticky() {
+        struct FailOnce(bool);
+        impl Read for FailOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    Ok(0)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF",
+                    ))
+                }
+            }
+        }
+        let mut t = Track::new(Input::from_reader(
+            io::Cursor::new(b"ab").chain(FailOnce(false)),
+        ));
+        assert_eq!(
+            read_up_to(&mut t.attempt().unwrap(), 4)
+                .unwrap_err()
+                .to_string(),
+            "unexpected EOF"
+        );
+        assert_eq!(read_up_to(&mut t.attempt().unwrap(), 2).unwrap(), b"ab");
+        assert_eq!(
+            read_up_to(&mut t.attempt().unwrap(), 3)
+                .unwrap_err()
+                .to_string(),
+            "unexpected EOF"
+        );
+        let mut rest = Vec::new();
+        let err = t
+            .into_input()
+            .unwrap()
+            .into_read()
+            .read_to_end(&mut rest)
+            .unwrap_err();
+        assert_eq!(
+            (rest.as_slice(), err.to_string().as_str()),
+            (&b"ab"[..], "unexpected EOF")
         );
     }
 

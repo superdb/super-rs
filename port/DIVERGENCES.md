@@ -389,7 +389,10 @@ differences.
   longer than its 64KB read size, e.g.
   `python3 -c "print('0x'+'ab'*40000)" | super -i sup -s -`.  Its
   `fill` asks for the token's remaining length rather than its total.
-  Rust reads it (up to the lexer's 50MB buffer limit, as Go's).
+  Rust reads it (up to the lexer's 50MB buffer limit, as Go's).  So
+  for /dev/zero, a token of NULs without end, Go's SUP error is
+  `short buffer` and Rust's `SUP scanner buffer size exceeded`
+  (`sio/anyio/ztests/detector-dev-zero.yaml`).
 - Where: `crates/superdb/src/sup/lexer.rs` (`Lexer::fill`); Go's
   `sup/lexer.go`.  Not yet fixed in Go.
 
@@ -1320,6 +1323,162 @@ differences.
   `projection_tree.rs`; `sort_projections` in
   `crates/superdb-compiler/tests/dag_corpus.rs`.
 
+## optimizer: put and rename over projected scans (Go bug, fixed in Rust)
+
+- What: put wraps a value that isn't a record in an error, and rename
+  wraps a record whose field it renames to is already there, but Go's
+  demand analysis asks the scan only for the fields the rest of the
+  query needs.
+  - On BSUP, `put x:=1 | values x` gives
+    `error({message:"put: not a record",on:null})` for every record:
+    with no field needed the reader gives nulls.  `{"t":0,"q":1}` and
+    `[{"y":"s"}]` through `put t:=1 | count() by t` give one error
+    group of count 2.
+  - On JSON and SUP input (whose Go readers project into arrays), the
+    error is `on:[{}]` where it should be `on:[{y:"s"}]`.
+  - `put t:=typeof(this) | count() by t` over BSUP with an array
+    panics ("data of type-only vector ... bad demand analysis").
+  - `rename x:=t | values x` over `{t:1,x:2}` in BSUP gives `1`, not
+    the duplicate-field error, as `x` isn't loaded.  So does a rename
+    to a nested path (`rename a.y:=a.x`).
+  - `put y.y:=1 | values typeof(y)` over `{y:map{"x":2}}` in BSUP puts
+    into a new record, not into the map, which isn't loaded.
+- Why: Rust's demand has a guard (`Demand::Guarded`), which Go doesn't:
+  the scan loads all of a value that isn't a record (for put, and for
+  each value a put's path goes through), or all of a record that may
+  have a path a rename renames to, and otherwise only what the query
+  needs.
+  - The guard's paths are rewritten through the puts and renames
+    upstream of it: through a put, a path through an LHS goes to its
+    RHS only (every RHS reads the input); through a rename, back
+    through its assignments last to first.  The field each rename of
+    several renames to is checked for where the renames before it
+    put it (e.g., `rename y:=a, y:=b` over `{a:1,t:2}`).
+  - After a join, a path through one side's alias needs all of the
+    other side too, as the error wraps the whole joined record (Go
+    has the same hole with `rename right.x:=right.t`).
+  - Put and rename give a value for each value, so when nothing reads
+    their output (e.g., `rename a:=t | count()`, or through `values` of
+    paths, `rename a:=t | values a | count()`) they need no guard.
+    This is decided beside the demand, which stays Go's.
+  - Where a guard needs no data, the projection's nodes for fields the
+    records lack are dropped, so the loader doesn't give them as
+    missing fields (which a rename from them, or a later rename to the
+    same field, would collide with), also under a guard below (a put's
+    into the record) and in each record member of a union.
+  - The DAG carries the guards in `Pushdown::guard_projection`, which
+    isn't marshaled, so the DAG and `-C` output are Go's.
+  - A guarded projection is `Projection::is_all` to code that doesn't
+    resolve guards, so such a reader loads the value whole: slower but
+    correct.  The BSUP loader resolves guards from its shadows (and a
+    union or option that needs all of a member's values loads all of
+    its own).  The Parquet reader resolves them for its rows' record
+    type.  The JSON vector builder checks each value before building
+    it, skipping what no guard looks at (for put's usual guard, only
+    the value's first byte; for rename's, first a search of its bytes
+    for the quoted names), and builds the whole value if a guard
+    fires.  Arrays pass through these checks, so a value in an array
+    may be built whole when it didn't need to be.
+  - Records that need no field come out as empty records, as cheap as
+    the nulls they replace.
+  - A named type keeps its name under a guard when its values are
+    loaded whole, and superfused values for which no guard fires are
+    projected as without a guard (so a type-only consumer sees their
+    own types).
+- Where: `crates/superdb-compiler/src/optimizer/demand.rs` (`Guarded`,
+  `map_has`, and `guard_paths`) and `demand_analysis.rs` (the `PutOp`
+  and `RenameOp` cases, `put_guards` and `rename_guards`);
+  `crates/superdb-vector/src/projection.rs` (`Guard`,
+  `insert_guard` and `resolve_guard`); `crates/superdb-vector/src/loader.rs`
+  (`project`, `guard_needs_all` and `prune_absent`);
+  `crates/superdb-sio/src/parquetio/reader.rs` (`Reader::open`);
+  `crates/superdb-sio/src/jsonio/vector.rs` (`Guards`).
+  Tested by `crates/super/tests/put_demand.rs`, which compares each
+  query over BSUP, Parquet, SUP and JSON with the query through
+  `values this`, on fixed cases and on random puts and renames, and by
+  the `guards` test in `jsonio/vector.rs`.  Not fixed in Go.
+
+## optimizer: putting a field loses the type of its record (Go bug, fixed in Rust)
+
+- What: Go's `demand.Delete` drops a field whose demand becomes
+  types-only, even where its parent needs keys, where that means the
+  field isn't needed.  So `put a.z:=t | values typeof(a)` doesn't load
+  `a`, and over `{t:5,a:{x:1}}` in BSUP gives `<{z:int64}>` where it
+  should be `<{x:int64,z:int64}>`.
+- Why: a types-only field is dropped only where its parent needs types,
+  which imply it.
+- Where: `delete` in `crates/superdb-compiler/src/optimizer/demand.rs`;
+  tested by `put_and_rename_over_mixed_values` in
+  `crates/super/tests/put_demand.rs`.  Not fixed in Go.
+
+## optimizer: a put's later LHS drops an earlier RHS's field (Go bug, fixed in Rust)
+
+- What: put evaluates every RHS on its input before it assigns any,
+  but Go's `demandForAssignments` deletes each LHS from the demand
+  after adding the RHSs before it.  So `put x:=y, y:=z | values x`
+  over `{y:1,z:2}` in BSUP doesn't load `y` and gives an error ("no such field y")
+  where it should give `1`; so does
+  `put b:=typeof(t), t:=1 | values b`.
+- Why: put's demand deletes every LHS before it adds any RHS's demand
+  (`demand_for_put`).  Rename's assignments do apply one after
+  another, so its demand is still Go's.
+- Also: Go's put merges an RHS that's a record expression into the
+  field (`put y:={z:1}` over `{y:{b:1}}` gives `{y:{b:1,z:1}}`, as
+  its ztest `op/put-map.yaml` expects), but its demand analysis
+  deletes the field's demand as for any LHS, so over BSUP it gives
+  `{y:{z:1}}`.  Here such an LHS needs all of the field (a map's keys
+  are data even for `values typeof(a)`).  (put.md reads as a
+  replacement; the runtime is Go's.)
+- Where: `demand_for_put` in
+  `crates/superdb-compiler/src/optimizer/demand_analysis.rs`; tested by
+  `put_assignments_read_the_input` and
+  `put_of_a_record_merges_into_the_field` in
+  `crates/super/tests/put_demand.rs`.
+  Not fixed in Go.
+
+## parquetio: a scalar column on a projected path isn't read (Go bug, fixed in Rust)
+
+- What: Go's `columnIndexes` reads the leaf columns under each
+  projected path, but not a leaf on one: for the path `x.y` and a
+  scalar column `x`, it reads nothing for `x`.  With another column
+  projected too, `values {x:x.y, a}` gives `{x:error("no such field
+  x"),a:2}` where it should give `{x:error("cannot access field 'y' of
+  int64"),a:2}`.  (Alone, nothing is projected and all is read.)
+  Likewise a path through a list (`y.t` for a list column `y`, whose
+  leaf is `y.list.element`) matches no leaf, so `{x:1,y:[1,2]}` with
+  `put k:=x | values y.t` gives "no such field y".
+- Why: a leaf on a path is the value there, so it's read; a path that
+  matches no leaf reads all of its top-level field.
+- Where: `column_mask` in `crates/superdb-sio/src/parquetio/reader.rs`;
+  tested by `put_and_rename_over_parquet` and
+  `parquet_path_through_a_list` in `crates/super/tests/put_demand.rs`.
+  Not fixed in Go.
+
+## BSUP loader: a projected union member that's a union (Go bug, fixed in Rust)
+
+- What: a projection of fields drops the name of a named type, since
+  it may change the type; for a named union (e.g., `N2=int64|string`)
+  that's a member of a union (a fused `a:N2|missing`), the member is
+  then a union, which the loader rejects: `cut a.t` over a fused
+  `{a:8::N2,t:1}`, `{x:1}` fails with "union member is a union" (Go
+  panics), where through `values this` it gives rows.
+- Why: such a member's members become the union's (`flatten_unions`,
+  then `merge_same_types`).
+- Where: `project_union` in `crates/superdb-vector/src/loader.rs`;
+  tested by `projected_named_union_member` in
+  `crates/super/tests/put_demand.rs`.  Not fixed in Go.
+
+## demand: a type-only projection of a map has no keys (Go bug, not fixed)
+
+- What: a map projected for its type only has no data, so a key lookup
+  in it fails: `{b:map{"b":5}}` with `put a:=typeof(this) | values
+  typeof(b.b)` gives `<error(string)>` where through `values this` it
+  gives `<int64>` (`typeof(this)` makes the scan's projection type-only).
+  Go gives the same.
+- Why not fixed: loading maps whole under every type-only projection
+  would cost every `typeof(this)` over maps; the demand would need to
+  know a path goes through a map.
+
 ## compiler and runtime: regexps are parsed by a port of Go's `regexp/syntax`
 
 - What: patterns are parsed as Go 1.27's
@@ -1350,6 +1509,9 @@ differences.
   `stdio:stdin: EOF`.  The Rust runtime returns `{x:1}` and `{x:2}`,
   then the error.  (Without `-dynamic`, the static compile reads the
   input first and fails with the same error, so no values are read.)
+  So does a read error, as a body cut short (`{a:1}\n{a:2` with
+  `Content-Length: 100`) or a gzip stream with a bad checksum: Go prints
+  only the error, Rust `{a:1}` and then the error.
 - Why: as for jsonio above: the values before an error are good, and
   the other readers return them.
 - Where: `ValuesReader` in `crates/superdb-runtime/src/exec.rs`; Go's
@@ -2440,7 +2602,10 @@ differences.
   on a 4096-byte bufio.Reader, so a CSV whose header is longer isn't
   detected (`csv: line 1: bufio: buffer full` in the detection error):
   a 1000-column header such as `c0,c1,...,c999` fails in Go.  Rust
-  looks at the whole first line.
+  looks at the whole first line, up to 16 MiB (the size of the record
+  that replays a stream), and fails with Go's `bufio: buffer full`
+  beyond that, so an endless input without a newline, such as
+  /dev/zero, fails quickly whether it seeks or not.
 - Where: `crates/superdb-sio/src/anyio/reader.rs` (`is_csv_stream`);
   Go's `sio/anyio/reader.go`.  The format harness checks it
   (`detects_wide_csv`).  Not yet fixed in Go.
@@ -2453,6 +2618,22 @@ differences.
   ("jsonio: invalid UTF-8 in strings becomes U+FFFD when read").
 - Why: `superdb::Value::String` must be valid UTF-8.
 - Where: `crates/superdb-sio/src/lineio.rs`.
+
+## parse_uri: non-UTF-8 bytes become U+FFFD
+
+- What: a percent escape in a URI can decode to bytes that aren't
+  UTF-8 (e.g., `parse_uri("http://h/%ff").path`).  Go keeps them in its
+  string, and its SUP formatter writes each as the escape `\ufffd`.
+  Rust replaces each such byte with U+FFFD (one per byte, as Go
+  decodes them), which SUP writes as the character: the same string
+  when read back, but different bytes in BSUP.  In query keys, two keys
+  that differ only in such bytes stay apart in Go and merge in Rust,
+  and they can sort differently.
+- Why: `superdb::Value::String` must be valid UTF-8.
+- Where: `crates/superdb-runtime/src/expr/function/string.rs`
+  (`ParseUri`, `go_lossy`).  `crates/superdb-runtime/tests/parse_uri.rs`
+  compares with Go over random and malformed URIs, reading `\ufffd` and
+  U+FFFD as the same and keeping such escapes out of query keys.
 
 ## csvio, tsv and zeekio: values formatted with Go's SUP formatter bugs
 
@@ -2479,8 +2660,31 @@ differences.
   complete;
   Rust fails with `unexpected EOF`.  Rust's error for corrupt deflate
   data is `flate: corrupt input`, without the offset Go's has.
+  The same reader decodes an HTTP body with `Content-Encoding: gzip`
+  (`gzip_decoder`), with Go's errors (`gzip: invalid header`, `gzip:
+  invalid checksum`, `unexpected EOF`), so bytes after a member end such
+  a body too, where Go's transport fails (`unexpected EOF`).
 - Where: `crates/superdb-sio/src/anyio/gzip.rs`; Go's
   `sio/anyio/gzip.go` and `compress/gzip`.  Not yet fixed in Go.
+
+## csvio and tsv: an endless line of NUL bytes is read forever (Go bug, fixed in Rust)
+
+- What: Go's CSV and TSV readers have no limit on the length of a
+  line, so `super -i csv /dev/zero` (or `-i tsv`) reads forever,
+  growing a field in memory.  Rust fails on any line whose first
+  16 MiB are all NUL bytes, as soon as it has read them, with `line N:
+  line of NUL bytes too long` (Go has no message for it), so /dev/zero
+  fails in a tenth of a second.  Such a line fails even if other bytes
+  follow the NULs, where Go reads it: e.g., 17,000,000 NULs followed
+  by `x,b`, a newline, and `1,2` is read by Go as one record and fails
+  in Rust.  Any other line reads up to 4 GiB, the most a string
+  vector's 32-bit offsets hold, as in Go (whose offsets are 32-bit
+  too), and fails beyond with `line N: line too long`.  A quoted field
+  that spans lines counts by line.
+- Where: `crates/superdb-sio/src/csvio/preprocess.rs`
+  (`MAX_NUL_LINE_SIZE`, `MAX_LINE_SIZE`, `Preprocess::read_byte`); Go's
+  `sio/csvio/preprocess.go`.  Pinned by `line_limits` and
+  `endless_nul_line_fails` there.  Not yet fixed in Go.
 
 ## csvio, tsv and zeekio: a duplicate flattened column panics (Go bug, fixed in Rust)
 
@@ -2756,6 +2960,17 @@ differences.
   `crates/superdb-runtime/tests/unnest.rs` keeps every fork or switch in
   a subquery body free of done after the merge.  Not yet fixed in Go or
   Rust.
+
+## slice: fused bounds over fused JSON take other rows' elements (Go bug, fixed in Rust)
+
+- What: on JSON input fused with `fuse`, where the bounds `i` and `j`
+  are fused (union) values too, Go's `x[i:j]` sometimes returns
+  elements from other rows' `x`.  Rust's result for each row is what
+  Go gives when that row is run alone.  Found by a differential run of
+  random slice queries; there's no small repro yet.
+- Where: `crates/superdb-runtime/src/expr/slice.rs`; Go's
+  `runtime/expr/slice.go`.
+  Not yet fixed in Go.
 
 ## slice: a start past the end panics (Go bug, fixed in Rust)
 
@@ -3262,7 +3477,9 @@ differences.
     where Rust fails with an error.
   - The other 68 (72) fail in both with different words, e.g. Go's
     `unknown header magic: "\u0000UPC"` for Rust's `malformed BSUP:
-    unknown frame magic "\0UPC"`, and Go's "malformed BSUP locators:
+    unknown frame magic "\0UPC"` (and for `-i bsup /dev/zero`, which
+    Rust reads as a stream because a device has no size, Rust's
+    "malformed BSUP: bad frame size"), and Go's "malformed BSUP locators:
     BSUP loader: extra bytes in locator section" for Rust's "malformed
     BSUP: bad type ID 48".
 - Why: Rust's readers check each section they decode (sizes, type IDs,
@@ -3636,7 +3853,7 @@ differences.
   `-stats` against a service double counts (e.g., `values_scanned 7`
   for a query over 2 values).  Rust reports only the service's stats.
 - Where: `crates/superdb-client/src/queryio.rs` (`Scanner`); Go's
-  `api/queryio/scanner.go`.  Checked by
+  `api/queryio/client.go`.  Checked by
   `database_calls_against_go_service`.  Not yet fixed in Go.
 
 ## client: event stream parsing (Go bug, fixed in Rust)
@@ -4352,14 +4569,42 @@ differences.
   rotation.
 - Where: `crates/super/src/db/logger.rs`; Go's `service/logger/file.go`.
 
-## client: the text of a connection error
+## client: the address in a connection error
 
-- What: when the service can't be reached, Go says
-  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`
-  and Rust says `Post "http://localhost:1/query?ctrl=T": connection refused`.
-- Why: the HTTP client's error text; the request and the cause are the
-  same.
-- Where: `crates/superdb-client/src/client.rs`.
+- What: when the service can't be reached, Rust gives Go's error, e.g.
+  `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`.
+  For a host name, the address is the first that the system resolver
+  returns, where Go names the first after its own resolver's RFC 6724
+  sort, so for a name with several addresses they can differ.  As in
+  Go, an IPv4-mapped IPv6 address is named as IPv4, a password in the
+  URL is shown as `***` (with the user name percent-decoded), an empty
+  port isn't shown (`http://localhost:` reads `http://localhost/...`),
+  a port over 65535 gives `dial tcp: address 65536: invalid port`, and
+  a host that is neither an IP address nor a domain name by Go's
+  `isDomainName` (net/dnsclient.go) gives `dial tcp: lookup HOST: no
+  such host` without being dialed.  That includes any name of only
+  digits and dots (`0`, `127.1`, `127.0.0.1.`, `1.2.3.4.5`), which the
+  system resolver might read as an IPv4 address, and malformed names
+  (`1..2`, `-1`, `a_b.-x`).  Differences that remain:
+  - A host that inet_aton(3) reads as hexadecimal (`0x7f.1`) is
+    refused with `dial tcp: lookup 0x7f.1: no such host` and never
+    dialed; Go looks it up in DNS and says `lookup 0x7f.1 on
+    127.0.0.53:53: no such host`, naming its DNS server.
+  - A name DNS doesn't know gives the system resolver's text
+    (`failed to lookup address information: Name or service not
+    known`) in place of Go's `dial tcp: lookup NAME on SERVER: no such
+    host`.
+  - An empty host (`http://:1`) gives the system resolver's lookup
+    error; Go dials the local system (`dial tcp :1: connect:
+    connection refused`).
+  - Other errors than these and a refused or unreachable connect have
+    the cause's text without Go's `dial tcp ...` or `read tcp ...`
+    prefix.
+- Why: the HTTP client's error text and the system resolver; the
+  request and the cause are the same.
+- Where: `crates/superdb-client/src/client.rs` (`request_error`,
+  `dial_error`, `is_domain_name`, `dial_addr`, `redacted`); tests
+  `dial_errors` and `redacts_passwords` there.
 
 ## super db manage: YAML errors
 
@@ -4454,20 +4699,39 @@ differences.
 - Where: `crates/superdb-service/src/query.rs`; Go's
   `sio/jsonio/writer.go`.
 
-## service: load errors from a corrupt gzip body
+## anyio: format detection of an input that fails to read
 
-- What: Go's format detection gives a read error to each format's
-  detector in turn, and each words the error its own way.  So a
-  truncated or corrupt gzip body that is loaded gets "format detection
-  error" followed by a line per format.  A body with a gzip header and
-  bad deflate data gets "no records in request".  Rust's detection
-  stops at the first read error, so both get the gzip reader's
-  "unexpected EOF".  Matching these means changing
-  superdb-sio's shared format detection (its `Track` replays data but
-  not errors), which is left for the owners of that crate.
-- Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`) and
-  `anyio/input.rs` (`Track`); Go's `sio/anyio/reader.go` and
-  `track.go`.
+- What: as in Go, a read error during format detection fails each
+  format's detection in turn, each with the error in its own words
+  ("format detection error" and a line per format), and an input that
+  fails to read fails again on every later read.  (ureq's bodies and
+  flate2's decoders return the end of the input after an error, so a
+  failed download replayed after detection read as an empty, successful
+  input: Rust's `Track` returns the first error again, as Go's readers
+  do.)  These differences remain:
+  - Go's JSON and zeek detectors word some read errors as bad syntax
+    (`json: line 1: invalid JSON value`, `zeek: line 1: bad
+    types/fields definition in zeek header`) or as another error (`zeek:
+    line 1: unexpected EOF` for a gzip checksum error); Rust's give the
+    read error.
+  - Go bug, fixed in Rust: with the format detected, Go succeeds with no
+    output for an input that fails before it yields a byte, as an HTTP
+    body with `Content-Length: 100` and none sent, or with
+    `Content-Encoding: gzip` and five bytes of a gzip header (with `-i
+    sup`, Go fails with `unexpected EOF`).  Rust fails with format
+    detection error and each format's `unexpected EOF`.
+  - Rust's gzip decoder may yield more of a truncated or corrupt
+    stream's bytes before its error than Go's, so the BSUP detector,
+    which reads only a header, may say `unknown header magic` where Go's
+    says `short file`.
+- Why: an input's error is the error of each format that reads it; Go's
+  detectors that swallow it, and its empty success, are bugs.  How many
+  bytes a decoder yields before its error is its own.
+- Where: `crates/superdb-sio/src/anyio/reader.rs` (`detect_named`,
+  `read_bsup_header`), `anyio/input.rs` (`Sticky`, `Track`); Go's
+  `sio/anyio/reader.go`, `track.go` and `recorder.go`.
+  `bad_bodies_match_go` in `crates/super/tests/robot_http.rs` checks
+  bodies that fail to read against Go.  Not yet fixed in Go.
 
 ## service: a slow event subscriber is dropped
 
@@ -4602,27 +4866,20 @@ differences.
     differential test's `o-s3-*`, `split-s3` and `in-s3-rooted` cases).
   - `list` returns names sorted, as the engine trait asks; Go returns
     objects in key order and then the common prefixes.
-  - TLS trusts the certificates of `SSL_CERT_FILE` and `SSL_CERT_DIR`
-    (`:`-separated) if either is set; otherwise, off macOS, the system's
-    bundle at Go's paths (`/etc/ssl/certs/ca-certificates.crt` and the
-    rest of crypto/x509's list, then `/etc/ssl/certs` and
-    `/etc/pki/tls/certs`); otherwise (macOS, or no bundle, or the
-    variables name no certificate) Mozilla's roots, built in.  Go on
-    macOS asks the system (Keychain trust settings, so a root a company
-    adds to the Keychain is trusted) and ignores the variables; Rust
-    doesn't read the Keychain, and such a root has to be named with
-    `SSL_CERT_FILE`.  Why: the platform verifier (reqwest's, which
-    object_store uses) links Security.framework and CoreFoundation,
-    which macOS loads at every start of `super`, S3 or not (4.6 ms to
-    6.2 ms for `super -c 'values 1'`).  So the engine's HTTP client is
-    ureq (storage/s3_http.rs), as `superdb-client` uses, and chrono's
-    iana-time-zone, which links CoreFoundation for a local time zone
-    nothing in `super` asks for, is replaced by a stand-in
-    (port/patches/iana-time-zone, a `[patch]`) that reads the
-    `/etc/localtime` link.  ureq is built without gzip (every crate:
+  - TLS trusts Go 1.27's roots, read as the HTTP inputs read them
+    (`crates/superdb-runtime/src/http/tls.rs`): `SSL_CERT_FILE` and
+    `SSL_CERT_DIR` if either is set, else the system's bundle at Go's
+    paths, else (macOS and Windows) the system's store through the
+    platform's verifier, as Go.  The engine's HTTP client is ureq
+    (storage/s3_http.rs), as `superdb-client` uses, not object_store's
+    reqwest.  (chrono's iana-time-zone, which links CoreFoundation for a
+    local time zone nothing in `super` asks for, is replaced by a
+    stand-in, port/patches/iana-time-zone, a `[patch]`, that reads the
+    `/etc/localtime` link.)  ureq is built without gzip (every crate:
     features unify), so S3 objects stored with `Content-Encoding: gzip`
     read as stored, as Go's, and the client and service ask for no
-    compression.
+    compression.  (HTTP inputs ask for gzip and decode it themselves, as
+    Go's transport does: `crates/superdb-runtime/src/http.rs`.)
   - The proxy for a request is Go's (`http.ProxyFromEnvironment`):
     `HTTP_PROXY` for http and `HTTPS_PROXY` for https (uppercase, then
     lowercase), never for localhost or a loopback address, and not for
@@ -4977,7 +5234,10 @@ differences.
 - What: Go's Arrow reader builds each fixed-size list from the child
   array's first values, as many as the batch has lists, instead of from
   the list's own offset, so every row of a batch but the first reads
-  wrong.  (Go's Parquet reader gets this right.)
+  wrong.  (Go's Parquet reader gets this right.)  For example, Go
+  reads `[1,2]`, `[3,4]` and `[5,6]` of `arrow_fixed_size_list_2` from
+  an Arrow stream (its own or Rust's) as `[1,2,3]` three times: the
+  first values of the child, as many as there are lists.
 - Why: Rust reads each list's own values.
 - Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`FixedSizeList`);
   Go's `sio/arrowio/reader.go`.
@@ -4997,6 +5257,90 @@ differences.
   calls `NullableUnionTagsAndType` on the result, which panics.  Rust
   gives the field the flattened union type and reads its values.
 - Where: `crates/superdb-sio/src/arrowio/tovec.rs` (`field`).
+
+## Arrow writer: an option member of a nullable union (Go bug, fixed in Rust)
+
+- What: Go's `nullableUnion` skips option members, so a union of one
+  type, nulls and options (`int64|option(int64)`, `bool|option(string)|
+  missing`, as `fuse` makes from `{x:1}` and `{x?:2}`) is written as a
+  nullable field of the one type.  Go then writes each option value
+  with that type's builder: `some(2)` in an int64 column is 131200,
+  `none` is -128 or `true`, and an option of a string, float or record
+  panics the writer (`unexpected type for StringBuilder:
+  option(int64)`, an index out of range, a nil dereference), for Arrow
+  and Parquet alike.
+  - Rust writes an option of the one type (or of a type with the same
+    Arrow type, as `option([int64])` beside `set[int64]`) as its values:
+    `some(2)` is 2 and `none` is null.  The schema is Go's.
+  - A union with an option of another Arrow type (`bool|option(string)`)
+    is no nullable union in Rust: it's written as a dense union, as
+    other unions are (`x:bool|string` read back), so Parquet fails with
+    Go's error for unions (`parquetio: unsupported type: not
+    implemented: support for DENSE_UNION`) where Go panics or writes
+    garbage.
+  - In a dense union with an option member (`missing|option(int64)`,
+    from `fuse` of `{x?:2}`, `{x?:none::int64}` and `{}`), Go writes an
+    option's none as a zero in the option's child, which every reader
+    reads as 0 (`""` for strings).  An option of a union
+    (`missing|option(int64|string)`, from `{x?:1}`, `{x?:"s"}`,
+    `{x?:none::int64}` and `{}`) is a child that's itself a union, and
+    Go's none is a zero of its first member, read as 0 by Rust (Go's
+    reader panics on the file: see "a union child that's a union").
+    Rust writes either none as a value of the outer union's Null child,
+    read as null.  An option of a union outside a union
+    (`{b?:1::(int64|string)}`, `{b?:none::(int64|string)}`, alone or in
+    a list) is a union with a Null child added if it has none, and its
+    none is a value there, read as null (`int64|string|null`); Go writes
+    a zero of the union's first child (0, `""`, 1970-01-01), and Go's
+    reader panics on Rust's file ("a nullable or nested union").  So
+    does a nullable union whose one other member is a union (or an
+    option of it), as `fuse` makes of a named union field that's
+    sometimes absent (`type u=int64|string`, `{x:"a"::u}`, `{}`), or
+    `u|null`, `u|missing` or `u|option(u)`: its null, missing or none is
+    a value of an added Null child, where Go writes the first child's
+    zero (`{x:0}`, `false` or `0x`).  A union with an option member and no Null child
+    (none of null, missing or none among its members, as
+    `bool|option(string)` or `timestamp|option(timestamp|null)`) gets
+    one: its schema has a Null child Go's doesn't, so it reads back with
+    `null` among its types, and an option's none or `some(null)` is a
+    null there.  (Go writes zeros, and readers read a null in another
+    child as the zero beneath it: `some(null)` of a timestamp was
+    1970-01-01.)
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`nullable_union`,
+  `build_field`); Go's `sio/arrowio/writer.go` (`nullableUnion`,
+  `buildArrowValue`).  `crates/super/tests/arrow_fused.rs` counts these
+  cases and checks that Rust's files read the same in Go and Rust.
+
+## Arrow reader: a union child that's a union panics in Go (Go bug, fixed in Rust)
+
+- What: Go and Rust write an option of a union inside a union
+  (`missing|option(int64|string)`, from `fuse` of `{a?:1}`, `{a?:"s"}`
+  and `{}`) as a dense union with a child that's a dense union.  Go's
+  reader panics on it (`MustLookupTypeUnion` of a union in a union),
+  on its own files as on Rust's.  Rust reads the child's members as
+  members of the outer union (`a:1::(int64|string|null)`).
+- Where: `crates/superdb-sio/src/arrowio/types.rs` (`data_type`),
+  `tovec.rs` (`union`, `ChildSlots`); Go's `sio/arrowio/reader.go`
+  (`newUnionType`).
+
+## Arrow reader: two unions of one super type, children in different orders (Go bug)
+
+- What: Go's Arrow reader keeps the mapping from a dense union's
+  children to its super type's members in a map keyed by the super type
+  (`unionTagMappings`), so when two union fields map to the same super
+  type with their children in different orders, every field of that
+  type is read with the last mapping made.  Go's writer orders children
+  by the super type's members, so it never writes such a file; Rust's
+  writer does when a union has an option of another type: from
+  `{a:1,b:"s"}` and `{a:"t",b?:2}`, `fuse` gives `a:int64|string`
+  (children int64, utf8) and `b:string|option(int64)` (children utf8,
+  int64, both read as `int64|string`).  Go reads `a` as `"\u0002"` and
+  `58`; Rust reads `1` and `"t"`.  Rust's reader keeps each union's own
+  mapping.
+- Where: Go's `sio/arrowio/reader.go` (`newUnionType`,
+  `buildScodeUnion`); Rust's `crates/superdb-sio/src/arrowio/tovec.rs`
+  (`union`).  `crates/super/tests/arrow_fused.rs` recognizes it from
+  the file's schema (`permuted_unions`).
 
 ## Parquet reader: an empty fixed-size binary array panics in Go (Go bug, fixed in Rust)
 
@@ -5383,6 +5727,186 @@ differences.
   Go's `bsup/seekable.go`.  Tests: `filtered_super_frames_in_file_order`
   in `crates/superdb-vector/tests/loader.rs`, and
   `crates/super/tests/bsup_pruning.rs`.  Not yet fixed in Go.
+
+## Vector merge: a Dynamic of one vector (Go bug, fixed in Rust)
+
+Go's `vbuild.MergeSameTypesInDynamic` returns a Dynamic of one vector
+as it is, and `upcast`'s `deunionAndUpcast` hands the result to a
+builder of the target type.  When a set or array's elements are a
+union with one vector (as after reading a fused Arrow union with a set
+member), fuse panics in the union builder:
+
+    printf '{a:null::([int64]|int64|null)}\n{b?:false,a:set["é",error({m:1})]}\n' |
+      super -f arrows -c fuse - | super -i arrows -s -c fuse -
+
+Go: `panic: interface conversion: vector.Any is *vector.Dynamic, not
+*vector.Union`.  Rust's `merge_same_types_in_dynamic` returns the one
+vector, and the output matches fusing the same values read from SUP.
+
+## Arrow writer: a map key that can be null (Go panics or writes it)
+
+Arrow map keys can't be null.  For a key type that can hold one (null,
+an option, or a union with such a member), Go's writer panics or writes
+a file arrow-rs can't read:
+
+    echo '{a:map{1:1,null:2}}' | super -f arrows -        # Go: slice bounds out of range [3:1]
+    echo '{a:map{null:2}}' | super -f arrows -            # Go: map array keys array should have no nulls
+    echo '{a:map{2:1,null:2,"a":3}}' | super -f arrows -  # Go writes a union key with a Null child
+
+Go reads its file of the last back, but arrow-rs's reader rejects it
+(`unmasked nulls for non-nullable StructArray field key`; a map's key
+field can't be made nullable to read it), so Rust can't read Go's file.
+Rust's Arrow writer fails on all of them with `arrowio: unsupported
+type: map key <type> (an Arrow map key can't be null)`.  For Parquet
+both give Go's errors (`not implemented: support for DENSE_UNION`, or
+`nulltype arrow field must be nullable` for a key of type null).
+
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`build_field`,
+  `can_be_null`), `crates/superdb-sio/src/parquetio/writer.rs`
+  (`check_field`).
+
+## Arrow reader: union children of one type (Go bug, fixed in Rust)
+
+An Arrow union whose children all have one super type (or that has one
+child), as Go and Rust write for `num|int64` (with `type num=int64`) or
+`net|error(string)` (both Utf8), is read by Go as a union of one type,
+which prints as `([int64]|[int64])` or `"10.0.0.0/8"::(string)`.
+super can't read that back (`duplicate type in union`), and fuse of it
+fails (`cannot upcast to {b:string}`):
+
+    echo '{b:10.0.0.0/8::(net|error(string))}' | super -f arrows - |
+      super -s -i arrows -c fuse -
+
+Rust reads such a union as its one type (`{d:[1]}`, `{b:"10.0.0.0/8"}`),
+merging duplicate members.
+
+- Where: `crates/superdb-sio/src/arrowio/types.rs` (`data_type`) and
+  `tovec.rs` (the `Union` case of `build`); Go's
+  `sio/arrowio/reader.go`.
+
+## demand: a drop that empties a projected record (Go bug, not fixed)
+
+- What: `{x:{b:2,y:{a:1}}}` with `drop x.y.a | values x.y` gives "no
+  such field x" where through `values this` it gives "no such field y":
+  the projection loads only `x.y`, so the drop empties `x` (and drops
+  it), where the whole `x` keeps `b`.  Go gives the same.
+- Why not fixed: the drop's demand would need the fields beside each
+  dropped path (all of `x`) to know whether its record empties, which
+  costs every `drop` over wide records for the error's wording.
+
+## HTTP inputs: the reason phrase of an error status
+
+- What: Go's error for an HTTP input whose response has an error status
+  has the reason phrase the server sent (`404 File not found` from
+  Python's `http.server`); Rust's has the standard one for the code
+  (`404 Not Found`), or the code alone for a code without one.
+- Why: ureq doesn't keep the reason phrase.  The status code is the
+  same.
+- Where: `crates/superdb-runtime/src/http.rs` (`response`); Go's
+  `resp.Status` in `pkg/storage/http.go` and `runtime/exec/environment.go`
+  (`OpenHTTP`).  Repro: `python3 -m http.server` and
+  `super http://127.0.0.1:8000/nosuch`.
+
+## HTTP inputs: the request's User-Agent and connection errors
+
+- What: Rust's requests for HTTP inputs and `from` with HTTP options
+  send ureq's `User-Agent` (`ureq/3.x`) where Go sends
+  `Go-http-client/1.1`.  A request that gets no response fails with the
+  cause in ureq's words, or Go's errno text for a system error:
+  `Get "http://127.0.0.1:1/x": connection refused` where Go says
+  `Get "http://127.0.0.1:1/x": dial tcp 127.0.0.1:1: connect: connection refused`
+  (as in "client: the text of a connection error").
+- Why: the HTTP client.  Every other header Go sends is matched (no
+  `Accept`, `Accept-Encoding: gzip`, `Content-Length: 0` on a POST, PUT
+  or PATCH without a body, basic auth from a URL's user information,
+  `Referer` after a redirect), and redirects follow Go's rules (method,
+  body, sensitive and body headers, 10 requests at most); see the module
+  comment.  `crates/super/tests/robot_http.rs` checks them against Go.
+- Where: `crates/superdb-runtime/src/http.rs`.
+
+## HTTP options: header names in any case
+
+- What: Go sends the headers of `from ... (headers {...})` with their
+  field names as given, so a name that isn't in Go's canonical form
+  (`authorization`, `host`, `content-length`) escapes Go's checks of the
+  canonical one: Go sends `authorization` beside the basic auth of a
+  URL's user information, and sends `host` and `content-length` fields
+  as headers (a second Host header, a wrong length).  Rust compares
+  names without regard to case, so `host`, `content-length`,
+  `transfer-encoding` and `trailer` are dropped as Go drops `Host` and
+  the rest, and an `authorization` field stops basic auth.
+- Why: Go's behavior sends malformed requests; Rust's is what the
+  canonical names do in Go.  On the wire, Rust's header names are
+  lowercase (`x-a: 1` where Go sends `X-A: 1`), as the http crate keeps
+  them; HTTP header names are case-insensitive.
+- Where: `crates/superdb-runtime/src/http.rs` (`is_excluded`,
+  `header_value`); Go's `http.Header.Write` and `reqWriteExcludeHeader`.
+
+## HTTP inputs: proxies
+
+- What: the proxy is chosen as Go chooses it (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `NO_PROXY`, never for loopback hosts; see
+  `http/proxy.rs`), but Rust reaches an http URL through an HTTP proxy
+  with a CONNECT tunnel, where Go sends the request to the proxy in
+  absolute form (`GET http://host/path HTTP/1.1`).  The errors of a proxy
+  that can't be reached read as ureq's (`connection refused` where Go
+  says `proxyconnect tcp: dial tcp ...`).
+- Why: ureq 3.6 always tunnels: its `ConnectProxyConnector` sends
+  CONNECT for every proxied request, and although ureq-proto can write a
+  request in absolute form, ureq never asks it to, so no connector or
+  configuration of ureq's can send Go's request.  ureq is the client the
+  repo uses (P4-PLAN.md decision 2).  A proxy that tunnels sees the same
+  request; one that refuses CONNECT to port 80 fails it.
+- Where: `crates/superdb-runtime/src/http.rs` (`Client::agent`) and
+  `crates/superdb-runtime/src/http/proxy.rs`.  `proxies_match_go` in
+  `crates/super/tests/robot_http.rs` checks the choice against Go.
+
+## HTTP inputs: query bytes a request target can't hold
+
+- What: Go sends the bytes of a URL's query as they are, even those not
+  allowed in a URL (a space, `"`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `|`,
+  `}`): `from 'http://h/x?q=a b'` sends `GET /x?q=a b HTTP/1.1`.  Rust
+  percent-encodes exactly the bytes the http crate rejects in a request
+  target (`GET /x?q=a%20b HTTP/1.1`) and sends the rest as Go does (the
+  path escaped as Go escapes it, non-ASCII query bytes raw).
+- Why: ureq takes requests as the http crate's `Request`, whose URI
+  can't hold those bytes, so they can't be sent raw.  A server that
+  decodes the query reads the same values; Go's raw space makes a
+  malformed request line that many servers reject.
+- Where: `crates/superdb-runtime/src/http.rs` (`encode_rejected`).
+  `request_bytes_match_go` in `crates/super/tests/robot_http.rs` checks
+  the bytes against Go's.
+
+## HTTP inputs: hosts Go dials and Rust doesn't
+
+- What: a host with non-ASCII characters (`http://exämple.com/`) fails
+  in Rust with `invalid authority`, where Go dials its punycode form
+  (`xn--exmple-cua.com`).  An IPv6 literal with a zone
+  (`http://[fe80::1%25eth0]:80/`) fails in Rust with a lookup error,
+  where Go dials the address on that interface.
+- Why: the http crate's URI takes neither.  Matching the first needs
+  IDNA mapping (the idna crate, with ICU normalization tables, isn't in
+  the build); the second needs a resolver and connector of our own for a
+  rare form.
+- Where: `crates/superdb-runtime/src/http.rs` (`send`).
+
+## HTTPS: a server certificate that is itself a root
+
+- What: Go accepts a server whose certificate is itself one of the
+  trusted roots.  Rust accepts one only if it's self-signed and not a CA
+  (no `CA:TRUE` basic constraint): a self-signed `CA:TRUE` server
+  certificate in `SSL_CERT_FILE` fails with `CaUsedAsEndEntity`, and a
+  server certificate in the roots without the CA that signed it fails
+  with `UnknownIssuer`.  (A CA in the roots and a server certificate it
+  signed is trusted by both.)  The roots are otherwise Go's:
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` as Go reads them on any system, else
+  the system's bundle at Go's paths on Linux and the BSDs, else the
+  platform's verifier on macOS and Windows (as Go verifies there).
+- Why: rustls's verifier (webpki) builds a path from the certificate's
+  issuer to a root, has no exact-match rule, and rejects a CA as a
+  server's certificate; ureq takes no verifier of our own.
+- Where: `crates/superdb-runtime/src/http/tls.rs`.  `tls_roots_match_go`
+  in `crates/super/tests/robot_http.rs` checks the roots against Go.
 
 ## vam: field access and `under` fail on dict-encoded type values (Go bug, fixed in Rust)
 

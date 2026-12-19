@@ -18,6 +18,13 @@ name = "gentoken"
 path = "src/bin/gentoken.rs"
 test = false
 
+# Go's cmd/mockzui, which starts the service as Zui does, for
+# service/ztests/orphaned-by-zui.yaml.
+[[bin]]
+name = "mockzui"
+path = "src/bin/mockzui.rs"
+test = false
+
 [features]
 # For measurement only (see src/alloc.rs and `cargo xtask bench`).
 heap-stats = []
@@ -47,6 +54,13 @@ yaml-rust2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+# Reading the schemas of Arrow files in tests/arrow_fused.rs.
+arrow-ipc = { version = "60.2.0", default-features = false, features = ["lz4", "zstd"] }
+arrow-schema = "60.2.0"
+# Gzipped responses of the HTTP test server (tests/robot_http.rs).
+flate2 = "1"
+# The HTTPS test server of tests/robot_http.rs.
+rustls = "0.23"
 libc = "0.2"
 superdb-testutil = { path = "../superdb-testutil" }
 tempfile = "3"

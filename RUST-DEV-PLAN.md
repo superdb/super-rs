@@ -16,8 +16,9 @@ The port's best bug finder has been running Go and Rust on the same
 input and comparing the results.  Keep that working after cutover.
 
 * **Pin super-go.**  At cutover, tag the last Go release and keep a
-  built binary of it at a fixed commit.  The `SUPER=` and `SUPER_SRC=`
-  comparison tests, the interop tests, and the fuzzers keep using it.
+  built binary of it at a fixed commit.  The `SUPER=` comparison
+  tests (which read the ztests and book in this repo, not Go's tree),
+  the interop tests, and the fuzzers keep using it.
   Without SUPER set, these tests pass without checking anything, so CI
   must always set it.
 * **Triage DIVERGENCES.md (now).**  It has about 240 entries.  Once
@@ -176,6 +177,9 @@ port:
   `LoadBody`.
 * **rustfs in CI,** so the S3 tests run there (an 85 MB download, so
   it needs a cache).
+* **Revisit macOS TLS trust.**  The platform verifier links
+  CoreFoundation and Security, about 1.6 ms of startup on every run;
+  consider loading them only on first HTTPS use.
 
 ## 7. Decisions needed
 
