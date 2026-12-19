@@ -91,7 +91,9 @@ performance projects start:
     saves the memory within 3% of speed everywhere.  Turning off
     transparent huge pages (`--features alloc-no-thp`) saves 2-4× on
     most queries but costs up to 40% on short queries that build big
-    hash tables.  Needs a decision.
+    hash tables.  Decided: mimalloc with its default settings, no THP
+    or purge tuning, as no setting met the 3% budget everywhere.  The
+    measurement features and the bench stay.
   - Live heap above Go's: e100k BSUP to JSON (the BSUP reader's 256 MiB
     read-ahead) and JSON to BSUP (the BSUP writer); a sort's peak
     doesn't follow `-sortmem`.  See port/notes/memory.md.

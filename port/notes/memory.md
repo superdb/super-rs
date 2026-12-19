@@ -41,11 +41,13 @@ Rust at origin/main 8ace47b.
     but cost speed (duck-pass 0.13 s on 4 threads, 0.31 s on 1).
     `mi_collect` on a decode thread when it waits saves 10-20%; forced
     (purging), half, at up to 10× the system time.
-- **So nothing is changed by default.**  `super` runs mimalloc as it
-  did; no-THP is a feature away (`--features alloc-no-thp`, or make it
-  a default feature) if the trade is wanted.  That decision is
-  Steve's: 2-4× less memory on most small and medium queries, against
-  up to 40% on short queries that build big hash tables.
+- **Decision (Steve, December 2026): mimalloc with its default
+  settings, no THP or purge tuning,** because no setting met the 3%
+  speed budget everywhere.  Turning off transparent huge pages would
+  give 2-4× less memory on most small and medium queries, but cost up
+  to 40% on short queries that build big hash tables.  The measurement
+  features (`heap-stats`, `alloc-no-thp`, `alloc-jemalloc`,
+  `alloc-system`) and `cargo xtask bench` stay, to revisit it.
 
 ## Running it
 
