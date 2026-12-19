@@ -94,12 +94,18 @@ const CASES: &[&str] = &[
 ];
 
 /// Queries on which Rust differs from Go because of a Go bug that
-/// port/DIVERGENCES.md lists, by its section title.  Rust must succeed
-/// where Go fails.
-const GO_BUGS: &[(&str, &str)] = &[(
-    "type T = (values upcast(<int64>, <any>)) values <T>",
-    "semantic: a type query yielding a type value of type any fails (Go bug)",
-)];
+/// port/DIVERGENCES.md lists, by its section title.  Rust must differ
+/// from Go, without panicking.
+const GO_BUGS: &[(&str, &str)] = &[
+    (
+        "type T = (values {x:1} | values a) values <T>",
+        "semantic: compile-time evaluation reports the runtime's error where Go's panics (Go bug)",
+    ),
+    (
+        "type T = (values upcast(<int64>, <any>)) values <T>",
+        "semantic: a type query yielding a type value of type any fails (Go bug)",
+    ),
+];
 
 /// The errors of runtime operators that other work is porting (a robot
 /// scan is what `from` makes of an f-string that isn't a string), which
@@ -152,7 +158,7 @@ fn const_eval_matches_go() {
             let r = run(rust, dir.path(), home.path(), mode, q);
             let (gs, rs) = (summary(&g), summary(&r));
             if let Some((_, why)) = GO_BUGS.iter().find(|(b, _)| b == q) {
-                if gs.0 == rs.0 || rs.0 != Some(0) {
+                if gs == rs || rs.2.contains("panicked") {
                     mismatches.push(format!(
                         "{args:?} {q:?}: pinned as {why:?}, but\n  go:   {gs:?}\n  rust: {rs:?}"
                     ));

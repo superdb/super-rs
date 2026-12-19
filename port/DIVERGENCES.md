@@ -1023,6 +1023,22 @@ differences.
   `crates/superdb-compiler/src/semantic/op.rs`;
   `crates/super/tests/const_eval.rs`.
 
+## semantic: compile-time evaluation reports the runtime's error where Go's panics (Go bug)
+
+- What: Go's compile-time evaluation recovers from a runtime panic and
+  yields `error("evalAtCompileTime")`.  Its runtime panics evaluating a
+  subquery that refers to a field the checker found missing, so a type
+  query such as `type T = (values {x:1} | values a) values <T>` reports
+  `type query for "T": error("evalAtCompileTime")`, next to the checker's
+  "no such field" error.  The Rust runtime doesn't panic, and reports the
+  value it evaluates: `error("no such field a")` (and
+  `{a:error("no such field a")}` for `cut a`, `error("cannot access
+  field 'a' of int64")` on an int64).  The checker's errors are the same.
+- Why: a panic is a bug; the value says what went wrong.
+- Where: `eval_at_compile_time` in
+  `crates/superdb-runtime/src/rungen/mod.rs` (which doesn't catch
+  panics); `crates/super/tests/const_eval.rs`.
+
 ## semantic: compile-time evaluation that needs an unported runtime path is an error
 
 - What: Go evaluates constant expressions (`const`, type query
