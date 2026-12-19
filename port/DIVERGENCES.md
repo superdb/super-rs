@@ -365,6 +365,16 @@ differences.
   and `formatMap`, where `formatUnion` resets it because a known union
   type doesn't give a member's type.  Rust resets it there too and
   writes `{shapes:[1.5::Shape_Circle]::[Shape]}::Thing`.
+  The same flag also drops a union member record's none optional
+  fields, which a known record type would fill back in but a union
+  member's can't: `values cast([{a:1,b?:none::string},1],"y")` (y is
+  `[int64|{a:int64,b?:string}]`) is `[{a:1},1]::y` in Go, which neither
+  reader takes ("{a:int64}" is not in union type ...), and
+  `[{a:1,b?:none::string},1]::y` in Rust.  Go keeps the field at the
+  top level, nested without a named type, and when the named type
+  implies the record's type (`{x:{a:1}}::v`), as Rust does.
+  (`union_member_records_keep_none_optional_fields` in
+  `crates/superdb/src/sup/mod.rs`.)
 - Where: `crates/superdb/src/sup/formatter.rs` (`ElemHelper::known`);
   Go's `sup/formatter.go`.  The SUP harness
   (`crates/xtask/tests/sup.rs`) lists the case as a known difference.
