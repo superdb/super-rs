@@ -13,7 +13,7 @@ recover later.
 ## 1. Go stays the oracle
 
 The port's best bug finder has been running Go and Rust on the same
-input and comparing the results.  Keep that working after the rename.
+input and comparing the results.  Keep that working after cutover.
 
 * **Pin super-go.**  At cutover, tag the last Go release and keep a
   built binary of it at a fixed commit.  The `SUPER=` and `SUPER_SRC=`
@@ -27,8 +27,7 @@ input and comparing the results.  Keep that working after the rename.
   - *Go bug, fixed in Rust.*  Rust is right; Go is never the answer
     here.
   - *Deliberate difference.*  A design choice (for example, Arrow IPC
-    metadata layout, TLS not trusting keychain roots on macOS, lagged
-    journal deletes).  Steve and Noah confirm each.
+    metadata layout, lagged journal deletes).  Steve and Noah confirm each.
   - *Shared bug, not yet fixed.*  Go and Rust are both wrong (for
     example, the fork-join hangs).  These go on the backlog (section 6).
   Then reorganize the file by area, with the status in each heading,
@@ -84,9 +83,19 @@ performance projects start:
   beyond a threshold (for example, 10% slower, or 20% more memory).
 * **Known performance work to seed the backlog:**
   - Allocator: mimalloc keeps memory freed by decode threads, so
-    Parquet on DuckDB-style files peaks at about 2× Go's RSS.  A
-    process-wide purge setting fixes memory but costs speed elsewhere.
-    Needs a decision.
+    Parquet on DuckDB-style files peaks at about 2× Go's RSS (about
+    20 MB per decode thread, not growing with the data).  Measured in
+    port/notes/memory.md with `make bench` (`cargo xtask bench`), which
+    is the start of the fixed benchmark set above: no allocator setting
+    saves the memory within 3% of speed everywhere.  Turning off
+    transparent huge pages (`--features alloc-no-thp`) saves 2-4× on
+    most queries but costs up to 40% on short queries that build big
+    hash tables.  Decided: mimalloc with its default settings, no THP
+    or purge tuning, as no setting met the 3% budget everywhere.  The
+    measurement features and the bench stay.
+  - Live heap above Go's: e100k BSUP to JSON (the BSUP reader's 256 MiB
+    read-ahead) and JSON to BSUP (the BSUP writer); a sort's peak
+    doesn't follow `-sortmem`.  See port/notes/memory.md.
   - Per-vector runtime cost: `pass` with `-inputcap 1` is about 4×
     slower than with large batches, from SUP input as well as JSON.
   - var.json to BSUP: 1.3× Go's wall time with a third of its CPU.
@@ -167,6 +176,9 @@ port:
   `LoadBody`.
 * **rustfs in CI,** so the S3 tests run there (an 85 MB download, so
   it needs a cache).
+* **Revisit macOS TLS trust.**  The platform verifier links
+  CoreFoundation and Security, about 1.6 ms of startup on every run;
+  consider loading them only on first HTTPS use.
 
 ## 7. Decisions needed
 
