@@ -2406,25 +2406,58 @@ differences.
 - Why: performance; the output is the same.
 - Where: `Top::consume` in `crates/superdb-runtime/src/op/top.rs`.
 
-## sort: done passes upstream, and runs spill without BSUP
+## sort: done passes upstream, vectors held as they come, runs without names
 
 - What: Go's sort runs on a goroutine and, told done, reads the rest of
   its input and discards it; Rust's runs on the puller's thread and
   passes done to its parent, which stops it sooner with the same
-  output.  Go writes the runs it spills to disk as BSUP; Rust writes each
-  value's body with the index of its type in a table held in memory
-  (the files are private to the process), which needs no type encoding
-  and so holds values of any depth.  A sort spills when the memory it
-  holds reaches `MEM_MAX_BYTES` (Go's `MemMaxBytes`, 128 MiB; Go's
-  `super` sets it from `-sortmem`).  Go counts only the bodies of the
-  values; Rust also counts its copies of the sort keys and its index of
-  rows, which for short string keys can take more memory than the
-  values, so it spills sooner than Go.
-  Like Go's, a merge keeps a file open per run.
-- Why: simpler, with no thread per sort, and memory bounded by the
-  limit.
+  output.  Go copies each value into memory; Rust holds the vectors it
+  receives, sorts a permutation of their rows (comparing a 64-bit
+  prefix of the first key held with each row, when the keys allow,
+  before the keys themselves), and returns picks of them a chunk at a
+  time (at most 8192 values and about `MEM_MAX_BYTES`/8 bytes, between
+  4 and 16 MiB) where Go returns them all at once.  Go writes the runs
+  it spills as BSUP row frames in a temporary directory that its
+  `Cleanup` removes, so a killed `super` leaves it behind; Rust's runs
+  are temporary files whose names it removes as it creates them, so the
+  system frees them however the process ends.  Rust writes a run as
+  BSUP column frames, each a chunk the merge reads back as a vector, or
+  as row frames if its values have more columns (the leaves of their
+  types) than a frame has values, which column frames encode slowly
+  (e.g., wide records of many types), or if the values can't be columns
+  (nested nearly `MAX_DEPTH` deep, their vectors nest deeper than a
+  column frame may), and merges picks of the chunks.  A sort spills
+  when the memory it holds reaches `MEM_MAX_BYTES` (Go's
+  `MemMaxBytes`, which `super` sets from `-sortmem`).  Go counts only
+  the bodies of the values; Rust counts the memory of the vectors it
+  holds (`Any::heap_size`), its sort keys and its index of rows, which
+  for short string keys can take more memory than the values, so it may
+  spill sooner than Go.  Like Go's, a merge keeps a file open per run.
+- Why: no per-value copying, with no thread per sort, and memory
+  bounded by the limit, including the memory of the operators after the
+  sort, which take its values a chunk at a time.  Frames of a few values
+  cost much more per value for values of many columns, hence chunks of
+  megabytes.
 - Where: `crates/superdb-runtime/src/op/sort.rs`, `op/spill.rs`,
-  `SortKeys::mem_size` in `expr/sortcmp.rs`.
+  `SortKeys::mem_size` and `Prefixer` in `expr/sortcmp.rs`.  Tests:
+  `crates/super/tests/sort_vectors.rs`.
+
+## sort: spilled sorts order values of different types differently (Go bug)
+
+- What: Go's `MergeSort` reads its runs back into a new type context
+  (`super.NewContext()` in `runtime/sam/op/spill/merge.go`), and
+  `super.CompareTypes` orders some types of different kinds by their
+  IDs, so a sort that spills can order keys of different types (e.g., a
+  record, a map and an int) differently from the same sort in memory.
+  With `-sortmem 1B`, `sort a desc` puts `{seq:95,a:0::uint8,...}`
+  after values that it precedes in memory.  Rust's runs are read back
+  into the query's context, so a spilled sort gives the order of a sort
+  in memory.
+- Why: Go bug; the order of a sort shouldn't depend on its memory.
+- Where: `crates/superdb-runtime/src/op/spill.rs`; the
+  `fuzz_sort_top_uniq_spilled` test in
+  `crates/superdb-runtime/tests/sort.rs` checks spilled sorts against
+  Go's sorts in memory.
 
 ## optimizer: `sort | tail` becomes a `top` that returns other values (Go bug)
 
@@ -3263,14 +3296,14 @@ differences.
   samply).  Accepting the flags keeps scripts that pass them working.
 - Where: `crates/super/src/cli/mod.rs` (`Flags`).
 
-## super: -aggmem and -sortmem are checked but not enforced
+## super: -aggmem is checked but not enforced
 
-- What: `-aggmem` and `-sortmem` parse and validate as in Go ("aggmem
-  value must be greater than zero"), but the Rust runtime ignores the
-  limits: aggregate and sort hold their state in memory with no limit
-  and never spill.
-- Why: the Rust runtime doesn't spill to disk yet.  When it does, the
-  limits should be passed to it.
+- What: `-aggmem` parses and validates as in Go ("aggmem value must be
+  greater than zero"), but the Rust runtime ignores the limit:
+  aggregates hold their state in memory with no limit and never spill.
+  `-sortmem` sets the sort's limit, as in Go.
+- Why: the Rust aggregate doesn't spill to disk yet.  When it does, the
+  limit should be passed to it.
 - Where: `crates/super/src/cli/runtimeflags.rs`.
 
 ## super: queries run with parallelism 1
@@ -4596,8 +4629,10 @@ differences.
 - Why: the HTTP client's error text and the system resolver; the
   request and the cause are the same.
 - Where: `crates/superdb-client/src/client.rs` (`request_error`,
-  `dial_error`, `is_domain_name`, `dial_addr`, `redacted`); tests
-  `dial_errors` and `redacts_passwords` there.
+  `dial_error`, `dial_addr`, `redacted`; tests `dial_errors` and
+  `redacts_passwords`) and `crates/superdb-runtime/src/dial.rs`
+  (`dial_error`, `is_domain_name`, `is_inet_aton`), which HTTP inputs
+  share.
 
 ## super db manage: YAML errors
 
@@ -4797,6 +4832,63 @@ differences.
 - Where: `crates/superdb-db/src/storage/s3.rs` (`put_if_not_exists`);
   test `s3_tests::concurrent_commits_to_one_branch_all_land` (fails with
   a plain put); Go's `pkg/storage/s3.go`, `db/journal/queue.go`.
+
+## S3 reads: a request per read (Go bug, fixed in Rust)
+
+- What: Go's `s3io.Reader.ReadAt` makes a ranged GET for every call,
+  and the BSUP seekable reader reads an object in many small pieces
+  (each frame header, typedef section, locator and vector), so a full
+  read of a BSUP object on S3 is tens of thousands of GETs of a few
+  bytes to a few KB each.  With rustfs on 127.0.0.1 and the 91 MB
+  `e100k.bsup` (100,000 values) in a bucket:
+
+      super -s -c 'values this | count()' s3://bucket/e100k.bsup
+
+  takes 411 s in Go (1.0 s from the local file); its first 6.7 MB took
+  about 9,800 GETs.  Rust's takes 0.77 s (0.66 s locally, both the best
+  of three on a loaded machine) with 36 GETs and 91,038,840 bytes, each
+  byte fetched once; the same file four times over (364 MB) takes 2.1 s
+  (1.7 s locally) with 91 GETs.  Reads that need little fetch little:
+  a zone-map range query on the 364 MB file fetches 12.9 MB in 1,271
+  GETs (Go: 3.4 MB in 2,486 GETs, 1.18 s; Rust 1.14 s), and one column
+  of a 388 MB Parquet file of 2,400 row groups 54 MB in 2,346 GETs, a
+  GET a column chunk (Go: 34.8 MB in 2,347 GETs, 4.6 s; Rust 1.2 s).
+  Where Rust uses more than Go: bytes fetched by sparse reads (8 KiB
+  blocks round up reads of a few bytes to a few KB; the numbers above,
+  and a projection of one field of a 24-object table, 513 MB in 43,872
+  GETs, 6-21 s, against Go's 88 MB in 85,132 GETs, 28 s) and memory
+  (that projection peaks at 664 MB, Go's at 477 MB: blocks cached,
+  128 MiB shared by the open objects, but at least 2 MiB each, so more
+  than 64 open objects cache 2 MiB times their number).  Matching Go's bytes
+  would mean a GET per read, the bug above; Rust's time and request
+  count are below Go's in every case measured.
+- Why: Rust's S3 reader (`S3Reader`) reads through a cache of 8 KiB
+  blocks filled by ranged GETs.  A read that misses fetches the blocks it
+  needs, and reads ahead only if at least 64 KiB just before it is
+  cached (as the kernel's page cache tells sequential reads), in windows
+  that double up to 16 MiB as readers reach a marked block in each; a
+  read that skips ahead (a footer, a column chunk, the vectors a filter
+  or projection picks) fetches only its own blocks.  The cache is shared
+  by the open objects: each gets 128 MiB divided by the number open,
+  but at least 2 MiB and at most 64 MiB, so past 64 open objects the
+  total grows by 2 MiB an object.  A block a
+  reader waits for isn't dropped before it takes it, and read-ahead no
+  reader came for ages out.  S3 inputs, lake scans and Parquet's row
+  groups read it at offsets from their threads at once
+  (`Reader::shared`), without a lock, and the Parquet reader reads a row
+  group's column chunks whole before decoding it.  Before this fix the
+  Rust reader streamed from the read position with an open-ended GET that
+  every seek abandoned (8,136 GETs and 9.5 GB in 180 s for the 91 MB
+  file, unfinished), and a first version of the cache (256 KiB blocks
+  that filled any gap within 16 MiB) livelocked on objects over 64 MiB
+  and fetched whole files for projections.
+- Where: `crates/superdb-db/src/storage/s3.rs` (`Blocks`),
+  `crates/superdb-sio/src/parquetio/reader.rs` (`Prefetched`); tests
+  `s3_tests::sequential_reads_make_few_requests`,
+  `s3_tests::large_objects_read_by_many_cursors_and_sparsely`,
+  `s3_tests::reads_that_skip_fetch_only_their_blocks` and
+  `super/tests/s3.rs::reads_fetch_what_they_need`; Go's
+  `pkg/s3io/reader.go`.
 
 ## storage: the S3 engine
 
@@ -5808,7 +5900,14 @@ merging duplicate members.
   cause in ureq's words, or Go's errno text for a system error:
   `Get "http://127.0.0.1:1/x": connection refused` where Go says
   `Get "http://127.0.0.1:1/x": dial tcp 127.0.0.1:1: connect: connection refused`
-  (as in "client: the text of a connection error").
+  (as in "client: the address in a connection error").  As in Go, a port
+  over 65535 or a host that is neither an IP address nor a domain name
+  (`http://0:1/x`, `http://127.1:1/x`) fails with Go's `dial tcp:
+  address 65536: invalid port` or `dial tcp: lookup 0: no such host`
+  and isn't dialed (`crates/superdb-runtime/src/dial.rs`, test
+  `refuses_hosts_go_refuses` in http.rs); a hexadecimal host
+  (`0x7f.1`) is refused too, where Go asks DNS, as for the service
+  client ("client: the address in a connection error").
 - Why: the HTTP client.  Every other header Go sends is matched (no
   `Accept`, `Accept-Encoding: gzip`, `Content-Length: 0` on a POST, PUT
   or PATCH without a body, basic auth from a URL's user information,
@@ -5900,3 +5999,20 @@ merging duplicate members.
   server's certificate; ureq takes no verifier of our own.
 - Where: `crates/superdb-runtime/src/http/tls.rs`.  `tls_roots_match_go`
   in `crates/super/tests/robot_http.rs` checks the roots against Go.
+
+## vam: field access and `under` fail on dict-encoded type values (Go bug, fixed in Rust)
+
+- What: a BSUP file dict-encodes a column of few distinct values,
+  type values included.  Go's `DotExpr` and `under` have no case for a
+  `vector.Dict`, so on such a column `values k` gives
+  `error("cannot access field 'k' of type")` where the same data as SUP
+  gives `error({message:"no such field 'k'",on:<int64>})`, and
+  `under(<[string]>)` gives `<[string]>` where SUP gives `<string>`.
+  E.g., `printf '{k:1}\n<{a:int64}>\n<int64>\n<int64>\n'` written as BSUP.
+- Why: an encoding must not change a query's results.  Rust evaluates
+  both on the dict's distinct values and picks the results.
+- Where: `crates/superdb-runtime/src/expr/dot.rs` (`DotExpr::eval1`),
+  `expr/function/types.rs` (`Under::call1`); Go's
+  `runtime/expr/dot.go` and `runtime/expr/function/under.go`.  Tests:
+  `dict_encoded_type_values` in `crates/super/tests/sort_vectors.rs`.
+  Not yet fixed in Go.
