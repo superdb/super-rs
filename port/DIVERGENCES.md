@@ -4527,6 +4527,14 @@ differences.
   GETs (Go: 3.4 MB in 2,486 GETs, 1.18 s; Rust 1.14 s), and one column
   of a 388 MB Parquet file of 2,400 row groups 54 MB in 2,346 GETs, a
   GET a column chunk (Go: 34.8 MB in 2,347 GETs, 4.6 s; Rust 1.2 s).
+  Where Rust uses more than Go: bytes fetched by sparse reads (8 KiB
+  blocks round up reads of a few bytes to a few KB; the numbers above,
+  and a projection of one field of a 24-object table, 513 MB in 43,872
+  GETs, 6-21 s, against Go's 88 MB in 85,132 GETs, 28 s) and memory
+  (that projection peaks at 664 MB, Go's at 477 MB: up to 128 MiB of
+  blocks cached, shared by the open objects).  Matching Go's bytes
+  would mean a GET per read, the bug above; Rust's time and request
+  count are below Go's in every case measured.
 - Why: Rust's S3 reader (`S3Reader`) reads through a cache of 8 KiB
   blocks filled by ranged GETs.  A read that misses fetches the blocks it
   needs, and reads ahead only if at least 64 KiB just before it is
