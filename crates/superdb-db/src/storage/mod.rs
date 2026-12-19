@@ -43,6 +43,8 @@ mod router;
 mod s3;
 mod s3_http;
 mod s3_proxy;
+#[cfg(test)]
+pub(crate) use s3::PANIC_IN_FETCH;
 mod stdio;
 
 use std::fmt;

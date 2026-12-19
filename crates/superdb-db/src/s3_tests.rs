@@ -27,7 +27,7 @@ fn server() -> Option<(Rustfs, Arc<S3Engine>)> {
     fs.create_bucket(BUCKET);
     let engine = S3Engine::with_config(S3Config {
         endpoint: Some(fs.endpoint()),
-        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
+        access_key: Some((rustfs::ACCESS_KEY.into(), fs.secret_key().into())),
         region: Some(rustfs::REGION.into()),
         retry: None,
     });
@@ -368,7 +368,9 @@ fn cutting_proxy(upstream: u16, limit: usize) -> u16 {
 }
 
 /// A TCP proxy to `upstream` that passes the first `limit(n)` bytes of the
-/// response on connection `n` (counted from 0), then closes it.
+/// response on connection `n` (counted from 0), then closes it.  It closes
+/// a connection only once the server has answered, so the request it cut
+/// was handled, even at a limit of 0.
 fn proxy(upstream: u16, limit: impl Fn(usize) -> usize + Send + 'static) -> u16 {
     use std::net::{Shutdown, TcpListener, TcpStream};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -387,7 +389,7 @@ fn proxy(upstream: u16, limit: impl Fn(usize) -> usize + Send + 'static) -> u16 
                     let _ = s.shutdown(Shutdown::Write);
                 });
                 let (mut sent, mut buf) = (0, vec![0; 16 << 10]);
-                while sent < limit {
+                loop {
                     let n = match server.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => n.min(limit - sent),
@@ -396,6 +398,9 @@ fn proxy(upstream: u16, limit: impl Fn(usize) -> usize + Send + 'static) -> u16 
                         break;
                     }
                     sent += n;
+                    if sent >= limit {
+                        break;
+                    }
                 }
                 let _ = client.shutdown(Shutdown::Both);
                 let _ = server.shutdown(Shutdown::Both);
@@ -405,23 +410,36 @@ fn proxy(upstream: u16, limit: impl Fn(usize) -> usize + Send + 'static) -> u16 
     port
 }
 
-/// A conditional put whose connection closes before the response (the
-/// request reached the server) is retried by object_store, whose retry
-/// finds the object and reads it back: the put succeeds.  (A lost
-/// connection before the response's head is a failed request, which
-/// object_store retries; see storage/s3_http.rs.)
+/// A conditional put whose response is lost (the server wrote the object,
+/// and the connection closed before the response reached the client) is
+/// retried by object_store (a lost connection before the response's head
+/// is a failed request; see storage/s3_http.rs), and the retry finds the
+/// object the first try wrote: the engine reports "exists", as its
+/// contract says, and [`crate::storage::put_once`] reads the object back
+/// and takes it as its own write.
+///
+/// (This test failed now and then when its proxy closed the connection as
+/// soon as it opened: whether the first try reached the server was up to
+/// the threads, and the test expected the put to succeed.  The proxy now
+/// waits for the server's answer before it cuts.)
 #[test]
 fn lost_response_retried() {
     let Some((fs, _)) = server() else { return };
-    let port = proxy(fs.port(), |i| if i == 0 { 0 } else { usize::MAX });
-    let lossy = S3Engine::with_config(S3Config {
-        endpoint: Some(format!("http://127.0.0.1:{port}")),
-        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
-        region: Some(rustfs::REGION.into()),
-        retry: None,
-    });
-    lossy.put_if_not_exists(&u("once"), b"data").unwrap();
-    assert_eq!(get(&lossy, &u("once")).unwrap(), b"data");
+    let lossy = || {
+        let port = proxy(fs.port(), |i| if i == 0 { 0 } else { usize::MAX });
+        S3Engine::with_config(S3Config {
+            endpoint: Some(format!("http://127.0.0.1:{port}")),
+            access_key: Some((rustfs::ACCESS_KEY.into(), fs.secret_key().into())),
+            region: Some(rustfs::REGION.into()),
+            retry: None,
+        })
+    };
+    let e = lossy().put_if_not_exists(&u("once"), b"data").unwrap_err();
+    assert!(e.is_exists(), "{e}");
+    let e = lossy();
+    crate::storage::put_once(&e, &u("twice"), b"data").unwrap();
+    assert_eq!(get(&e, &u("once")).unwrap(), b"data");
+    assert_eq!(get(&e, &u("twice")).unwrap(), b"data");
 }
 
 /// An object stored with `Content-Encoding: gzip` reads as its stored
@@ -460,7 +478,7 @@ fn reads_resume_after_broken_connections() {
     let port = cutting_proxy(fs.port(), 1 << 20);
     let cut = S3Engine::with_config(S3Config {
         endpoint: Some(format!("http://127.0.0.1:{port}")),
-        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
+        access_key: Some((rustfs::ACCESS_KEY.into(), fs.secret_key().into())),
         region: Some(rustfs::REGION.into()),
         retry: Some(object_store::RetryConfig {
             max_retries: 0,
@@ -510,7 +528,7 @@ fn put_if_not_exists_errors() {
     assert_ne!(refused.kind(), ErrorKind::Uncertain, "{refused}");
     assert_ne!(refused.kind(), ErrorKind::Exists, "{refused}");
     let port = cutting_proxy(fs.port(), 0);
-    let cut = engine(format!("http://127.0.0.1:{port}"), rustfs::SECRET_KEY)
+    let cut = engine(format!("http://127.0.0.1:{port}"), fs.secret_key())
         .put_if_not_exists(&u("x"), b"x")
         .unwrap_err();
     assert_eq!(cut.kind(), ErrorKind::Uncertain, "{cut}");
@@ -546,7 +564,7 @@ fn counted(fs: &Rustfs) -> (S3Engine, Arc<rustfs::Counts>) {
     let (port, counts) = rustfs::counting_proxy(fs.port());
     let e = S3Engine::with_config(S3Config {
         endpoint: Some(format!("http://127.0.0.1:{port}")),
-        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
+        access_key: Some((rustfs::ACCESS_KEY.into(), fs.secret_key().into())),
         region: Some(rustfs::REGION.into()),
         retry: None,
     });
@@ -725,4 +743,24 @@ fn reads_that_skip_fetch_only_their_blocks() {
         bytes <= blocks * (8 << 10) + reads * 2048,
         "{bytes} bytes for chunks"
     );
+}
+
+/// A fetch whose task panics fails the reads waiting for it, instead of
+/// leaving them waiting.
+#[test]
+fn reads_see_a_panicked_fetch_as_an_error() {
+    let Some((_fs, e)) = server() else { return };
+    let key = format!("x-{}", crate::storage::PANIC_IN_FETCH);
+    put(&*e, &u(&key), &pattern(100_000)).unwrap();
+    let mut r = e.get(&u(&key)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        tx.send(r.read_to_end(&mut b).map_err(|e| e.to_string()))
+            .unwrap();
+    });
+    // A hang is the failure; a minute is far more than the read needs.
+    let got = rx.recv_timeout(std::time::Duration::from_secs(60));
+    let err = got.expect("the read finished").unwrap_err();
+    assert!(err.contains("read task failed"), "{err}");
 }

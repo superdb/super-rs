@@ -4796,8 +4796,9 @@ differences.
   blocks round up reads of a few bytes to a few KB; the numbers above,
   and a projection of one field of a 24-object table, 513 MB in 43,872
   GETs, 6-21 s, against Go's 88 MB in 85,132 GETs, 28 s) and memory
-  (that projection peaks at 664 MB, Go's at 477 MB: up to 128 MiB of
-  blocks cached, shared by the open objects).  Matching Go's bytes
+  (that projection peaks at 664 MB, Go's at 477 MB: blocks cached,
+  128 MiB shared by the open objects, but at least 2 MiB each, so more
+  than 64 open objects cache 2 MiB times their number).  Matching Go's bytes
   would mean a GET per read, the bug above; Rust's time and request
   count are below Go's in every case measured.
 - Why: Rust's S3 reader (`S3Reader`) reads through a cache of 8 KiB
@@ -4807,7 +4808,9 @@ differences.
   that double up to 16 MiB as readers reach a marked block in each; a
   read that skips ahead (a footer, a column chunk, the vectors a filter
   or projection picks) fetches only its own blocks.  The cache is shared
-  by the open objects (128 MiB in all, at most 64 MiB each), a block a
+  by the open objects: each gets 128 MiB divided by the number open,
+  but at least 2 MiB and at most 64 MiB, so past 64 open objects the
+  total grows by 2 MiB an object.  A block a
   reader waits for isn't dropped before it takes it, and read-ahead no
   reader came for ages out.  S3 inputs, lake scans and Parquet's row
   groups read it at offsets from their threads at once

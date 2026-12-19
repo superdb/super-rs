@@ -671,6 +671,33 @@ impl Budget {
     }
 }
 
+/// Fetches of objects whose names end with this panic, for a test of what
+/// their readers see.
+#[cfg(test)]
+pub(crate) const PANIC_IN_FETCH: &str = "panic-in-fetch";
+
+/// The blocks `first..last`, being fetched.  Dropped, it fills them with
+/// what the GET got, or, if the task ended without it (a panic), fails
+/// them, so readers waiting for them see an error.
+struct Fill {
+    blocks: Arc<Blocks>,
+    first: u64,
+    last: u64,
+    got: Option<io::Result<Bytes>>,
+}
+
+impl Drop for Fill {
+    fn drop(&mut self) {
+        let got = self.got.take().unwrap_or_else(|| {
+            Err(io::Error::other(format!(
+                "{}: read task failed",
+                self.blocks.path
+            )))
+        });
+        self.blocks.fill(self.first, self.last, got);
+    }
+}
+
 /// The blocks of an object, shared by its reader and the requests that
 /// fill them.
 struct Blocks {
@@ -844,6 +871,31 @@ impl Blocks {
     }
 
     /// Fetches blocks `first..last` with one ranged GET in the background.
+    /// Fills the pending blocks `first..last` with `got`, or fails them.
+    fn fill(&self, first: u64, last: u64, got: io::Result<Bytes>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for i in first..last {
+            let Some(b) = st.blocks.get_mut(&i) else {
+                continue;
+            };
+            if !matches!(b.slot, Slot::Pending) {
+                continue;
+            }
+            let lo = ((i - first) * BLOCK) as usize;
+            match &got {
+                Ok(data) => b.slot = Slot::Ready(data.slice(lo..lo + b.len)),
+                Err(e) => {
+                    b.slot = Slot::Failed(e.kind(), e.to_string());
+                    let len = b.len;
+                    st.bytes -= len;
+                    st.unread -= len;
+                }
+            }
+        }
+        drop(st);
+        self.filled.notify_all();
+    }
+
     fn fetch(self: &Arc<Self>, st: &mut BlockState, first: u64, last: u64) {
         st.tick += 1;
         for i in first..last {
@@ -862,29 +914,23 @@ impl Blocks {
                 },
             );
         }
-        let blocks = self.clone();
+        // The guard goes into the task, so if the task panics, or is
+        // dropped unrun, the blocks fail instead of staying pending.
+        let mut fill = Fill {
+            blocks: self.clone(),
+            first,
+            last,
+            got: None,
+        };
         runtime().spawn(async move {
             let start = first * BLOCK;
-            let end = blocks.size.min(last * BLOCK);
-            let got = blocks.get_range(start, end).await;
-            let mut st = blocks.state.lock().unwrap();
-            for i in first..last {
-                let Some(b) = st.blocks.get_mut(&i) else {
-                    continue;
-                };
-                let lo = ((i - first) * BLOCK) as usize;
-                match &got {
-                    Ok(data) => b.slot = Slot::Ready(data.slice(lo..lo + b.len)),
-                    Err(e) => {
-                        b.slot = Slot::Failed(e.kind(), e.to_string());
-                        let len = b.len;
-                        st.bytes -= len;
-                        st.unread -= len;
-                    }
-                }
+            let end = fill.blocks.size.min(last * BLOCK);
+            #[cfg(test)]
+            if fill.blocks.path.as_ref().ends_with(PANIC_IN_FETCH) {
+                panic!("a panic in a fetch, for a test");
             }
-            drop(st);
-            blocks.filled.notify_all();
+            fill.got = Some(fill.blocks.get_range(start, end).await);
+            drop(fill);
         });
     }
 

@@ -702,7 +702,7 @@ fn settings_and_errors() {
         // Go's SDK's other names for the keys.
         let keys = [
             ("AWS_ACCESS_KEY", superdb_testutil::rustfs::ACCESS_KEY),
-            ("AWS_SECRET_KEY", superdb_testutil::rustfs::SECRET_KEY),
+            ("AWS_SECRET_KEY", s3.fs.secret_key()),
         ];
         let remove = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"];
         assert_eq!(
