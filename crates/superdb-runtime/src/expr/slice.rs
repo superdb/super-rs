@@ -176,9 +176,9 @@ impl Evaluator for Slice {
     }
 }
 
-/// Rips a super vector for slicing.  A super array or set rips into its
-/// fused values, as Go's `Apply` does, so the elements of a slice keep
-/// their own super vectors and defuse to their own types: a slice's type
+/// Rips a super vector for slicing.  A super array or set (or a super
+/// union holding one, see [`holds_list`]) rips into its fused values, as Go's `Apply` does,
+/// so the elements of a slice keep their own super vectors and defuse to their own types: a slice's type
 /// then depends only on the elements it holds (`[none]` if it's empty),
 /// not on the other values fused with it.  ([`superdefuse::rip_super`]
 /// would downcast each list to its own type, whose element type is the
@@ -188,14 +188,23 @@ impl Evaluator for Slice {
 fn rip_super(vec: &Any) -> Any {
     if vec.kind() == Kind::Super
         && let Any::Super(sup) = push_view_or_const(vec)
-        && matches!(
-            view(super_inner(&sup.typ)),
-            TypeView::Array(_) | TypeView::Set(_)
-        )
+        && holds_list(super_inner(&sup.typ))
     {
         return rip_fused(vec);
     }
     superdefuse::rip_super(vec)
+}
+
+/// True if `t` is an array or set type, or a union or super type holding
+/// one (the JSON reader fuses a list with other values as
+/// `super(string|super([...]))`).
+fn holds_list(t: &Type) -> bool {
+    match view(t) {
+        TypeView::Array(_) | TypeView::Set(_) => true,
+        TypeView::Union(types) => types.iter().any(holds_list),
+        TypeView::Super(inner) => holds_list(inner),
+        _ => false,
+    }
 }
 
 /// Go's `sliceIndex`: a bound as a 0-based index, with a negative one

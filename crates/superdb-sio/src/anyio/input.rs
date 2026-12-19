@@ -318,7 +318,10 @@ mod tests {
             Input::from_reader(Zeros),
         ] {
             let mut t = Track::new(input);
-            let err = read_line(t.attempt().unwrap()).unwrap_err();
+            // Not unwrap_err, which would print a line it read.
+            let Err(err) = read_line(t.attempt().unwrap()) else {
+                panic!("read a line longer than MAX_LINE_SIZE");
+            };
             assert_eq!(err.to_string(), "bufio: buffer full");
         }
         // A line of exactly MAX_LINE_SIZE bytes, newline included, reads.
@@ -362,7 +365,9 @@ mod tests {
                 .len(),
             16 << 20
         );
-        let err = read_up_to(&mut t.attempt().unwrap(), (16 << 20) + 1).unwrap_err();
+        let Err(err) = read_up_to(&mut t.attempt().unwrap(), (16 << 20) + 1) else {
+            panic!("read more than 16 MiB of a stream");
+        };
         assert_eq!(err.to_string(), BUFFER_OVERFLOW);
         // A seekable input isn't bounded.
         let mut t = Track::new(Input::from_bytes(vec![b'x'; 20 << 20]));

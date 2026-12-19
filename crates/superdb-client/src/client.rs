@@ -66,10 +66,9 @@ fn is_connect_error(e: &io::Error) -> bool {
         )
 }
 
-/// The address Go's dialer names in an error for `host_url`: its host
-/// and port (by default the scheme's), with a host name resolved to its
-/// first address, as Go reports the first address's error.
-fn dial_addr(host_url: &str) -> Option<String> {
+/// The host and port of `host_url` (the port by default the scheme's,
+/// and `None` if it's missing), with an IPv6 host unbracketed.
+fn host_port(host_url: &str) -> Option<(&str, Option<&str>, u16)> {
     let (scheme, rest) = host_url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -87,9 +86,54 @@ fn dial_addr(host_url: &str) -> Option<String> {
             None => (authority, None),
         }
     };
+    Some((host, port.filter(|p| !p.is_empty()), default_port))
+}
+
+/// The error Go's dialer gives for `host_url` before it connects, if
+/// any: a port out of range, or a host that's neither an IP address nor
+/// a domain name.  Go's resolver takes a name of only digits and dots
+/// (`0`, `127.1`, `2130706433`) for no domain name, where the system
+/// resolver reads it as an IPv4 address, and it looks up a name such as
+/// `0x7f.1` in DNS, where the system resolver reads it as hexadecimal;
+/// both are refused here, without connecting to the address the system
+/// resolver gives.
+fn dial_error(host_url: &str) -> Option<String> {
+    let (host, port, _) = host_port(host_url)?;
+    if let Some(port) = port
+        && port.parse::<u16>().is_err()
+    {
+        return Some(format!("dial tcp: address {port}: invalid port"));
+    }
+    if host.parse::<std::net::IpAddr>().is_err() && is_inet_aton(host) {
+        return Some(format!("dial tcp: lookup {host}: no such host"));
+    }
+    None
+}
+
+/// Whether `host` is a numeric IPv4 address as inet_aton(3) reads it,
+/// with 1 to 4 parts of decimal, octal (`0` first), or hexadecimal (`0x`
+/// first) numbers.
+fn is_inet_aton(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() <= 4
+        && parts.iter().all(|p| {
+            let digits = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X"));
+            match digits {
+                Some(h) => h.bytes().all(|b| b.is_ascii_hexdigit()),
+                None => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+            }
+        })
+}
+
+/// The address Go's dialer names in an error for `host_url`: its host
+/// and port (by default the scheme's), with a host name resolved to its
+/// first address, as Go reports the first address's error, and an
+/// IPv4-mapped IPv6 address unmapped, as Go dials it.
+fn dial_addr(host_url: &str) -> Option<String> {
+    let (host, port, default_port) = host_port(host_url)?;
     let port: u16 = match port {
-        Some(p) if !p.is_empty() => p.parse().ok()?,
-        _ => default_port,
+        Some(p) => p.parse().ok()?,
+        None => default_port,
     };
     let ip = match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ip,
@@ -98,7 +142,23 @@ fn dial_addr(host_url: &str) -> Option<String> {
             (host, port).to_socket_addrs().ok()?.next()?.ip()
         }
     };
-    Some(std::net::SocketAddr::new(ip, port).to_string())
+    Some(std::net::SocketAddr::new(ip.to_canonical(), port).to_string())
+}
+
+/// Go's `URL.Redacted`: `url` with any password replaced by `***`.
+fn redacted(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _)) => format!("{scheme}://{user}:***@{host}{}", &rest[end..]),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
 }
 
 fn io_error_text(e: &io::Error) -> String {
@@ -397,6 +457,9 @@ impl Connection {
         headers: &[(String, Vec<u8>)],
         body: &mut dyn Read,
     ) -> Result<http::Response<ureq::Body>> {
+        if let Some(text) = dial_error(&self.host_url) {
+            return Err(self.url_error(method, path, &text));
+        }
         let req = self
             .build(method, path, headers)?
             .body(ureq::SendBody::from_reader(body))
@@ -412,6 +475,9 @@ impl Connection {
         path: &str,
         headers: &[(String, Vec<u8>)],
     ) -> Result<http::Response<ureq::Body>> {
+        if let Some(text) = dial_error(&self.host_url) {
+            return Err(self.url_error(method, path, &text));
+        }
         let req = self
             .build(method, path, headers)?
             .body(ureq::SendBody::none())
@@ -425,9 +491,6 @@ impl Connection {
     /// "http://127.0.0.1:1/status": dial tcp 127.0.0.1:1: connect:
     /// connection refused`.
     fn request_error(&self, method: &http::Method, path: &str, e: ureq::Error) -> Error {
-        let m = method.as_str();
-        let op = m[..1].to_string() + &m[1..].to_ascii_lowercase();
-        let url = format!("{}{}", self.host_url, path);
         let text = match &e {
             ureq::Error::Io(io) if is_connect_error(io) => match dial_addr(&self.host_url) {
                 // Go's net.OpError for a failed connect(2).
@@ -436,6 +499,15 @@ impl Connection {
             },
             _ => http_error(e).to_string(),
         };
+        self.url_error(method, path, &text)
+    }
+
+    /// Go's `url.Error` text for `method` on `path` with cause `text`,
+    /// with the URL's password redacted.
+    fn url_error(&self, method: &http::Method, path: &str, text: &str) -> Error {
+        let m = method.as_str();
+        let op = m[..1].to_string() + &m[1..].to_ascii_lowercase();
+        let url = redacted(&format!("{}{}", self.host_url, path));
         Error::Other(format!("{op} {url:?}: {text}"))
     }
 
@@ -1254,6 +1326,68 @@ mod tests {
             Some("127.0.0.1:2")
         );
         assert_eq!(dial_addr("http://127.0.0.1:x"), None);
+        // Go dials an IPv4-mapped IPv6 address as IPv4.
+        assert_eq!(
+            dial_addr("http://[::ffff:127.0.0.1]:1").as_deref(),
+            Some("127.0.0.1:1")
+        );
+        assert_eq!(
+            dial_addr("http://[::ffff:7f00:1]:1").as_deref(),
+            Some("127.0.0.1:1")
+        );
+    }
+
+    /// Go's errors for a URL it refuses to dial, as `super db -attach`
+    /// gives them.
+    #[test]
+    fn dial_errors() {
+        let refused = |url: &str| Connection::new(url).ping().unwrap_err().to_string();
+        assert_eq!(
+            refused("http://localhost:65536"),
+            "Get \"http://localhost:65536/status\": dial tcp: address 65536: invalid port"
+        );
+        assert_eq!(
+            refused("http://127.0.0.1:99999/"),
+            "Get \"http://127.0.0.1:99999/status\": dial tcp: address 99999: invalid port"
+        );
+        for host in ["0", "127.1", "2130706433", "0x7f.1"] {
+            assert_eq!(
+                refused(&format!("http://{host}:1")),
+                format!("Get \"http://{host}:1/status\": dial tcp: lookup {host}: no such host")
+            );
+        }
+        for url in [
+            "http://127.0.0.1:1",
+            "http://localhost",
+            "http://[::1]:1",
+            "http://0.0.0.0:1",
+        ] {
+            assert_eq!(dial_error(url), None, "{url}");
+        }
+        assert!(!is_inet_aton("0x7f.1.example"));
+        assert!(!is_inet_aton("1.2.3.4.5"));
+        assert!(!is_inet_aton("a"));
+    }
+
+    /// Go's `URL.Redacted` in a request's error.
+    #[test]
+    fn redacts_passwords() {
+        assert_eq!(redacted("http://u:pw@h:1/x"), "http://u:***@h:1/x");
+        assert_eq!(
+            redacted("http://u:p%40x@h:1/x?a=b:c@d"),
+            "http://u:***@h:1/x?a=b:c@d"
+        );
+        assert_eq!(redacted("http://u:a@b@h"), "http://u:***@h");
+        assert_eq!(redacted("http://u@h:1/x"), "http://u@h:1/x");
+        assert_eq!(redacted("http://h:1/a@b:c"), "http://h:1/a@b:c");
+        let err = Connection::new("http://u:secret@localhost:65536")
+            .ping()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Get \"http://u:***@localhost:65536/status\": dial tcp: address 65536: invalid port"
+        );
     }
 
     /// Go's `url.Error` for a refused connection names the address dialed

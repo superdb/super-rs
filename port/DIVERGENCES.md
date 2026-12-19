@@ -2474,10 +2474,13 @@ differences.
 
 - What: Go's CSV and TSV readers have no limit on the length of a
   line, so `super -i csv /dev/zero` (or `-i tsv`) reads forever,
-  growing a field in memory.  Rust fails on a line of only NUL bytes
-  once it reaches 16 MiB, with `line N: line of NUL bytes too long`
-  (Go has no message for it), so /dev/zero fails in a tenth of a
-  second.  Any other line reads up to 4 GiB, the most a string
+  growing a field in memory.  Rust fails on any line whose first
+  16 MiB are all NUL bytes, as soon as it has read them, with `line N:
+  line of NUL bytes too long` (Go has no message for it), so /dev/zero
+  fails in a tenth of a second.  Such a line fails even if other bytes
+  follow the NULs, where Go reads it: e.g., 17,000,000 NULs followed
+  by `x,b`, a newline, and `1,2` is read by Go as one record and fails
+  in Rust.  Any other line reads up to 4 GiB, the most a string
   vector's 32-bit offsets hold, as in Go (whose offsets are 32-bit
   too), and fails beyond with `line N: line too long`.  A quoted field
   that spans lines counts by line.
@@ -3266,7 +3269,9 @@ differences.
     where Rust fails with an error.
   - The other 68 (72) fail in both with different words, e.g. Go's
     `unknown header magic: "\u0000UPC"` for Rust's `malformed BSUP:
-    unknown frame magic "\0UPC"`, and Go's "malformed BSUP locators:
+    unknown frame magic "\0UPC"` (and for `-i bsup /dev/zero`, which
+    Rust reads as a stream because a device has no size, Rust's
+    "malformed BSUP: bad frame size"), and Go's "malformed BSUP locators:
     BSUP loader: extra bytes in locator section" for Rust's "malformed
     BSUP: bad type ID 48".
 - Why: Rust's readers check each section they decode (sizes, type IDs,
@@ -4349,13 +4354,28 @@ differences.
   `Post "http://localhost:1/query?ctrl=T": dial tcp 127.0.0.1:1: connect: connection refused`.
   For a host name, the address is the first that the system resolver
   returns, where Go names the first after its own resolver's RFC 6724
-  sort, so for a name with several addresses they can differ.  Errors
-  other than a refused or unreachable connect have the cause's text
-  without Go's `dial tcp ...` or `read tcp ...` prefix.
-- Why: the HTTP client's error text; the request and the cause are the
-  same.
+  sort, so for a name with several addresses they can differ.  As in
+  Go, an IPv4-mapped IPv6 address is named as IPv4, a password in the
+  URL is shown as `***`, a port over 65535 gives `dial tcp: address
+  65536: invalid port`, and a host of only digits and dots that isn't
+  an IP address (`0`, `127.1`) gives `dial tcp: lookup 127.1: no such
+  host`, where the system resolver would read it as an IPv4 address.
+  Differences that remain:
+  - A host that inet_aton(3) reads as hexadecimal (`0x7f.1`) is
+    refused with `dial tcp: lookup 0x7f.1: no such host` and never
+    dialed; Go looks it up in DNS and says `lookup 0x7f.1 on
+    127.0.0.53:53: no such host`, naming its DNS server.
+  - A name DNS doesn't know gives the system resolver's text
+    (`failed to lookup address information: Name or service not
+    known`) in place of Go's `dial tcp: lookup NAME on SERVER: no such
+    host`.
+  - Other errors than these and a refused or unreachable connect have
+    the cause's text without Go's `dial tcp ...` or `read tcp ...`
+    prefix.
+- Why: the HTTP client's error text and the system resolver; the
+  request and the cause are the same.
 - Where: `crates/superdb-client/src/client.rs` (`request_error`,
-  `dial_addr`).
+  `dial_error`, `dial_addr`, `redacted`).
 
 ## super db manage: YAML errors
 

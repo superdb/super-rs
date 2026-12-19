@@ -257,6 +257,14 @@ mod tests {
         mixed[0] = b'x';
         mixed.push(b'\n');
         assert_eq!(read(mixed), Ok(51));
+        // A line fails once its first bytes fill the NUL limit, even if
+        // other bytes follow (port/DIVERGENCES.md).
+        let mut nul_first = vec![0u8; 10];
+        nul_first.extend_from_slice(b"x,b\n1,2\n");
+        assert_eq!(
+            read(nul_first),
+            Err("line 1: line of NUL bytes too long".into())
+        );
         let mut after = b"a\nb\n\"".to_vec();
         after.extend(line(b'y', 100));
         assert_eq!(read(after), Err("line 3: line too long".into()));
