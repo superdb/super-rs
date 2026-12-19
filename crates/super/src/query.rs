@@ -28,13 +28,13 @@ pub struct Inputs {
 
 impl Inputs {
     /// The sources of a query read with these options.
-    pub fn sources(&self) -> Rc<Sources> {
+    pub fn sources(&self) -> Arc<Sources> {
         Sources::new(self.reader_opts.clone(), self.static_)
     }
 
     /// The compiler's view of the environment, typing inputs from
     /// `sources`.
-    pub fn compiler_env(&self, sources: &Rc<Sources>) -> comp::Environment {
+    pub fn compiler_env(&self, sources: &Arc<Sources>) -> comp::Environment {
         comp::Environment {
             db: None,
             file_typer: Some(comp::FileTyperRef(Rc::new(Typer(sources.clone())))),
@@ -50,10 +50,9 @@ impl Inputs {
     /// The runtime's environment for a query reading `sources`.
     pub fn runtime_env(&self, sources: &Sources) -> Environment {
         let mut env = Environment::new();
-        // Inputs that typing read into memory are read from memory.
-        for (path, bytes) in sources.buffered() {
-            env.add_source(&path, bytes);
-        }
+        // Inputs that typing reads into memory, now or later as the query
+        // compiles, are read from memory.
+        env.buffers = Some(sources.buffers());
         env.reader_opts = self.reader_opts.clone();
         env.ignore_open_errors = self.ignore_open_errors;
         env.stream_stdin = true;
@@ -71,7 +70,7 @@ const PARALLELISM: usize = 1;
 pub fn compile(
     ast: &AST,
     inputs: &Inputs,
-    sources: &Rc<Sources>,
+    sources: &Arc<Sources>,
 ) -> Result<superdb_dag::Main, String> {
     let env = inputs.compiler_env(sources);
     let mut main = comp::analyze(ast, &env, false).map_err(|e| e.to_string())?;
@@ -149,9 +148,12 @@ pub fn run_script(
     env.reader_opts = inputs.reader_opts.clone();
     env.static_ = inputs.static_;
     env.stream_stdin = true;
-    let (opts, static_) = (inputs.reader_opts.clone(), inputs.static_);
+    // The statements share the script's sources, as Go's do, so an input
+    // that typing read into memory for one is read from memory by all.
+    let sources = inputs.sources();
+    env.buffers = Some(sources.buffers());
     env.file_typer = Some(Arc::new(move || {
-        comp::FileTyperRef(Rc::new(Typer(Sources::new(opts.clone(), static_))))
+        comp::FileTyperRef(Rc::new(Typer(sources.clone())))
     }));
     let mut q = Script::new(&rctx, QueryCompiler::new(env), ast);
     let mut err = copy_mux(&mut q, out).err();

@@ -53,7 +53,18 @@ pub struct Environment {
     /// The attached database, which builds the operators and functions of
     /// a DAG that read or write it (see [`crate::rungen::Database`]).
     pub db: Option<Arc<dyn crate::rungen::Database>>,
+    /// Inputs read into memory by something else that reads them first
+    /// (the `super` command's typing of inputs, which may read standard
+    /// input to type it while the query compiles), by path.  They're
+    /// looked up when an input is opened, after the added sources (Go's
+    /// `anyio.Sources`, which the compiler and runtime share).
+    pub buffers: Option<Buffers>,
 }
+
+/// Inputs read into memory, by path, shared by whatever reads them first
+/// and the environments that later open them (see
+/// [`Environment::buffers`]).
+pub type Buffers = Arc<std::sync::Mutex<HashMap<String, Arc<[u8]>>>>;
 
 impl Environment {
     /// Returns an environment with no sources but local files.
@@ -120,8 +131,12 @@ impl Environment {
         delim: &str,
         pushdown: &Pushdown,
     ) -> Result<BoxPuller> {
-        let input = match self.sources.get(path) {
-            Some(b) => Input::from_bytes(b.clone()),
+        let buffered = || {
+            let b = self.buffers.as_ref()?;
+            b.lock().unwrap().get(path).cloned()
+        };
+        let input = match self.sources.get(path).cloned().or_else(buffered) {
+            Some(b) => Input::from_bytes(b),
             None => match Uri::parse(path).map_err(Error::new)? {
                 Uri::File(_) if self.remote_only => {
                     return Err(Error::new("scheme \"file\" not allowed"));

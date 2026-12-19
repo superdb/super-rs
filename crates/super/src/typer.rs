@@ -8,16 +8,16 @@
 //! from their schemas.  Other inputs are dynamically typed.  With `-static`, every input is typed, if
 //! necessary by reading all of its values, and an input that can be read
 //! only once (standard input, a pipe) is first read into memory, which
-//! the runtime then reads instead (see [`Sources::buffered`]).
+//! the runtime then reads instead (see [`Sources::buffers`]).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use std::path::Path;
 use superdb::{Context, Fuser, Type};
 use superdb_compiler::compiler::FileTyper;
+use superdb_runtime::exec::Buffers;
 use superdb_sio::anyio::{self, Input, ReaderOpts};
 use superdb_sio::uri::Uri;
 
@@ -26,29 +26,27 @@ use superdb_sio::uri::Uri;
 pub struct Sources {
     reader_opts: ReaderOpts,
     static_: bool,
-    /// Inputs read into memory to type them, by path.
-    buffers: RefCell<HashMap<String, Vec<u8>>>,
+    /// Inputs read into memory to type them, by path, which the
+    /// runtime's environments read in their place.
+    buffers: Buffers,
 }
 
 impl Sources {
     /// Returns the sources of a query read with `reader_opts`, typed
     /// statically if `static_`.
-    pub fn new(reader_opts: ReaderOpts, static_: bool) -> Rc<Sources> {
-        Rc::new(Sources {
+    pub fn new(reader_opts: ReaderOpts, static_: bool) -> Arc<Sources> {
+        Arc::new(Sources {
             reader_opts,
             static_,
-            buffers: RefCell::new(HashMap::new()),
+            buffers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// The inputs read into memory, which the runtime must read from
-    /// memory rather than from their source.
-    pub fn buffered(&self) -> Vec<(String, Vec<u8>)> {
-        self.buffers
-            .borrow()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+    /// The inputs read into memory, which a runtime environment must
+    /// read in place of their source (see `Environment::buffers`).  The
+    /// map is shared: inputs typed later show up in it.
+    pub fn buffers(&self) -> Buffers {
+        self.buffers.clone()
     }
 }
 
@@ -140,9 +138,10 @@ impl Sources {
     /// it was read into memory.  Also returns whether it's gzipped (so
     /// not seekable as BSUP).
     fn open(&self, path: &str, uri: &Uri) -> Result<(Input, bool), String> {
-        if let Some(b) = self.buffers.borrow().get(path) {
+        let buffered = self.buffers.lock().unwrap().get(path).cloned();
+        if let Some(b) = buffered {
             let gz = b.starts_with(&[0x1f, 0x8b]);
-            let input = anyio::gunzip(Input::from_bytes(b.clone())).map_err(sio_err)?;
+            let input = anyio::gunzip(Input::from_bytes(b)).map_err(sio_err)?;
             return Ok((input, gz));
         }
         let Uri::File(file) = uri else {
@@ -159,7 +158,7 @@ impl Sources {
     /// Go's `Source.buffer`: reads a source that can be read only once
     /// into memory.
     fn buffer(&self, path: &str, uri: &Uri) -> Result<(), String> {
-        if self.buffers.borrow().contains_key(path) {
+        if self.buffers.lock().unwrap().contains_key(path) {
             return Ok(());
         }
         let mut b = Vec::new();
@@ -177,7 +176,10 @@ impl Sources {
             }
             Uri::Remote(_) => unreachable!("remote inputs aren't typed"),
         }
-        self.buffers.borrow_mut().insert(path.to_string(), b);
+        self.buffers
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), b.into());
         Ok(())
     }
 }
@@ -318,7 +320,7 @@ fn bsup_fused_type(sctx: &Context, path: &Path) -> Result<Option<Type>, String> 
 }
 
 /// The compiler's file typer over a query's [`Sources`].
-pub struct Typer(pub Rc<Sources>);
+pub struct Typer(pub Arc<Sources>);
 
 impl FileTyper for Typer {
     fn file_type(

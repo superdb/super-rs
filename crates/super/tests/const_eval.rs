@@ -3,13 +3,15 @@
 //! and type queries, operator arguments, f-strings in `from`, and
 //! scripts, each compiled (`super compile -C -dag`) and run (`super -s
 //! -c`) by both, with the same standard output, standard error and exit
-//! status, errors included.
+//! status, errors included, with no input, with standard input (typed
+//! into memory with `-static`), and with a database attached.
 //!
 //! The queries are hand-written cases and random ones from fixed seeds
 //! (`superdb_testutil::scaled` sets how many).  The Go binary is
 //! `$SUPER`; without it the test reports that it skipped and passes.
 //! `CONST_EVAL_VERBOSE`, if set, prints every query compared.
 
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -80,6 +82,15 @@ const CASES: &[&str] = &[
     "const y = (values -9223372036854775808) values y",
     "const y = [(values -9223372036854775808, [1,2])] values y",
     "values 1; const y = (values -9223372036854775808) values y",
+    // Reading data: standard input (typed into memory with -static) and
+    // the attached database's table t.
+    "from \"-\" | values a; values 2",
+    "from \"-\" | values a; from \"-\" | count()",
+    "type T = (from \"-\" | head 1 | values typeof(this)) values <T>",
+    "type T = (from \"-\" | head 1 | values typeof(this)) from \"-\" | values cast(this, <T>)",
+    "type T = (from \"-\" | fuse(this)) values <T>; from \"-\" | values a",
+    "type T = (from t | head 1 | values typeof(this)) values <T>",
+    "type T = (from t | fuse(this)) values <T>; from t | values x",
 ];
 
 /// Queries on which Rust differs from Go because of a Go bug that
@@ -105,6 +116,8 @@ fn const_eval_matches_go() {
     let go = Path::new(&go);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("2.sup"), "{a:1}\n").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    make_db(go, home.path());
     let mut queries: Vec<String> = CASES.iter().map(|s| s.to_string()).collect();
     queries.extend(GO_BUGS.iter().map(|(q, _)| q.to_string()));
     let n = superdb_testutil::scaled(40, 400);
@@ -118,19 +131,25 @@ fn const_eval_matches_go() {
         if verbose {
             eprintln!("{q:?}");
         }
-        for args in [&["compile", "-C", "-dag"][..], &["-s", "-c"][..]] {
-            let g = run(go, dir.path(), args, q);
+        for mode in MODES {
+            // A statement that changes the database would make the next
+            // binary's run differ.
+            if mode.db && q.contains("create table") {
+                continue;
+            }
+            let args = mode.args;
+            let g = run(go, dir.path(), home.path(), mode, q);
             if String::from_utf8_lossy(&g.stderr).starts_with("panic:") {
                 // Go bugs: port/DIVERGENCES.md lists the ones the
                 // corpus tests pin; Rust mustn't panic.
                 go_panics += 1;
-                let r = run(rust, dir.path(), args, q);
+                let r = run(rust, dir.path(), home.path(), mode, q);
                 if String::from_utf8_lossy(&r.stderr).contains("panicked") {
                     mismatches.push(format!("{args:?} {q:?}: Rust panics too"));
                 }
                 continue;
             }
-            let r = run(rust, dir.path(), args, q);
+            let r = run(rust, dir.path(), home.path(), mode, q);
             let (gs, rs) = (summary(&g), summary(&r));
             if let Some((_, why)) = GO_BUGS.iter().find(|(b, _)| b == q) {
                 if gs.0 == rs.0 || rs.0 != Some(0) {
@@ -161,15 +180,96 @@ fn const_eval_matches_go() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-/// Runs `bin` with `args` and then `query` in `dir`.
-fn run(bin: &Path, dir: &Path, args: &[&str], query: &str) -> Output {
-    Command::new(bin)
-        .args(args)
+/// A way of compiling or running a query: the arguments before it, the
+/// standard input, and whether a database is attached.
+struct Mode {
+    args: &'static [&'static str],
+    stdin: Option<&'static [u8]>,
+    db: bool,
+}
+
+/// What every query's mode reads on standard input, when it reads any.
+const STDIN: &[u8] = b"{a:1}\n{a:2}\n";
+
+const MODES: &[Mode] = &[
+    Mode {
+        args: &["compile", "-C", "-dag"],
+        stdin: None,
+        db: false,
+    },
+    Mode {
+        args: &["-s", "-c"],
+        stdin: None,
+        db: false,
+    },
+    Mode {
+        args: &["-s", "-c"],
+        stdin: Some(STDIN),
+        db: false,
+    },
+    // -static types standard input by reading it into memory, which
+    // compile-time evaluation and each statement of a script then read.
+    Mode {
+        args: &["-s", "-static", "-i", "sup", "-c"],
+        stdin: Some(STDIN),
+        db: false,
+    },
+    Mode {
+        args: &["compile", "-C", "-dag", "-static", "-i", "sup"],
+        stdin: Some(STDIN),
+        db: false,
+    },
+    Mode {
+        args: &["db", "-s", "-c"],
+        stdin: None,
+        db: true,
+    },
+    Mode {
+        args: &["db", "compile", "-C", "-dag"],
+        stdin: None,
+        db: true,
+    },
+];
+
+/// Runs `bin` in `mode` with `query` in `dir`, whose `home` holds the
+/// attached database.
+fn run(bin: &Path, dir: &Path, home: &Path, mode: &Mode, query: &str) -> Output {
+    let mut cmd = Command::new(bin);
+    cmd.args(mode.args)
         .arg(query)
         .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+        .env("HOME", home)
+        .env("SUPER_HEAD_DIR", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // A query that doesn't read its input may exit before it's written.
+    let _ = stdin.write_all(mode.stdin.unwrap_or_default());
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// Makes a database in `home` with table t holding `{x:1}` and `{x:2}`,
+/// attached for the commands run there, with Go's `super`.
+fn make_db(go: &Path, home: &Path) {
+    let sh = |args: &[&str], stdin: &[u8]| {
+        let mut child = Command::new(go)
+            .args(args)
+            .current_dir(home)
+            .env("HOME", home)
+            .env("SUPER_HEAD_DIR", home)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        assert!(child.wait().unwrap().success(), "super {args:?}");
+    };
+    sh(&["db", "init", "-q", "lake"], b"");
+    sh(&["db", "attach", "-q", "lake"], b"");
+    sh(&["db", "create", "-q", "t"], b"");
+    sh(&["db", "load", "-q", "-use", "t", "-"], b"{x:1}\n{x:2}\n");
 }
 
 /// The exit status, standard output and standard error of `out`, with
@@ -354,7 +454,7 @@ fn expr(r: &mut Rng, depth: usize) -> String {
 
 fn random_query(r: &mut Rng) -> String {
     let e = expr(r, 3);
-    match r.below(10) {
+    match r.below(12) {
         0..=2 => format!("const x = {e} values x"),
         3 => format!("values {e}"),
         4 => format!("type T = (values typeof({e})) values <T>"),
@@ -362,6 +462,10 @@ fn random_query(r: &mut Rng) -> String {
         6 => format!("values 1, 2, 3 | head {e}"),
         7 => format!("from f\"{{{e}}}.sup\""),
         8 => format!("const x = {e} values x; values typeof(x)"),
-        _ => format!("values {e}; const y = {} values y", expr(r, 2)),
+        9 => format!("values {e}; const y = {} values y", expr(r, 2)),
+        10 => format!(
+            "type T = (from \"-\" | values typeof({e}) | head 1) values <T>; from \"-\" | values a"
+        ),
+        _ => format!("type T = (from t | values typeof({e}) | head 1) values <T>"),
     }
 }

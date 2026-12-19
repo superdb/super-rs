@@ -104,6 +104,9 @@ pub struct Environment {
     /// Types inputs for the compiler (Go's `FileType`); without one,
     /// inputs are dynamically typed.
     pub file_typer: Option<NewFileTyper>,
+    /// Inputs that the file typer reads into memory, which the runtime
+    /// reads in their place (see the runtime's `Environment::buffers`).
+    pub buffers: Option<rexec::Buffers>,
 }
 
 impl Environment {
@@ -128,6 +131,7 @@ impl Environment {
             static_: false,
             stream_stdin: false,
             file_typer: None,
+            buffers: None,
         }
     }
 
@@ -178,6 +182,7 @@ impl Environment {
         env.reader_opts = self.reader_opts.clone();
         env.ignore_open_errors = self.ignore_open_errors;
         env.stream_stdin = self.stream_stdin;
+        env.buffers = self.buffers.clone();
         env.remote_only = self.engine == Engine::Remote;
         env.db = self.db.as_ref().map(|r| {
             Arc::new(crate::ops::RootDatabase(r.clone()))
