@@ -14,7 +14,7 @@ BINDIR ?= $(HOME)/.cargo/bin
 GO_ENV = SUPER=$(SUPER) SUPER_SRC=$(SUPER_SRC)
 
 .PHONY: build install install-superust fmt fmt-check lint test test-full \
-	ztest test-ci bench clean
+	ztest test-ci test-release bench clean
 
 # Release build of super at target/release/super.
 build:
@@ -60,6 +60,13 @@ ztest:
 
 # What CI runs.
 test-ci: fmt-check lint test ztest
+
+# The release's gate (.github/workflows/release.yaml): test-ci without Go,
+# so with SUPER and SUPER_SRC unset the comparisons with Go don't run, and
+# without the ztests, which read Go's tree.
+test-release: fmt-check lint
+	env -u SUPER -u SUPER_SRC cargo test --workspace
+	cargo test $(PATCH_IANA) --target-dir target
 
 # Time and memory of target/release/super against Go's on the benchmark
 # set (port/notes/memory.md), with the peak live heap from a build with

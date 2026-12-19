@@ -1,0 +1,385 @@
+# Builds, signs and publishes the release of super for a v* tag, with the
+# archives Go's goreleaser published (names, formats and layout), so
+# Homebrew's super cask and install scripts keep working:
+#
+#   super-<tag>.{linux,darwin}-{amd64,arm64}.tar.gz
+#   super-<tag>.windows-{amd64,arm64}.zip
+#   super-checksums.txt
+#
+# each archive holding super (super.exe), LICENSE.md and acknowledgments.txt.
+# The Windows binaries are signed with SSL.com's CodeSignTool and the macOS
+# ones signed and notarized with quill (what goreleaser's notarize uses),
+# from the secrets Go's release used.
+#
+# A run that isn't for a tag is a dry run: it builds, packages and checks
+# everything the same way but signs nothing (unless asked to by hand) and
+# publishes nothing.  Its archives are kept as the run's "release" artifact.
+# Dry runs happen for pull requests that change the release, and by hand
+# (Actions > Release > Run workflow, or `gh workflow run release.yaml --ref
+# <branch>`, once this file is on the default branch).
+#
+# Nothing is signed or published until the gate (the Linux tests) passes.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - .github/workflows/release.yaml
+      - release/**
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: 'Sign the binaries in this dry run (uses the signing secrets and an SSL.com signing)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  # Go's builds were stripped (-ldflags -s).
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  # The version the binaries report and the archives are named for: the tag,
+  # or for a dry run git describe's version of the commit (v0.0.0-g<commit>
+  # with no tag to describe from).
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+      sign: ${{ steps.v.outputs.sign }}
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        fetch-depth: 0
+    - id: v
+      env:
+        EVENT: ${{ github.event_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
+        SIGN_INPUT: ${{ inputs.sign }}
+      run: |
+        if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+          version=$REF_NAME
+          publish=true
+          sign=true
+        else
+          version=$(git describe --tags --always)
+          case $version in
+          v[0-9]*) ;;
+          *) version=v0.0.0-g$version ;;
+          esac
+          publish=false
+          sign=${SIGN_INPUT:-false}
+        fi
+        echo "version=$version publish=$publish sign=$sign"
+        {
+          echo "version=$version"
+          echo "publish=$publish"
+          echo "sign=$sign"
+        } >> "$GITHUB_OUTPUT"
+
+    # The repository doesn't commit Cargo.lock, so the dependencies are
+    # resolved once here and every job builds with this lockfile
+    # (--locked), so the six binaries are built from the same versions.
+    - name: Lock the dependencies
+      run: |
+        if [ ! -f Cargo.lock ]; then
+          rustup toolchain install stable --profile minimal
+          cargo +stable generate-lockfile
+        fi
+    - uses: actions/upload-artifact@v4
+      with:
+        name: cargo-lock
+        path: Cargo.lock
+        if-no-files-found: error
+
+  # What `make test-ci` checks, without Go: SUPER and SUPER_SRC are unset,
+  # so the comparisons with Go's super and the ztests (which read Go's
+  # source tree) don't run.  (Go's release ran fmt, vet, the unit tests and
+  # the system and heavy tests the same way, on Linux only.)
+  gate:
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/download-artifact@v5
+      with:
+        name: cargo-lock
+    - name: Install Rust
+      run: |
+        rustup toolchain install stable --profile minimal --component rustfmt,clippy
+        echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+    - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: false
+    - run: make test-release
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        # Linux binaries are static (musl, linked by zig), as Go's are, so
+        # they run on any distribution.  super's allocator is mimalloc, not
+        # musl's.
+        - platform: linux-amd64
+          runner: ubuntu-24.04
+          target: x86_64-unknown-linux-musl
+        - platform: linux-arm64
+          runner: ubuntu-24.04-arm
+          target: aarch64-unknown-linux-musl
+        - platform: darwin-amd64
+          runner: macos-15-intel
+          target: x86_64-apple-darwin
+        - platform: darwin-arm64
+          runner: macos-15
+          target: aarch64-apple-darwin
+        # The C runtime is linked statically, so super.exe needs no Visual
+        # C++ redistributable, as Go's needs none.
+        - platform: windows-amd64
+          runner: windows-2025
+          target: x86_64-pc-windows-msvc
+        - platform: windows-arm64
+          runner: windows-11-arm
+          target: aarch64-pc-windows-msvc
+    env:
+      SUPER_VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/download-artifact@v5
+      with:
+        name: cargo-lock
+
+    # The Windows Arm image may come without rustup.
+    - name: Install Rust
+      run: |
+        if ! command -v rustup > /dev/null; then
+          curl -sSfL -o rustup-init.exe https://win.rustup.rs/aarch64
+          ./rustup-init.exe -y --profile minimal --default-toolchain none
+          echo "$USERPROFILE/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$USERPROFILE/.cargo/bin:$PATH"
+        fi
+        rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+        echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+
+    # ring needs clang to build for Windows on Arm.
+    - name: Install clang
+      if: matrix.platform == 'windows-arm64'
+      run: |
+        if ! command -v clang > /dev/null; then
+          choco install llvm -y --no-progress
+          printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+        fi
+
+    - uses: mlugg/setup-zig@v2
+      if: startsWith(matrix.platform, 'linux-')
+      with:
+        version: 0.15.1
+
+    - name: Install cargo-zigbuild
+      if: startsWith(matrix.platform, 'linux-')
+      run: |
+        arch=$(uname -m)
+        v=v0.25.1
+        f=cargo-zigbuild-$arch-unknown-linux-gnu.tar.xz
+        curl -sSfLO "https://github.com/rust-cross/cargo-zigbuild/releases/download/$v/$f"
+        curl -sSfLO "https://github.com/rust-cross/cargo-zigbuild/releases/download/$v/$f.sha256"
+        sha256sum -c "$f.sha256"
+        tar xJf "$f"
+        mkdir -p "$HOME/.local/bin"
+        mv "cargo-zigbuild-$arch-unknown-linux-gnu/cargo-zigbuild" "$HOME/.local/bin/"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    - name: Build
+      run: |
+        case ${{ matrix.platform }} in
+        linux-*) build=zigbuild ;;
+        # aws-lc-sys's prebuilt assembly for x86_64 Windows, which
+        # otherwise needs NASM.
+        windows-*)
+          build=build
+          export RUSTFLAGS="-C target-feature=+crt-static" AWS_LC_SYS_PREBUILT_NASM=1
+          ;;
+        *) build=build ;;
+        esac
+        cargo --version
+        cargo $build --locked --release -p super --bin super --target ${{ matrix.target }}
+        exe=super
+        case ${{ matrix.platform }} in windows-*) exe=super.exe ;; esac
+        mkdir -p out/${{ matrix.platform }}
+        cp target/${{ matrix.target }}/release/$exe out/${{ matrix.platform }}/
+        ls -l out/${{ matrix.platform }}
+
+    # Each binary runs here on its own platform: it reports the release's
+    # version and runs a query, a Linux one is static, a macOS one loads
+    # only system libraries, and a Windows one only system DLLs.
+    - name: Check the binary
+      run: release/check-binary.sh ${{ matrix.platform }} out/${{ matrix.platform }} "$SUPER_VERSION"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: bin-${{ matrix.platform }}
+        path: out
+        if-no-files-found: error
+        retention-days: 7
+
+  # Signs (for a tag, or by hand), packages and, for a tag, publishes, all
+  # on Linux as Go's goreleaser did.
+  publish:
+    needs: [version, gate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+      SIGN: ${{ needs.version.outputs.sign }}
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/download-artifact@v5
+      with:
+        name: cargo-lock
+
+    - uses: actions/download-artifact@v5
+      with:
+        pattern: bin-*
+        path: bin
+        merge-multiple: true
+
+    - name: Restore the binaries' modes
+      run: |
+        chmod 755 bin/*/super*
+        find bin -type f | sort
+
+    - name: Install SSL.com CodeSignTool
+      if: env.SIGN == 'true'
+      run: |
+        curl -sSfL -o /tmp/codesigntool.zip https://www.ssl.com/download/codesigntool-for-linux-and-macos/
+        unzip -q /tmp/codesigntool.zip -d /tmp/codesigntool
+        sudo tee /usr/local/bin/CodeSignTool > /dev/null << 'EOF'
+        #!/bin/sh
+        CODE_SIGN_TOOL_PATH=/tmp/codesigntool exec bash /tmp/codesigntool/CodeSignTool.sh "$@"
+        EOF
+        sudo chmod +x /usr/local/bin/CodeSignTool
+
+    - uses: actions/setup-java@v4
+      if: env.SIGN == 'true'
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+
+    - name: Sign the Windows binaries
+      if: env.SIGN == 'true'
+      env:
+        SSLDOTCOM_USERNAME: ${{ secrets.SSLDOTCOM_USERNAME }}
+        SSLDOTCOM_PASSWORD: ${{ secrets.SSLDOTCOM_PASSWORD }}
+        SSLDOTCOM_CREDENTIAL_ID: ${{ secrets.SSLDOTCOM_CREDENTIAL_ID }}
+        SSLDOTCOM_TOTP_SECRET: ${{ secrets.SSLDOTCOM_TOTP_SECRET }}
+      run: release/sign-windows.sh bin/windows-*/super.exe
+
+    - name: Install quill
+      if: env.SIGN == 'true'
+      run: |
+        v=0.7.1
+        f=quill_${v}_linux_amd64.tar.gz
+        curl -sSfLO "https://github.com/anchore/quill/releases/download/v$v/$f"
+        curl -sSfLO "https://github.com/anchore/quill/releases/download/v$v/quill_${v}_checksums.txt"
+        grep " $f\$" "quill_${v}_checksums.txt" | sha256sum -c
+        tar xzf "$f" quill
+        sudo mv quill /usr/local/bin/
+
+    - name: Sign and notarize the macOS binaries
+      if: env.SIGN == 'true'
+      env:
+        QUILL_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+        QUILL_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+        QUILL_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        QUILL_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+        QUILL_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+      run: release/sign-macos.sh bin/darwin-*/super
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install stable --profile minimal
+        echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+
+    - name: Make acknowledgments.txt
+      run: |
+        cargo fetch --locked
+        python3 release/acknowledgments.py \
+          x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+          x86_64-apple-darwin aarch64-apple-darwin \
+          x86_64-pc-windows-msvc aarch64-pc-windows-msvc > acknowledgments.new
+        mv acknowledgments.new acknowledgments.txt
+        wc -c acknowledgments.txt
+
+    - name: Package
+      run: |
+        python3 release/package.py "$VERSION" bin dist
+        cat dist/super-checksums.txt
+        (cd dist && sha256sum -c super-checksums.txt)
+
+    # Go's release notes began with this line, and the changes were added
+    # by hand.
+    - name: Write the release notes
+      run: |
+        anchor=$(echo "$VERSION" | tr -d .)
+        echo "View [change log](CHANGELOG.md#$anchor)." > notes.md
+        cat notes.md
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: release
+        path: |
+          dist
+          notes.md
+        if-no-files-found: error
+
+    # A repository variable RELEASE_DRAFT=true makes the release a draft, to
+    # look over before publishing it by hand.
+    - name: Publish the release
+      if: env.PUBLISH == 'true'
+      env:
+        GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        DRAFT: ${{ vars.RELEASE_DRAFT }}
+      run: |
+        draft=
+        [ "$DRAFT" = true ] && draft=--draft
+        gh release create "$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+          --verify-tag --title "$VERSION" --notes-file notes.md $draft
+
+  # A failed tag release, wherever it failed.
+  notify:
+    needs: [version, gate, build, publish]
+    if: failure() && needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Inform Slack users of a failed release
+      uses: tiloio/slack-webhook-action@v1.1.2
+      with:
+        slack_web_hook_url: ${{ secrets.SLACK_WEBHOOK_BRIMLABS_TEST }}
+        slack_json: |
+          {
+            "username": "release",
+            "text": "Release ${{ needs.version.outputs.version }} failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }

@@ -1,0 +1,27 @@
+# Tests the Windows job in .github/workflows/test.yaml skips: one per
+# line, a test name (matched as a substring, as `cargo test -- --skip`
+# matches) and, after it, why it's skipped.  Tests that can't build on
+# Windows (Unix signals, symlinks, fifos, Unix error texts) are compiled
+# only on Unix instead, each with its reason where it's gated.
+#
+# The workspace was first built for Windows in December 2026, and its
+# tests have run only under wine on Linux,
+# so this list starts with what fails there for reasons real Windows
+# shares and grows from the first runs on a Windows runner.
+
+# Expectations written with Unix paths ("/lake", "/j/1.bsup", "/dev/stdin"),
+# which Go's Windows path rules (superdb_sio::uri::windows) make absolute
+# on the current drive ("C:\lake").  To run them here, the tests need
+# paths that are absolute on both.
+journal::tests:: Unix paths in the mock storage's URIs
+write_tests:: Unix paths in the mock storage's URIs
+root::tests:: Unix paths ("/lake") in expected errors and URIs
+commits::tests::store_ Unix paths in the mock storage's URIs
+data::tests::uris Unix paths in expected URIs
+uri::tests::parses_as_go Unix paths ("/b") in expected URIs
+uri::tests::strings_as_go Unix paths in expected strings
+uri::tests::go_strings Unix paths ("/dev/stdin") in expected strings
+anyio::path::tests::formats /dev/stdin, which exists only on Unix
+
+# Unix error texts: Go's text on Windows is the system's message.
+auth::tests::missing_jwks expects "no such file or directory"
