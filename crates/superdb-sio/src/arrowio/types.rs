@@ -285,8 +285,13 @@ impl Types<'_> {
                         t => types.push(t),
                     }
                 }
-                self.sctx
-                    .must_lookup_type_union(&superdb::unique_types(types))
+                // Children of one type (or one child) make that type, not
+                // a union of one type, which Go reads and super can't
+                // (port/DIVERGENCES.md).
+                match superdb::unique_types(types).as_slice() {
+                    [t] => t.clone(),
+                    types => self.sctx.must_lookup_type_union(types),
+                }
             }
             D::Dictionary(_, v) => self.data_type(v)?,
             D::Map(entries, _) => {

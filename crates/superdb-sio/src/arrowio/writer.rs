@@ -256,7 +256,13 @@ impl<'w, W: Write + Send + 'w> crate::Writer for Writer<'w, W> {
 
     fn push(&mut self, vec: &Any) -> Result<(), Error> {
         match vector::under(vec) {
-            Any::Dynamic(d) => self.push_dynamic(d),
+            // Vectors of one type (as fuse gives, many short ones) are
+            // merged first: one array each, rather than a gather of
+            // values from many.
+            Any::Dynamic(d) => match vector::vbuild::merge_same_types_in_dynamic(d) {
+                Any::Dynamic(d) => self.push_dynamic(&d),
+                vec => self.push_typed(&vec.typ(), &vec),
+            },
             Any::View(_) | Any::Const(_) | Any::Dict(_) if vector::type_at_is_dynamic(vec) => {
                 crate::write_vec(self, vec)
             }

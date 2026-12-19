@@ -329,7 +329,18 @@ impl VecBuilder<'_> {
             }
             D::Union(uf, _) => {
                 let a = arr.as_union();
-                self.union(a, uf, typ)?
+                if let Type::Union(_) = typ {
+                    self.union(a, uf, typ)?
+                } else {
+                    // A union of children of one type is that type (see
+                    // Types::data_type): its values are those of the union
+                    // of that one type.
+                    let one = self.sctx.must_lookup_type_union(std::slice::from_ref(typ));
+                    let Any::Union(u) = self.union(a, uf, &one)? else {
+                        return Err(Error::new("arrow union: not a union vector"));
+                    };
+                    u.values()[0].clone()
+                }
             }
             D::Dictionary(..) => {
                 let a = arr.as_any_dictionary();

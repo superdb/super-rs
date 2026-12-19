@@ -4546,11 +4546,14 @@ differences.
     Go's none is a zero of its first member, read as 0 by Rust (Go's
     reader panics on the file: see "a union child that's a union").
     Rust writes either none as a value of the outer union's Null child,
-    read as null.  A union with no Null child (none
-    of null, missing or none among its members) has nowhere else to put
-    it: Rust writes a null in the option's child, which Go's reader and
-    Rust's read as the zero beneath it (both ignore the validity of a
-    union's children).
+    read as null.  A union with an option member and no Null child
+    (none of null, missing or none among its members, as
+    `bool|option(string)` or `timestamp|option(timestamp|null)`) gets
+    one: its schema has a Null child Go's doesn't, so it reads back with
+    `null` among its types, and an option's none or `some(null)` is a
+    null there.  (Go writes zeros, and readers read a null in another
+    child as the zero beneath it: `some(null)` of a timestamp was
+    1970-01-01.)
 - Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`nullable_union`,
   `build_field`); Go's `sio/arrowio/writer.go` (`nullableUnion`,
   `buildArrowValue`).  `crates/super/tests/arrow_fused.rs` counts these
@@ -4987,3 +4990,37 @@ member), fuse panics in the union builder:
 Go: `panic: interface conversion: vector.Any is *vector.Dynamic, not
 *vector.Union`.  Rust's `merge_same_types_in_dynamic` returns the one
 vector, and the output matches fusing the same values read from SUP.
+
+## Arrow writer: a map key of a nullable union (Go panics)
+
+Arrow map keys can't be null, and Go's writer makes a dense union the
+key's type but builds the key as the union's member, with nulls:
+
+    echo '{a:map{1:1,null:2}}' | super -f arrows -
+
+Go: `panic: runtime error: slice bounds out of range [3:1]`.  Rust's
+Arrow writer fails with `arrowio: unsupported type: map key int64|null
+(an Arrow map key can't be null)`.  For Parquet both give Go's error,
+`parquetio: unsupported type: not implemented: support for
+DENSE_UNION`.
+
+- Where: `crates/superdb-sio/src/arrowio/fromvec.rs` (`build_field`).
+
+## Arrow reader: union children of one type (Go bug, fixed in Rust)
+
+An Arrow union whose children all have one super type (or that has one
+child), as Go and Rust write for `num|int64` (with `type num=int64`) or
+`net|error(string)` (both Utf8), is read by Go as a union of one type,
+which prints as `([int64]|[int64])` or `"10.0.0.0/8"::(string)`.
+super can't read that back (`duplicate type in union`), and fuse of it
+fails (`cannot upcast to {b:string}`):
+
+    echo '{b:10.0.0.0/8::(net|error(string))}' | super -f arrows - |
+      super -s -i arrows -c fuse -
+
+Rust reads such a union as its one type (`{d:[1]}`, `{b:"10.0.0.0/8"}`),
+merging duplicate members.
+
+- Where: `crates/superdb-sio/src/arrowio/types.rs` (`data_type`) and
+  `tovec.rs` (the `Union` case of `build`); Go's
+  `sio/arrowio/reader.go`.

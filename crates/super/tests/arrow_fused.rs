@@ -641,10 +641,11 @@ fn fused_arrows_round_trip() {
             "{x:1}\n{x?:2}\n{x?:none::int64}\n",
             "{x:1::(int64|null)}\n{x:2::(int64|null)}\n{x:null::(int64|null)}\n",
         ),
-        // An option of another type (Go writes garbage or panics).
+        // An option of another type (Go writes garbage or panics): the
+        // union gets a Null child for the option's nones.
         (
-            "{x:true}\n{x?:\"s\"}\n",
-            "{x:true::(bool|string)}\n{x:\"s\"::(bool|string)}\n",
+            "{x:true}\n{x?:\"s\"}\n{x?:none::string}\n",
+            "{x:true::(bool|string|null)}\n{x:\"s\"::(bool|string|null)}\n{x:null::(bool|string|null)}\n",
         ),
         // An option of a union: a union child that's a union (Go's reader
         // panics).
@@ -702,6 +703,60 @@ fn fused_arrows_round_trip() {
             r.stderr,
             String::from_utf8_lossy(&r.stdout)
         ));
+    }
+    // Written as is and read back.
+    let plain: &[(&str, &str, &str)] = &[
+        // A map's key field stays non-nullable when its type is a union
+        // (the reader relaxes unions' nullability).
+        (
+            "union map key",
+            "{a:map{1::(int64|string):2}}\n",
+            "{a:map{1:2}::map{int64|string:int64}}\n",
+        ),
+        // Arrow union children of one type (or one child) make that type,
+        // not a union of one type (which Go reads, and super can't).
+        (
+            "union of one type",
+            "type num=int64\n{d:[1::(num|int64)]::([num|int64]|[int64])}\n",
+            "{d:[1]}\n",
+        ),
+        (
+            "union of one Arrow type",
+            "{b:10.0.0.0/8::(net|error(string))}\n",
+            "{b:\"10.0.0.0/8\"}\n",
+        ),
+        // An option's nulls in a union with no Null child of its own: one
+        // is added (readers read a null in another child as its zero).
+        (
+            "added Null child",
+            "{x:2025-01-01T00:00:00Z::(timestamp|option(timestamp|null))}\n{x:some(null::(timestamp|null))::(timestamp|option(timestamp|null))}\n{x:none::(timestamp|null)::(timestamp|option(timestamp|null))}\n",
+            "{x:2025-01-01T00:00:00Z::(timestamp|null)}\n{x:null::(timestamp|null)}\n{x:null::(timestamp|null)}\n",
+        ),
+    ];
+    for (name, input, want) in plain {
+        let w = run(&rust, &["-f", "arrows", "-"], input.as_bytes());
+        let r = run(&rust, &["-s", "-i", "arrows", "-"], &w.stdout);
+        let got = String::from_utf8_lossy(&r.stdout);
+        if !w.ok || !r.ok || got != *want {
+            failures.push(format!(
+                "{name}: {}{}got:\n{got}want:\n{want}",
+                w.stderr, r.stderr
+            ));
+        }
+    }
+    // A map key of a nullable union is an error, not a panic, for Arrow
+    // and Parquet (Arrow map keys can't be null; Go panics).
+    for f in ["arrows", "parquet"] {
+        let w = run(&rust, &["-f", f, "-"], b"{a:map{1:1,null:2}}\n");
+        let want = if f == "arrows" {
+            "arrowio: unsupported type: map key int64|null (an Arrow map key can't be null)"
+        } else {
+            // Go's error.
+            "parquetio: unsupported type: not implemented: support for DENSE_UNION"
+        };
+        if w.ok || !w.stderr.contains(want) || w.stderr.contains("panic") {
+            failures.push(format!("nullable map key, {f}: {}", w.stderr));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

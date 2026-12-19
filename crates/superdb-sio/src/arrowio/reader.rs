@@ -11,7 +11,7 @@ use arrow_array::{
 use arrow_ipc::convert::try_schema_from_flatbuffer_bytes;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message};
-use arrow_schema::{DataType, FieldRef, Schema, SchemaRef, UnionFields};
+use arrow_schema::{DataType, FieldRef, Fields, Schema, SchemaRef, UnionFields};
 use superdb::{Context, Type};
 use superdb_vector::Any;
 
@@ -155,7 +155,7 @@ fn relax(f: &FieldRef) -> FieldRef {
         D::List(e) => D::List(relax(e)),
         D::LargeList(e) => D::LargeList(relax(e)),
         D::FixedSizeList(e, n) => D::FixedSizeList(relax(e), *n),
-        D::Map(e, sorted) => D::Map(relax(e), *sorted),
+        D::Map(e, sorted) => D::Map(relax_entries(e), *sorted),
         D::Union(fs, mode) => {
             let relaxed = fs.iter().map(|(_, f)| relax(f)).collect::<Vec<_>>();
             // The type IDs are those of a valid union, so this can't fail.
@@ -172,6 +172,27 @@ fn relax(f: &FieldRef) -> FieldRef {
             .with_data_type(dt)
             .with_nullable(nullable),
     )
+}
+
+/// A map's entries field relaxed but for its key field, which a map
+/// requires be non-nullable (a union key's children are relaxed).
+fn relax_entries(e: &FieldRef) -> FieldRef {
+    let DataType::Struct(fs) = e.data_type() else {
+        return relax(e);
+    };
+    let kv = fs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let r = relax(f);
+            if i == 0 {
+                Arc::new(r.as_ref().clone().with_nullable(f.is_nullable()))
+            } else {
+                r
+            }
+        })
+        .collect::<Fields>();
+    Arc::new(e.as_ref().clone().with_data_type(DataType::Struct(kv)))
 }
 
 /// `batch`, decoded with the relaxed schema of [`relax_unions`], with the

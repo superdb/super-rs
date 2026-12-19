@@ -221,7 +221,9 @@ pub(crate) fn arrow_data_type(typ: &Type) -> Result<DataType, Unsupported> {
             }
         }
         TypeView::Map(k, v) => {
-            // Arrow map keys can't be nullable.
+            // Arrow map keys can't be nullable: a key of a nullable union
+            // is a dense union here (whose Parquet error is Go's), and
+            // build_field rejects it.
             let key = Field::new("key", arrow_data_type(k)?, false);
             let key = if *k.under() == Type::UUID {
                 key.with_extension_type(arrow_schema::extension::Uuid)
@@ -265,6 +267,21 @@ fn union_layout(types: &[Type]) -> Result<(Vec<Field>, Vec<usize>), Unsupported>
         }
         mapping.push(fields.len());
         fields.push(f);
+    }
+    // A nullable child (an option's, whose nones and some(null)s are
+    // nulls) needs a Null child to put its nulls in: readers read a null
+    // in another child as the zero beneath it.  Go has none and writes
+    // zeros (port/DIVERGENCES.md).
+    if fields.iter().any(|f| f.is_nullable())
+        && !fields.iter().any(|f| *f.data_type() == DataType::Null)
+    {
+        fields.push(Field::new("", DataType::Null, true));
+    }
+    if fields.len() > 128 {
+        return Err(Unsupported(format!(
+            "union with more than {} Arrow types",
+            128
+        )));
     }
     Ok((fields, mapping))
 }
@@ -678,6 +695,15 @@ fn build_value(f: &Field, typ: &Type, vec: &Any) -> Result<ArrayRef, Error> {
             let D::Struct(ef) = entries.data_type() else {
                 panic!("map entries")
             };
+            // A key of a nullable union (`map{1:1,null:2}`) would be
+            // written as its member, with nulls, which a key can't hold,
+            // so it's an error.  (Go panics: port/DIVERGENCES.md.)
+            if nullable_union(kt).is_some() {
+                return Err(Error::new(format!(
+                    "unsupported type: map key {} (an Arrow map key can't be null)",
+                    superdb::sup::format_type(kt)
+                )));
+            }
             let (start, end) = (m.offsets[0] as usize, m.offsets[len] as usize);
             let keys = build_field(&ef[0], kt, &m.keys)?.slice(start, end - start);
             let vals = build_field(&ef[1], vt, &m.values)?.slice(start, end - start);
@@ -734,7 +760,7 @@ fn build_union(ufields: &UnionFields, typ: &Type, vec: &Any) -> Result<ArrayRef,
     // (`is_null` of a union is always false).
     let nones: Vec<Option<NullBuffer>> = (0..arrays.len())
         .map(|k| {
-            (null_code.is_some() && types[member_of[k]].is_option_type())
+            (null_code.is_some() && fields[mapping[member_of[k]]].is_nullable())
                 .then(|| arrays[k].logical_nulls())
                 .flatten()
         })
