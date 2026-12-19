@@ -788,8 +788,8 @@ struct Guards {
     exists: bool,
     /// At the root, when the only `non_record` is the root's: the quoted
     /// last names of the `exists` paths.  A value in which none of them
-    /// appears, and no escape that could spell one, has none of the
-    /// paths, so it's not walked (rename's paths are rarely there).
+    /// appears, and no backslash (an escape could spell one), has none of
+    /// the paths, so it's not walked (rename's paths are rarely there).
     needles: Option<Vec<memchr::memmem::Finder<'static>>>,
 }
 
@@ -874,8 +874,8 @@ impl Guards {
             if self.non_record && !is_object(v) {
                 return true;
             }
-            let found = |n: &[u8]| memchr::memmem::find(v, n).is_some();
-            if !needles.iter().any(|f| f.find(v).is_some()) && !found(b"\\u") && !found(b"\\/") {
+            // A key with an escape may spell a name another way.
+            if memchr::memchr(b'\\', v).is_none() && !needles.iter().any(|f| f.find(v).is_some()) {
                 return false;
             }
         }

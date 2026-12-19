@@ -119,6 +119,248 @@ null
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Runs `queries` over `input` written as `files` and asserts that each
+/// gives the same projected and whole.
+fn check_input(input: &str, files: &[(&str, &[&str])], queries: &[&str]) {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), input, files);
+    let queries: Vec<String> = queries.iter().map(|q| q.to_string()).collect();
+    let failures = check(tmp.path(), &names(files), &queries);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Put evaluates every RHS on its input, so a path through one LHS maps
+/// to its RHS only, not on through another assignment's, and a later
+/// LHS doesn't make an earlier RHS's field unneeded (Go's
+/// demandForAssignments deletes it).
+#[test]
+fn put_assignments_read_the_input() {
+    check_input(
+        "{y:{a:1,b:5},z:{a:7},w:1}\n{y:1,z:2,t:3}\n",
+        MIXED,
+        &[
+            "put y:=z, x:=y | rename x.b:=x.a | values x",
+            "put x:=y, y:=z | values x",
+            "put b:=typeof(t), t:=1 | values b",
+        ],
+    );
+}
+
+/// Each rename of several applies to the output of the ones before it,
+/// so a field it renames to is checked for where those put it.
+#[test]
+fn rename_assignments_apply_in_order() {
+    check_input(
+        "{a:1,t:2}\n{b:3,t:4}\n",
+        MIXED,
+        &[
+            "rename y:=a, y:=b | values y",
+            "rename a:=t, a:=w | values a",
+            "rename y:=a, z:=y, z:=t | values z",
+        ],
+    );
+}
+
+/// A put of a record expression merges it into the field (Go's runtime
+/// does, and its ztests expect it, though put.md reads as a
+/// replacement), so the field's old value is needed (Go's demand
+/// analysis treats it as replaced).
+#[test]
+fn put_of_a_record_merges_into_the_field() {
+    check_input(
+        "{y:{b:1},w:2}\n{y:3}\n{y:map{\"x\":1}}\n",
+        MIXED,
+        &[
+            "put y:={z:1} | values y",
+            "put y:={z:1,b:w} | values y",
+            "put y:={z:{q:1}} | values y.b",
+        ],
+    );
+}
+
+/// A put into a field of a map changes the map, which must be loaded.
+#[test]
+fn put_into_a_map() {
+    check_input(
+        "{y:map{\"x\":2},t:1}\n{y:{q:1},t:2}\n",
+        MIXED,
+        &["put y.y:=1 | values typeof(y)", "put y.y:=1 | values y"],
+    );
+}
+
+/// A guard on a named union projects each member for its own type, and
+/// the type keeps its name when nothing is projected away.  (Many
+/// distinct values, so the vector isn't dictionary-encoded.)
+#[test]
+fn guard_keeps_a_named_type() {
+    let input: String = (0..600)
+        .map(|i| format!("\"s{i}\"\n{}\n", i * 7919))
+        .collect();
+    let files: &[(&str, &[&str])] = &[
+        (
+            "named.bsup",
+            &["-f", "bsup", "-c", "type N1=int64|string values this::N1"],
+        ),
+        (
+            "named_rows.bsup",
+            &[
+                "-f",
+                "bsup",
+                "-rows",
+                "-c",
+                "type N1=int64|string values this::N1",
+            ],
+        ),
+    ];
+    check_input(
+        &input,
+        files,
+        &[
+            "rename x:=y | values typeof(this) | count() by this",
+            "put x:=1 | values typeof(this) | count() by this",
+        ],
+    );
+}
+
+/// Superfused values, of which no value needs all for a rename, are
+/// defused for a type-only consumer.
+#[test]
+fn guard_on_superfused_values() {
+    let files: &[(&str, &[&str])] = &[("fused.bsup", &["-f", "bsup", "-c", "superfuse"])];
+    check_input(
+        "0\n{y:\"s1\"}\n",
+        files,
+        &[
+            "rename x:=y | values typeof(this)",
+            "rename z:=y | values typeof(this)",
+            "put z:=1 | values typeof(this)",
+        ],
+    );
+}
+
+/// After a join, an error wraps the whole joined record, so a path
+/// through one side's alias needs all of the other side too.
+#[test]
+fn guard_through_a_join() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (name, sup) in [("l", "{k:1,t:1,x:2,w:9}\n"), ("r", "{k:1,t:5,x:6,v:0}\n")] {
+        fs::write(dir.join(format!("{name}.sup")), sup).unwrap();
+        let (ok, out) = run(
+            dir,
+            &[
+                "-f",
+                "bsup",
+                "-o",
+                &format!("{name}.bsup"),
+                &format!("{name}.sup"),
+            ],
+        );
+        assert!(ok, "{out}");
+    }
+    for q in [
+        "rename right.x:=right.t | values right.x",
+        "rename left.x:=left.t | values left.x",
+        "put left.z:=1 | values left.z",
+    ] {
+        let projected = format!("from l.bsup | join (from r.bsup) on left.k=right.k | {q}");
+        let whole = format!(
+            "from l.bsup | values this | join (from r.bsup | values this) on left.k=right.k | {q}"
+        );
+        let got = run(dir, &["-dynamic", "-s", "-c", &projected]);
+        let want = run(dir, &["-dynamic", "-s", "-c", &whole]);
+        assert_eq!(got, want, "{projected}");
+    }
+}
+
+/// JSON keys spelled with escapes are the names they spell, so the
+/// reader's search for a name falls back to parsing such a value.
+#[test]
+fn json_keys_with_escapes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let input = concat!(
+        r#"{"\u0078":1,"t":2}"#,
+        "\n",
+        r#"{"a\/b":1,"t":3}"#,
+        "\n",
+        r#"{"t":4,"s":"\u00e9"}"#,
+        "\n",
+        r#"{"x\u0000":5,"t":6}"#,
+        "\n",
+    );
+    fs::write(dir.join("esc.json"), input).unwrap();
+    let queries: Vec<String> = [
+        "rename x:=t | values x",
+        "rename x:=t | count() by x | sort this",
+        r#"rename this["a/b"]:=t | values this["a/b"]"#,
+        "put y:=1 | values y",
+    ]
+    .iter()
+    .map(|q| q.to_string())
+    .collect();
+    let failures = check(dir, &["esc.json"], &queries);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// When nothing reads the output of a put or rename (e.g., `count()`),
+/// it needs no guard: the scan loads no more than for the fields its
+/// RHSs read.
+#[test]
+fn no_guard_when_nothing_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let input: String = (0..200)
+        .map(|i| format!("{{a:\"{}{i}\",t:{i}}}\n", "v".repeat(50)))
+        .collect();
+    write(dir, &input, &[("big.bsup", &["-f", "bsup"])]);
+    let loaded = |q: &str| {
+        let (ok, out) = run(
+            dir,
+            &[
+                "-dynamic",
+                "-s",
+                "-stats",
+                "-c",
+                &format!("from big.bsup | {q}"),
+            ],
+        );
+        assert!(ok, "{out}");
+        let i = out.find("data_bytes_loaded:").expect("stats") + "data_bytes_loaded:".len();
+        out[i..].split(',').next().unwrap().to_string()
+    };
+    let want = loaded("values t | count()");
+    // Distinct strings, so a whole value isn't cheap to load.
+    let whole: u64 = loaded("rename a:=t | values a").parse().unwrap();
+    assert!(
+        whole > 2 * want.parse::<u64>().unwrap(),
+        "{whole} vs {want}"
+    );
+    assert_eq!(loaded("rename a:=t | count()"), want);
+    assert_eq!(loaded("put a:=t | count()"), want);
+}
+
+/// A put into a field of a union's member can give a Dynamic for the
+/// member, which the put's own Dynamic flattens (sort panicked on the
+/// nested Dynamic: "can't call Type() on a vector.Dynamic").
+#[test]
+fn put_into_a_union_member_flattens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let files: &[(&str, &[&str])] = &[("fused.bsup", &["-f", "bsup", "-c", "fuse"])];
+    write(
+        dir,
+        "{t:error(\"e\")}\nmap{\"x\":0}\n{t:{b:\"s1\"},y:1}\n",
+        files,
+    );
+    for pre in ["", "values this | "] {
+        let q = format!("from fused.bsup | {pre}put t.a:=1 | sort y | count()");
+        let (ok, out) = run(dir, &["-dynamic", "-s", "-c", &q]);
+        assert!(ok, "{q}: {out}");
+        assert_eq!(out, "3\n", "{q}");
+    }
+}
+
 /// Parquet holds records of one type, so the guard for values that aren't
 /// records needs no data, and a rename collision is in every row.
 #[test]
@@ -131,6 +373,11 @@ fn put_and_rename_over_parquet() {
         "rename x:=t | values x",
         "rename a.y:=a.x | values a.y",
         "rename z:=t | values z",
+        // A scalar column on a path with another column (Go doesn't read
+        // the column, so its field is missing).
+        "values {x:x.y, t}",
+        "put a.t:=1 | values x.y",
+        "values {w:a.x.q, t}",
     ]
     .iter()
     .map(|q| q.to_string())

@@ -202,6 +202,14 @@ impl DemandAnalyzer {
             Op::MergeOp(o) => self.demand_for_sort_exprs(&o.exprs, downstream),
             Op::OutputOp(_) => dm::all(),
             Op::PassOp(_) => downstream,
+            // Put and rename give a value for each value, so when no data
+            // of their output is needed (e.g., for count()), neither is
+            // any of the values their errors would wrap: they need no
+            // guard.
+            Op::PutOp(o) if dm::is_none(&downstream) => self.demand_for_put(&o.args, downstream),
+            Op::RenameOp(o) if dm::is_none(&downstream) => {
+                self.demand_for_assignments(&o.args, downstream)
+            }
             Op::PutOp(o) => {
                 let d = without_asserts_on(downstream, assignment_lvals(&o.args, false));
                 let mut d = put_guards(d, &o.args);
@@ -220,22 +228,29 @@ impl DemandAnalyzer {
                     }
                 }
                 // Put wraps a value that isn't a record in an error.
-                dm::non_record(self.demand_for_assignments(&o.args, d))
+                dm::non_record(self.demand_for_put(&o.args, d))
             }
             Op::RenameOp(o) => {
                 let d = without_asserts_on(downstream, assignment_lvals(&o.args, true));
                 let d = rename_guards(d, &o.args);
                 // Rename wraps a record in an error if a field it renames
-                // to is already there.  (A dynamic path demands all.)
-                let dsts: Vec<_> = o
-                    .args
-                    .iter()
-                    .filter_map(|a| match &a.lhs {
-                        Some(Expr::ThisExpr(this)) => Some(super::chain_path(&this.chain)),
-                        _ => None,
-                    })
-                    .collect();
-                dm::has_any(self.demand_for_assignments(&o.args, d), dsts)
+                // to is already there when it renames it: after the
+                // assignments before it, so in the input where they
+                // undo it to.  (A dynamic path demands all.)
+                let mut dsts = Some(Vec::new());
+                for (i, a) in o.args.iter().enumerate() {
+                    let paths =
+                        this_path(a.lhs.as_ref()).and_then(|dst| unrename(&dst, &o.args[..i]));
+                    match (paths, &mut dsts) {
+                        (Some(p), Some(dsts)) => dsts.extend(p),
+                        _ => dsts = None,
+                    }
+                }
+                let d = self.demand_for_assignments(&o.args, d);
+                match dsts {
+                    Some(dsts) => dm::has_any(d, dsts),
+                    None => dm::all(),
+                }
             }
             Op::SkipOp(_) => downstream,
             Op::SortOp(o) => self.demand_for_sort_exprs(&o.exprs, downstream),
@@ -445,6 +460,33 @@ impl DemandAnalyzer {
         d
     }
 
+    /// The demand for the input of a put of `assignments` whose output
+    /// has the demand `downstream`.  Put evaluates every RHS on its input
+    /// before it assigns any, so each LHS is deleted from `downstream`
+    /// before any RHS's demand is added (unlike Go's
+    /// `demandForAssignments`, which lets a later LHS delete an earlier
+    /// RHS's demand; see DIVERGENCES.md).  An RHS that's a record
+    /// expression is put into the field (merged with it, as Go's runtime
+    /// does), so the field's demand is kept.
+    fn demand_for_put(&mut self, assignments: &[Assignment], downstream: Demand) -> Demand {
+        let mut d = downstream;
+        for a in assignments {
+            if matches!(a.rhs, Some(Expr::RecordExpr(_))) {
+                continue;
+            }
+            let lhs = self.demand_for_expr(a.lhs.as_ref());
+            if matches!(a.lhs, Some(Expr::ThisExpr(_))) {
+                d = dm::delete(d, &lhs);
+            } else {
+                d = dm::union2(d, lhs);
+            }
+        }
+        for a in assignments {
+            d = dm::union2(d, self.demand_for_expr(a.rhs.as_ref()));
+        }
+        d
+    }
+
     fn demand_for_sort_exprs(&mut self, sort_exprs: &[SortExpr], downstream: Demand) -> Demand {
         if sort_exprs.is_empty() {
             // Need all fields to guess sort key.
@@ -518,30 +560,24 @@ fn this_path(e: Option<&Expr>) -> Option<Vec<String>> {
 /// replaces the value at each LHS with its RHS, which it evaluates on the
 /// input, so a path through an LHS is in the output where the rest of it
 /// is in the RHS, a path of this, and isn't known otherwise; and a path
-/// to an LHS or its parents is in every output record.  The assignments
-/// apply one after another, so they're undone last to first.
+/// to an LHS or its parents is in every output record.  Every RHS is
+/// evaluated on the input, so a path goes through at most one assignment
+/// (the semantic pass rejects an LHS under another).
 fn put_guards(d: Demand, assignments: &[Assignment]) -> Demand {
     dm::map_has(d, |path| {
-        let mut paths = vec![path.to_vec()];
-        for a in assignments.iter().rev() {
+        for a in assignments {
             let lhs = this_path(a.lhs.as_ref())?;
-            let mut out = Vec::new();
-            for p in paths {
-                if lhs.starts_with(&p) {
-                    // The put creates the path.
-                    return None;
-                }
-                if p.starts_with(&lhs) {
-                    let mut q = this_path(a.rhs.as_ref())?;
-                    q.extend_from_slice(&p[lhs.len()..]);
-                    out.push(q);
-                } else {
-                    out.push(p);
-                }
+            if lhs.starts_with(path) {
+                // The put creates the path.
+                return None;
             }
-            paths = out;
+            if path.starts_with(&lhs) {
+                let mut q = this_path(a.rhs.as_ref())?;
+                q.extend_from_slice(&path[lhs.len()..]);
+                return Some(vec![q]);
+            }
         }
-        Some(paths)
+        Some(vec![path.to_vec()])
     })
 }
 
@@ -551,26 +587,24 @@ fn put_guards(d: Demand, assignments: &[Assignment]) -> Demand {
 /// it's through the old one in the input.  (A path through an old path is
 /// kept, though the rename moves it, which only loads more.)
 fn rename_guards(d: Demand, assignments: &[Assignment]) -> Demand {
-    dm::map_has(d, |path| {
-        let mut paths = vec![path.to_vec()];
-        for a in assignments.iter().rev() {
-            let dst = this_path(a.lhs.as_ref())?;
-            let src = this_path(a.rhs.as_ref())?;
-            paths = paths
-                .into_iter()
-                .map(|p| {
-                    if p.starts_with(&dst) {
-                        let mut q = src.clone();
-                        q.extend_from_slice(&p[dst.len()..]);
-                        q
-                    } else {
-                        p
-                    }
-                })
-                .collect();
+    dm::map_has(d, |path| unrename(path, assignments))
+}
+
+/// The path in the input of a rename of `assignments`, which apply one
+/// after another, of `path` in its output (see [`rename_guards`]), or
+/// `None` for a dynamic path.
+fn unrename(path: &[String], assignments: &[Assignment]) -> Option<Vec<Vec<String>>> {
+    let mut p = path.to_vec();
+    for a in assignments.iter().rev() {
+        let dst = this_path(a.lhs.as_ref())?;
+        let src = this_path(a.rhs.as_ref())?;
+        if p.starts_with(&dst) {
+            let mut q = src;
+            q.extend_from_slice(&p[dst.len()..]);
+            p = q;
         }
-        Some(paths)
-    })
+    }
+    Some(vec![p])
 }
 
 /// Returns the paths changed by `assignments`, which are the LHSs and, if

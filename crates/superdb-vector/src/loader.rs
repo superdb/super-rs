@@ -838,6 +838,12 @@ impl FrameLoader {
                     if self.fused_needs_all(s, projection)? {
                         return self.project_shadow(s, &Projection::all());
                     }
+                    if g.inner.has_types() {
+                        // No value needs all, so the projection of the
+                        // types is the super value's own (which defuses
+                        // its type).
+                        return self.project(s, &g.inner);
+                    }
                     return self.project(values, projection);
                 }
                 match self.guard_needs_all(s, g)? {
@@ -906,6 +912,16 @@ impl FrameLoader {
                 _ => Some(g.non_record || has(s)),
             })
         })
+    }
+
+    /// Whether `vec`, the values of `s` projected with `projection`, may
+    /// not be of their type for a guarded projection, which projects each
+    /// member of a union for its own type: the type isn't the type of `s`.
+    fn guard_changed(&self, projection: &Projection, s: &Shadow, vec: &Any) -> Result<bool> {
+        if projection.guard().is_none() {
+            return Ok(false);
+        }
+        Ok(vec.typ() != self.vector_type(s.type_id())?)
     }
 
     /// Whether the guard of `projection` needs all of any value of the
@@ -1263,7 +1279,7 @@ impl FrameLoader {
             }
             Shadow::Named { name, values, .. } => {
                 let vec = self.project(values, projection)?;
-                if projection.guard().is_some()
+                if self.guard_changed(projection, values, &vec)?
                     || (!projection.nodes().is_empty()
                         && !projection.has_types()
                         && !projection.has_asserts())
@@ -1283,7 +1299,7 @@ impl FrameLoader {
             }
             Shadow::Ref { table, values, .. } => {
                 let vec = self.project(values, projection)?;
-                if projection.guard().is_some()
+                if self.guard_changed(projection, values, &vec)?
                     || (!projection.nodes().is_empty()
                         && !projection.has_types()
                         && !projection.has_asserts())

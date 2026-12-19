@@ -573,7 +573,10 @@ fn interval_columns(meta: &ArrowReaderMetadata) -> (SchemaRef, Vec<IntervalColum
 
 /// Go's `columnIndexes` and pqarrow's `GetFieldIndices`: the leaf columns
 /// under `paths`, and the top-level fields they belong to, by first
-/// occurrence.  None means every column, as in Go.
+/// occurrence.  None means every column, as in Go.  A leaf on a path
+/// (e.g., a scalar column `x` for the path `x.y`) is the value there, so
+/// it's read too; Go doesn't read it, and its field is then missing (see
+/// port/DIVERGENCES.md).
 fn column_mask(meta: &ArrowReaderMetadata, paths: &[Vec<String>]) -> (Vec<usize>, Vec<usize>) {
     let descr = meta.metadata().file_metadata().schema_descr();
     let mut leaves = Vec::new();
@@ -582,7 +585,8 @@ fn column_mask(meta: &ArrowReaderMetadata, paths: &[Vec<String>]) -> (Vec<usize>
         for i in 0..descr.num_columns() {
             let col = descr.column(i);
             let parts = col.path().parts();
-            if parts.len() >= path.len() && parts[..path.len()] == path[..] {
+            let n = parts.len().min(path.len());
+            if parts[..n] == path[..n] {
                 if !leaves.contains(&i) {
                     leaves.push(i);
                 }

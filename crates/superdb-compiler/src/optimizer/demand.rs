@@ -411,16 +411,17 @@ pub fn get_key(d: &Demand, key: &str) -> Demand {
         // The value at key exists only if the value is a record, so a
         // guard for a value that isn't one doesn't apply to it.  A path
         // through key guards the value at key by the rest of the path, and
-        // the path of key itself needs all of it.
+        // the path of key itself needs all of it.  A path through another
+        // key (e.g., the other side of a join) needs all of the value at
+        // key too, since the error wraps the whole record: whether the
+        // path is there isn't known from the value at key.
         Guarded(inner, g) => {
             let mut has = BTreeSet::new();
             for path in &g.has {
-                if path.first().map(String::as_str) == Some(key) {
-                    if path.len() == 1 {
-                        return All;
-                    }
-                    has.insert(path[1..].to_vec());
+                if path.first().map(String::as_str) != Some(key) || path.len() == 1 {
+                    return All;
                 }
+                has.insert(path[1..].to_vec());
             }
             guarded(
                 get_key(inner, key),
@@ -743,7 +744,7 @@ mod tests {
     #[test]
     fn get_key_of_a_guard() {
         let d = guarded(keys(&["a.x", "b"]), {
-            let mut g = has(&["a.y", "c.z"]);
+            let mut g = has(&["a.y"]);
             g.non_record = true;
             g
         });
@@ -751,6 +752,9 @@ mod tests {
         // it by the rest of the path.
         assert_eq!(get_key(&d, "a"), guarded(keys(&["x"]), has(&["y"])));
         assert_eq!(get_key(&d, "b"), All);
+        // A path through another field needs all of this one.
+        let d = guarded(keys(&["a.x", "b"]), has(&["a.y", "c.z"]));
+        assert_eq!(get_key(&d, "a"), All);
         // A path that's the field itself needs all of the value.
         assert_eq!(get_key(&has_any(keys(&["b"]), [path("a")]), "a"), All);
     }

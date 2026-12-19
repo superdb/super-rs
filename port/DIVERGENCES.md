@@ -1345,7 +1345,16 @@ differences.
   have a path a rename renames to, and otherwise only what the query
   needs.
   - The guard's paths are rewritten through the puts and renames
-    upstream of it.
+    upstream of it: through a put, a path through an LHS goes to its
+    RHS only (every RHS reads the input); through a rename, back
+    through its assignments last to first.  The field each rename of
+    several renames to is checked for where the renames before it
+    put it (e.g., `rename y:=a, y:=b` over `{a:1,t:2}`).
+  - After a join, a path through one side's alias needs all of the
+    other side too, as the error wraps the whole joined record (Go
+    has the same hole with `rename right.x:=right.t`).
+  - Put and rename give a value for each value, so when nothing reads
+    their output (e.g., `rename a:=t | count()`) they need no guard.
   - Where a record lacks a guard's path, the projection's nodes for it
     are dropped, so the loader doesn't give it as a missing field.
   - The DAG carries the guards in `Pushdown::guard_projection`, which
@@ -1363,6 +1372,10 @@ differences.
     may be built whole when it didn't need to be.
   - Records that need no field come out as empty records, as cheap as
     the nulls they replace.
+  - A named type keeps its name under a guard when its values are
+    loaded whole, and superfused values for which no guard fires are
+    projected as without a guard (so a type-only consumer sees their
+    own types).
 - Where: `crates/superdb-compiler/src/optimizer/demand.rs` (`Guarded`,
   `map_has`, and `guard_paths`) and `demand_analysis.rs` (the `PutOp`
   and `RenameOp` cases, `put_guards` and `rename_guards`);
@@ -1387,6 +1400,43 @@ differences.
   which imply it.
 - Where: `delete` in `crates/superdb-compiler/src/optimizer/demand.rs`;
   tested by `put_and_rename_over_mixed_values` in
+  `crates/super/tests/put_demand.rs`.  Not fixed in Go.
+
+## optimizer: a put's later LHS drops an earlier RHS's field (Go bug, fixed in Rust)
+
+- What: put evaluates every RHS on its input before it assigns any,
+  but Go's `demandForAssignments` deletes each LHS from the demand
+  after adding the RHSs before it.  So `put x:=y, y:=z | values x`
+  over `{y:1,z:2}` in BSUP doesn't load `y` and gives an error ("no such field y")
+  where it should give `1`; so does
+  `put b:=typeof(t), t:=1 | values b`.
+- Why: put's demand deletes every LHS before it adds any RHS's demand
+  (`demand_for_put`).  Rename's assignments do apply one after
+  another, so its demand is still Go's.
+- Also: Go's put merges an RHS that's a record expression into the
+  field (`put y:={z:1}` over `{y:{b:1}}` gives `{y:{b:1,z:1}}`, as
+  its ztest `op/put-map.yaml` expects), but its demand analysis
+  deletes the field's demand as for any LHS, so over BSUP it gives
+  `{y:{z:1}}`.  Here such an LHS keeps its demand.  (put.md reads as a
+  replacement; the runtime is Go's.)
+- Where: `demand_for_put` in
+  `crates/superdb-compiler/src/optimizer/demand_analysis.rs`; tested by
+  `put_assignments_read_the_input` and
+  `put_of_a_record_merges_into_the_field` in
+  `crates/super/tests/put_demand.rs`.
+  Not fixed in Go.
+
+## parquetio: a scalar column on a projected path isn't read (Go bug, fixed in Rust)
+
+- What: Go's `columnIndexes` reads the leaf columns under each
+  projected path, but not a leaf on one: for the path `x.y` and a
+  scalar column `x`, it reads nothing for `x`.  With another column
+  projected too, `values {x:x.y, a}` gives `{x:error("no such field
+  x"),a:2}` where it should give `{x:error("cannot access field 'y' of
+  int64"),a:2}`.  (Alone, nothing is projected and all is read.)
+- Why: a leaf on a path is the value there, so it's read.
+- Where: `column_mask` in `crates/superdb-sio/src/parquetio/reader.rs`;
+  tested by `put_and_rename_over_parquet` in
   `crates/super/tests/put_demand.rs`.  Not fixed in Go.
 
 ## compiler and runtime: regexps are parsed by a port of Go's `regexp/syntax`
