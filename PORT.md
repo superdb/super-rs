@@ -77,8 +77,8 @@ can use current stable, which arrow and parquet need anyway.
 
 **ztests and book copied from super, at the pin.**  `ztests/` holds
 super's ztests and the data they read, at the same paths as in Go's
-tree (Go's `runtime/ztests/op/sort.yaml` is
-`ztests/runtime/ztests/op/sort.yaml`, so test ids are Go's), and
+tree (Go's `runtime/ztests/op/count.yaml` is
+`ztests/runtime/ztests/op/count.yaml`, so test ids are Go's), and
 `book/` holds super's book.  `cargo xtask import-tests --from <go tree>`
 (`make import-tests`) copies them from a Go checkout, sets
 `port/SUPER_PIN` to its commit, and reports the files added, removed

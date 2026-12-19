@@ -5,8 +5,8 @@ the commit in `port/SUPER_PIN` by `cargo xtask import-tests` (or
 `make import-tests`).  Don't edit them here before cutover: a re-import
 overwrites them.
 
-Paths mirror Go's tree: Go's `runtime/ztests/op/sort.yaml` is
-`ztests/runtime/ztests/op/sort.yaml`.  So a test's id (its path relative
+Paths mirror Go's tree: Go's `runtime/ztests/op/count.yaml` is
+`ztests/runtime/ztests/op/count.yaml`.  So a test's id (its path relative
 to this directory, as in `port/ztests.pass`) is the same as in Go, and
 the relative paths in the tests (`source: ../../testdata/babble.sup`)
 work unchanged.

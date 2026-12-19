@@ -17,7 +17,8 @@ input and comparing the results.  Keep that working after cutover.
 
 * **Pin super-go.**  At cutover, tag the last Go release and keep a
   built binary of it at a fixed commit.  The `SUPER=` comparison
-  tests (which read the ztests and book in this repo, not Go's tree), the interop tests, and the fuzzers keep using it.
+  tests (which read the ztests and book in this repo, not Go's tree),
+  the interop tests, and the fuzzers keep using it.
   Without SUPER set, these tests pass without checking anything, so CI
   must always set it.
 * **Triage DIVERGENCES.md (now).**  It has about 240 entries.  Once

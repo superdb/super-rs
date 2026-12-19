@@ -145,8 +145,14 @@ jobs:
   # port/SUPER_PIN (cargo xtask import-tests), so pull requests and merges
   # test against a super built at that commit, and a change in super shows
   # up only when the pin is bumped and the tests imported on purpose.  The
-  # nightly run, runs after a merge in super, and runs by hand test super's
-  # main (or the given ref) instead, to show drift early.
+  # nightly run, runs after a merge in super, and runs by hand build super's
+  # main (or the given ref) instead, to show drift early: that pairs Go
+  # main's binary with the ztests and book as they were at the pin, so a
+  # failure there can be a Go change whose tests haven't been imported yet.
+  #
+  # At cutover, when superdb/super becomes the Rust tree, the super checked
+  # out here and in the ztest job must switch to super-go (or its go-final
+  # tag); see PORT.md's endgame.
   #
   # The tests run in three jobs at once, each building and testing some of
   # the crates, since most of their time is spent running super, once per
@@ -266,7 +272,10 @@ jobs:
 
   # The ztests in ztests/, on the Rust runtime with the pinned super
   # compiling their queries, checked against port/ztests.pass.  The S3
-  # tests need rustfs, which make fetches.
+  # tests need rustfs, which make fetches.  This job always builds super at
+  # port/SUPER_PIN and ignores super_ref, nightly runs and super merges: the
+  # pass list is checked against the Go binary the ztests were imported
+  # from, so a Go change can't fail it until the tests are reimported.
   ztest:
     runs-on: ubuntu-24.04
     env:

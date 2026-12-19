@@ -13,6 +13,8 @@ on:
       - 'book/**'
       - '.markdownlint.yaml'
       - '.linkspector.yml'
+      - '.github/workflows/markdown-lint.yaml'
+      - 'Makefile'
 
 jobs:
   markdown-lint:
