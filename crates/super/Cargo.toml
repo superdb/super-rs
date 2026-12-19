@@ -38,6 +38,9 @@ yaml-rust2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+# Reading the schemas of Arrow files in tests/arrow_fused.rs.
+arrow-ipc = { version = "60.2.0", default-features = false, features = ["lz4", "zstd"] }
+arrow-schema = "60.2.0"
 libc = "0.2"
 superdb-testutil = { path = "../superdb-testutil" }
 tempfile = "3"

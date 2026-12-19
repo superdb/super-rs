@@ -120,6 +120,60 @@ fn record(rng: &mut Rng, depth: usize) -> String {
     format!("{{{}}}", fields.join(","))
 }
 
+/// A random JSON value: objects and arrays of mixed types, which the
+/// JSON reader makes fused vectors of.
+fn json_value(rng: &mut Rng, depth: usize) -> String {
+    let n = if depth == 0 { 6 } else { 9 };
+    match rng.below(n) {
+        0 => rng.pick(&["1", "-5", "100", "0"]).to_string(),
+        1 => rng.pick(&["1.5", "-0.25", "1e+100"]).to_string(),
+        2 => rng.pick(&["\"s\"", "\"\"", "\"é\""]).to_string(),
+        3 => rng.pick(&["true", "false"]).to_string(),
+        4 | 5 => "null".to_string(),
+        6 | 7 => json_object(rng, depth - 1),
+        _ => {
+            let e: Vec<String> = (0..rng.below(4))
+                .map(|_| json_value(rng, depth - 1))
+                .collect();
+            format!("[{}]", e.join(","))
+        }
+    }
+}
+
+fn json_object(rng: &mut Rng, depth: usize) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    let mut used = Vec::new();
+    for _ in 0..rng.below(4) {
+        let n = *rng.pick(NAMES);
+        if !used.contains(&n) {
+            used.push(n);
+            fields.push(format!("\"{n}\":{}", json_value(rng, depth)));
+        }
+    }
+    format!("{{{}}}", fields.join(","))
+}
+
+/// Shapes in which field `n` is optional with values of two types and
+/// absent, so `fuse` makes an option of a union inside a union
+/// (`missing|option(int64|string)`): a union child that's a union in
+/// Arrow.
+fn optional_family(rng: &mut Rng) -> Vec<String> {
+    const VALS: &[&str] = &["1", "\"o\"", "false", "1.5", "[1]", "{y:1}", "none::int64"];
+    let n = *rng.pick(NAMES);
+    let mut shapes = vec![
+        format!("{{{n}?:{}}}", rng.pick(VALS)),
+        format!("{{{n}?:{}}}", rng.pick(VALS)),
+        "{}".to_string(),
+    ];
+    if rng.chance(50) {
+        shapes.push(format!("{{{n}:{}}}", value(rng, 1)));
+    }
+    if rng.chance(50) {
+        shapes.push(record(rng, 1));
+    }
+    shapes
+}
+
 struct Case {
     name: String,
     /// The flags before `-f`.
@@ -130,7 +184,8 @@ struct Case {
 
 /// 200 random cases (1,500 with SUPER_TEST_SCALE=full).  Most have a
 /// few records; some have enough that the writers split them into
-/// several record batches.
+/// several record batches.  A quarter are JSON (`-i json`), whose
+/// reader gives fused vectors; some are shapes of an optional field.
 fn cases() -> Vec<Case> {
     let mut rng = Rng(0x5eed_f05e_a770_0001);
     let mut out = Vec::new();
@@ -140,17 +195,29 @@ fn cases() -> Vec<Case> {
             _ => rng.below(6) + 1,
         };
         // Records of a few shapes, repeated, so fusion has work to do.
-        let shapes: Vec<String> = (0..rng.below(4) + 1).map(|_| record(&mut rng, 2)).collect();
+        let json = rng.chance(25);
+        let shapes: Vec<String> = if json {
+            (0..rng.below(4) + 1)
+                .map(|_| json_object(&mut rng, 2))
+                .collect()
+        } else if rng.chance(20) {
+            optional_family(&mut rng)
+        } else {
+            (0..rng.below(4) + 1).map(|_| record(&mut rng, 2)).collect()
+        };
         let mut input = String::new();
         for _ in 0..n {
             input.push_str(rng.pick(&shapes));
             input.push('\n');
         }
-        let (flags, query) = match rng.below(10) {
+        let (mut flags, query) = match rng.below(10) {
             0..=5 => (vec![], "fuse"),
             6..=8 => (vec!["-superfused"], "fuse"),
             _ => (vec![], "pass"),
         };
+        if json {
+            flags.extend(["-i", "json"]);
+        }
         out.push(Case {
             name: format!("fused#{i}"),
             flags,
@@ -223,8 +290,52 @@ fn panicked(stderr: &str) -> bool {
 /// writer takes a union of one type, options and nulls (`int64|option
 /// (int64)`, `bool|option(string)|missing`) for a nullable field of the
 /// one type, and writes each option's value as a value of that type:
-/// garbage, or a panic.
-const OPTION_IN_NULLABLE_UNION: &str = "Go writes an option member of a nullable union wrong";
+/// garbage, or a panic.  In other unions with an option member
+/// (`missing|option(int64)`, `bool|string|null|option(int64)`), it writes
+/// an option's none as a zero.
+const OPTION_IN_UNION: &str = "Go writes an option member of a union wrong";
+
+/// A known Go bug (port/DIVERGENCES.md): Go's Arrow reader keeps one
+/// mapping of union children to members per super type, so of two dense
+/// unions of one super type with their children in different orders (Rust
+/// writes `string|option(int64)` as [utf8, int64] beside an `int64|string`
+/// of [int64, utf8]), one reads wrong.  Go's writer never orders them so.
+const GO_READER_UNION_ORDER: &str = "Go's Arrow reader misreads unions of one type in two orders";
+
+/// Whether the Arrow IPC stream `ipc` has two dense unions whose children
+/// are of the same types in different orders (see
+/// [`GO_READER_UNION_ORDER`]).
+fn permuted_unions(ipc: &[u8]) -> bool {
+    use arrow_schema::DataType as D;
+    fn unions(dt: &D, out: &mut Vec<Vec<String>>) {
+        match dt {
+            D::Union(fs, _) => {
+                out.push(fs.iter().map(|(_, f)| f.data_type().to_string()).collect());
+                fs.iter().for_each(|(_, f)| unions(f.data_type(), out));
+            }
+            D::Struct(fs) => fs.iter().for_each(|f| unions(f.data_type(), out)),
+            D::List(e) | D::LargeList(e) | D::FixedSizeList(e, _) | D::Map(e, _) => {
+                unions(e.data_type(), out)
+            }
+            _ => {}
+        }
+    }
+    let Ok(r) = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None) else {
+        return false;
+    };
+    let mut all = Vec::new();
+    for f in r.schema().fields() {
+        unions(f.data_type(), &mut all);
+    }
+    all.iter().any(|a| {
+        all.iter().any(|b| {
+            let (mut sa, mut sb) = (a.clone(), b.clone());
+            sa.sort();
+            sb.sort();
+            a != b && sa == sb
+        })
+    })
+}
 
 /// A known Go bug (port/DIVERGENCES.md): Go's Arrow reader panics on a
 /// nullable union field (`x?:(int64|string)`) and on a union child that's
@@ -232,8 +343,8 @@ const OPTION_IN_NULLABLE_UNION: &str = "Go writes an option member of a nullable
 const GO_READER_PANICS: &str = "Go's Arrow reader panics on a nullable or nested union";
 
 /// Whether the values Go's query gives have a union of the kind
-/// [`OPTION_IN_NULLABLE_UNION`] is about.
-fn has_option_in_nullable_union(go: &Path, case: &Case) -> bool {
+/// [`OPTION_IN_UNION`] is about.
+fn has_option_in_union(go: &Path, case: &Case) -> bool {
     let mut args = case.flags.clone();
     args.extend(["-f", "bsup", "-c", case.query, "-"]);
     let r = run(go, &args, case.input.as_bytes());
@@ -241,28 +352,21 @@ fn has_option_in_nullable_union(go: &Path, case: &Case) -> bool {
     let mut rd = superdb::bsup::Reader::with_context(&r.stdout[..], sctx.clone());
     let mut found = false;
     while let Ok(Some(v)) = rd.next_value() {
-        found |= option_in_nullable_union(&v.typ(&sctx));
+        found |= option_in_union(&v.typ(&sctx));
     }
     found
 }
 
-fn option_in_nullable_union(t: &Type) -> bool {
+fn option_in_union(t: &Type) -> bool {
     match view(t) {
         TypeView::Union(members) => {
-            let plain = members
-                .iter()
-                .filter(|m| {
-                    ![Type::NULL, Type::MISSING, Type::NONE].contains(m) && !m.is_option_type()
-                })
-                .count();
-            (plain == 1 && members.iter().any(Type::is_option_type))
-                || members.iter().any(option_in_nullable_union)
+            members.iter().any(Type::is_option_type) || members.iter().any(option_in_union)
         }
-        TypeView::Record(fields) => fields.iter().any(|f| option_in_nullable_union(&f.ty)),
+        TypeView::Record(fields) => fields.iter().any(|f| option_in_union(&f.ty)),
         TypeView::Array(t) | TypeView::Set(t) | TypeView::Option(t) | TypeView::Named(_, t) => {
-            option_in_nullable_union(t)
+            option_in_union(t)
         }
-        TypeView::Map(k, v) => option_in_nullable_union(k) || option_in_nullable_union(v),
+        TypeView::Map(k, v) => option_in_union(k) || option_in_union(v),
         _ => false,
     }
 }
@@ -285,7 +389,7 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
     }
     // With the Go bug, only Rust's own consistency is checked: each
     // file reads the same in both readers (Go's file as Go wrote it).
-    let known = || has_option_in_nullable_union(go, case);
+    let known = || has_option_in_union(go, case);
     let gp = dir.join(format!("{}-go.{format}", case.name));
     let rp = dir.join(format!("{}-rust.{format}", case.name));
     let mismatch = match (g.ok, r.ok) {
@@ -326,7 +430,7 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
     };
     if let Some(m) = mismatch {
         if known() && consistent(&go_file) && consistent(&rust_file) {
-            return Outcome::Known(OPTION_IN_NULLABLE_UNION);
+            return Outcome::Known(OPTION_IN_UNION);
         }
         return Outcome::Fail(m);
     }
@@ -346,18 +450,21 @@ fn check(go: &Path, rust: &Path, dir: &Path, case: &Case, format: &str) -> Outco
             diff(&rust_go, &rust_rust)
         ));
     }
-    for (what, r) in [
+    for (what, read) in [
         ("Go reading Rust's file", &go_rust),
         ("Rust reading Go's file", &rust_go),
         ("Rust reading Rust's file", &rust_rust),
     ] {
-        if *r != go_go {
+        if *read != go_go {
             if known() && go_rust == rust_rust && go_go == rust_go {
-                return Outcome::Known(OPTION_IN_NULLABLE_UNION);
+                return Outcome::Known(OPTION_IN_UNION);
+            }
+            if go_go == rust_go && rust_rust.is_ok() && permuted_unions(&r.stdout) {
+                return Outcome::Known(GO_READER_UNION_ORDER);
             }
             return Outcome::Fail(format!(
                 "{what} differs from Go reading Go's file\n{}",
-                diff(&go_go, r)
+                diff(&go_go, read)
             ));
         }
     }
@@ -500,10 +607,27 @@ fn fused_arrows_round_trip() {
             "{a:[{x:null::(bool|null|{y:string})},{x:false::(bool|null|{y:string})},{x:{y:\"s\"}::(bool|null|{y:string})}]}\n",
         ),
         // A union member that's a record with a union field: decoded with
-        // the union nullable, read with the stream's own types.
+        // the union nullable, read with the stream's own types.  (A guard: main
+        // reads it too; it fails if the stream's types aren't restored.)
         (
             "{x:{y:1}}\n{x:{y:\"s\"}}\n{x:false}\n",
             "{x:{y:1::(int64|string)}::(bool|{y:int64|string})}\n{x:{y:\"s\"::(int64|string)}::(bool|{y:int64|string})}\n{x:false::(bool|{y:int64|string})}\n",
+        ),
+        // An option's none in a union with no other member but missing
+        // is a null of the union's Null child (Go writes a zero).
+        (
+            "{x?:2}\n{x?:none::int64}\n{}\n",
+            "{x:2::(int64|null)}\n{x:null::(int64|null)}\n{x:null::(int64|null)}\n",
+        ),
+        (
+            "{x?:\"a\"}\n{x?:none::string}\n{}\n",
+            "{x:\"a\"::(string|null)}\n{x:null::(string|null)}\n{x:null::(string|null)}\n",
+        ),
+        // An option of a type of the same Arrow type as the union's other
+        // member: still a nullable list.
+        (
+            "{x:set[1]}\n{x?:[2]}\n{x?:none::[int64]}\n",
+            "{x:[1]::(null|[int64])}\n{x:[2]::(null|[int64])}\n{x:null::(null|[int64])}\n",
         ),
         // An option of the type of a nullable union (Go writes garbage).
         (
