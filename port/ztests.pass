@@ -107,6 +107,7 @@ cmd/super/ztests/o-flag.yaml  4ffd7192
 cmd/super/ztests/query-with-C.yaml  294518d1
 cmd/super/ztests/s3-multiple.yaml  ffa008bb
 cmd/super/ztests/s3-notexist.yaml  2805bab7
+cmd/super/ztests/s3-parquet.yaml  83d7c7bb
 cmd/super/ztests/s3-simple.yaml  89e95d94
 cmd/super/ztests/single-arg-error.yaml  5dbbb117
 cmd/super/ztests/sortmem-0.yaml  c3e96b53
@@ -1677,6 +1678,7 @@ runtime/ztests/op/unnest-empty-array.yaml/4  6524ba32
 runtime/ztests/op/unnest-fork-head.yaml  bee21510
 runtime/ztests/op/unnest-fork-sort-outer.yaml  46daf3a2
 runtime/ztests/op/unnest-fork-sort.yaml  7e67e734
+runtime/ztests/op/unnest-fused.yaml  1909ee86
 runtime/ztests/op/unnest-head.yaml  c1f9d61f
 runtime/ztests/op/unnest-inner-scope.yaml  238f75fe
 runtime/ztests/op/unnest-mixed-types.yaml/1  d184070d
