@@ -87,10 +87,6 @@ impl Sources {
         // as "stdio:stdin"), so buffers are keyed by them.
         let path = superdb_sio::uri::input_path(path);
         let uri = Uri::parse(path)?;
-        if let Uri::Remote(_) = uri {
-            // Remote inputs aren't supported yet: the runtime says so.
-            return Ok(None);
-        }
         let seekable = is_seekable(&uri);
         if !seekable {
             if !self.static_ {
@@ -167,12 +163,18 @@ impl Sources {
         let b = match uri {
             Uri::Stdio { path, uri } => {
                 Uri::stdio_input(path, uri)?;
-                Buffer::read_from(std::io::stdin().lock())
+                Buffer::read_from(std::io::stdin().lock()).map_err(|e| e.to_string())
             }
-            Uri::File(file) => Buffer::read_from(open_file(file)?),
-            Uri::Remote(_) => unreachable!("remote inputs aren't typed"),
+            Uri::File(file) => Buffer::read_from(open_file(file)?).map_err(|e| e.to_string()),
+            Uri::Remote(_) => {
+                use superdb_db::storage::Engine;
+                let r = superdb_db::storage::new_remote_engine()
+                    .get(uri)
+                    .map_err(|e| format!("{path}: {e}"))?;
+                Buffer::read_from(r).map_err(|e| format!("{path}: {e}"))
+            }
         };
-        buffers.insert(path.to_string(), b.map_err(|e| e.to_string())?);
+        buffers.insert(path.to_string(), b?);
         Ok(())
     }
 }

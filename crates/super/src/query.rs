@@ -56,6 +56,7 @@ impl Inputs {
         env.reader_opts = self.reader_opts.clone();
         env.ignore_open_errors = self.ignore_open_errors;
         env.stream_stdin = true;
+        env.remote = Some(superdb_db::storage::EngineInputs::remote());
         env
     }
 }

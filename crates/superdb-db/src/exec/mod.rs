@@ -184,6 +184,7 @@ impl Environment {
         env.stream_stdin = self.stream_stdin;
         env.buffers = self.buffers.clone();
         env.remote_only = self.engine == Engine::Remote;
+        env.remote = Some(crate::storage::EngineInputs::remote());
         env.db = self.db.as_ref().map(|r| {
             Arc::new(crate::ops::RootDatabase(r.clone()))
                 as Arc<dyn superdb_runtime::rungen::Database>
