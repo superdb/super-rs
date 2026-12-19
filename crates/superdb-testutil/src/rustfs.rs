@@ -10,6 +10,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The credentials `s3.sh` gives rustfs and its clients.
@@ -204,6 +205,87 @@ impl Drop for Rustfs {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// What a [`counting_proxy`] has seen: the GET requests, and the bytes of
+/// the responses.
+#[derive(Default)]
+pub struct Counts {
+    pub gets: std::sync::atomic::AtomicUsize,
+    pub bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl Counts {
+    /// The GETs and bytes seen since the last call, starting over.
+    pub fn take(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.gets.swap(0, SeqCst), self.bytes.swap(0, SeqCst))
+    }
+}
+
+/// A TCP proxy to `upstream` that counts GET requests and response bytes.
+/// Only requests without bodies may go through it (it finds requests by
+/// their request lines).
+pub fn counting_proxy(upstream: u16) -> (u16, Arc<Counts>) {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::sync::atomic::Ordering::SeqCst;
+    let counts = Arc::new(Counts::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let c = counts.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(mut client) = client else { return };
+            let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                return;
+            };
+            let (mut cr, mut sw) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let up = c.clone();
+            std::thread::spawn(move || {
+                // The requests' bytes, scanned for request lines (which
+                // may be split across reads).
+                let (mut buf, mut tail) = (vec![0; 16 << 10], Vec::new());
+                loop {
+                    let n = match cr.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    tail.extend_from_slice(&buf[..n]);
+                    let mut lines = tail.split(|&b| b == b'\n').peekable();
+                    let mut rest = Vec::new();
+                    while let Some(line) = lines.next() {
+                        if lines.peek().is_none() {
+                            rest = line.to_vec();
+                        } else if line.starts_with(b"GET ") {
+                            up.gets.fetch_add(1, SeqCst);
+                        }
+                    }
+                    tail = rest;
+                    if sw.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = sw.shutdown(Shutdown::Write);
+            });
+            let down = c.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 64 << 10];
+                loop {
+                    let n = match server.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    down.bytes.fetch_add(n, SeqCst);
+                    if client.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (port, counts)
 }
 
 /// A new directory under the system's temporary directory.

@@ -43,8 +43,9 @@
 //!   to, as Go's does on a connection reset, but only from the same
 //!   version of the object (`If-Match` its ETag): an object replaced
 //!   meanwhile fails the read.
-//! * Reads go through a cache of blocks with read-ahead (see
-//!   [`S3Reader`]), so reading a whole object is a few large GETs.  Go's
+//! * Reads go through a cache of blocks, read ahead when they're
+//!   sequential (see [`S3Reader`]), so reading a whole object is a few
+//!   large GETs.  Go's
 //!   reader makes a GET for every `ReadAt`, which the BSUP reader calls
 //!   for each small piece of a frame (port/DIVERGENCES.md).
 
@@ -52,6 +53,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
@@ -78,10 +80,21 @@ const UPLOAD_CONCURRENCY: usize = 5;
 
 /// The S3 storage engine (Go's `S3Engine`).  It's cheap to make: it
 /// connects to a bucket the first time it's used.
-#[derive(Default)]
 pub struct S3Engine {
     config: S3Config,
     stores: Mutex<HashMap<String, Arc<AmazonS3>>>,
+    /// The cache its readers share.
+    budget: Arc<Budget>,
+}
+
+impl Default for S3Engine {
+    fn default() -> S3Engine {
+        S3Engine {
+            config: S3Config::default(),
+            stores: Mutex::default(),
+            budget: Budget::global(),
+        }
+    }
 }
 
 /// Settings of an [`S3Engine`] that override the environment's (for tests,
@@ -105,11 +118,14 @@ impl S3Engine {
         S3Engine::default()
     }
 
-    /// Returns an engine configured from the environment and `config`.
+    /// Returns an engine configured from the environment and `config`,
+    /// whose readers share a cache of their own (so a test's requests
+    /// don't depend on what others have open).
     pub fn with_config(config: S3Config) -> S3Engine {
         S3Engine {
             config,
             stores: Mutex::default(),
+            budget: Budget::new(TOTAL_CACHE),
         }
     }
 
@@ -391,14 +407,7 @@ impl Engine for S3Engine {
             run(async move { store.head(&path).await }).map_err(s3_error)?
         };
         Ok(Box::new(S3Reader {
-            blocks: Arc::new(Blocks {
-                store,
-                path,
-                size: meta.size,
-                etag: Mutex::new(None),
-                state: Mutex::default(),
-                filled: std::sync::Condvar::new(),
-            }),
+            blocks: Arc::new(Blocks::new(store, path, meta.size, self.budget.clone())),
             pos: 0,
         }))
     }
@@ -583,38 +592,84 @@ impl Engine for S3Engine {
 /// An object open for reading (Go's `s3io.Reader`).
 ///
 /// Reads go through a cache of the object's blocks ([`BLOCK`] bytes each),
-/// which ranged GETs fill, so a reader that seeks back and forth over a
-/// small region (BSUP's frame headers ahead of the frame bodies its
-/// decoding threads read, Parquet's pages) asks for each byte once.  A
-/// read that follows on from cached blocks, or lands a little past them,
-/// is sequential: it fetches any gap with the blocks it needs, reads ahead
-/// of itself in the background, in one ranged GET at a time that doubles
-/// up to [`MAX_WINDOW`] blocks, so a whole object streams in a few large
-/// requests.  A read elsewhere (a footer at the end) fetches only the
-/// blocks it needs.  Once a response has named the object's version (its
-/// ETag), every later request is for that version (`If-Match`).  (Not
-/// `get`'s HEAD's: a small object such as a journal's `HEAD` is rewritten
-/// all the time, and a reader takes the version its first read finds, as
-/// Go's.)
+/// which ranged GETs fill, so readers that go back and forth over a region
+/// (BSUP's frame headers and the bodies its decoding threads read, Parquet's
+/// page headers and pages) ask for each byte once.  A read fetches the
+/// blocks it needs that are missing, each run of them in one GET, and
+/// reads ahead as the kernel's page cache does: a read that misses just
+/// after blocks that are cached is sequential, and asks for twice as many
+/// blocks as are cached behind it (at least [`FIRST_WINDOW`], at most
+/// [`MAX_WINDOW`]); a block in the middle of what it asked for is marked,
+/// and the first read of it (by any reader) asks for the next window,
+/// twice the size, so a whole object streams in a few large requests.  A
+/// read with nothing cached just behind it (a footer, a column chunk, a
+/// frame a zone map picked) fetches only its own blocks.  The cache's size,
+/// and so how far a reader reads ahead, comes from a budget its engine's
+/// open objects share ([`Budget`]).  Once a response has named the object's
+/// version (its ETag), every later request is for that version
+/// (`If-Match`).  (Not `get`'s HEAD's: a small object such as a journal's
+/// `HEAD` is rewritten all the time, and a reader takes the version its
+/// first read finds, as Go's.)
 struct S3Reader {
     blocks: Arc<Blocks>,
     pos: u64,
 }
 
-/// The size of the blocks an [`S3Reader`] caches: the least a read that
-/// isn't sequential fetches.
-const BLOCK: u64 = 256 << 10;
+/// The size of the blocks an [`S3Reader`] caches: the least a read
+/// fetches.
+const BLOCK: u64 = 8 << 10;
 
-/// The most blocks a sequential read asks for at once, and how far ahead
-/// of the reader it keeps them (16 MiB).
-const MAX_WINDOW: u64 = 64;
+/// The least a sequential read asks for ahead of itself (32 KiB).
+const FIRST_WINDOW: u64 = 4;
 
-/// How far, in blocks, a read may skip ahead of the blocks cached and
-/// still be sequential, whatever the window (2 MiB).
-const NEAR: u64 = 8;
+/// The most blocks a sequential read asks for at once (16 MiB).
+const MAX_WINDOW: u64 = 2048;
 
-/// The most bytes of blocks a reader keeps: those it read last go first.
-const CACHE_BYTES: usize = 4 * (MAX_WINDOW * BLOCK) as usize;
+/// The blocks that must be cached just before a read that misses for it
+/// to be sequential (64 KiB): reads that skip ahead a little at a time
+/// (BSUP's of the parts of a frame a filter picks) aren't.
+const CONTEXT: u64 = 8;
+
+/// The bytes of blocks one reader may keep, at most, and at least.
+const MAX_CACHE: usize = 4 * (MAX_WINDOW * BLOCK) as usize;
+const MIN_CACHE: usize = 2 << 20;
+
+/// The bytes of blocks the readers of an engine's objects keep in all, as
+/// long as no more than `TOTAL_CACHE / MIN_CACHE` are open.
+const TOTAL_CACHE: usize = 128 << 20;
+
+/// The cache the readers of an engine's objects share: each open object's
+/// reader keeps its share of it.
+#[derive(Debug)]
+struct Budget {
+    total: usize,
+    open: AtomicUsize,
+}
+
+impl Budget {
+    fn new(total: usize) -> Arc<Budget> {
+        Arc::new(Budget {
+            total,
+            open: AtomicUsize::new(0),
+        })
+    }
+
+    /// The process's budget, shared by the engines made from the
+    /// environment.
+    fn global() -> Arc<Budget> {
+        static B: OnceLock<Arc<Budget>> = OnceLock::new();
+        B.get_or_init(|| Budget::new(TOTAL_CACHE)).clone()
+    }
+
+    /// The bytes of blocks a reader may keep now, and the most blocks it
+    /// reads ahead at once (a quarter of them).
+    fn limits(&self) -> (usize, u64) {
+        let open = self.open.load(Ordering::Relaxed).max(1);
+        let cap = (self.total / open).clamp(MIN_CACHE, MAX_CACHE);
+        let window = (cap as u64 / 4 / BLOCK).clamp(1, MAX_WINDOW);
+        (cap, window)
+    }
+}
 
 /// The blocks of an object, shared by its reader and the requests that
 /// fill them.
@@ -622,6 +677,7 @@ struct Blocks {
     store: Arc<AmazonS3>,
     path: Path,
     size: u64,
+    budget: Arc<Budget>,
     /// The version read, once a response has named it.
     etag: Mutex<Option<String>>,
     state: Mutex<BlockState>,
@@ -629,22 +685,53 @@ struct Blocks {
     filled: std::sync::Condvar,
 }
 
+/// Hashes a block's number as itself (they're dense and distinct).
+#[derive(Default)]
+struct BlockHasher(u64);
+
+impl std::hash::Hasher for BlockHasher {
+    fn finish(&self) -> u64 {
+        // Spread the numbers over the table's high bits too.
+        self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys")
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
 #[derive(Default)]
 struct BlockState {
-    blocks: HashMap<u64, Block>,
-    /// The bytes of the blocks that are filled.
+    blocks: HashMap<u64, Block, std::hash::BuildHasherDefault<BlockHasher>>,
+    /// The bytes of the blocks that are filled or being fetched.
     bytes: usize,
-    /// Counts uses, to find the block used least recently.
+    /// The bytes of those that no read has taken from yet.
+    unread: usize,
+    /// Counts reads and requests, to order blocks by when they were used.
     tick: u64,
-    /// How many blocks the next sequential request asks for.
-    window: u64,
+    /// The blocks dropped after reads took all of them, a bit each: read
+    /// ahead stops at them (another cursor, read past them already).
+    done: Vec<u64>,
 }
 
 struct Block {
     slot: Slot,
+    /// Its size (less than [`BLOCK`] only at the object's end).
+    len: usize,
     /// When it was last read, or asked for if it hasn't been read.
     used: u64,
-    read: bool,
+    /// The bytes reads have taken from it, overlaps and all.
+    taken: usize,
+    /// How many readers are waiting for it to be filled: it isn't dropped
+    /// for room until they've taken from it.
+    pins: u32,
+    /// The window to ask for when a read first takes from it: the block it
+    /// starts at and how many.
+    next: Option<(u64, u64)>,
 }
 
 enum Slot {
@@ -661,39 +748,97 @@ impl BlockState {
         self.blocks.contains_key(&b)
     }
 
-    /// Drops blocks until there are no more than [`CACHE_BYTES`]: those
-    /// read least recently, and then, if all the rest are yet to be read,
-    /// those asked for last (read-ahead furthest ahead).  Never one being
-    /// fetched.  (A reader with several cursors, such as BSUP's decoding
-    /// threads each on a frame of its own, reads blocks fetched ahead for
-    /// one cursor long after another cursor has read past them.)
-    fn evict(&mut self) {
-        while self.bytes > CACHE_BYTES {
-            let old = self
-                .blocks
-                .iter()
-                .filter(|(_, b)| !matches!(b.slot, Slot::Pending))
-                .min_by_key(|(_, b)| {
-                    if b.read {
-                        (0, b.used)
-                    } else {
-                        (1, u64::MAX - b.used)
-                    }
-                })
-                .map(|(&i, _)| i);
-            let Some(i) = old else { return };
-            if let Some(Block {
-                slot: Slot::Ready(b),
-                ..
-            }) = self.blocks.remove(&i)
-            {
-                self.bytes -= b.len();
+    fn done(&self, b: u64) -> bool {
+        self.done
+            .get((b / 64) as usize)
+            .is_some_and(|w| w & 1 << (b % 64) != 0)
+    }
+
+    /// Marks the window `from..to`, asked for as `n` blocks, so that the
+    /// first read of the block halfway along it asks for the next, twice
+    /// the size.
+    fn mark(&mut self, from: u64, to: u64, n: u64, max_window: u64) {
+        if to <= from {
+            return;
+        }
+        let at = to.saturating_sub((n / 2).max(1)).max(from);
+        if let Some(b) = self.blocks.get_mut(&at) {
+            b.next = Some((to, (2 * n).min(max_window)));
+        }
+    }
+
+    /// Notes that a read took `n` bytes from block `i`, returning the
+    /// window marked on it.
+    fn take(&mut self, i: u64, n: usize) -> Option<(u64, u64)> {
+        let tick = self.tick;
+        let b = self.blocks.get_mut(&i)?;
+        if b.taken == 0 {
+            self.unread -= b.len;
+        }
+        b.taken += n;
+        b.used = tick;
+        b.next.take()
+    }
+
+    /// Drops blocks until they come to no more than `cap` bytes: first
+    /// those reads have taken all of, then those they've taken some of,
+    /// then those they haven't read, each the least recently used first
+    /// (so read-ahead no reader came for ages out).  Never one being
+    /// fetched or one a reader is waiting for.
+    fn evict(&mut self, cap: usize) {
+        if self.bytes <= cap {
+            return;
+        }
+        // A little more than needed, so it isn't sorting at every read.
+        let cap = cap - cap / 16;
+        let mut old: Vec<_> = self
+            .blocks
+            .iter()
+            .filter(|(_, b)| b.pins == 0 && matches!(b.slot, Slot::Ready(_)))
+            .map(|(&i, b)| {
+                let class = match b.taken {
+                    0 => 2,
+                    n if n < b.len => 1,
+                    _ => 0,
+                };
+                ((class, b.used), i)
+            })
+            .collect();
+        old.sort_unstable();
+        for (_, i) in old {
+            if self.bytes <= cap {
+                break;
+            }
+            let b = self.blocks.remove(&i).expect("listed above");
+            self.bytes -= b.len;
+            if b.taken >= b.len {
+                let w = (i / 64) as usize;
+                if self.done.len() <= w {
+                    self.done.resize(w + 1, 0);
+                }
+                self.done[w] |= 1 << (i % 64);
+            }
+            if b.taken == 0 {
+                self.unread -= b.len;
             }
         }
     }
 }
 
 impl Blocks {
+    fn new(store: Arc<AmazonS3>, path: Path, size: u64, budget: Arc<Budget>) -> Blocks {
+        budget.open.fetch_add(1, Ordering::Relaxed);
+        Blocks {
+            store,
+            path,
+            size,
+            budget,
+            etag: Mutex::new(None),
+            state: Mutex::default(),
+            filled: std::sync::Condvar::new(),
+        }
+    }
+
     fn count(&self) -> u64 {
         self.size.div_ceil(BLOCK)
     }
@@ -702,12 +847,18 @@ impl Blocks {
     fn fetch(self: &Arc<Self>, st: &mut BlockState, first: u64, last: u64) {
         st.tick += 1;
         for i in first..last {
+            let len = (self.size.min((i + 1) * BLOCK) - i * BLOCK) as usize;
+            st.bytes += len;
+            st.unread += len;
             st.blocks.insert(
                 i,
                 Block {
                     slot: Slot::Pending,
+                    len,
                     used: st.tick,
-                    read: false,
+                    taken: 0,
+                    pins: 0,
+                    next: None,
                 },
             );
         }
@@ -718,20 +869,20 @@ impl Blocks {
             let got = blocks.get_range(start, end).await;
             let mut st = blocks.state.lock().unwrap();
             for i in first..last {
-                let slot = match &got {
-                    Ok(b) => {
-                        let lo = ((i - first) * BLOCK) as usize;
-                        let hi = b.len().min(lo + BLOCK as usize);
-                        st.bytes += hi - lo;
-                        Slot::Ready(b.slice(lo..hi))
-                    }
-                    Err(e) => Slot::Failed(e.kind(), e.to_string()),
+                let Some(b) = st.blocks.get_mut(&i) else {
+                    continue;
                 };
-                if let Some(b) = st.blocks.get_mut(&i) {
-                    b.slot = slot;
+                let lo = ((i - first) * BLOCK) as usize;
+                match &got {
+                    Ok(data) => b.slot = Slot::Ready(data.slice(lo..lo + b.len)),
+                    Err(e) => {
+                        b.slot = Slot::Failed(e.kind(), e.to_string());
+                        let len = b.len;
+                        st.bytes -= len;
+                        st.unread -= len;
+                    }
                 }
             }
-            st.evict();
             drop(st);
             blocks.filled.notify_all();
         });
@@ -799,112 +950,165 @@ impl Blocks {
         }
     }
 
+    /// How many of `n` blocks fit in half the cache (the other half holds
+    /// what's been read).
+    fn room(&self, st: &BlockState, cap: usize, n: u64) -> u64 {
+        ((cap / 2).saturating_sub(st.unread) as u64 / BLOCK).min(n)
+    }
+
+    /// Asks for the window of `n` blocks from `from`, those of them that
+    /// are missing, as far as it fits in the cache (if a few blocks at
+    /// least do) and up to blocks reads took all of before (another
+    /// cursor's, read past them already), and marks it for the next.
+    fn read_ahead(
+        self: &Arc<Self>,
+        st: &mut BlockState,
+        from: u64,
+        n: u64,
+        cap: usize,
+        max_window: u64,
+    ) {
+        let n = self.room(st, cap, n);
+        if n < FIRST_WINDOW.min(max_window) {
+            return;
+        }
+        let last = self.count().min(from + n);
+        let mut b = from;
+        while b < last && !st.done(b) {
+            if st.has(b) {
+                b += 1;
+                continue;
+            }
+            let mut e = b + 1;
+            while e < last && !st.has(e) && !st.done(e) {
+                e += 1;
+            }
+            self.fetch(st, b, e);
+            b = e;
+        }
+        st.mark(from, b, n, max_window);
+    }
+
     /// Reads into `buf` at `off`, which is in the object, filling `buf`
     /// unless the object ends first or `buf` is larger than a window.
     fn read_at(self: &Arc<Self>, buf: &mut [u8], off: u64) -> io::Result<usize> {
-        let len = (buf.len() as u64).min(MAX_WINDOW * BLOCK);
-        let end = self.size.min(off + len);
+        let end = self
+            .size
+            .min(off + (buf.len() as u64).min(MAX_WINDOW * BLOCK));
         let (b0, b1) = (off / BLOCK, (end - 1) / BLOCK + 1);
-        let count = self.count();
+        let (cap, max_window) = self.budget.limits();
         let mut st = self.state.lock().unwrap();
-        // Most reads are small ones in blocks already read: they skip
-        // this.  Others are sequential if they're near blocks before them
-        // that are cached or coming (within a window, or NEAR blocks: a
-        // reader may skip ahead a little, as BSUP's reads the next
-        // frame's header before the decoding threads read the frame), and
-        // then fetch from the first block missing after those, gap and
-        // all, and a window more.
-        let missing = (b0..b1).any(|i| !st.has(i));
-        let first = st.blocks.get(&(b1 - 1)).is_some_and(|b| !b.read);
-        if missing || first {
-            let near = st.window.max(NEAR);
-            let prev = (b0.saturating_sub(near)..b0).rev().find(|&i| st.has(i));
-            if prev.is_none() {
-                st.window = 1;
-            }
-            let mut b = prev.map_or(b0, |p| p + 1);
+        st.tick += 1;
+        // Fetch the blocks the read needs that are missing, each run of
+        // them in one GET.  (Most reads are small ones in blocks cached.)
+        if (b0..b1).any(|i| !st.has(i)) {
+            let mut runs: Vec<(u64, u64)> = Vec::new();
+            let mut b = b0;
             while b < b1 {
                 if st.has(b) {
                     b += 1;
                     continue;
                 }
-                let limit = match prev {
-                    Some(_) => (b + st.window).max(b1),
-                    None => b1,
-                };
                 let mut e = b + 1;
-                while e < limit.min(count) && !st.has(e) {
+                while e < b1 && !st.has(e) {
                     e += 1;
                 }
-                self.fetch(&mut st, b, e);
-                if prev.is_some() {
-                    st.window = (st.window * 2).min(MAX_WINDOW);
-                }
+                runs.push((b, e));
                 b = e;
             }
-            // Read ahead: once the blocks fetched ahead run down to half
-            // a window, ask for the next window.
-            let w = st.window;
-            if prev.is_some()
-                && let Some(m) = (b1..count.min(b1 + w)).find(|&i| !st.has(i))
-                && m - b1 <= (w / 2).max(1)
-            {
-                let mut e = m + 1;
-                while e < count.min(m + w) && !st.has(e) {
-                    e += 1;
+            // Sequential if blocks just before the first missing are
+            // cached, or it's the object's first: then read ahead twice
+            // as many as those, past the blocks needed.
+            let i = runs[0].0;
+            let behind = match i {
+                0 => CONTEXT,
+                _ => (1..=max_window / 2)
+                    .take_while(|&d| d <= i && st.has(i - d))
+                    .count() as u64,
+            };
+            let mut window = None;
+            if behind >= CONTEXT {
+                let least = FIRST_WINDOW.min(max_window);
+                let n = self
+                    .room(&st, cap, (2 * behind).clamp(least, max_window))
+                    .max(least);
+                let last = runs.last_mut().expect("one at least");
+                let target = self.count().min(i + n);
+                while last.1 < target && !st.has(last.1) && !st.done(last.1) {
+                    last.1 += 1;
                 }
-                self.fetch(&mut st, m, e);
-                st.window = (w * 2).min(MAX_WINDOW);
+                window = Some((i, last.1, n));
+            }
+            for (b, e) in runs {
+                self.fetch(&mut st, b, e);
+            }
+            if let Some((from, to, n)) = window {
+                st.mark(from, to, n, max_window);
             }
         }
-        // Wait for the blocks, taking their bytes.
+        // Wait for the blocks, taking their bytes: copied here, under the
+        // lock, if there's one (most reads), else afterwards.
         let mut got = Vec::new();
+        let mut next = Vec::new();
         for i in b0..b1 {
+            let (lo, hi) = (off.max(i * BLOCK), end.min((i + 1) * BLOCK));
+            let from = (lo - i * BLOCK) as usize;
+            let n = (hi - lo) as usize;
+            let mut pinned = false;
             loop {
-                st.tick += 1;
-                let tick = st.tick;
-                match st
-                    .blocks
-                    .get_mut(&i)
-                    .map(|b| (&mut b.used, &mut b.read, &b.slot))
-                {
-                    Some((used, read, Slot::Ready(b))) => {
-                        (*used, *read) = (tick, true);
-                        // One block (most reads): copied here, under the
-                        // lock, rather than cloned.
-                        if b1 - b0 == 1 {
-                            let from = (off - b0 * BLOCK) as usize;
-                            let n = (b.len() - from).min(buf.len());
-                            buf[..n].copy_from_slice(&b[from..from + n]);
-                            return Ok(n);
+                match st.blocks.get_mut(&i) {
+                    Some(b) => match &b.slot {
+                        Slot::Ready(data) => {
+                            if pinned {
+                                b.pins -= 1;
+                            }
+                            if b1 - b0 == 1 {
+                                buf[..n].copy_from_slice(&data[from..from + n]);
+                            } else {
+                                got.push(data.slice(from..from + n));
+                            }
+                            next.extend(st.take(i, n));
+                            break;
                         }
-                        got.push(b.clone());
-                        break;
+                        Slot::Pending => {
+                            if !pinned {
+                                b.pins += 1;
+                                pinned = true;
+                            }
+                            st = self.filled.wait(st).unwrap();
+                        }
+                        Slot::Failed(kind, msg) => {
+                            let e = io::Error::new(*kind, msg.clone());
+                            st.blocks.remove(&i);
+                            return Err(e);
+                        }
+                    },
+                    // Dropped since it was asked for: its request failed,
+                    // and another reader reported it.
+                    None => {
+                        pinned = false;
+                        self.fetch(&mut st, i, i + 1);
                     }
-                    Some((_, _, Slot::Pending)) => st = self.filled.wait(st).unwrap(),
-                    Some((_, _, Slot::Failed(kind, msg))) => {
-                        let e = io::Error::new(*kind, msg.clone());
-                        st.blocks.remove(&i);
-                        return Err(e);
-                    }
-                    // Dropped for room since it was asked for.
-                    None => self.fetch(&mut st, i, i + 1),
                 }
             }
         }
+        for (from, n) in next {
+            self.read_ahead(&mut st, from, n, cap, max_window);
+        }
+        st.evict(cap);
         drop(st);
         let mut n = 0;
-        for (i, b) in (b0..b1).zip(got) {
-            let from = if i == b0 {
-                (off - b0 * BLOCK) as usize
-            } else {
-                0
-            };
-            let k = (b.len() - from).min(buf.len() - n);
-            buf[n..n + k].copy_from_slice(&b[from..from + k]);
-            n += k;
+        for b in got {
+            buf[n..n + b.len()].copy_from_slice(&b);
+            n += b.len();
         }
-        Ok(n)
+        Ok((end - off) as usize)
+    }
+}
+
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        self.budget.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

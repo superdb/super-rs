@@ -168,6 +168,11 @@ impl ReadAtReader {
     pub fn into_parts(self) -> (Arc<dyn ReadAt>, u64) {
         (self.r, self.pos)
     }
+
+    /// Returns the [`ReadAt`] and the read position, keeping the reader.
+    pub fn parts(&self) -> (Arc<dyn ReadAt>, u64) {
+        (self.r.clone(), self.pos)
+    }
 }
 
 impl Read for ReadAtReader {

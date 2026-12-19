@@ -540,83 +540,22 @@ fn replace_if_on_etag() {
     assert_eq!(gone.kind(), ErrorKind::Changed, "{gone}");
 }
 
-/// What a [`counting_proxy`] has seen: the GET requests, and the bytes of
-/// the responses.
-#[derive(Default)]
-struct Counts {
-    gets: std::sync::atomic::AtomicUsize,
-    bytes: std::sync::atomic::AtomicUsize,
-}
-
-impl Counts {
-    fn take(&self) -> (usize, usize) {
-        use std::sync::atomic::Ordering::SeqCst;
-        (self.gets.swap(0, SeqCst), self.bytes.swap(0, SeqCst))
-    }
-}
-
-/// A TCP proxy to `upstream` that counts GET requests and response bytes.
-/// Only requests without bodies may go through it (it finds requests by
-/// their request lines).
-fn counting_proxy(upstream: u16) -> (u16, Arc<Counts>) {
-    use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::sync::atomic::Ordering::SeqCst;
-    let counts = Arc::new(Counts::default());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let c = counts.clone();
-    std::thread::spawn(move || {
-        for client in listener.incoming() {
-            let Ok(mut client) = client else { return };
-            let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)) else {
-                return;
-            };
-            let (mut cr, mut sw) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-            let up = c.clone();
-            std::thread::spawn(move || {
-                // The requests' bytes, scanned for request lines (which
-                // may be split across reads).
-                let (mut buf, mut tail) = (vec![0; 16 << 10], Vec::new());
-                loop {
-                    let n = match cr.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    tail.extend_from_slice(&buf[..n]);
-                    let mut lines = tail.split(|&b| b == b'\n').peekable();
-                    let mut rest = Vec::new();
-                    while let Some(line) = lines.next() {
-                        if lines.peek().is_none() {
-                            rest = line.to_vec();
-                        } else if line.starts_with(b"GET ") {
-                            up.gets.fetch_add(1, SeqCst);
-                        }
-                    }
-                    tail = rest;
-                    if sw.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-                let _ = sw.shutdown(Shutdown::Write);
-            });
-            let down = c.clone();
-            std::thread::spawn(move || {
-                let mut buf = vec![0; 64 << 10];
-                loop {
-                    let n = match server.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    down.bytes.fetch_add(n, SeqCst);
-                    if client.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-                let _ = client.shutdown(Shutdown::Both);
-            });
-        }
+/// An engine whose requests go through a [`rustfs::counting_proxy`] to
+/// `fs`.
+fn counted(fs: &Rustfs) -> (S3Engine, Arc<rustfs::Counts>) {
+    let (port, counts) = rustfs::counting_proxy(fs.port());
+    let e = S3Engine::with_config(S3Config {
+        endpoint: Some(format!("http://127.0.0.1:{port}")),
+        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
+        region: Some(rustfs::REGION.into()),
+        retry: None,
     });
-    (port, counts)
+    (e, counts)
+}
+
+/// `n` bytes of responses, with headroom for their heads.
+fn slack(n: usize) -> usize {
+    n + (64 << 10)
 }
 
 /// A whole object read in order streams in a few large ranged GETs, read
@@ -629,15 +568,7 @@ fn sequential_reads_make_few_requests() {
     let size = 40 << 20;
     let data = pattern(size);
     put(&*e, &u("big"), &data).unwrap();
-    let (port, counts) = counting_proxy(fs.port());
-    let counted = S3Engine::with_config(S3Config {
-        endpoint: Some(format!("http://127.0.0.1:{port}")),
-        access_key: Some((rustfs::ACCESS_KEY.into(), rustfs::SECRET_KEY.into())),
-        region: Some(rustfs::REGION.into()),
-        retry: None,
-    });
-    // Headroom for the responses' heads.
-    let slack = |n: usize| n + (64 << 10);
+    let (counted, counts) = counted(&fs);
 
     // Read in order, a little at a time.
     let mut r = counted.get(&u("big")).unwrap();
@@ -669,7 +600,7 @@ fn sequential_reads_make_few_requests() {
         assert!(body == data[off..off + frame]);
     }
     let (gets, bytes) = counts.take();
-    assert!(gets <= 12, "{gets} GETs for reading frames");
+    assert!(gets <= 16, "{gets} GETs for reading frames");
     assert!(bytes <= slack(size), "{bytes} bytes for reading frames");
 
     // A footer: the end's last bytes, then a little more before them.
@@ -683,4 +614,115 @@ fn sequential_reads_make_few_requests() {
     let (gets, bytes) = counts.take();
     assert_eq!(gets, 1, "GETs for a footer");
     assert!(bytes <= slack(256 << 10), "{bytes} bytes for a footer");
+}
+
+/// An object larger than a reader's cache (64 MiB), read by several
+/// cursors at once, each in order (BSUP's decoding threads, Parquet's
+/// columns), or sparsely (a stride of small reads): every read finishes,
+/// each byte is fetched about once, and sparse reads fetch only the
+/// blocks they read, a GET each.  (Blocks a reader waits for aren't
+/// dropped for room before it takes them, and read-ahead no reader came
+/// for ages out.)
+#[test]
+fn large_objects_read_by_many_cursors_and_sparsely() {
+    use superdb::bsup::ReadAt;
+    let Some((fs, e)) = server() else { return };
+    let size = 96 << 20;
+    let data = pattern(size);
+    put(&*e, &u("big"), &data).unwrap();
+    let (counted, counts) = counted(&fs);
+
+    // Round-robin cursors, each reading its part 64 KiB at a time.
+    for cursors in [8, 16] {
+        let r = counted.get(&u("big")).unwrap();
+        let part = size / cursors;
+        let mut buf = vec![0; 64 << 10];
+        for off in (0..part).step_by(buf.len()) {
+            for c in 0..cursors {
+                let at = c * part + off;
+                assert_eq!(r.read_at(&mut buf, at as u64).unwrap(), buf.len());
+                assert!(buf == data[at..at + buf.len()], "{cursors} cursors at {at}");
+            }
+        }
+        let (gets, bytes) = counts.take();
+        // Each cursor's window grows from 128 KiB.
+        assert!(gets <= 12 * cursors, "{gets} GETs for {cursors} cursors");
+        assert!(
+            bytes <= slack(size + (2 << 20)),
+            "{bytes} bytes for {cursors} cursors"
+        );
+    }
+
+    // Threads, each reading its part in order, at once.
+    let r = counted.get(&u("big")).unwrap().shared().unwrap();
+    let part = size / 12;
+    std::thread::scope(|s| {
+        for c in 0..12 {
+            let (r, data) = (&r, &data);
+            s.spawn(move || {
+                let mut buf = vec![0; 100_000];
+                let mut at = c * part;
+                while at < (c + 1) * part {
+                    let n = buf.len().min((c + 1) * part - at);
+                    r.read_exact_at(&mut buf[..n], at as u64).unwrap();
+                    assert!(buf[..n] == data[at..at + n], "thread {c} at {at}");
+                    at += n;
+                }
+            });
+        }
+    });
+    let (gets, bytes) = counts.take();
+    assert!(gets <= 12 * 12, "{gets} GETs for 12 threads");
+    assert!(
+        bytes <= slack(size + (2 << 20)),
+        "{bytes} bytes for 12 threads"
+    );
+
+    // Small reads a stride apart: their blocks, and a GET, each.
+    for stride in [1 << 20, 3 << 19] {
+        let r = counted.get(&u("big")).unwrap().shared().unwrap();
+        let mut buf = vec![0; 4096];
+        let mut reads = 0;
+        for at in (0..size - buf.len()).step_by(stride) {
+            r.read_exact_at(&mut buf, at as u64).unwrap();
+            assert!(buf == data[at..at + buf.len()], "stride {stride} at {at}");
+            reads += 1;
+        }
+        let (gets, bytes) = counts.take();
+        assert_eq!(gets, reads, "GETs for a stride of {stride}");
+        assert!(
+            bytes <= reads * ((16 << 10) + 2048),
+            "{bytes} bytes for a stride of {stride}"
+        );
+    }
+}
+
+/// A read that doesn't follow on from one before it (a column chunk of
+/// Parquet, a frame a zone map picked) fetches only its own blocks, even
+/// near blocks already cached: no gap between them is filled.
+#[test]
+fn reads_that_skip_fetch_only_their_blocks() {
+    use superdb::bsup::ReadAt;
+    let Some((fs, e)) = server() else { return };
+    let size = 32 << 20;
+    let data = pattern(size);
+    put(&*e, &u("big"), &data).unwrap();
+    let (counted, counts) = counted(&fs);
+    let r = counted.get(&u("big")).unwrap().shared().unwrap();
+    // Chunks of 300 KiB, 1 MiB apart: each one GET of its blocks.
+    let mut buf = vec![0; 300 << 10];
+    let (mut reads, mut blocks) = (0, 0);
+    // (Not at 0: a read of an object's start is taken to be sequential.)
+    for at in (1 << 20..size - buf.len()).step_by(1 << 20) {
+        r.read_exact_at(&mut buf, at as u64).unwrap();
+        assert!(buf == data[at..at + buf.len()]);
+        reads += 1;
+        blocks += (at + buf.len() - 1) / (8 << 10) - at / (8 << 10) + 1;
+    }
+    let (gets, bytes) = counts.take();
+    assert_eq!(gets, reads, "GETs for chunks");
+    assert!(
+        bytes <= blocks * (8 << 10) + reads * 2048,
+        "{bytes} bytes for chunks"
+    );
 }
