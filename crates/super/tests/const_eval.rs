@@ -58,6 +58,17 @@ const CASES: &[&str] = &[
     "from f\"{1 + 1}.sup\"",
     "from f\"{'a'}{'b'}.sup\"",
     "const TABLE = 3.14 from f\"{TABLE}\"",
+    // F-strings that call functions: constant ones are evaluated, and
+    // ones on each value become a robot scan (running one stops at
+    // UNPORTED until robot scans land; compiling is compared).
+    "from f'{lower(\"A\")}.sup'",
+    "from f'{upper(\"a\")::string}.sup'",
+    "values 'a' | from f'{lower(this)}.sup'",
+    "from f'{this::string}'",
+    "values 1 | from f'{this::string}.sup'",
+    "values f'{lower(this)}'",
+    "values 'A' | values f'{lower(this)}'",
+    "values 'A' | values f'{lower(this)}-{upper(this)}'",
     "values 1; values 2",
     "const x = 1 values x; values x + 1 | values this * 10; select x + 2 as y",
     "type port = uint16; const y = 2; values 1::port, y; values y",
