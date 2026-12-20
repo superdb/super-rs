@@ -34,20 +34,20 @@ pub fn new_writer<W: Write>(w: W, opts: WriterOpts) -> Writer<W> {
     if opts.rows {
         let mut r = RowWriter::new(w);
         r.frame_cap = opts.frame_cap;
-        return Writer::Row(r);
+        return Writer::Row(Box::new(r));
     }
     let mut c = ColumnWriter::new(w);
     c.frame_cap = opts.frame_cap;
-    Writer::Column(c)
+    Writer::Column(Box::new(c))
 }
 
 /// A column or row writer (Go's `vio.PushCloser` from
 /// `NewWriterWithOpts`).
 pub enum Writer<W: Write> {
-    /// A column writer.
-    Column(ColumnWriter<W>),
+    /// A column writer.  (Both are boxed: they differ much in size.)
+    Column(Box<ColumnWriter<W>>),
     /// A row writer.
-    Row(RowWriter<W>),
+    Row(Box<RowWriter<W>>),
 }
 
 impl<W: Write> Writer<W> {
