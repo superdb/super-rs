@@ -242,6 +242,69 @@ const tests = {
     const where = "where " + Array.from({ length: 999 }, (_, i) => `x==${i}`).join(" or ")
     expect(await within(mod.run({ program: where, input: "{x:3} {x:1000}", outputFormat: "sup" })), "{x:3}\n")
   },
+  // A BSUP file whose super footer's fused type is too deep for the
+  // browser (a union for each level of values nested up to 600 deep) has
+  // no static type, but reads.
+  async "a BSUP input with a deep fused type"() {
+    const { mod } = await fresh()
+    const r = await within(mod.run({ program: "count()", inputs: [syncFile("x.bsup", data("ladder-600.bsup.gz"))], outputFormat: "sup" }))
+    expect(r, "600\n")
+  },
+
+  // BSUP output of values whose fused types are too deep for the browser
+  // (a union for each level of records nested up to 600 or 900 deep) gives
+  // frames the fused type any and the super footer none, and reads back.
+  async "BSUP output with deep fused types"() {
+    const { mod } = await fresh()
+    for (const n of [600, 900]) {
+      const input = Array.from({ length: n }, (_, k) => "{a:".repeat(k + 1) + '"s"' + "}".repeat(k + 1)).join("\n")
+      const out = await within(mod.run({ program: "values this", input, inputFormat: "sup", outputFormat: "bsup" }))
+      const b = out instanceof Uint8Array ? out : new TextEncoder().encode(out)
+      expect(await within(mod.run({ program: "count()", inputs: [syncFile("o.bsup", b)], outputFormat: "sup" })), `${n}\n`)
+    }
+  },
+
+  // A named type nested too deeply is a plain error.
+  async "named types nested too deeply"() {
+    const { mod } = await fresh()
+    const decls = "type n0=int64 " + Array.from({ length: 1504 }, (_, i) => `type n${i + 1}=n${i}`).join(" ")
+    const msg = await failure(mod.run({ program: decls + " values cast(1,<n1504>)", input: "", outputFormat: "sup" }))
+    if (!/type nested more than \d+ deep/.test(msg)) throw new Error(msg)
+  },
+
+  // Operators in functions' bodies and constants' queries count too.
+  async "too many operators in a function or constant"() {
+    const { mod } = await fresh()
+    const body = Array(400).fill("put x:=x+1").join(" | ")
+    for (const q of [`fn g(): ((values {x:1} ${"| f ".repeat(20)})) values g()`, `const c = (values {x:1} ${"| f ".repeat(20)}) values c`]) {
+      const msg = await failure(mod.run({ program: `op f: ( ${body} ) ${q}`, input: "", outputFormat: "sup" }))
+      if (!/too many operators/.test(msg)) throw new Error(msg)
+    }
+  },
+
+  // A query that overflows the browser's stack anyway (here, recursion
+  // times expression nesting) fails with an Error, and the module
+  // restarts: later runs work, with setInputs's inputs, and restarts
+  // don't leak.
+  async "the module restarts after a stack overflow"() {
+    const { mod } = await fresh()
+    mod.setInputs([syncFile("a.sup", new TextEncoder().encode("{a:1}"))])
+    const deep = { program: `fn f(n): (n<=0 ? 0 : ${"abs(".repeat(10)}f(n-1)${")".repeat(10)}) values f(499)`, input: "", outputFormat: "sup" }
+    const r = await rejection(mod.run(deep))
+    if (!r.error || r.error instanceof RangeError || !/nested too deeply for the browser/.test(r.error.message)) {
+      throw new Error(`first: ${r.error ? `${r.error.constructor.name}: ${r.error.message}` : r.value}`)
+    }
+    expect(await within(mod.run({ useLoaded: true, program: "values a", outputFormat: "sup" })), "1\n")
+    globalThis.gc?.()
+    const before = process.memoryUsage().rss
+    for (let i = 0; i < 300; i++) await rejection(mod.run(deep))
+    globalThis.gc?.()
+    await new Promise((res) => setTimeout(res, 50))
+    globalThis.gc?.()
+    const grew = (process.memoryUsage().rss - before) / 1048576
+    if (grew > 256) throw new Error(`memory grew ${Math.round(grew)} MB over 300 restarts`)
+    expect(await within(mod.run({ useLoaded: true, program: "values a", outputFormat: "sup" })), "1\n")
+  },
 }
 
 // An input whose read function returns bytes.

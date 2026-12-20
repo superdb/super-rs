@@ -67,11 +67,9 @@ export async function super_(...args) {
   try {
     return await db.run(...args);
   } catch (e) {
-    // A WebAssembly trap (a panic) or the browser's stack overflow leaves
-    // the engine unusable (see crates/superdb-wasm/README.md).
-    if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) {
-      return `the query engine crashed (${e.message}); reload the page to restart it`;
-    }
+    // A WebAssembly trap (a panic) or the browser's stack overflow comes
+    // as an Error that says so, and the engine restarts itself (see
+    // crates/superdb-wasm/README.md).
     // Show an error as the super command does, without an "Error: " prefix.
     return e instanceof Error ? e.message : String(e);
   }

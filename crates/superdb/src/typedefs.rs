@@ -68,10 +68,10 @@ pub(crate) const MAX_TYPE_DEPTH: usize = 3 * crate::MAX_DEPTH / 2 + 4;
 /// that, so the fused type of types nested `MAX_TYPE_DEPTH` deep is nested
 /// at most `4 * MAX_TYPE_DEPTH + 2` deep.  (Go writes such headers too.)
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-pub(crate) const MAX_FUSED_TYPE_DEPTH: usize = 4 * MAX_TYPE_DEPTH + 4;
+pub const MAX_FUSED_TYPE_DEPTH: usize = 4 * MAX_TYPE_DEPTH + 4;
 /// See [`MAX_TYPE_DEPTH`].
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) const MAX_FUSED_TYPE_DEPTH: usize = MAX_TYPE_DEPTH;
+pub const MAX_FUSED_TYPE_DEPTH: usize = MAX_TYPE_DEPTH;
 
 /// Go's `unboundID`: the inner type ID of a named type declared but not yet
 /// bound.
@@ -573,6 +573,18 @@ pub struct TypeDefsEncoder {
     /// The keys entered in `to_id` by the current lookup, which are
     /// removed if it fails.
     log: Vec<(u64, u32)>,
+    /// How deep the current lookup is in the type it looks up.
+    level: usize,
+}
+
+/// The error for a type nested more than [`MAX_FUSED_TYPE_DEPTH`] deep.
+fn too_deep() -> Error {
+    Error::msg(format!("type nested more than {MAX_FUSED_TYPE_DEPTH} deep"))
+}
+
+/// Whether `e` is [`TypeDefsEncoder`]'s error for a type nested too deeply.
+pub(crate) fn is_too_deep(e: &Error) -> bool {
+    e.to_string() == too_deep().to_string()
 }
 
 impl TypeDefsEncoder {
@@ -633,7 +645,30 @@ impl TypeDefsEncoder {
         self.log.push(key);
     }
 
+    /// Like [`TypeDefsEncoder::lookup_type`], but for a type that's too deep
+    /// (see [`is_too_deep`]) it enters `any`, which every type fits: a
+    /// frame's fused type, which is only a summary of its values' types.
+    pub fn lookup_fused_type(&mut self, ty: &Type) -> Result<u32> {
+        match self.lookup_type(ty) {
+            Err(e) if is_too_deep(&e) => self.lookup_type(&Type::ANY),
+            res => res,
+        }
+    }
+
+    /// Fails before descending more than [`MAX_FUSED_TYPE_DEPTH`] levels
+    /// into a type, so a type too deep to enter can't overflow the stack
+    /// (in a browser, where it can't grow).
     fn lookup(&mut self, ty: &Type) -> Result<u32> {
+        if self.level >= MAX_FUSED_TYPE_DEPTH {
+            return Err(too_deep());
+        }
+        self.level += 1;
+        let res = self.lookup1(ty);
+        self.level -= 1;
+        res
+    }
+
+    fn lookup1(&mut self, ty: &Type) -> Result<u32> {
         crate::stack::grow(|| {
             let ctx = match ty.ctx() {
                 None => return Ok(ty.type_id()),
@@ -713,9 +748,7 @@ impl TypeDefsEncoder {
             .max()
             .unwrap_or(0);
         if depth > MAX_FUSED_TYPE_DEPTH {
-            return Err(Error::msg(format!(
-                "type nested more than {MAX_FUSED_TYPE_DEPTH} deep"
-            )));
+            return Err(too_deep());
         }
         Ok(depth)
     }

@@ -68,9 +68,12 @@ impl FileTyper for Typer {
             anyio::new_reader_with_format(&rctx, input, &opts).map_err(sio_err)?;
         match read_format.as_str() {
             "bsup" if seekable && !gzipped => {
-                let typ = bsup_fused_type(sctx, &data)?;
-                if typ.is_some() || !self.static_ {
-                    return Ok(typ);
+                match bsup_fused_type(sctx, &data)? {
+                    // Too deep for the browser: no static type, since
+                    // fusing the values' types would give the same type.
+                    None => return Ok(None),
+                    Some(typ) if typ.is_some() || !self.static_ => return Ok(typ),
+                    Some(_) => {}
                 }
             }
             "sup" => return fuse_values(sctx, &rctx, &mut reader),
@@ -137,8 +140,9 @@ fn check_version(v: u16) -> Result<(), String> {
 
 /// Go's `bsup.Seekable.FusedType`: fuses the fused types of a BSUP
 /// input's super footers, read backward from its end (the `super`
-/// command's, over an input here).
-fn bsup_fused_type(sctx: &Context, data: &Data) -> Result<Option<Type>, String> {
+/// command's, over an input here).  None means a fused type is nested
+/// too deeply for the browser.
+fn bsup_fused_type(sctx: &Context, data: &Data) -> Result<Option<Option<Type>>, String> {
     let mut off = data.size();
     let mut fuser = Fuser::new(sctx);
     let read_at = |at: u64, buf: &mut [u8]| {
@@ -189,14 +193,22 @@ fn bsup_fused_type(sctx: &Context, data: &Data) -> Result<Option<Type>, String> 
         if fused_size != 0 {
             let mut tv = vec![0u8; fused_size as usize];
             read_at(footer_off + SUPER_FOOTER_SIZE as u64, &mut tv)?;
-            let typ = sctx
-                .lookup_by_value(&tv)
-                .map_err(|_| "super footer fused type: bad type value encoding".to_string())?;
+            let typ = match sctx.lookup_by_value(&tv) {
+                Ok(t) => t,
+                // A fused type deeper than the browser allows (one with a
+                // union for each level of nesting is twice as deep as the
+                // values) doesn't fail the input: it has no static type,
+                // as one that isn't BSUP doesn't.
+                Err(e) if e.to_string().contains(superdb::TYPE_TOO_DEEP) => {
+                    return Ok(None);
+                }
+                Err(_) => return Err("super footer fused type: bad type value encoding".into()),
+            };
             fuser.fuse(&typ).map_err(|e| e.to_string())?;
         }
         off = footer_off
             .checked_sub(super_frame_size)
             .ok_or("super footer back pointer overflow")?;
     }
-    Ok(fuser.fused_type())
+    Ok(Some(fuser.fused_type()))
 }

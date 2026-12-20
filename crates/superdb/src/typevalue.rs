@@ -45,6 +45,13 @@ pub(crate) fn encode_type_value_checked(ty: &Type, max: usize) -> Result<Vec<u8>
     Ok(buf)
 }
 
+/// The type value of a fused type for a super footer, or nothing if it's
+/// nested more deeply than a reader allows (in a browser, where the limit
+/// is lower), as for a super frame with no values.
+pub fn encode_fused_type_value(ty: &Type) -> Vec<u8> {
+    encode_type_value_checked(ty, crate::typedefs::MAX_FUSED_TYPE_DEPTH).unwrap_or_default()
+}
+
 /// Returns the type value of a named type.
 pub(crate) fn encode_named(named: &NamedType) -> Result<Vec<u8>> {
     let mut buf = Vec::new();

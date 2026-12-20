@@ -6060,21 +6060,32 @@ merging duplicate members.
 - Where: `port/patches/zstd-ruzstd`, patched in by
   `crates/superdb-wasm/Cargo.toml` only.
 
-## WebAssembly: a panic ends the module
+## WebAssembly: a panic restarts the module
 
 - What: a panic in the wasm build aborts (`panic = "abort"` is the only
-  choice on `wasm32-unknown-unknown`): `run`'s promise rejects with a
-  `RuntimeError`, the panic's message goes to
-  `globalThis.__superdb_panic__` (SuperLens shows it) or the console, and
-  the module must be reloaded, since what the aborted call held (memory,
-  locks, borrowed cells) is never released.  Natively the query fails
-  with the panic's message.  Go's wasm mains (the book's
+  choice on `wasm32-unknown-unknown`), a WebAssembly trap, and the
+  panic's message goes to `globalThis.__superdb_panic__` (SuperLens shows
+  it) or the console.  The module's JavaScript (`js/restart.js`, which
+  `build.sh` puts in `superdb_wasm.js`) then discards the instance, makes
+  a new one from the compiled module (about 2 ms), gives it the inputs
+  `setInputs` last gave, and rejects the call with an `Error` ("the query
+  engine crashed (...); it has restarted, so other queries can run", or
+  "out of memory (the engine had N MB); ..."); runs under way on the old
+  instance fail with "the query engine restarted while this query ran;
+  run it again".  The browser's stack overflow (a `RangeError`, or in
+  Firefox an `InternalError`) does the same, with "query or data nested
+  too deeply for the browser; ...".  Natively the query fails with the
+  panic's message, and Go's wasm mains (the book's
   `super-example/main.go`, SuperLens's `wasm/main.go`) `recover()` in
-  `run` and return "panic: ..." as the query's error, so in Go only a
-  panic on another goroutine ends the module.
+  `run` and return "panic: ..." as the query's error.
 - Why: unwinding isn't available on this target without nightly Rust,
-  so a panic can't be caught per run.
-- Where: `crates/superdb-wasm/src/lib.rs` (the panic hook, `run`).
+  so a panic can't be caught per run, and what the aborted call held
+  (memory, locks, borrowed cells) is never released, so the instance
+  can't be used again; a new instance has memory of its own, so nothing
+  leaks.  Inputs read with promises are read again by the new instance.
+- Where: `crates/superdb-wasm/js/restart.js`, `crates/superdb-wasm/build.sh`,
+  `crates/superdb-wasm/src/lib.rs` (the panic hook, `run`); the test in
+  `crates/superdb-wasm/tests/api.mjs`.
 
 ## WebAssembly: lower limits on nesting and recursion
 
@@ -6090,7 +6101,10 @@ merging duplicate members.
   b or c`, 1,000 (the parser's `MAX_DEPTH`, natively 10,000 for both); a
   query may have 1,000 operators in a row (`MAX_SEQ`, "too many operators
   in a row (over 1000)"; natively and in Go there's no limit) and 1,000 in
-  all once operator calls are expanded (superdb-wasm's `MAX_OPS`); and a
+  all, counting each expansion of an operator call and the operators of
+  functions and constants (the analyzer's `MAX_OPS`, "query has too many
+  operators (over 1000)", and superdb-wasm's `MAX_OPS` after optimizing);
+  and a
   user-defined function may recurse 500 calls deep (`MAX_STACK_DEPTH`,
   natively 10,000), past which it returns the same `error("stack overflow
   in function ...")` value as natively.  Deeper input fails with the same
@@ -6106,11 +6120,27 @@ merging duplicate members.
   depths that overflow it in Node (a third for operators in a row, which
   overflow near 3,000): values ~1,850-2,600, fusing types ~2,500,
   converting Parquet schemas ~2,500, query nesting ~600, chains ~2,500,
-  UDF calls ~1,070.  A `RangeError` from `run` still means the module
-  should be reloaded.
+  UDF calls ~1,070.  They don't bound every recursion (e.g., a UDF's
+  recursion times the nesting of its expression): past them, a stack
+  overflow restarts the module (see "WebAssembly: a panic restarts the
+  module").  The fuser fails on a type deeper than 1,504 ("type too
+  deeply nested to fuse") before fusing it.  BSUP's writers give a frame
+  whose fused type is too deep (or too deep to fuse) the fused type
+  `any`, and a super footer none (and no zone maps); vectors whose own
+  type is too deep (e.g., JSON's values, or BSUP's from column frames,
+  read as one fused type that has a union for each level of 600-deep
+  records) can't be written as BSUP ("could not encode BSUP vectors: type
+  nested more than 1504 deep").  Column frames' vectors may nest 2,000
+  deep (`MAX_LOCATOR_DEPTH`, natively `MAX_DEPTH`), since such a union
+  nests vectors at each level.  SuperLens reads a BSUP file whose super
+  footer's fused type is too deep without a static type.
 - Where: `crates/superdb/src/lib.rs`, `crates/superdb/src/typedefs.rs`,
   `crates/superdb-sio/src/sonic/mod.rs`,
   `crates/superdb-sio/src/parquetio/reader.rs`,
   `crates/superdb-compiler/src/parser/peg.rs` and `grammar.rs`,
-  `crates/superdb-runtime/src/expr/udf.rs`, `crates/superdb-wasm/src/lib.rs`;
-  the tests in `crates/superdb-wasm/tests/api.mjs`.
+  `crates/superdb-compiler/src/semantic/op.rs` (`MAX_OPS`),
+  `crates/superdb-runtime/src/expr/udf.rs`, `crates/superdb/src/bsup/writer.rs`
+  and `frame.rs`, `crates/superdb/src/fuser.rs`,
+  `crates/superdb-vector/src/bsup/writer.rs`,
+  `crates/superdb-wasm/src/lib.rs` and `typer.rs`; the tests in
+  `crates/superdb-wasm/tests/api.mjs`.

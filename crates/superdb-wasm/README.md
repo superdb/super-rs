@@ -136,10 +136,18 @@ uncaught error.  Reading the inputs, which runs in a future, doesn't panic
 (it allocates fallibly), since a trap there would leave the promise
 pending.
 
-**After a `RuntimeError` or `RangeError` from `run`, reload the module**:
-the aborted call never released what it held, so the module leaks memory
-and may fail later.  SuperLens's worker reports either as a crash and
-restarts the engine; the book's playground says to reload the page.
+**The module restarts itself** after either: the aborted call never
+released what it held, so `superdb_wasm.js` (wasm-bindgen's glue, which
+`build.sh` wraps in `js/restart.js`) discards that instance, makes a new
+one from the compiled module (about 2 ms; its memory is new, so nothing
+leaks), gives it the inputs `setInputs` last gave (those read with
+promises are read again), and rejects the call with an ordinary `Error`:
+"query or data nested too deeply for the browser; it has restarted, so
+other queries can run", "out of memory (the engine had N MB); ...", or
+"the query engine crashed (...); ...".  Runs under way on the old
+instance fail with "the query engine restarted while this query ran; run
+it again".  Callers needn't reload anything: the book's playground shows
+the error, and SuperLens's worker reports it as a query's error.
 
 The JavaScript engine's stack (about 1 MB in V8), not the module's (8 MiB,
 set by `build.sh`), is what deep recursion overflows, so the wasm build
@@ -148,9 +156,12 @@ of Parquet files too) and their types 1,504; a query's parentheses,
 brackets and the like nest at most 250 levels and its expressions 1,000
 (so a filter of up to 1,000 terms, `x==1 or x==2 or ...`, is fine); a
 query has at most 1,000 operators in a row and 1,000 in all once its
-operator calls are expanded; and a user-defined function recurses at most
-500 calls, past which it returns `error("stack overflow in function
-...")` as native super does at 10,000.  See port/DIVERGENCES.md.
+operator calls are expanded (counting functions' and constants'); and a
+user-defined function recurses at most 500 calls, past which it returns
+`error("stack overflow in function ...")` as native super does at 10,000.
+The limits give native super's errors in the common cases; a query that
+overflows the stack anyway restarts the module (above).  See
+port/DIVERGENCES.md.
 
 ## Not in the browser
 

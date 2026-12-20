@@ -136,7 +136,7 @@ wasm:
 test-wasm: wasm
 	cargo build --release -p super
 	node crates/superdb-wasm/tests/book.mjs target/superdb-wasm/pkg $(SUPER_RS) book
-	node crates/superdb-wasm/tests/api.mjs target/superdb-wasm/pkg
+	node --expose-gc crates/superdb-wasm/tests/api.mjs target/superdb-wasm/pkg
 	$(MAKE) test-single-thread
 
 # The book's Markdown lint, as Go ran it (the markdown-lint workflow,

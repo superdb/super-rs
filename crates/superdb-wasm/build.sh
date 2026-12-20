@@ -41,6 +41,31 @@ cargo build --release --target wasm32-unknown-unknown \
 wasm-bindgen --target web --out-dir "$out" \
   "$root/target/wasm32-unknown-unknown/release/superdb_wasm.wasm"
 
+# The glue keeps one instance of the module in variables of its own, so
+# it's wrapped in a function (makeGlue) that makes a glue for each
+# instance, and js/restart.js, which restarts the module when a call ends
+# it, exports the same API over it.  It's still one file.
+glue="$out/superdb_wasm.js"
+sed -e '/^\/\* @ts-self-types=/d' \
+  -e 's/^export function /function /' \
+  -e '/^export { initSync, __wbg_init as default };$/d' "$glue" > "$glue.body"
+if grep -q '^ *export ' "$glue.body"; then
+  echo "superdb-wasm: wasm-bindgen's glue exports something build.sh doesn't wrap" >&2
+  exit 1
+fi
+{
+  echo '/* @ts-self-types="./superdb_wasm.d.ts" */'
+  echo
+  echo '// wasm-bindgen'"'"'s glue for one instance of the module.'
+  echo 'function makeGlue() {'
+  cat "$glue.body"
+  echo 'return { parse, run, setInputs, start, version, initSync, init: __wbg_init,'
+  echo '    module: () => wasmModule, exports: () => wasm };'
+  echo '}'
+  cat "$crate/js/restart.js"
+} > "$glue"
+rm "$glue.body"
+
 wasm_opt=${WASM_OPT:-$(command -v wasm-opt || true)}
 if [ -n "$wasm_opt" ]; then
   # wasm-bindgen's output uses these features, which wasm-opt must allow.
