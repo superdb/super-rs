@@ -106,6 +106,16 @@ impl ReadAt for File {
             }
             Ok(())
         }
+        // Elsewhere (e.g., WebAssembly, whose files, if any, are rarely
+        // read this way), seek and read on a handle of the file's own,
+        // which leaves this one's position alone.
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = self.try_clone()?;
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(buf)
+        }
     }
 
     fn size(&self) -> io::Result<u64> {

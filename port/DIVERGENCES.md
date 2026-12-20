@@ -5990,3 +5990,62 @@ merging duplicate members.
   `runtime/expr/dot.go` and `runtime/expr/function/under.go`.  Tests:
   `dict_encoded_type_values` in `crates/super/tests/sort_vectors.rs`.
   Not yet fixed in Go.
+
+## WebAssembly: no HTTP or S3 inputs, no scripts, no lake
+
+- What: the engine for browsers (`crates/superdb-wasm`) can't read
+  `http://`, `https://` or `s3://` inputs, run a query that reads a
+  script, or use a database (lake).  A query that tries fails with an
+  error that names what isn't supported.  Go's wasm builds (the book's
+  `super-example/main.go` and SuperLens's `wasm/main.go`) compile Go's
+  HTTP client, which in a browser goes through `fetch`.
+- Why: the Rust HTTP client (ureq with rustls, whose crypto is C) and
+  S3 don't build for `wasm32-unknown-unknown` without a C toolchain, and
+  `fetch` is asynchronous while the engine reads synchronously.  No book
+  example and no SuperLens feature reads a URL; both read text or files
+  given to them.
+- Where: the runtime's `http` feature (on by default, off in the wasm
+  build), `crates/superdb-runtime/src/exec.rs` (`open_http`),
+  `crates/superdb-wasm`.
+
+## WebAssembly: one thread, and sort doesn't spill
+
+- What: in the wasm build (the runtime's `single-thread` feature), every
+  operator runs on the caller's thread: fork and switch branches,
+  combine, merge, hash join, the scan mux, and the BSUP, JSON and Parquet
+  readers.  Combine takes values from its parents round-robin, so the
+  order of a query's output from parallel branches can differ from a
+  native run's (Go's wasm build, which interleaves goroutines, has no
+  fixed order either).  Sort keeps everything in memory instead of
+  spilling to a temporary file, since a browser has no file system.
+- Why: threads in the browser need SharedArrayBuffer, which needs the
+  page served with COOP/COEP headers, which neither the book nor
+  SuperLens sends.  Every book example gives the same output as native
+  super (`make test-wasm`).
+- Where: `crates/superdb-runtime/src/op/{router_st,combine_st}.rs`,
+  `op/{mux,merge,hashjoin,sort}.rs`, `jsonio.rs`, `bsupio.rs`, `exec.rs`.
+
+## WebAssembly: zstd decompression only, in pure Rust
+
+- What: the wasm build reads zstd-compressed Arrow IPC and Parquet with
+  ruzstd (a pure-Rust decoder) in place of zstd's C library, and can't
+  write zstd (nothing super writes uses it).
+- Why: zstd's C doesn't build for `wasm32-unknown-unknown` without clang.
+- Where: `port/patches/zstd-ruzstd`, patched in by
+  `crates/superdb-wasm/Cargo.toml` only.
+
+## WebAssembly: a panic ends the module
+
+- What: a panic in the wasm build aborts (`panic = "abort"` is the only
+  choice on `wasm32-unknown-unknown`): `run`'s promise rejects with a
+  `RuntimeError`, the panic's message goes to
+  `globalThis.__superdb_panic__` (SuperLens shows it) or the console, and
+  the module should be reloaded.  Natively the query fails with the
+  panic's message.  Go's wasm build exits the same way on a panic.
+  Values nested more than about 1,500 levels deep can overflow the
+  browser's stack (the operators recurse on the one thread, which Go's
+  growable stacks don't), which rejects `run`'s promise with a
+  `RangeError`; the module keeps working.
+- Why: unwinding isn't available on this target without nightly Rust,
+  and the browser's stack for WebAssembly is fixed.
+- Where: `crates/superdb-wasm/src/lib.rs` (the panic hook, `run`).
