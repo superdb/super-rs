@@ -1,11 +1,11 @@
 # Divergences from Go
 
 This file records every intended difference between the Rust port and
-the Go implementation (pinned at c2d392e1c), and every Go bug found
-while porting, as PORT.md's "Divergences" section requires.  Each entry
-says what differs, why, and where.  Go bugs are fixed in Rust, not in
-Go and not copied; a test that compares with Go lists them as expected
-differences.
+the Go implementation (pinned at e887166fd, where Go is frozen), and
+every Go bug found while porting, as PORT.md's "Divergences" section
+requires.  Each entry says what differs, why, and where.  Go bugs are
+fixed in Rust, not in Go and not copied; a test that compares with Go
+lists them as expected differences.
 
 ## bitvec: Append after Shorten reads a stale bit (Go bug)
 
