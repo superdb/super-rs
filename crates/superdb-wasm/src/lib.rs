@@ -40,6 +40,7 @@
 //! `QueryWarning` control message in BSUP output saying so.  Super values
 //! are defused unless `superfused` is true.
 
+mod alloc;
 mod files;
 mod flags;
 mod typer;

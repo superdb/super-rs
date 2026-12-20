@@ -247,8 +247,10 @@ const tests = {
   // no static type, but reads.
   async "a BSUP input with a deep fused type"() {
     const { mod } = await fresh()
-    const r = await within(mod.run({ program: "count()", inputs: [syncFile("x.bsup", data("ladder-600.bsup.gz"))], outputFormat: "sup" }))
-    expect(r, "600\n")
+    const inputs = [syncFile("x.bsup", data("ladder-600.bsup.gz"))]
+    expect(await within(mod.run({ program: "count()", inputs, outputFormat: "sup" })), "600\n")
+    // A filter, which the file's zone maps can't prune without the type.
+    expect(await within(mod.run({ program: 'where a=="s" | count()', inputs, outputFormat: "sup" })), "1\n")
   },
 
   // BSUP output of values whose fused types are too deep for the browser
@@ -267,9 +269,11 @@ const tests = {
   // A named type nested too deeply is a plain error.
   async "named types nested too deeply"() {
     const { mod } = await fresh()
-    const decls = "type n0=int64 " + Array.from({ length: 1504 }, (_, i) => `type n${i + 1}=n${i}`).join(" ")
-    const msg = await failure(mod.run({ program: decls + " values cast(1,<n1504>)", input: "", outputFormat: "sup" }))
-    if (!/type nested more than \d+ deep/.test(msg)) throw new Error(msg)
+    for (const n of [1504, 1505, 2000]) {
+      const decls = "type n0=int64 " + Array.from({ length: n }, (_, i) => `type n${i + 1}=n${i}`).join(" ")
+      const msg = await failure(mod.run({ program: decls + ` values cast(1,<n${n}>)`, input: "", outputFormat: "sup" }))
+      if (!/type nested more than \d+ deep/.test(msg)) throw new Error(`${n}: ${msg}`)
+    }
   },
 
   // Operators in functions' bodies and constants' queries count too.
@@ -305,6 +309,80 @@ const tests = {
     if (grew > 256) throw new Error(`memory grew ${Math.round(grew)} MB over 300 restarts`)
     expect(await within(mod.run({ useLoaded: true, program: "values a", outputFormat: "sup" })), "1\n")
   },
+
+  // A restart whose new instance can't be made (as when the browser
+  // hasn't freed the old one's memory) is tried again by the next call.
+  async "a restart that fails is tried again"() {
+    const { mod } = await fresh()
+    mod.setInputs([syncFile("a.sup", new TextEncoder().encode("{a:1}"))])
+    const Instance = WebAssembly.Instance
+    let fail = true
+    WebAssembly.Instance = function (m, imports) {
+      if (fail) {
+        fail = false
+        throw new RangeError("WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory")
+      }
+      return new Instance(m, imports)
+    }
+    let r
+    try {
+      r = await rejection(mod.run(DEEP))
+    } finally {
+      WebAssembly.Instance = Instance
+    }
+    if (!r.error || r.error instanceof RangeError || !/will try again/.test(r.error.message)) {
+      throw new Error(`first: ${r.error ? `${r.error.constructor.name}: ${r.error.message}` : r.value}`)
+    }
+    for (let i = 0; i < 3; i++) {
+      expect(await within(mod.run({ useLoaded: true, program: "values a", outputFormat: "sup" })), "1\n")
+    }
+  },
+
+  // An error thrown through the module by a function it calls (here, SUP
+  // output longer than V8's longest string) ends the instance too.
+  async "an error thrown through the module restarts it"() {
+    const { mod } = await fresh()
+    const big = { program: "fn dbl(s, n): (n==0 ? s : dbl(s||s, n-1)) values dbl('x', 20)", input: "1\n".repeat(520), outputFormat: "sup" }
+    const r = await rejection(mod.run(big))
+    if (!r.error || !/has restarted/.test(r.error.message)) {
+      throw new Error(`first: ${r.error ? `${r.error.constructor.name}: ${r.error.message}` : "no error"}`)
+    }
+    expect(await within(mod.run({ program: "values 1", input: "", outputFormat: "sup" })), "1\n")
+  },
+
+  // A run that a restart ended stops reading its inputs.
+  async "a run ended by a restart stops reading"() {
+    const { mod } = await fresh()
+    let reads = 0
+    const size = 256 << 20
+    const slow = {
+      name: "b.json",
+      size,
+      read: (off, len) => {
+        reads++
+        return new Promise((res) => setTimeout(() => res(new Uint8Array(Math.min(len, size - off)).fill(0x20)), 5))
+      },
+    }
+    const long = mod.run({ program: "count()", inputs: [slow], outputFormat: "sup" })
+    long.catch(() => {})
+    await new Promise((res) => setTimeout(res, 100))
+    if (reads === 0) throw new Error("the long run hasn't read")
+    await rejection(mod.run(DEEP))
+    const at = reads
+    const r = await rejection(long)
+    if (!r.error || !/restarted while this query ran/.test(r.error.message)) {
+      throw new Error(`long run: ${r.error ? r.error.message : r.value}`)
+    }
+    await new Promise((res) => setTimeout(res, 300))
+    if (reads > at + 1) throw new Error(`${reads - at} reads after the restart`)
+  },
+}
+
+// A query that overflows the browser's stack.
+const DEEP = {
+  program: `fn f(n): (n<=0 ? 0 : ${"abs(".repeat(10)}f(n-1)${")".repeat(10)}) values f(499)`,
+  input: "",
+  outputFormat: "sup",
 }
 
 // An input whose read function returns bytes.

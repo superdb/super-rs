@@ -49,7 +49,15 @@ pub(crate) fn encode_type_value_checked(ty: &Type, max: usize) -> Result<Vec<u8>
 /// nested more deeply than a reader allows (in a browser, where the limit
 /// is lower), as for a super frame with no values.
 pub fn encode_fused_type_value(ty: &Type) -> Vec<u8> {
-    encode_type_value_checked(ty, crate::typedefs::MAX_FUSED_TYPE_DEPTH).unwrap_or_default()
+    match encode_type_value_checked(ty, crate::typedefs::MAX_FUSED_TYPE_DEPTH) {
+        Ok(b) => b,
+        Err(e) => {
+            // A type of one context binds each name once, so depth is the
+            // only reason it can't be encoded.
+            debug_assert!(!matches!(e, Error::Redefined(_)), "{e}");
+            Vec::new()
+        }
+    }
 }
 
 /// Returns the type value of a named type.

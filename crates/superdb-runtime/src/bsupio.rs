@@ -677,10 +677,13 @@ fn eval_meta_filter(
     let loader = FrameLoader::new(sctx, zone_maps).map_err(bsup_error)?;
     let fused = match fused {
         [] => None,
-        b => Some(
-            sctx.lookup_by_value(b)
-                .map_err(|e| Error::new(format!("super footer fused type: {e}")))?,
-        ),
+        // A fused type too deep to read (only in a browser, where the
+        // limit is lower) covers no bounds, so no frame is skipped.
+        b => match sctx.lookup_by_value(b) {
+            Ok(t) => Some(t),
+            Err(e) if e.to_string() == superdb::TYPE_TOO_DEEP => None,
+            Err(e) => return Err(Error::new(format!("super footer fused type: {e}"))),
+        },
     };
     let mut projection = covered_projection(&mf.projection, fused.as_ref(), mf.in_paths.as_deref());
     if !projection.is_all() {

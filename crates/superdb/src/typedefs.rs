@@ -190,16 +190,24 @@ impl TypeDefs {
 
     /// Go's `conncomps`: the named types of the connected components of a
     /// possibly mutually recursive type, or `None` if the table is
-    /// malformed.  `acyclic` holds the IDs of types that earlier walks of
+    /// malformed or nested more than `MAX_FUSED_TYPE_DEPTH` deep (which
+    /// sets `too_deep`).  `acyclic` holds the IDs of types that earlier walks of
     /// the table found reach no loop, which aren't walked again; if the
     /// type with ID `id` reaches none, the IDs this walk reached are added.
-    fn conncomps(&self, id: u32, acyclic: &mut HashSet<u32>) -> Option<Vec<CompId>> {
+    fn conncomps(
+        &self,
+        id: u32,
+        acyclic: &mut HashSet<u32>,
+        too_deep: &mut bool,
+    ) -> Option<Vec<CompId>> {
         let mut w = Walk {
             scoreboard: HashMap::new(),
             done: HashSet::new(),
             acyclic,
+            too_deep: false,
         };
         if !self.loops(id, &mut w, 0) {
+            *too_deep |= w.too_deep;
             return None;
         }
         let comps: Vec<CompId> = w
@@ -239,6 +247,7 @@ impl TypeDefs {
                 return true;
             }
             if depth > MAX_FUSED_TYPE_DEPTH {
+                w.too_deep = true;
                 return false;
             }
             if w.done.contains(&id) || w.acyclic.contains(&id) {
@@ -313,6 +322,8 @@ struct Walk<'a> {
     done: HashSet<u32>,
     /// The IDs of types earlier walks found reach no loop.
     acyclic: &'a HashSet<u32>,
+    /// Whether the walk went too deep.
+    too_deep: bool,
 }
 
 struct Comp {
@@ -1015,7 +1026,9 @@ impl TypeDefsMapper {
         }
         // The name isn't declared and isn't in a loop being resolved, so see
         // whether it starts a loop and otherwise just resolve it.
-        let mut comps = self.defs.conncomps(id, &mut self.acyclic)?;
+        let mut comps = self
+            .defs
+            .conncomps(id, &mut self.acyclic, &mut self.too_deep)?;
         if comps.is_empty() {
             let inner = self.lookup_type(inner_id)?;
             return match self.sctx.lookup_type_named(&name, &inner) {
@@ -1228,6 +1241,22 @@ mod tests {
         assert!(m.lookup_type(id).is_none());
         assert!(m.too_deep());
         assert_eq!(m.redefined(), None);
+    }
+
+    /// A chain of named types too long for the mapper is reported as too
+    /// deep, as other types are, not as a malformed table.
+    #[test]
+    fn named_types_chained_too_deeply() {
+        let mut b = TypeDefsBuilder::new();
+        let mut id = Primitive::Int64.id();
+        for k in 0..=MAX_FUSED_TYPE_DEPTH + 1 {
+            let (named, patch) = b.declare_type_named(&format!("n{k}")).unwrap();
+            b.bind_type_named(patch, id);
+            id = named;
+        }
+        let mut m = TypeDefsMapper::new(&Context::new(), Arc::new(b.type_defs().clone()));
+        assert!(m.lookup_type(id).is_none());
+        assert!(m.too_deep());
     }
 
     /// A lookup that fails leaves the encoder as it was, so a named type

@@ -6070,11 +6070,16 @@ merging duplicate members.
   a new one from the compiled module (about 2 ms), gives it the inputs
   `setInputs` last gave, and rejects the call with an `Error` ("the query
   engine crashed (...); it has restarted, so other queries can run", or
-  "out of memory (the engine had N MB); ..."); runs under way on the old
+  "out of memory (needed N MB more, with M MB in use); ...", which the
+  module's allocator tells from other traps); runs under way on the old
   instance fail with "the query engine restarted while this query ran;
-  run it again".  The browser's stack overflow (a `RangeError`, or in
-  Firefox an `InternalError`) does the same, with "query or data nested
-  too deeply for the browser; ...".  Natively the query fails with the
+  run it again", and their inputs' reads fail, so they stop.  The
+  browser's stack overflow (a `RangeError`, or in Firefox an
+  `InternalError`) does the same, with "query or data nested too deeply
+  for the browser; ...", as does any error a JavaScript function the
+  module calls throws through it (e.g., SUP output longer than V8's
+  longest string), with "the query engine failed (...); ...".  If the new
+  instance can't be made, the next call tries again.  Natively the query fails with the
   panic's message, and Go's wasm mains (the book's
   `super-example/main.go`, SuperLens's `wasm/main.go`) `recover()` in
   `run` and return "panic: ..." as the query's error.
@@ -6084,7 +6089,8 @@ merging duplicate members.
   can't be used again; a new instance has memory of its own, so nothing
   leaks.  Inputs read with promises are read again by the new instance.
 - Where: `crates/superdb-wasm/js/restart.js`, `crates/superdb-wasm/build.sh`,
-  `crates/superdb-wasm/src/lib.rs` (the panic hook, `run`); the test in
+  `crates/superdb-wasm/src/lib.rs` (the panic hook, `run`),
+  `crates/superdb-wasm/src/alloc.rs`; the tests in
   `crates/superdb-wasm/tests/api.mjs`.
 
 ## WebAssembly: lower limits on nesting and recursion
@@ -6127,10 +6133,14 @@ merging duplicate members.
   deeply nested to fuse") before fusing it.  BSUP's writers give a frame
   whose fused type is too deep (or too deep to fuse) the fused type
   `any`, and a super footer none (and no zone maps); vectors whose own
-  type is too deep (e.g., JSON's values, or BSUP's from column frames,
-  read as one fused type that has a union for each level of 600-deep
-  records) can't be written as BSUP ("could not encode BSUP vectors: type
-  nested more than 1504 deep").  Column frames' vectors may nest 2,000
+  type is too deep can't be written as BSUP ("could not encode BSUP
+  vectors: type nested more than 1504 deep"): e.g., JSON given as `run`'s
+  `input` string, 600 records where the kth is `{"a":...}` nested k deep,
+  which is read as one vector whose type has a union at each level
+  (`values this` with `outputFormat: "bsup"`; the same JSON as a file in
+  `inputs` writes, and 999 deep overflows the stack, which restarts the
+  module).  A super footer's fused type too deep to read gives no zone
+  map pruning.  Column frames' vectors may nest 2,000
   deep (`MAX_LOCATOR_DEPTH`, natively `MAX_DEPTH`), since such a union
   nests vectors at each level.  SuperLens reads a BSUP file whose super
   footer's fused type is too deep without a static type.

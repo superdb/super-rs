@@ -136,17 +136,23 @@ uncaught error.  Reading the inputs, which runs in a future, doesn't panic
 (it allocates fallibly), since a trap there would leave the promise
 pending.
 
-**The module restarts itself** after either: the aborted call never
+**The module restarts itself** after either, or after any other error
+that a JavaScript function the module called threw through it (e.g.,
+output too long for a JavaScript string): the aborted call never
 released what it held, so `superdb_wasm.js` (wasm-bindgen's glue, which
 `build.sh` wraps in `js/restart.js`) discards that instance, makes a new
 one from the compiled module (about 2 ms; its memory is new, so nothing
 leaks), gives it the inputs `setInputs` last gave (those read with
 promises are read again), and rejects the call with an ordinary `Error`:
 "query or data nested too deeply for the browser; it has restarted, so
-other queries can run", "out of memory (the engine had N MB); ...", or
-"the query engine crashed (...); ...".  Runs under way on the old
-instance fail with "the query engine restarted while this query ran; run
-it again".  Callers needn't reload anything: the book's playground shows
+other queries can run", "out of memory (needed N MB more, with M MB in
+use); ...", "the query engine failed (...); ...", or "the query engine
+crashed (...); ...".  Runs under way on the old instance fail with "the
+query engine restarted while this query ran; run it again", and their
+inputs' `read`s fail, so they stop reading.  If the new instance can't be
+made (the browser may not have freed the old one's memory yet), the call
+says "it couldn't restart yet, and will try again on the next query", and
+the next call does.  Callers needn't reload anything: the book's playground shows
 the error, and SuperLens's worker reports it as a query's error.
 
 The JavaScript engine's stack (about 1 MB in V8), not the module's (8 MiB,

@@ -57,14 +57,23 @@ fi
   echo '/* @ts-self-types="./superdb_wasm.d.ts" */'
   echo
   echo '// wasm-bindgen'"'"'s glue for one instance of the module.'
-  echo 'function makeGlue() {'
+  echo '// e is its engine (see restart.js), which sees the calls of its imports.'
+  echo 'function makeGlue(e) {'
   cat "$glue.body"
-  echo 'return { parse, run, setInputs, start, version, initSync, init: __wbg_init,'
+  echo 'const __wbg_get_imports_unwrapped = __wbg_get_imports;'
+  echo '__wbg_get_imports = () => wrapImports(e, __wbg_get_imports_unwrapped());'
+  echo 'return { parse, run, setInputs, start, version, allocFailed, initSync, init: __wbg_init,'
   echo '    module: () => wasmModule, exports: () => wasm };'
   echo '}'
   cat "$crate/js/restart.js"
 } > "$glue"
 rm "$glue.body"
+# allocFailed is restart.js's, not the API's.
+perl -0 -i -pe 's{/\*\*(?:(?!\*/).)*?\*/\nexport function allocFailed\(\): number;\n\n?}{}s' "$out/superdb_wasm.d.ts"
+if grep -q '^export function allocFailed' "$out/superdb_wasm.d.ts"; then
+  echo "superdb-wasm: couldn't take allocFailed out of superdb_wasm.d.ts" >&2
+  exit 1
+fi
 
 wasm_opt=${WASM_OPT:-$(command -v wasm-opt || true)}
 if [ -n "$wasm_opt" ]; then
