@@ -56,6 +56,14 @@ pub use op::fields_of;
 pub use vam::is_count_by_string;
 
 use demand_analysis::{DemandTable, analyze_demand};
+
+/// The number of operators in `main`'s body, counting those within others
+/// (e.g., a fork's branches and subqueries).
+pub fn count_ops(main: &mut dag::Main) -> usize {
+    let mut n = 0;
+    walk::walk_seq(&mut main.body, &mut walk::OpFn(|_: &mut dag::Op| n += 1));
+    n
+}
 use sortkey::SortKeys;
 use walk::{ExprFn, SeqFn, walk_expr, walk_op_fields, walk_ops, walk_seq};
 

@@ -102,11 +102,15 @@ path for the rest: before a query runs, `run` (which is async) calls the
 promise, it reads the whole file that way, 8 MiB at a time, and the query
 then reads it from memory.  The bytes are kept with the input, so an
 input given to `setInputs` is read in once, by the first run that needs
-it, and a run never changes `setInputs`'s inputs (a run's own `input` is
-only that run's).  So every caller works, the ones with a synchronous
+it (runs that need it at once share that read), and a run never changes
+`setInputs`'s inputs (a run's own `input` is only that run's).  `run`
+takes its options and `setInputs`'s inputs when it's called, so a
+`setInputs` right after it doesn't change that run.  So every caller works, the ones with a synchronous
 `read` (SuperLens) keep true random access, and an asynchronous one costs
 memory: a file must fit in the engine's 4 GB, or the run fails with "file
-too large to read into memory".  When JSPI is everywhere, `read` could await in place
+too large to read into memory" (as does an `input` too big to copy in).
+A synchronous `read` has no such limit: files over 4 GB are read in place.
+An input's `size` must be a whole number of bytes.  When JSPI is everywhere, `read` could await in place
 (the reader would wrap a suspending import), with no change to the API.
 
 ## One thread
@@ -139,10 +143,14 @@ restarts the engine; the book's playground says to reload the page.
 
 The JavaScript engine's stack (about 1 MB in V8), not the module's (8 MiB,
 set by `build.sh`), is what deep recursion overflows, so the wasm build
-has lower limits: values nest at most 1,000 levels (JSON too), a query
-250, and a user-defined function recurses at most 500 calls, past which it
-returns `error("stack overflow in function ...")` as native super does at
-10,000.  See port/DIVERGENCES.md.
+has lower limits: values nest at most 1,000 levels (JSON and the schemas
+of Parquet files too) and their types 1,504; a query's parentheses,
+brackets and the like nest at most 250 levels and its expressions 1,000
+(so a filter of up to 1,000 terms, `x==1 or x==2 or ...`, is fine); a
+query has at most 1,000 operators in a row and 1,000 in all once its
+operator calls are expanded; and a user-defined function recurses at most
+500 calls, past which it returns `error("stack overflow in function
+...")` as native super does at 10,000.  See port/DIVERGENCES.md.
 
 ## Not in the browser
 

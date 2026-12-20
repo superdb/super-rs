@@ -60,6 +60,9 @@ pub struct JsFile {
     /// has the file (setInputs's, and each run's own copy of them)
     /// shares it.
     buffered: std::sync::OnceLock<Bytes>,
+    /// The read into memory under way, which a run that needs the file
+    /// while another reads it waits for rather than reading it again.
+    pub loading: Local<std::cell::RefCell<Option<Promise>>>,
 }
 
 /// What a read function returned: bytes, or a promise of them.
@@ -75,6 +78,7 @@ impl JsFile {
             read: Local(read),
             sync: std::sync::atomic::AtomicBool::new(false),
             buffered: std::sync::OnceLock::new(),
+            loading: Local(std::cell::RefCell::new(None)),
         }
     }
 
@@ -133,7 +137,9 @@ impl JsFile {
         if off >= self.size {
             return Ok(0);
         }
-        let want = buf.len().min((self.size - off) as usize);
+        // In u64: on wasm32 a usize can't hold the size of a file over
+        // 4 GiB.
+        let want = (buf.len() as u64).min(self.size - off) as usize;
         let b = match self.call(off, want).map_err(io::Error::other)? {
             Read0::Bytes(b) => b,
             Read0::Promise(_) => {
@@ -208,13 +214,14 @@ impl Read for JsReader {
             // A read as large as the read-ahead goes straight to the file.
             if b.len() >= READ_AHEAD {
                 // What was read ahead no longer starts at off.
+                self.start = 0;
                 self.end = 0;
                 let n = self.file.read_at(b, self.off)?;
                 self.off += n as u64;
                 return Ok(n);
             }
             if self.ahead.is_empty() {
-                let n = READ_AHEAD.min(self.file.size as usize).max(1);
+                let n = (READ_AHEAD as u64).min(self.file.size).max(1) as usize;
                 self.ahead = vec![0; n];
             }
             let mut ahead = std::mem::take(&mut self.ahead);

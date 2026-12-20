@@ -50,7 +50,14 @@ pub const MAX_UNION_TYPES: usize = 100_000;
 /// writers ensure.  (Go has no bound.)  A value nested `MAX_DEPTH` deep, as
 /// readers count it, can have a named, record, option and union type at
 /// each level, as in `{a?:n1|string}` where `n1` is `{a?:n0|string}`.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) const MAX_TYPE_DEPTH: usize = 4 * crate::MAX_DEPTH + 4;
+/// In a browser, whose stack is small (see [`crate::MAX_DEPTH`]), the
+/// types of values and the types readers accept are bounded alike, at
+/// about half the depth at which fusing a type overflows V8's stack in
+/// Node (about 2,500), so a frame's fused type can't overflow it.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) const MAX_TYPE_DEPTH: usize = 3 * crate::MAX_DEPTH / 2 + 4;
 
 /// Bounds the nesting of types in typedef tables and type values that
 /// readers accept, so malformed input can't take unbounded stack.  The
@@ -60,7 +67,11 @@ pub(crate) const MAX_TYPE_DEPTH: usize = 4 * crate::MAX_DEPTH + 4;
 /// the types fused, and merging adds at most a super type for each level of
 /// that, so the fused type of types nested `MAX_TYPE_DEPTH` deep is nested
 /// at most `4 * MAX_TYPE_DEPTH + 2` deep.  (Go writes such headers too.)
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) const MAX_FUSED_TYPE_DEPTH: usize = 4 * MAX_TYPE_DEPTH + 4;
+/// See [`MAX_TYPE_DEPTH`].
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub(crate) const MAX_FUSED_TYPE_DEPTH: usize = MAX_TYPE_DEPTH;
 
 /// Go's `unboundID`: the inner type ID of a named type declared but not yet
 /// bound.

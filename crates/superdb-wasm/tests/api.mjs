@@ -7,8 +7,9 @@
 // a fresh instance of the module.  It exits nonzero if any test fails.
 
 import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
-import { pathToFileURL } from "node:url"
+import { dirname, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { gunzipSync } from "node:zlib"
 
 const [pkg] = process.argv.slice(2)
 if (!pkg) {
@@ -17,6 +18,10 @@ if (!pkg) {
 }
 const glue = pathToFileURL(resolve(pkg, "superdb_wasm.js")).href
 const bytes = readFileSync(resolve(pkg, "superdb_wasm_bg.wasm"))
+const data = (name) => {
+  const b = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "data", name))
+  return name.endsWith(".gz") ? gunzipSync(b) : b
+}
 let instances = 0
 
 async function fresh() {
@@ -141,6 +146,117 @@ const tests = {
       if (!msg.includes(want)) throw new Error(`no ${JSON.stringify(want)} in: ${msg || r.value}`)
     }
   },
+  // A read of 1 MiB or more after the read-ahead window is used up starts
+  // the window over (round 2's regression: the next small read panicked).
+  async "a value over 1 MiB in a file read in place"() {
+    const { mod } = await fresh()
+    const b = new TextEncoder().encode('{"a":"' + "x".repeat(3 << 20) + '"}\n' + '{"b":1}\n'.repeat(10))
+    expect(await within(mod.run({ program: "count()", inputs: [syncFile("f.json", b)], outputFormat: "sup" })), "11\n")
+  },
+
+  // A file of 4 GiB or more read in place isn't cut short.  A Parquet file
+  // is split around a gap that makes it 4 GiB + 10 bytes long: the reader
+  // reads its footer past 4 GiB and its data at the start, so it doesn't
+  // read the gap.
+  async "a file over 4 GiB read in place"() {
+    const { mod } = await fresh()
+    const pq = data("a12.parquet")
+    const tail = pq.readUInt32LE(pq.length - 8) + 8
+    const head = pq.subarray(0, pq.length - tail)
+    const end = pq.subarray(pq.length - tail)
+    const size = 2 ** 32 + 10
+    const read = (off, len) => {
+      const out = new Uint8Array(Math.min(len, size - off))
+      for (let i = 0; i < out.length; i++) {
+        const at = off + i
+        out[i] = at < head.length ? head[at] : at >= size - end.length ? end[at - (size - end.length)] : 0
+      }
+      return out
+    }
+    expect(await within(mod.run({ program: "values a", inputs: [{ name: "f.parquet", size, read }], outputFormat: "sup" })), "1\n2\n")
+  },
+
+  // Text, bytes and streams too big to copy into the module are errors.
+  async "input too big for memory is an error"() {
+    const { mod } = await fresh()
+    let msg = await failure(mod.run({ program: "count()", input: new Uint8Array(2.5e9), outputFormat: "sup" }))
+    if (!/too large to read into memory/.test(msg)) throw new Error(`Uint8Array: ${msg}`)
+    const chunk = new Uint8Array(64 << 20)
+    let left = 80
+    const input = new ReadableStream({ pull: (c) => (left-- > 0 ? c.enqueue(chunk) : c.close()) })
+    msg = await failure(mod.run({ program: "count()", input, outputFormat: "sup" }))
+    if (!/too large to read into memory/.test(msg)) throw new Error(`stream: ${msg}`)
+    expect(await within(mod.run({ program: "values 1+1", input: "", outputFormat: "sup" })), "2\n")
+  },
+
+  // A size that isn't a number of bytes is an error, not an empty file.
+  async "a bad size is an error"() {
+    const { mod } = await fresh()
+    for (const size of [NaN, -1, -Infinity, 1.5]) {
+      const msg = await failure(mod.run({ program: "count()", inputs: [{ name: "f.json", size, read: () => new Uint8Array(0) }], outputFormat: "sup" }))
+      if (!msg.includes(`size must be a whole number of bytes, not ${size}`)) throw new Error(`size ${size}: ${msg}`)
+    }
+  },
+
+  // run takes its options and setInputs's inputs when it's called.
+  async "setInputs after run doesn't change the run"() {
+    const { mod } = await fresh()
+    const enc = (s) => new TextEncoder().encode(s)
+    mod.setInputs([syncFile("a.sup", enc("{a:1}"))])
+    const p = mod.run({ useLoaded: true, program: "values a", outputFormat: "sup" })
+    mod.setInputs([syncFile("b.sup", enc("{b:2}"))])
+    expect(await within(p), "1\n")
+  },
+
+  // Runs at once that need a file read with promises share one read of it.
+  async "concurrent runs read an async input once"() {
+    const { mod } = await fresh()
+    const b = new TextEncoder().encode("{a:1}\n".repeat(1000))
+    let calls = 0
+    mod.setInputs([{ name: "a.sup", size: b.length, read: async (o, l) => (calls++, b.slice(o, o + l)) }])
+    const runs = [1, 2, 3].map(() => within(mod.run({ useLoaded: true, program: "count()", outputFormat: "sup" })))
+    expect((await Promise.all(runs)).join(""), "1000\n1000\n1000\n")
+    // A byte to learn the kind of read function, then the file.
+    if (calls !== 2) throw new Error(`${calls} reads`)
+  },
+
+  // Types and schemas nested deeper than the browser's stack allows are
+  // errors, as are queries with more operators than it allows.
+  async "deep types and long queries don't overflow the stack"() {
+    const { mod } = await fresh()
+    let msg = await failure(mod.run({ program: "count()", inputs: [syncFile("a.bsup", data("arrays-3000.bsup.gz"))], outputFormat: "sup" }))
+    if (!/a\.bsup/.test(msg)) throw new Error(`BSUP: ${msg}`)
+    msg = await failure(mod.run({ program: "count()", inputs: [syncFile("r.parquet", data("records-3000.parquet.gz"))], outputFormat: "sup" }))
+    if (!/Parquet schema nested too deeply/.test(msg)) throw new Error(`Parquet: ${msg}`)
+    msg = await failure(mod.run({ program: "values 1 " + "| where true ".repeat(6000), input: "", outputFormat: "sup" }))
+    if (!/too many operators in a row/.test(msg)) throw new Error(`operators: ${msg}`)
+    const body = Array(400).fill("put x:=x+1").join(" | ")
+    msg = await failure(mod.run({ program: `op f: ( ${body} ) values {x:1} ` + "| f ".repeat(20), input: "", outputFormat: "sup" }))
+    if (!/too many operators/.test(msg)) throw new Error(`op calls: ${msg}`)
+  },
+
+  // A long left-deep chain, as in a filter of many terms, isn't nesting
+  // (which the browser bounds at 250).
+  async "a filter of 999 terms"() {
+    const { mod } = await fresh()
+    const where = "where " + Array.from({ length: 999 }, (_, i) => `x==${i}`).join(" or ")
+    expect(await within(mod.run({ program: where, input: "{x:3} {x:1000}", outputFormat: "sup" })), "{x:3}\n")
+  },
+}
+
+// An input whose read function returns bytes.
+function syncFile(name, b) {
+  return { name, size: b.length, read: (off, len) => b.subarray(off, off + len) }
+}
+
+// A run's error message, failing if it succeeded or overflowed the stack.
+async function failure(p) {
+  const r = await rejection(p)
+  if (!r.error) throw new Error(`no error: ${JSON.stringify(r.value)}`)
+  if (r.error instanceof RangeError || r.error instanceof WebAssembly.RuntimeError) {
+    throw new Error(`${r.error.constructor.name}: ${r.error.message}`)
+  }
+  return r.error.message
 }
 
 function expect(got, want) {

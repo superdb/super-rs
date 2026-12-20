@@ -171,11 +171,17 @@ pub fn parse(program: &str) -> JsValue {
 /// error rather than never settling.
 #[wasm_bindgen]
 pub fn run(opts: JsValue) -> Promise {
+    // The options and inputs as they are now: a setInputs after run
+    // returns doesn't change this run's.
+    let started = Opts::from_js(&opts).and_then(Opts::start);
+    let started = match started {
+        Ok(s) => s,
+        Err(e) => return Promise::reject(&js_error(e)),
+    };
     let prepared: Rc<RefCell<Option<Prepared>>> = Rc::default();
     let slot = prepared.clone();
     let read = wasm_bindgen_futures::future_to_promise(async move {
-        let o = Opts::from_js(&opts).map_err(js_error)?;
-        *slot.borrow_mut() = Some(o.prepare().await.map_err(js_error)?);
+        *slot.borrow_mut() = Some(started.prepare().await.map_err(js_error)?);
         Ok(JsValue::UNDEFINED)
     });
     let query = Closure::once_into_js(move |_: JsValue| -> Result<JsValue, JsValue> {
@@ -259,13 +265,13 @@ impl Opts {
         })
     }
 
-    /// Gets the query's inputs ready: reads its standard input and the
-    /// inputs whose read function returns a promise.
-    async fn prepare(self) -> Result<Prepared, String> {
+    /// Takes the query's inputs as they are when run is called:
+    /// setInputs's (a copy, which this run's input is added to) or its own.
+    fn start(self) -> Result<Started, String> {
         // SuperLens's inputs, or the book's (and super-ts's) standard
         // input.
         let lens = self.use_loaded || Array::is_array(&self.inputs);
-        let mut files = if self.use_loaded {
+        let files = if self.use_loaded {
             LOADED.with(|l| l.borrow().clone())
         } else {
             let mut f = Files::default();
@@ -274,7 +280,33 @@ impl Opts {
             }
             f
         };
-        if let Some(text) = read_input(&self.input).await? {
+        Ok(Started {
+            opts: self,
+            files,
+            lens,
+        })
+    }
+}
+
+/// A query whose inputs have been taken but not yet read.
+struct Started {
+    opts: Opts,
+    files: Files,
+    lens: bool,
+}
+
+impl Started {
+    /// Gets the query's inputs ready: reads its standard input and the
+    /// inputs whose read function returns a promise.  This runs in a
+    /// future, where a panic would leave run's promise pending, so it
+    /// allocates fallibly.
+    async fn prepare(self) -> Result<Prepared, String> {
+        let Started {
+            opts,
+            mut files,
+            lens,
+        } = self;
+        if let Some(text) = read_input(&opts.input).await? {
             if lens {
                 files.add("input", Data::Bytes(text.into()));
             } else {
@@ -286,13 +318,11 @@ impl Opts {
         // in each input's JsFile, which setInputs's inputs share, so
         // LOADED itself never changes here.
         buffer_async_inputs(&files).await?;
-        Ok(Prepared {
-            opts: self,
-            files,
-            lens,
-        })
+        Ok(Prepared { opts, files, lens })
     }
+}
 
+impl Opts {
     /// Runs a book example (or a super-ts query) over standard input.
     fn run_book(&self, files: Files) -> Result<Output, String> {
         let mut ast = parser::parse_text(&self.program).map_err(|e| e.to_string())?;
@@ -438,6 +468,17 @@ fn add_inputs(files: &mut Files, inputs: &JsValue) -> Result<(), String> {
         let (Some(size), true) = (size, read.is_function()) else {
             return Err(format!("input {name:?}: needs a read function and a size"));
         };
+        // The size of a File is an integer below 2^53.
+        if !(size >= 0.0 && size.fract() == 0.0 && size <= 9007199254740991.0) {
+            // As JavaScript writes it (Rust writes "inf" and "NaN").
+            let size: String = js_sys::Number::from(size)
+                .to_string_with_radix(10)
+                .map(String::from)
+                .unwrap_or_default();
+            return Err(format!(
+                "input {name:?}: size must be a whole number of bytes, not {size}"
+            ));
+        }
         let read: js_sys::Function = read.unchecked_into();
         files.add(&name, Data::Js(Arc::new(JsFile::new(size as u64, read))));
     }
@@ -445,16 +486,27 @@ fn add_inputs(files: &mut Files, inputs: &JsValue) -> Result<(), String> {
 }
 
 /// The bytes of `input`: text, bytes, or a `ReadableStream` of bytes.
-/// Blank text (or none) is no input.
+/// Blank text (or none) is no input.  It allocates fallibly (see
+/// [`Started::prepare`]).
 async fn read_input(input: &JsValue) -> Result<Option<Vec<u8>>, String> {
     if input.is_undefined() || input.is_null() {
         return Ok(None);
     }
-    if let Some(s) = input.as_string() {
-        return Ok((!s.trim().is_empty()).then(|| s.into_bytes()));
+    if let Some(s) = input.dyn_ref::<js_sys::JsString>() {
+        if s.trim().length() == 0 {
+            return Ok(None);
+        }
+        // Encoded in JavaScript, which throws if it can't, rather than in
+        // the module, which can't fail an allocation without trapping.
+        let encoder = web_sys::TextEncoder::new().map_err(|e| js_string(&e))?;
+        let encode: js_sys::Function = Reflect::get(&encoder, &"encode".into())
+            .map_err(|e| js_string(&e))?
+            .unchecked_into();
+        let b = encode.call1(&encoder, s).map_err(|_| too_large("input"))?;
+        return Ok(Some(copy_bytes(b.unchecked_ref(), Vec::new())?));
     }
     if let Some(b) = input.dyn_ref::<Uint8Array>() {
-        return Ok(Some(b.to_vec()));
+        return Ok(Some(copy_bytes(b, Vec::new())?));
     }
     if let Some(stream) = input.dyn_ref::<web_sys::ReadableStream>() {
         let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
@@ -468,13 +520,35 @@ async fn read_input(input: &JsValue) -> Result<Option<Vec<u8>>, String> {
             }
             let value = get(&chunk, "value");
             match value.dyn_ref::<Uint8Array>() {
-                Some(b) => out.extend_from_slice(&b.to_vec()),
+                Some(b) => out = copy_bytes(b, out)?,
                 None => return Err("only string or ReadableStream accept as input".into()),
             }
         }
         return Ok(Some(out));
     }
     Err("only string or ReadableStream accept as input".into())
+}
+
+/// The error for input that can't be read into memory.
+fn too_large(what: &str) -> String {
+    format!("{what} too large to read into memory")
+}
+
+/// Appends `b` to `out`, failing rather than trapping if there's no room.
+fn copy_bytes(b: &Uint8Array, mut out: Vec<u8>) -> Result<Vec<u8>, String> {
+    let n = b.length() as usize;
+    let at = out.len();
+    let end = at.checked_add(n).ok_or_else(|| too_large("input"))?;
+    if end > out.capacity() {
+        // Grow by at least half, as a Vec would, but fallibly.
+        let want = end.max(at.saturating_add(at / 2)) - at;
+        if out.try_reserve_exact(want).is_err() {
+            out.try_reserve_exact(n).map_err(|_| too_large("input"))?;
+        }
+    }
+    out.resize(end, 0);
+    b.copy_to(&mut out[at..]);
+    Ok(out)
 }
 
 fn js_string(e: &JsValue) -> String {
@@ -486,6 +560,9 @@ fn js_string(e: &JsValue) -> String {
         .unwrap_or_else(|| format!("{e:?}"))
 }
 
+/// The most operators a query may have (see [`run_query`]'s check).
+const MAX_OPS: usize = 1_000;
+
 /// The most bytes read from a file at once when it's read into memory.
 const ASYNC_CHUNK: u64 = 8 << 20;
 
@@ -493,6 +570,7 @@ const ASYNC_CHUNK: u64 = 8 << 20;
 /// (the engine reads synchronously; see the crate's README), keeping the
 /// bytes in the input's [`JsFile`].  The first time it sees an input, it
 /// calls its read for a byte to learn which kind of read function it has.
+/// Runs that need a file at once share one read of it.
 ///
 /// This runs in a future, where a panic (a WebAssembly trap here) would
 /// leave `run`'s promise pending forever, so it allocates fallibly and
@@ -505,53 +583,76 @@ async fn buffer_async_inputs(files: &Files) -> Result<(), String> {
         if f.is_sync() || f.size == 0 || f.buffered().is_some() {
             continue;
         }
-        let first = match f.call(0, 1).map_err(|e| format!("{name}: {e}"))? {
-            Read0::Bytes(_) => {
-                f.set_sync();
-                continue;
+        let pending = f.loading.0.borrow().clone();
+        let promise = match pending {
+            Some(p) => p,
+            None => {
+                let (file, name) = (f.clone(), name.clone());
+                let p = wasm_bindgen_futures::future_to_promise(async move {
+                    let res = load(&file, &name).await;
+                    *file.loading.0.borrow_mut() = None;
+                    res.map(|()| JsValue::UNDEFINED).map_err(JsValue::from)
+                });
+                *f.loading.0.borrow_mut() = Some(p.clone());
+                p
             }
-            Read0::Promise(p) => p,
         };
-        JsFuture::from(first)
+        JsFuture::from(promise)
+            .await
+            .map_err(|e| e.as_string().unwrap_or_else(|| js_string(&e)))?;
+    }
+    Ok(())
+}
+
+/// Learns which kind of read function `f` has, and if it returns
+/// promises, reads the whole file into memory.
+async fn load(f: &JsFile, name: &str) -> Result<(), String> {
+    let first = match f.call(0, 1).map_err(|e| format!("{name}: {e}"))? {
+        Read0::Bytes(_) => {
+            f.set_sync();
+            return Ok(());
+        }
+        Read0::Promise(p) => p,
+    };
+    JsFuture::from(first)
+        .await
+        .map_err(|e| format!("{name}: {}", files::read_error(e)))?;
+    let too_large = || {
+        format!(
+            "{name}: file too large to read into memory ({} bytes); give a read function that returns bytes, not a promise, to read it in place",
+            f.size
+        )
+    };
+    let size = usize::try_from(f.size).map_err(|_| too_large())?;
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(size).map_err(|_| too_large())?;
+    while out.len() < size {
+        let off = out.len();
+        let want = (size - off).min(ASYNC_CHUNK as usize);
+        let promise = match f
+            .call(off as u64, want)
+            .map_err(|e| format!("{name}: {e}"))?
+        {
+            Read0::Promise(p) => p,
+            Read0::Bytes(b) => Promise::resolve(&JsValue::from(b)),
+        };
+        let v: JsValue = JsFuture::from(promise)
             .await
             .map_err(|e| format!("{name}: {}", files::read_error(e)))?;
-        let too_large = || {
-            format!(
-                "{name}: file too large to read into memory ({} bytes); give a read function that returns bytes, not a promise, to read it in place",
-                f.size
-            )
-        };
-        let size = usize::try_from(f.size).map_err(|_| too_large())?;
-        let mut out: Vec<u8> = Vec::new();
-        out.try_reserve_exact(size).map_err(|_| too_large())?;
-        while out.len() < size {
-            let off = out.len();
-            let want = (size - off).min(ASYNC_CHUNK as usize);
-            let promise = match f
-                .call(off as u64, want)
-                .map_err(|e| format!("{name}: {e}"))?
-            {
-                Read0::Promise(p) => p,
-                Read0::Bytes(b) => Promise::resolve(&JsValue::from(b)),
-            };
-            let v: JsValue = JsFuture::from(promise)
-                .await
-                .map_err(|e| format!("{name}: {}", files::read_error(e)))?;
-            let b = v
-                .dyn_into::<Uint8Array>()
-                .map_err(|_| format!("{name}: couldn't read this file: read's promise resolved to something other than a Uint8Array"))?;
-            let n = (b.length() as usize).min(want);
-            if n == 0 {
-                return Err(format!(
-                    "{name}: the browser returned less of this file than it should have; if it has changed since it was opened, open it again"
-                ));
-            }
-            // Within the capacity reserved, so this doesn't allocate.
-            out.resize(off + n, 0);
-            b.subarray(0, n as u32).copy_to(&mut out[off..]);
+        let b = v
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| format!("{name}: couldn't read this file: read's promise resolved to something other than a Uint8Array"))?;
+        let n = (b.length() as usize).min(want);
+        if n == 0 {
+            return Err(format!(
+                "{name}: the browser returned less of this file than it should have; if it has changed since it was opened, open it again"
+            ));
         }
-        f.set_buffered(out.into());
+        // Within the capacity reserved, so this doesn't allocate.
+        out.resize(off + n, 0);
+        b.subarray(0, n as u32).copy_to(&mut out[off..]);
     }
+    f.set_buffered(out.into());
     Ok(())
 }
 
@@ -618,6 +719,14 @@ fn run_query(ast: &AST, files: Files, q: &QueryOpts) -> Result<Vec<u8>, (String,
     let compile = || -> Result<superdb_dag::Main, String> {
         let mut main = comp::analyze(ast, &cenv, false).map_err(|e| e.to_string())?;
         comp::optimize(&mut main, &cenv, 1)?;
+        // Each operator pulls from the one before it, a few frames deeper
+        // on the stack: in a browser, some 3,000 in a row overflow it.
+        let n = superdb_compiler::optimizer::count_ops(&mut main);
+        if n > MAX_OPS {
+            return Err(format!(
+                "query has too many operators ({n}; the limit in the browser is {MAX_OPS})"
+            ));
+        }
         Ok(main)
     };
     let main = compile().map_err(|e| (e, true))?;

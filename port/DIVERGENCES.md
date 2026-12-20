@@ -6078,22 +6078,39 @@ merging duplicate members.
 
 ## WebAssembly: lower limits on nesting and recursion
 
-- What: in the wasm build, values and types may nest 1,000 levels deep
+- What: in the wasm build, values may nest 1,000 levels deep
   (`superdb::MAX_DEPTH`, natively 10,000), JSON 1,000 (sonic's
-  `MAX_RECURSE`, natively 4,096), a query 250 (the parser's `MAX_DEPTH`
-  and its "query nested too deeply (over 250 levels)", natively 10,000),
-  and a user-defined function may recurse 500 calls deep
-  (`MAX_STACK_DEPTH`, natively 10,000), past which it returns the same
-  `error("stack overflow in function ...")` value as natively.  Deeper
-  input fails with the same errors as natively past its limits.
+  `MAX_RECURSE`, natively 4,096) and Parquet schemas 1,000 (the Parquet
+  reader's `MAX_SCHEMA_DEPTH`, which is `superdb::MAX_DEPTH` natively
+  too); the types of values and the types readers accept (e.g., a BSUP
+  frame's fused type) 1,504 (`MAX_TYPE_DEPTH` and `MAX_FUSED_TYPE_DEPTH`,
+  natively 40,004 and 160,020); a query's parentheses, brackets and other
+  recursive rules 250 (the parser's `MAX_NEST`, "query nested too deeply
+  (over 250 levels)") and its AST, counting left-deep chains such as `a or
+  b or c`, 1,000 (the parser's `MAX_DEPTH`, natively 10,000 for both); a
+  query may have 1,000 operators in a row (`MAX_SEQ`, "too many operators
+  in a row (over 1000)"; natively and in Go there's no limit) and 1,000 in
+  all once operator calls are expanded (superdb-wasm's `MAX_OPS`); and a
+  user-defined function may recurse 500 calls deep (`MAX_STACK_DEPTH`,
+  natively 10,000), past which it returns the same `error("stack overflow
+  in function ...")` value as natively.  Deeper input fails with the same
+  errors as natively past its limits.  Values built at runtime are bounded
+  by these: a UDF builds at most 500 levels, and an operator that copies a
+  value nested deeper than 1,000 levels fails with "value nested too
+  deeply".
 - Why: in a browser the recursion runs on the JavaScript engine's stack
   (about 1 MB in V8), which can't grow as native threads' stacks do (with
   stacker) or Go's do.  Overflowing it throws a `RangeError` through the
   module that skips its destructors, leaking a few MB each time until
   the module runs out of memory.  The limits are about half of the
-  depths that overflow it in Node.  A `RangeError` from `run` still
-  means the module should be reloaded.
-- Where: `crates/superdb/src/lib.rs`, `crates/superdb-sio/src/sonic/mod.rs`,
-  `crates/superdb-compiler/src/parser/peg.rs`,
-  `crates/superdb-runtime/src/expr/udf.rs`; the test in
-  `crates/superdb-wasm/tests/api.mjs`.
+  depths that overflow it in Node (a third for operators in a row, which
+  overflow near 3,000): values ~1,850-2,600, fusing types ~2,500,
+  converting Parquet schemas ~2,500, query nesting ~600, chains ~2,500,
+  UDF calls ~1,070.  A `RangeError` from `run` still means the module
+  should be reloaded.
+- Where: `crates/superdb/src/lib.rs`, `crates/superdb/src/typedefs.rs`,
+  `crates/superdb-sio/src/sonic/mod.rs`,
+  `crates/superdb-sio/src/parquetio/reader.rs`,
+  `crates/superdb-compiler/src/parser/peg.rs` and `grammar.rs`,
+  `crates/superdb-runtime/src/expr/udf.rs`, `crates/superdb-wasm/src/lib.rs`;
+  the tests in `crates/superdb-wasm/tests/api.mjs`.
