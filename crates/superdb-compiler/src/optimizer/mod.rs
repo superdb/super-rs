@@ -74,6 +74,8 @@ pub struct Optimizer<'a> {
     nent: usize,
     /// The named types of the DAG being optimized (see `dag::Main`).
     types: dag::TypeDefs,
+    /// The volatile user-defined functions of the DAG being optimized.
+    volatile: deadfields::Volatile,
 }
 
 impl<'a> Optimizer<'a> {
@@ -82,6 +84,7 @@ impl<'a> Optimizer<'a> {
             env,
             nent: 0,
             types: Default::default(),
+            volatile: Default::default(),
         }
     }
 
@@ -93,6 +96,7 @@ impl<'a> Optimizer<'a> {
     /// [`Optimizer::parallelize`].
     pub fn optimize(&mut self, main: &mut dag::Main) -> Result<(), String> {
         self.types = main.types.clone();
+        self.volatile = deadfields::Volatile::new(&main.funcs);
         stringmatch::rewrite_string_matches(main);
         for m in main.materialized_defs.iter_mut() {
             let body = std::mem::take(&mut m.body);
@@ -104,9 +108,9 @@ impl<'a> Optimizer<'a> {
     }
 
     fn optimize_seq(&mut self, seq: Seq) -> Result<Seq, String> {
-        let seq = lift_filter_ops(seq);
+        let seq = lift_filter_ops(seq, &self.volatile);
         let seq = merge_filters(seq);
-        let mut seq = merge_values_ops(seq);
+        let mut seq = merge_values_ops(seq, &self.volatile);
         inline_record_expr_spreads(&mut seq);
         outerjoin::convert_outer_joins(&mut seq);
         let mut seq = join::lift_filters_into_joins(seq);
@@ -119,7 +123,7 @@ impl<'a> Optimizer<'a> {
         let seq = self.optimize_source_paths(seq)?;
         let mut seq = remove_pass_ops(seq);
         let mut table = analyze_demand(&seq);
-        while deadfields::remove_dead_fields(&mut seq, &table) {
+        while deadfields::remove_dead_fields(&mut seq, &table, &self.volatile) {
             table = analyze_demand(&seq);
         }
         self.add_sort_key_demand(&mut seq, &mut table)?;
@@ -971,7 +975,7 @@ fn pullup_expr(alias: &str, e: &Expr) -> Option<Expr> {
     Some(e)
 }
 
-fn lift_filter_ops(mut seq: Seq) -> Seq {
+fn lift_filter_ops(mut seq: Seq, vol: &deadfields::Volatile) -> Seq {
     walk_seq(
         &mut seq,
         &mut SeqFn(|seq: &mut Seq| {
@@ -989,7 +993,7 @@ fn lift_filter_ops(mut seq: Seq) -> Seq {
                 // volatile function would skip or repeat the call.
                 if has_this_with_empty_path_op(&seq[i + 1])
                     || has_subquery_with_this_op(&seq[i + 1])
-                    || deadfields::has_volatile_call(&y.exprs[0])
+                    || vol.call(&y.exprs[0])
                 {
                     continue;
                 }
@@ -1032,13 +1036,13 @@ fn lift_filter_ops(mut seq: Seq) -> Seq {
     seq
 }
 
-fn merge_values_ops(mut seq: Seq) -> Seq {
+fn merge_values_ops(mut seq: Seq, vol: &deadfields::Volatile) -> Seq {
     walk_par(&mut seq, &mut |seq: &mut Seq| {
         // Rebuild the seq in one pass, merging each op into the last one
         // kept if they merge.
         for op in std::mem::take(seq) {
             if let Some(last) = seq.last_mut()
-                && let Some(merged) = merge_values_pair(last, &op)
+                && let Some(merged) = merge_values_pair(last, &op, vol)
             {
                 *last = merged;
                 continue;
@@ -1051,7 +1055,7 @@ fn merge_values_ops(mut seq: Seq) -> Seq {
 
 /// Merges the values operator `v1` into the operator `next` that follows
 /// it, if it can.
-fn merge_values_pair(v1: &Op, next: &Op) -> Option<Op> {
+fn merge_values_pair(v1: &Op, next: &Op, vol: &deadfields::Volatile) -> Option<Op> {
     let Op::ValuesOp(v1) = v1 else {
         return None;
     };
@@ -1064,7 +1068,7 @@ fn merge_values_pair(v1: &Op, next: &Op) -> Option<Op> {
     // Merging a values operator that calls a volatile function would drop
     // the call if its field isn't used or repeat it if it's used more than
     // once.
-    if deadfields::has_volatile_call(&v1.exprs[0]) {
+    if vol.call(&v1.exprs[0]) {
         return None;
     }
     let (fields, spread) = record_elems_fields_and_spread(&re1.elems)?;

@@ -1296,6 +1296,29 @@ lists them as expected differences.
   pins the difference from Go's parallelized DAG
   (`tests/data/dag_edges.spq`).  Not yet fixed in Go.
 
+## optimizer: volatile calls in a user-defined function are dropped or repeated (Go bug, fixed in Rust)
+
+- What: Go's `function.IsVolatile` lists only built-ins, so the
+  optimizer treats a call to a user-defined function as not volatile
+  even when its body calls uuid, now, put or another volatile built-in.
+  Merging values operators then calls it once per use of its field,
+  lifting a filter past it calls it again, and removing an unused field
+  skips it: `fn f(): uuid() values 1,2 | values {u:f()} | values
+  {a:u,b:u} | values a==b` gives false (true with `uuid()` inline), `fn
+  f(): now() values 1,2 | values {u:f()} | where u==u | count()` gives
+  0, and in a database `fn p(x): put(users, x) values {id:20,name:"z"} |
+  values {r:p(this), k:1} | values k` never puts the row.  Rust treats a
+  call to a function whose body calls a volatile built-in, directly or
+  through other functions (recursion included), as volatile wherever the
+  optimizer checks volatility, so these give true, 2, and a put row.
+- Why: dropping a put loses data, and repeating uuid or now changes
+  results; inline, the same calls are kept.
+- Where: `Volatile` in `crates/superdb-compiler/src/optimizer/deadfields.rs`
+  (used by dead-field removal, `lift_filter_ops` and `merge_values_ops`
+  in `optimizer/mod.rs`); `crates/super/tests/volatile_udf.rs`.  The join
+  filter pushdown already keeps any user-defined call after the join.
+  Not fixed in Go (frozen).
+
 ## optimizer: a filter on a join input of one operator panics (Go bug)
 
 - What: Go's `liftFilterIntoJoin` moves a filter that refers to one
