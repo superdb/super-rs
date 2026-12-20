@@ -4,11 +4,10 @@
 # Windows (Unix signals, symlinks, fifos, Unix error texts) are compiled
 # only on Unix instead, each with its reason where it's gated.
 #
-# The workspace was first built for Windows in December 2026, and its
-# tests have run only under wine on Linux, so this list holds what fails
-# there for reasons real Windows shares, test by test (the other tests of
-# the same modules pass and run), and grows from the first runs on a
-# Windows runner.
+# The workspace was first built for Windows in December 2026.  This list
+# began as what fails under wine on Linux for reasons real Windows shares,
+# test by test (the other tests of the same modules pass and run), and
+# follows the Windows runner's results since (first run: PR #93).
 
 # Expectations written with Unix paths ("/lake", "/j/1.bsup", "/dev/stdin"),
 # or storage requests matched by Unix path pieces ("/branches/",

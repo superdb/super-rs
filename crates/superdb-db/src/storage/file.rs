@@ -46,20 +46,76 @@ fn path_of(uri: &Uri) -> Result<&Path> {
     }
 }
 
-/// Whether two stats are of one file.
+/// Locks `file` exclusively, waiting for another holder (`flock`).
 #[cfg(unix)]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
+fn lock(file: &File) -> io::Result<()> {
+    file.lock()
 }
 
-/// Elsewhere (Windows) the file ID isn't on stable Rust's metadata, and
-/// an open file can be renamed over, so a waiter may compare a replaced
-/// file: there the file engine's conditional replace relies on the tail
-/// lock (port/DIVERGENCES.md).
-#[cfg(not(unix))]
-fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
-    true
+/// Locks `file` exclusively, waiting for another holder.  Windows' locks
+/// are mandatory: `File::lock` locks every byte, which fails other
+/// handles' reads (ERROR_LOCK_VIOLATION) until it's released.  So, as
+/// SQLite does, this locks one byte far past the end, which no read
+/// reaches.  Closing the handle releases it.
+#[cfg(windows)]
+fn lock(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    // SAFETY: an all-zero OVERLAPPED is valid; its offset is set below.
+    let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
+    at.Anonymous.Anonymous.Offset = 0xffff_fffe;
+    at.Anonymous.Anonymous.OffsetHigh = 0x7fff_ffff;
+    // SAFETY: the handle is the open file's, and `at` outlives the call,
+    // which (without LOCKFILE_FAIL_IMMEDIATELY, on a handle not opened for
+    // overlapped I/O) returns once the lock is held.
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut at,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether the file at `path` is still `file` (a waiter's lock may be of
+/// a file another caller has since renamed a new one over).
+#[cfg(unix)]
+fn still_at(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (file.metadata()?, std::fs::metadata(path)?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+/// Whether the file at `path` is still `file`, by volume serial number
+/// and file index (stable Rust's metadata has no file ID on Windows).
+#[cfg(windows)]
+fn still_at(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let id = |f: &File| -> io::Result<(u32, u32, u32)> {
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid, and the
+        // call fills it from the open file's handle.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    };
+    Ok(id(file)? == id(&File::open(path)?)?)
 }
 
 /// Go's `fileErr` over the path error of `op` on `path`.
@@ -103,11 +159,10 @@ impl Engine for FileSystem {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(super::changed(uri)),
                 Err(e) => return Err(file_error("open", path, &e)),
             };
-            file.lock().map_err(|e| file_error("flock", path, &e))?;
-            let locked = file.metadata().map_err(|e| file_error("stat", path, &e))?;
-            match std::fs::metadata(path) {
-                Ok(m) if same_file(&m, &locked) => {}
-                Ok(_) => continue,
+            lock(&file).map_err(|e| file_error("flock", path, &e))?;
+            match still_at(&file, path) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     return Err(super::changed(uri));
                 }
