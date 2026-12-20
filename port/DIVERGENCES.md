@@ -1304,13 +1304,15 @@ differences.
   has only one: `from 'a.json' | join (from 'b.json') on left.x=right.y
   | where left.x==left.y`.  A path whose first two operators aren't a
   fork and a join leaves the filter where it is, so Rust does that for a
-  path of one operator too.  (Go also panics on a fork of other than two
-  paths before a join, which the semantic pass doesn't make; Rust leaves
-  the filter.)
+  path of one operator too, and the join filter pushdown that follows
+  (Go's `joinFilterPullup`) then pushes the filter into the join's input,
+  as it does for a filter on a longer path.  (Go also panics on a fork of
+  other than two paths before a join, which the semantic pass doesn't
+  make; Rust leaves the filter.)
 - Why: a panic on any input is a bug.
 - Where: `lift_filter_into_join` in
   `crates/superdb-compiler/src/optimizer/join.rs`;
-  `tests/data/dag_edges.spq`.
+  `tests/data/dag_edges.spq` (pinned in `tests/dag_corpus.rs`).
 
 ## optimizer: a filter on `this` after a join panics (Go bug)
 

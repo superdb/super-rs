@@ -1189,6 +1189,28 @@ pub fn eval_at_compile_time(
     val
 }
 
+/// Go's `EvalOn`: evaluates `e` on `this`, as at run time, so the
+/// optimizer can learn what `e` does for particular values.  `types` holds
+/// the named types `e` may refer to (see `dag::Main`), and `e` must not
+/// call a user-defined function or read data.  It fails if `e` can't be
+/// compiled or needs a part of the runtime that isn't ported.  (Go also
+/// fails if evaluating `e` panics.)
+pub fn eval_on(
+    sctx: &superdb::Context,
+    types: &dag::TypeDefs,
+    e: &dag::Expr,
+    this: &superdb_vector::Any,
+) -> Result<superdb_vector::Any> {
+    let rctx = Context::new(sctx.clone());
+    let mut b = Builder::new(&rctx, Arc::default(), Arc::new(Outputs::new()));
+    b.outputs = None;
+    b.init(types, &[], &[])?;
+    let mut evaluator = b.compile_expr(e)?;
+    let vec = evaluator.eval(this);
+    rctx.check_unsupported()?;
+    Ok(vec)
+}
+
 #[cfg(test)]
 mod tests {
     use superdb_compiler::{compiler, parser};
