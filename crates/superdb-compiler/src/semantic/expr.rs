@@ -405,8 +405,13 @@ impl Translator {
                 if e.op == "+" {
                     return (operand, typ);
                 }
-                if e.op == "-" {
-                    typ = self.ck_negate(e.operand.loc(), &typ);
+                match e.op.as_str() {
+                    "-" => typ = self.ck_negate(e.operand.loc(), &typ),
+                    "!" => {
+                        self.ck_boolean(e.loc, &typ);
+                        typ = Type::BOOL;
+                    }
+                    _ => {}
                 }
                 (sem::new_unary(e.loc, &e.op, operand), typ)
             }

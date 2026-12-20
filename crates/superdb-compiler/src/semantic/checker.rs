@@ -1732,6 +1732,11 @@ impl Translator {
     }
 
     pub fn ck_boolean(&mut self, loc: Node, typ: &Type) -> bool {
+        if has_option(typ) {
+            let s = self.ck_format_type(typ);
+            self.ck_error(loc, format!("{s}: {ERR_OPTION}"));
+            return false;
+        }
         let ok = type_check(typ, &|t| {
             let t = cu(t);
             t == Type::BOOL || t == Type::NULL
