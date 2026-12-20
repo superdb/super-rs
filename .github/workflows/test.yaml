@@ -321,6 +321,15 @@ jobs:
       working-directory: super-rs
       run: make ztest SUPER="$GITHUB_WORKSPACE/super/dist/super"
 
+    # The book's examples run with the Rust super; the Go tree checked out
+    # above is where go vet checks its Go examples.
+    - name: Run the book examples
+      if: success() || failure()
+      working-directory: super-rs
+      run: make mdtest
+      env:
+        SUPER_SRC: ${{ github.workspace }}/super
+
     - name: Inform Slack users of test failures
       uses: tiloio/slack-webhook-action@v1.1.2
       if: failure() && github.ref_name == 'main' && github.event_name != 'workflow_dispatch'
@@ -329,7 +338,7 @@ jobs:
         slack_json: |
           {
             "username": "super-rs",
-            "text": "super-rs ztests failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            "text": "super-rs ztests or book examples failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           }
 
   # The engine for browsers (crates/superdb-wasm) and the book, whose
@@ -338,7 +347,8 @@ jobs:
   # runs every book example through the module in Node, checking its
   # output against the native super's, the module's JavaScript API tests,
   # and the runtime's tests on its single-threaded build (make
-  # test-wasm).  No Go is needed.
+  # test-wasm).  No Go is needed.  (The book's examples also run on the
+  # native super in the ztest job, with cargo xtask mdtest.)
   wasm:
     runs-on: ubuntu-24.04
     env:
