@@ -254,7 +254,7 @@ fn remove(path: &Path) -> io::Result<()> {
     };
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
-        Err(e1) if e1.raw_os_error() != Some(libc::ENOTDIR) => Err(e1),
+        Err(e1) if e1.kind() != io::ErrorKind::NotADirectory => Err(e1),
         Err(_) => Err(e),
     }
 }
@@ -579,20 +579,45 @@ fn put_exclusive(
     }
 }
 
+/// The system's error codes with which a rename or link says the file
+/// system (or system) doesn't have it.  ENOTSUP and EOPNOTSUPP are one
+/// value on Linux, two on macOS; a file system without hard links can
+/// also say EPERM.
+#[cfg(unix)]
+const UNSUPPORTED: &[i32] = &[
+    libc::ENOTSUP,
+    libc::EOPNOTSUPP,
+    libc::EINVAL,
+    libc::EPERM,
+    libc::EXDEV,
+    libc::ENOSYS,
+];
+
+/// The Win32 error codes with which CreateHardLinkW says the file system
+/// can't link the file: ERROR_INVALID_FUNCTION (FAT and exFAT, which have
+/// no hard links), ERROR_NOT_SAME_DEVICE (a link to another volume) and
+/// ERROR_NOT_SUPPORTED (e.g., some SMB shares).
+#[cfg(windows)]
+const UNSUPPORTED: &[i32] = &[
+    ERROR_INVALID_FUNCTION,
+    ERROR_NOT_SAME_DEVICE,
+    ERROR_NOT_SUPPORTED,
+];
+#[cfg(windows)]
+const ERROR_INVALID_FUNCTION: i32 = 1;
+#[cfg(windows)]
+const ERROR_NOT_SAME_DEVICE: i32 = 17;
+#[cfg(windows)]
+const ERROR_NOT_SUPPORTED: i32 = 50;
+
+#[cfg(not(any(unix, windows)))]
+const UNSUPPORTED: &[i32] = &[];
+
 /// Whether a rename or link failed because the file system (or system)
 /// doesn't have it.
 fn unsupported(e: &io::Error) -> bool {
-    // ENOTSUP and EOPNOTSUPP are one value on Linux, two on macOS; a file
-    // system without hard links can also say EPERM.
-    let none = [
-        libc::ENOTSUP,
-        libc::EOPNOTSUPP,
-        libc::EINVAL,
-        libc::EPERM,
-        libc::EXDEV,
-        libc::ENOSYS,
-    ];
-    e.raw_os_error().is_some_and(|n| none.contains(&n))
+    e.kind() == io::ErrorKind::Unsupported
+        || e.raw_os_error().is_some_and(|n| UNSUPPORTED.contains(&n))
 }
 
 /// Renames `from` to `to`, failing with EEXIST if `to` exists.
@@ -600,10 +625,8 @@ fn unsupported(e: &io::Error) -> bool {
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let cstr = |p: &Path| {
-        CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
-    };
+    let cstr =
+        |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| goerr::errno(libc::EINVAL));
     let (from, to) = (cstr(from)?, cstr(to)?);
     // The system call rather than libc's renameat2, which musl (the static
     // release builds' C library) gained only in 1.2.6.
@@ -631,7 +654,10 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn rename_noreplace(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "rename without replacing",
+    ))
 }
 
 /// Go's `PutIfNotExists`: an `O_EXCL` open, which fails if the file
@@ -803,7 +829,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("1.bsup");
         let p = path.as_path();
-        let refuse = |errno| move |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(errno));
+        let refuse = |code| move |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(code));
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
         let link = |from: &Path, to: &Path| std::fs::hard_link(from, to);
         type Put<'a> = Box<dyn Fn(&[u8]) -> Result<()> + 'a>;
         let mut cases: Vec<(&str, Put)> = vec![
@@ -813,15 +840,15 @@ mod tests {
             ),
             (
                 "link",
-                Box::new(|d: &[u8]| super::put_exclusive(p, d, refuse(libc::EINVAL), link)),
+                Box::new(|d: &[u8]| {
+                    super::put_exclusive(p, d, refuse(super::UNSUPPORTED[0]), link)
+                }),
             ),
         ];
-        for errno in [libc::ENOTSUP, libc::EPERM, libc::EXDEV] {
+        for &code in super::UNSUPPORTED {
             cases.push((
                 "in place",
-                Box::new(move |d: &[u8]| {
-                    super::put_exclusive(p, d, refuse(libc::ENOSYS), refuse(errno))
-                }),
+                Box::new(move |d: &[u8]| super::put_exclusive(p, d, no_rename, refuse(code))),
             ));
         }
         for (what, put) in &cases {

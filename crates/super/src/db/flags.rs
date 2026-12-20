@@ -343,7 +343,7 @@ fn remove_state(file: &str) -> Result<(), String> {
     };
     let e = match std::fs::remove_dir(&path) {
         Ok(()) => return Ok(()),
-        Err(e1) if e1.raw_os_error() == Some(libc::ENOTDIR) => e,
+        Err(e1) if e1.kind() == std::io::ErrorKind::NotADirectory => e,
         Err(e1) => e1,
     };
     if e.kind() == std::io::ErrorKind::NotFound {

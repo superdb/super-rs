@@ -74,8 +74,28 @@ pub fn path_error(op: &str, path: impl AsRef<Path>, e: &io::Error) -> String {
     format!("{op} {}: {}", path.as_ref().display(), errno_text(e))
 }
 
-/// The error of the C library's `errno`, e.g., `libc::ENOTDIR`.
+/// The error of the C library's `errno`, e.g., `libc::ENOTDIR`, for an
+/// error Go makes itself (its `syscall.ENOTDIR` and so on), printing
+/// Go's text for it.
+///
+/// On Windows these aren't system error codes (1 to 199 are Win32's
+/// there: ENOTDIR, 20, is ERROR_BAD_UNIT, "The system cannot find the
+/// device specified."), so the error carries Go's text for the errno
+/// instead (Go's Windows syscall package has its own errnos for these,
+/// with the Unix texts).
 pub fn errno(code: i32) -> io::Error {
+    #[cfg(windows)]
+    {
+        let (kind, text) = match code {
+            libc::ENOTDIR => (io::ErrorKind::NotADirectory, "not a directory"),
+            libc::EINVAL => (io::ErrorKind::InvalidInput, "invalid argument"),
+            libc::ENAMETOOLONG => (io::ErrorKind::Other, "file name too long"),
+            libc::ELOOP => (io::ErrorKind::Other, "too many levels of symbolic links"),
+            _ => return io::Error::other(format!("errno {code}")),
+        };
+        io::Error::new(kind, text)
+    }
+    #[cfg(not(windows))]
     io::Error::from_raw_os_error(code)
 }
 
@@ -98,14 +118,10 @@ pub fn mkdir_all(path: &Path, perm: u32) -> Result<(), (io::Error, String)> {
     match std::fs::metadata(path) {
         Ok(m) if m.is_dir() => return Ok(()),
         Ok(_) => {
+            // Go's syscall.ENOTDIR (on Windows, Go's own errno with the
+            // Unix text, as errno makes it).
             let e = errno(libc::ENOTDIR);
-            // Go's syscall.ENOTDIR, which on Windows is Go's own errno with
-            // the Unix text (Windows reads the code as another error).
-            let msg = if cfg!(windows) {
-                format!("mkdir {}: not a directory", path.display())
-            } else {
-                path_error("mkdir", path, &e)
-            };
+            let msg = path_error("mkdir", path, &e);
             return Err((e, msg));
         }
         Err(_) => {}
@@ -163,6 +179,27 @@ mod tests {
         }
     }
 
+    /// The errors Go makes itself print Go's texts, on Windows too, where
+    /// the C library's errnos would read as Win32 errors (ENOTDIR as
+    /// ERROR_BAD_UNIT, "Bad unit").
+    #[test]
+    fn go_errnos_print_go_text() {
+        for (code, text) in [
+            (libc::ENOTDIR, "not a directory"),
+            (libc::EINVAL, "invalid argument"),
+            (libc::ENAMETOOLONG, "file name too long"),
+            (libc::ELOOP, "too many levels of symbolic links"),
+        ] {
+            assert_eq!(errno_text(&errno(code)), text, "{code}");
+            assert_eq!(
+                path_error("mkdir", "f", &errno(code)),
+                format!("mkdir f: {text}")
+            );
+        }
+        assert_eq!(errno(libc::ENOTDIR).kind(), io::ErrorKind::NotADirectory);
+        assert_eq!(errno(libc::EINVAL).kind(), io::ErrorKind::InvalidInput);
+    }
+
     // Unix's errnos and texts.
     #[cfg(unix)]
     #[test]
@@ -188,7 +225,7 @@ mod tests {
         let f = tmp.path().join("f");
         std::fs::write(&f, "").unwrap();
         let (e, msg) = mkdir_all(&f.join("x/y"), 0o755).unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::ENOTDIR));
+        assert_eq!(e.kind(), io::ErrorKind::NotADirectory);
         assert_eq!(msg, format!("mkdir {}: not a directory", f.display()));
     }
 }

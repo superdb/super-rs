@@ -62,14 +62,11 @@ pub fn mkdir_all(path: &Path) -> Result<(), String> {
         Ok(_) => {
             // Go's syscall.ENOTDIR, which on Windows is Go's own errno
             // with the Unix text.
-            #[cfg(unix)]
             return Err(path_error(
                 "mkdir",
                 path,
-                &io::Error::from_raw_os_error(libc::ENOTDIR),
+                &superdb_sio::goerr::errno(libc::ENOTDIR),
             ));
-            #[cfg(not(unix))]
-            return Err(format!("mkdir {}: not a directory", path.display()));
         }
         Err(_) => {}
     }
