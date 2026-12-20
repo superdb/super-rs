@@ -5900,6 +5900,22 @@ merging duplicate members.
   `tovec.rs` (the `Union` case of `build`); Go's
   `sio/arrowio/reader.go`.
 
+## SQL: a CTE with a volatile call runs once per reference (shared with Go, to revisit)
+
+- What: a CTE is translated into its query wherever it's referenced, so
+  a volatile call in it (uuid, now, put, ...) runs once per reference:
+  `with t as (select uuid() as u from (values 1,2) x) select a.u = b.u
+  as eq from t a join t b on true` gives four `{eq:false}` rows in Go and
+  Rust, where Postgres, which runs a CTE with volatile calls once (as if
+  materialized), gives true where a row meets itself.
+- Why not fixed: Rust matches Go here, and running such a CTE once
+  means materializing it (as `let ... = materialized` does) whenever it
+  has a volatile call, a semantic-pass change to make with care.  To
+  revisit after the freeze.
+- Where: `from_cte` in `crates/superdb-compiler/src/semantic/op.rs` and
+  `sql_with` in `semantic/sql.rs`; Go's `compiler/semantic/op.go` and
+  `sql.go`.
+
 ## demand: a drop that empties a projected record (Go bug, not fixed)
 
 - What: `{x:{b:2,y:{a:1}}}` with `drop x.y.a | values x.y` gives "no
