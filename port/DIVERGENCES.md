@@ -1296,6 +1296,24 @@ lists them as expected differences.
   pins the difference from Go's parallelized DAG
   (`tests/data/dag_edges.spq`).  Not yet fixed in Go.
 
+## resolve: a union of refs keeps unresolved members in its type (Go bug, fixed in Rust)
+
+- What: Go's resolve works a vector at a time and replaces each ref type
+  in a union by walking the union's values, but a container's element
+  type is built from the members its vector holds, so members with no
+  values in the vector survive unresolved, refs included.  In a database
+  with users and msgs tables, `values [7::ref(<users>,int64)::(ref(<msgs>,string)|ref(<users>,int64))]
+  | values resolve(this)` gives `[{id:7,name:"ann"}]::[ref(<msgs>,string)|{id:int64,name:string}]`
+  in Go, with a ref type left in a resolved value's type (and
+  `[int64|{id:int64,name:string}]` for an `int64|ref` element).  Rust
+  resolves a value at a time, so each resolved value has the types of
+  its own elements: `[{id:7,name:"ann"}]`.
+- Why: resolve's result shouldn't have ref types it resolved, and its
+  types shouldn't depend on which values share a batch.
+- Where: `crates/superdb-runtime/src/expr/resolve.rs` (its doc comment
+  explains the value-at-a-time choice); Go's `runtime/op/resolve.go`.
+  Not fixed in Go (frozen).
+
 ## optimizer: volatile calls in a user-defined function are dropped or repeated (Go bug, fixed in Rust)
 
 - What: Go's `function.IsVolatile` lists only built-ins, so the

@@ -23,8 +23,12 @@ use crate::expr::{BoxEval, Evaluator};
 ///
 /// Go resolves a vector at a time and gives a container whose elements
 /// resolve to rows of several types the union of the types in the whole
-/// vector; its output, though, has each value's own types, which is what
-/// resolving a value at a time gives here.
+/// vector.  Its output mostly has each value's own types, which is what
+/// resolving a value at a time gives here, but a container of a union of
+/// refs keeps the union's members that no element has, unresolved refs
+/// included; here each value has the types of its own elements
+/// (port/DIVERGENCES.md, "resolve: a union of refs keeps unresolved
+/// members in its type").
 pub struct ResolveRefs {
     rctx: Arc<Context>,
     resolve: Arc<dyn Resolve>,
