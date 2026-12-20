@@ -659,7 +659,9 @@ impl TypeDefsEncoder {
     /// into a type, so a type too deep to enter can't overflow the stack
     /// (in a browser, where it can't grow).
     fn lookup(&mut self, ty: &Type) -> Result<u32> {
-        if self.level >= MAX_FUSED_TYPE_DEPTH {
+        // A type at this level is nested this deep in the type looked up
+        // (a primitive type at the bottom doesn't count).
+        if self.level > MAX_FUSED_TYPE_DEPTH {
             return Err(too_deep());
         }
         self.level += 1;
