@@ -120,7 +120,11 @@ pub fn mkdir_all(path: &Path, perm: u32) -> Result<(), (io::Error, String)> {
         Ok(_) => {
             // Go's syscall.ENOTDIR (on Windows, Go's own errno with the
             // Unix text, as errno makes it).
+            #[cfg(not(target_family = "wasm"))]
             let e = errno(libc::ENOTDIR);
+            // wasm32-unknown-unknown's libc has no errnos.
+            #[cfg(target_family = "wasm")]
+            let e = io::Error::new(io::ErrorKind::NotADirectory, "not a directory");
             let msg = path_error("mkdir", path, &e);
             return Err((e, msg));
         }
