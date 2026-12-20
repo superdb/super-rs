@@ -45,8 +45,10 @@ impl FileTyper for Typer {
         } else {
             match files.get(path) {
                 Some(d) => (d.clone(), true),
-                // The error comes when the query opens it.
-                None => return Ok(None),
+                // A URL's error comes when the query opens it.
+                None if crate::files::is_remote(path) => return Ok(None),
+                // As the super command's typer, which stats the file.
+                None => return Err("file does not exist".into()),
             }
         };
         if !seekable && !self.static_ {

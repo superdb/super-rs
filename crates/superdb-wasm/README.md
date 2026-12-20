@@ -100,10 +100,13 @@ This crate does 4 for promise-returning reads and keeps the synchronous
 path for the rest: before a query runs, `run` (which is async) calls the
 `read` of each input it hasn't seen yet for one byte; if that returns a
 promise, it reads the whole file that way, 8 MiB at a time, and the query
-then reads it from memory.  Inputs given to `setInputs` are read in once and kept.  So every
-caller works, the ones with a synchronous `read` (SuperLens) keep true
-random access, and an asynchronous one costs memory (a file must fit in
-the engine's 4 GB).  When JSPI is everywhere, `read` could await in place
+then reads it from memory.  The bytes are kept with the input, so an
+input given to `setInputs` is read in once, by the first run that needs
+it, and a run never changes `setInputs`'s inputs (a run's own `input` is
+only that run's).  So every caller works, the ones with a synchronous
+`read` (SuperLens) keep true random access, and an asynchronous one costs
+memory: a file must fit in the engine's 4 GB, or the run fails with "file
+too large to read into memory".  When JSPI is everywhere, `read` could await in place
 (the reader would wrap a suspending import), with no change to the API.
 
 ## One thread
@@ -124,11 +127,22 @@ the panic hook hands its message to `globalThis.__superdb_panic__` or
 `console.error`: the query's WebAssembly trap (a `RuntimeError`) rejects
 `run`'s promise.  The query runs in a `then` callback of the promise that
 reading its inputs settles, so that this, and the browser's own stack
-overflow (a `RangeError`, for values nested a few thousand levels deep),
-reject the promise rather than escaping as an uncaught error.  The module
-may be left in a bad state after a panic; SuperLens's worker reports
-either as a crash and restarts the engine.  (Its stack, which `build.sh`
-sets to 8 MiB, is rarely what overflows: the browser's is smaller.)
+overflow (a `RangeError`), reject the promise rather than escaping as an
+uncaught error.  Reading the inputs, which runs in a future, doesn't panic
+(it allocates fallibly), since a trap there would leave the promise
+pending.
+
+**After a `RuntimeError` or `RangeError` from `run`, reload the module**:
+the aborted call never released what it held, so the module leaks memory
+and may fail later.  SuperLens's worker reports either as a crash and
+restarts the engine; the book's playground says to reload the page.
+
+The JavaScript engine's stack (about 1 MB in V8), not the module's (8 MiB,
+set by `build.sh`), is what deep recursion overflows, so the wasm build
+has lower limits: values nest at most 1,000 levels (JSON too), a query
+250, and a user-defined function recurses at most 500 calls, past which it
+returns `error("stack overflow in function ...")` as native super does at
+10,000.  See port/DIVERGENCES.md.
 
 ## Not in the browser
 

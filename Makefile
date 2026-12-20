@@ -16,7 +16,7 @@ BINDIR ?= $(HOME)/.cargo/bin
 MDBOOK ?= mdbook
 
 .PHONY: build install install-superust fmt fmt-check lint test test-full \
-	ztest test-ci bench import-tests book wasm test-wasm markdown-lint clean
+	ztest test-ci bench import-tests book wasm test-wasm test-single-thread markdown-lint clean
 
 # Release build of super at target/release/super.
 build:
@@ -66,6 +66,12 @@ test: bin/rustfs
 	SUPER=$(SUPER) cargo test --workspace
 	cargo test $(PATCH_IANA) --target-dir target
 	cargo test $(PATCH_ZSTD) --target-dir target
+	$(MAKE) test-single-thread
+
+# The runtime's tests on its single-threaded build, which the
+# WebAssembly build uses (tests that need threads are ignored there).
+test-single-thread:
+	SUPER=$(SUPER) cargo test -p superdb-runtime --no-default-features --features single-thread
 
 # Randomized tests run at full scale, as deep reviews do.
 test-full: bin/rustfs
@@ -113,8 +119,9 @@ book:
 	$(MDBOOK) build book
 
 # The engine for browsers (crates/superdb-wasm), in target/superdb-wasm/pkg,
-# and its check: every book example run through it in Node matches the
-# native super's output (SUPER_RS, built here).
+# and its checks: every book example run through it in Node matches the
+# native super's output (SUPER_RS, built here), its JavaScript API's tests
+# pass, and so do the runtime's tests on one thread.
 SUPER_RS ?= target/release/super
 
 wasm:
@@ -123,6 +130,8 @@ wasm:
 test-wasm: wasm
 	cargo build --release -p super
 	node crates/superdb-wasm/tests/book.mjs target/superdb-wasm/pkg $(SUPER_RS) book
+	node crates/superdb-wasm/tests/api.mjs target/superdb-wasm/pkg
+	$(MAKE) test-single-thread
 
 # The book's Markdown lint, as Go ran it (the markdown-lint workflow,
 # which also runs `make -C book codespell`).  The rest of this repo's

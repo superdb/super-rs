@@ -336,7 +336,9 @@ jobs:
   # playground runs it: builds the module (with wasm-bindgen and binaryen's
   # wasm-opt, as the book's Makefile does), builds the book with mdbook, and
   # runs every book example through the module in Node, checking its
-  # output against the native super's (make test-wasm).  No Go is needed.
+  # output against the native super's, the module's JavaScript API tests,
+  # and the runtime's tests on its single-threaded build (make
+  # test-wasm).  No Go is needed.
   wasm:
     runs-on: ubuntu-24.04
     env:
@@ -377,7 +379,7 @@ jobs:
     - name: Build the book
       run: make book
 
-    - name: Run the book's examples in WebAssembly
+    - name: Test the WebAssembly build
       run: make test-wasm
 
     - name: Inform Slack users of failures

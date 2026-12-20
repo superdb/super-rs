@@ -94,7 +94,14 @@ pub use value::Value;
 
 /// The deepest nesting of values (and of types) that `superdb` decodes or
 /// parses.  Deeper input is an error rather than a stack overflow.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub const MAX_DEPTH: usize = 10_000;
+/// In a browser, a recursion's stack is the JavaScript engine's (about 1
+/// MB in V8), which can't grow and which a recursion that overflows it
+/// leaks memory from, so the bound is lower: about half of the depth at
+/// which a value overflows it in Node.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub const MAX_DEPTH: usize = 1_000;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

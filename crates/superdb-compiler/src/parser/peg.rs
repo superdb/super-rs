@@ -53,10 +53,18 @@ pub struct ActionError {
 
 /// The deepest nesting the parser accepts: the depth of recursive rules
 /// plus the lengths of the left-deep chains that enclose them.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub const MAX_DEPTH: usize = 10_000;
+/// In a browser, about half the depth at which a query overflows the
+/// JavaScript engine's stack (see `superdb::MAX_DEPTH`).
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub const MAX_DEPTH: usize = 250;
 
 /// The message of the error for nesting beyond [`MAX_DEPTH`].
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub const DEPTH_ERROR: &str = "query nested too deeply (over 10000 levels)";
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub const DEPTH_ERROR: &str = "query nested too deeply (over 250 levels)";
 
 /// The stack the parser keeps for the frames between two levels of
 /// nesting.  (The AST's `Drop` looks after its own stack.)

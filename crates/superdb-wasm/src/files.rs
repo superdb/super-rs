@@ -10,6 +10,30 @@ use superdb_runtime::exec::Opener;
 use superdb_sio::anyio::Input;
 use wasm_bindgen::{JsCast, JsValue};
 
+/// Bytes in memory, shared.  (A `Vec` behind an `Arc` rather than an
+/// `Arc<[u8]>`, which would copy a file read into a `Vec`.)
+#[derive(Clone)]
+pub struct Bytes(pub Arc<Vec<u8>>);
+
+impl From<Vec<u8>> for Bytes {
+    fn from(v: Vec<u8>) -> Bytes {
+        Bytes(Arc::new(v))
+    }
+}
+
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// A JavaScript value that Rust may treat as `Send` and `Sync`.  The
 /// module is built without threads (no `atomics` target feature), so
 /// every value lives and dies on the one thread there is.
@@ -31,6 +55,11 @@ pub struct JsFile {
     read: Local<Function>,
     /// Its read function is known to return bytes (not a promise).
     sync: std::sync::atomic::AtomicBool,
+    /// The whole file, once read into memory (for a read function that
+    /// returns a promise).  It belongs to the file, so every run that
+    /// has the file (setInputs's, and each run's own copy of them)
+    /// shares it.
+    buffered: std::sync::OnceLock<Bytes>,
 }
 
 /// What a read function returned: bytes, or a promise of them.
@@ -45,7 +74,18 @@ impl JsFile {
             size,
             read: Local(read),
             sync: std::sync::atomic::AtomicBool::new(false),
+            buffered: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The file's bytes, if it has been read into memory.
+    pub fn buffered(&self) -> Option<&Bytes> {
+        self.buffered.get()
+    }
+
+    /// Keeps the file's bytes, read into memory.
+    pub fn set_buffered(&self, b: Bytes) {
+        let _ = self.buffered.set(b);
     }
 
     /// Whether the read function is known to return bytes.
@@ -167,6 +207,8 @@ impl Read for JsReader {
         if self.start == self.end {
             // A read as large as the read-ahead goes straight to the file.
             if b.len() >= READ_AHEAD {
+                // What was read ahead no longer starts at off.
+                self.end = 0;
                 let n = self.file.read_at(b, self.off)?;
                 self.off += n as u64;
                 return Ok(n);
@@ -179,6 +221,8 @@ impl Read for JsReader {
             let n = self.file.read_at(&mut ahead, self.off);
             self.ahead = ahead;
             self.start = 0;
+            // On an error, keep nothing (start == end == 0).
+            self.end = 0;
             self.end = n?;
             if self.end == 0 {
                 return Ok(0);
@@ -216,14 +260,25 @@ impl Seek for JsReader {
 /// An input's data.
 #[derive(Clone)]
 pub enum Data {
-    Bytes(Arc<[u8]>),
+    Bytes(Bytes),
     Js(Arc<JsFile>),
 }
 
 impl Data {
+    /// The data in memory if a file was read into it.
+    fn resolved(&self) -> Data {
+        match self {
+            Data::Js(f) => match f.buffered() {
+                Some(b) => Data::Bytes(b.clone()),
+                None => self.clone(),
+            },
+            Data::Bytes(_) => self.clone(),
+        }
+    }
+
     /// The input, from its start.
     pub fn input(&self) -> Input {
-        match self {
+        match &self.resolved() {
             Data::Bytes(b) => Input::from_bytes(b.clone()),
             Data::Js(f) => Input::from_seekable(JsReader::new(f.clone())),
         }
@@ -231,7 +286,7 @@ impl Data {
 
     /// Reads `buf.len()` bytes at `off`.
     pub fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
-        match self {
+        match &self.resolved() {
             Data::Bytes(b) => {
                 let end = off
                     .checked_add(buf.len() as u64)
@@ -266,7 +321,7 @@ pub struct Files {
     /// The inputs in the order given, under their unique names.
     pub files: Vec<(String, Data)>,
     /// Standard input ("stdio:stdin"), for the book's playground.
-    pub stdin: Option<Arc<[u8]>>,
+    pub stdin: Option<Bytes>,
 }
 
 /// The key of a path among the inputs.
@@ -278,7 +333,7 @@ pub fn key(path: &str) -> &str {
 
 /// Whether `path` names something other than a file (a URL with a
 /// scheme, or standard input).
-fn is_remote(path: &str) -> bool {
+pub(crate) fn is_remote(path: &str) -> bool {
     if path == "-" || path.starts_with("stdio:") {
         return true;
     }

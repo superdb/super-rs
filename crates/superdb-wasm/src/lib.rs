@@ -282,11 +282,10 @@ impl Opts {
             }
         }
         // Read into memory the inputs whose read function returns a
-        // promise, which the engine can't wait for.
-        let changed = buffer_async_inputs(&mut files).await?;
-        if changed && self.use_loaded {
-            LOADED.with(|l| *l.borrow_mut() = files.clone());
-        }
+        // promise, which the engine can't wait for.  The bytes are kept
+        // in each input's JsFile, which setInputs's inputs share, so
+        // LOADED itself never changes here.
+        buffer_async_inputs(&files).await?;
         Ok(Prepared {
             opts: self,
             files,
@@ -491,16 +490,19 @@ fn js_string(e: &JsValue) -> String {
 const ASYNC_CHUNK: u64 = 8 << 20;
 
 /// Reads into memory each input whose read function returns a promise
-/// (the engine reads synchronously; see the crate's README).  The first
-/// time it sees an input, it calls its read for a byte to learn which kind
-/// of read function it has.  Returns whether any input was read in.
-async fn buffer_async_inputs(files: &mut Files) -> Result<bool, String> {
-    let mut changed = false;
-    for (name, data) in files.files.iter_mut() {
+/// (the engine reads synchronously; see the crate's README), keeping the
+/// bytes in the input's [`JsFile`].  The first time it sees an input, it
+/// calls its read for a byte to learn which kind of read function it has.
+///
+/// This runs in a future, where a panic (a WebAssembly trap here) would
+/// leave `run`'s promise pending forever, so it allocates fallibly and
+/// doesn't panic.
+async fn buffer_async_inputs(files: &Files) -> Result<(), String> {
+    for (name, data) in &files.files {
         let Data::Js(f) = data else {
             continue;
         };
-        if f.is_sync() || f.size == 0 {
+        if f.is_sync() || f.size == 0 || f.buffered().is_some() {
             continue;
         }
         let first = match f.call(0, 1).map_err(|e| format!("{name}: {e}"))? {
@@ -513,11 +515,20 @@ async fn buffer_async_inputs(files: &mut Files) -> Result<bool, String> {
         JsFuture::from(first)
             .await
             .map_err(|e| format!("{name}: {}", files::read_error(e)))?;
-        let mut out = Vec::with_capacity(f.size as usize);
-        while (out.len() as u64) < f.size {
-            let off = out.len() as u64;
+        let too_large = || {
+            format!(
+                "{name}: file too large to read into memory ({} bytes); give a read function that returns bytes, not a promise, to read it in place",
+                f.size
+            )
+        };
+        let size = usize::try_from(f.size).map_err(|_| too_large())?;
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(size).map_err(|_| too_large())?;
+        while out.len() < size {
+            let off = out.len();
+            let want = (size - off).min(ASYNC_CHUNK as usize);
             let promise = match f
-                .call(off, (f.size - off).min(ASYNC_CHUNK) as usize)
+                .call(off as u64, want)
                 .map_err(|e| format!("{name}: {e}"))?
             {
                 Read0::Promise(p) => p,
@@ -529,18 +540,19 @@ async fn buffer_async_inputs(files: &mut Files) -> Result<bool, String> {
             let b = v
                 .dyn_into::<Uint8Array>()
                 .map_err(|_| format!("{name}: couldn't read this file: read's promise resolved to something other than a Uint8Array"))?;
-            if b.length() == 0 {
+            let n = (b.length() as usize).min(want);
+            if n == 0 {
                 return Err(format!(
                     "{name}: the browser returned less of this file than it should have; if it has changed since it was opened, open it again"
                 ));
             }
-            out.extend_from_slice(&b.to_vec());
+            // Within the capacity reserved, so this doesn't allocate.
+            out.resize(off + n, 0);
+            b.subarray(0, n as u32).copy_to(&mut out[off..]);
         }
-        out.truncate(f.size as usize);
-        *data = Data::Bytes(out.into());
-        changed = true;
+        f.set_buffered(out.into());
     }
-    Ok(changed)
+    Ok(())
 }
 
 /// How to run a query.

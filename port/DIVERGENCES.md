@@ -6040,12 +6040,34 @@ merging duplicate members.
   choice on `wasm32-unknown-unknown`): `run`'s promise rejects with a
   `RuntimeError`, the panic's message goes to
   `globalThis.__superdb_panic__` (SuperLens shows it) or the console, and
-  the module should be reloaded.  Natively the query fails with the
-  panic's message.  Go's wasm build exits the same way on a panic.
-  Values nested more than about 1,500 levels deep can overflow the
-  browser's stack (the operators recurse on the one thread, which Go's
-  growable stacks don't), which rejects `run`'s promise with a
-  `RangeError`; the module keeps working.
+  the module must be reloaded, since what the aborted call held (memory,
+  locks, borrowed cells) is never released.  Natively the query fails
+  with the panic's message.  Go's wasm mains (the book's
+  `super-example/main.go`, SuperLens's `wasm/main.go`) `recover()` in
+  `run` and return "panic: ..." as the query's error, so in Go only a
+  panic on another goroutine ends the module.
 - Why: unwinding isn't available on this target without nightly Rust,
-  and the browser's stack for WebAssembly is fixed.
+  so a panic can't be caught per run.
 - Where: `crates/superdb-wasm/src/lib.rs` (the panic hook, `run`).
+
+## WebAssembly: lower limits on nesting and recursion
+
+- What: in the wasm build, values and types may nest 1,000 levels deep
+  (`superdb::MAX_DEPTH`, natively 10,000), JSON 1,000 (sonic's
+  `MAX_RECURSE`, natively 4,096), a query 250 (the parser's `MAX_DEPTH`
+  and its "query nested too deeply (over 250 levels)", natively 10,000),
+  and a user-defined function may recurse 500 calls deep
+  (`MAX_STACK_DEPTH`, natively 10,000), past which it returns the same
+  `error("stack overflow in function ...")` value as natively.  Deeper
+  input fails with the same errors as natively past its limits.
+- Why: in a browser the recursion runs on the JavaScript engine's stack
+  (about 1 MB in V8), which can't grow as native threads' stacks do (with
+  stacker) or Go's do.  Overflowing it throws a `RangeError` through the
+  module that skips its destructors, leaking a few MB each time until
+  the module runs out of memory.  The limits are about half of the
+  depths that overflow it in Node.  A `RangeError` from `run` still
+  means the module should be reloaded.
+- Where: `crates/superdb/src/lib.rs`, `crates/superdb-sio/src/sonic/mod.rs`,
+  `crates/superdb-compiler/src/parser/peg.rs`,
+  `crates/superdb-runtime/src/expr/udf.rs`; the test in
+  `crates/superdb-wasm/tests/api.mjs`.
