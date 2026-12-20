@@ -71,8 +71,10 @@ test: bin/rustfs
 
 # The runtime's tests on its single-threaded build, which the
 # WebAssembly build uses (tests that need threads are ignored there).
+# Without Go's super (as in CI's wasm job), SUPER is unset, so the tests
+# that compare with it skip.
 test-single-thread:
-	SUPER=$(SUPER) cargo test -p superdb-runtime --no-default-features --features single-thread
+	$(if $(wildcard $(SUPER)),SUPER=$(SUPER),env -u SUPER) cargo test -p superdb-runtime --no-default-features --features single-thread
 
 # Randomized tests run at full scale, as deep reviews do.
 test-full: bin/rustfs
