@@ -873,12 +873,20 @@ impl Builder {
     /// Go's `compileVamCall`.
     fn compile_call(&mut self, call: &dag::CallExpr) -> Result<BoxEval> {
         let is_udf = self.defs.is_func(&call.tag);
-        if !is_udf && call.tag == "deref" && self.env.db.is_none() {
+        if !is_udf && matches!(call.tag.as_str(), "deref" | "resolve") && self.env.db.is_none() {
             let [arg] = call.args.as_slice() else {
-                return Err(Error::new("internal error: deref requires one argument"));
+                return Err(Error::new(format!(
+                    "internal error: {} requires one argument",
+                    call.tag
+                )));
             };
             let arg = self.compile_expr(arg)?;
             let resolve = Arc::new(crate::expr::deref::NoDatabase);
+            if call.tag == "resolve" {
+                return Ok(Box::new(crate::expr::resolve::ResolveRefs::new(
+                    &self.rctx, resolve, arg,
+                )));
+            }
             return Ok(Box::new(crate::expr::deref::Deref::new(
                 &self.rctx, resolve, arg,
             )));
@@ -888,7 +896,7 @@ impl Builder {
             self.table_arg_strings(&call.tag, call)?;
             return Err(no_database());
         }
-        if !is_udf && matches!(call.tag.as_str(), "get" | "put" | "deref") {
+        if !is_udf && matches!(call.tag.as_str(), "get" | "put" | "deref" | "resolve") {
             let db = self.db()?;
             return db.compile_call(self, call);
         }
