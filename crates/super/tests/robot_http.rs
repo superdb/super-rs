@@ -907,6 +907,7 @@ fn run_script(bin: &str, port: u16, script: &str) -> String {
     let out = Command::new("bash")
         .args(["-c", script])
         .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .env("SUPER", bin)
         .current_dir(dir.path())
         .stdin(Stdio::null())

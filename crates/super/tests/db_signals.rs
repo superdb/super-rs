@@ -48,6 +48,7 @@ impl Lake {
         c.args(args)
             .current_dir(self.dir.path())
             .env("HOME", self.dir.path())
+            .env("USERPROFILE", self.dir.path())
             .env("SUPERDB_USER", "test")
             .env_remove("SUPER_HEAD_DIR");
         c

@@ -30,7 +30,12 @@ darwin-*)
     otool -L "$exe"
     bad=$(otool -L "$exe" | tail -n +2 | awk '{print $1}' | grep -Ev '^/(usr/lib|System/Library)/' || true)
     [ -z "$bad" ] || fail "links non-system libraries: $bad"
-    codesign --verify --verbose "$exe" || fail "no valid (ad hoc) signature"
+    # Apple's linker signs arm64 output ad hoc (arm64 macOS runs nothing
+    # unsigned) but not x86_64 output, so an unsigned amd64 build has no
+    # signature to check.  release/sign-macos.sh checks the real ones.
+    if [ "$platform" = darwin-arm64 ]; then
+        codesign --verify --verbose "$exe" || fail "no valid (ad hoc) signature"
+    fi
     ;;
 windows-*)
     if command -v llvm-readobj > /dev/null; then

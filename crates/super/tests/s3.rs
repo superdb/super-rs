@@ -75,6 +75,7 @@ impl S3 {
         c.args(args)
             .current_dir(self.dir())
             .env("HOME", self.dir())
+            .env("USERPROFILE", self.dir())
             .env("SUPERDB_USER", "test")
             .env_remove("SUPER_HEAD_DIR")
             .envs(self.fs.env())

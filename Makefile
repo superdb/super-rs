@@ -63,11 +63,13 @@ ztest: bin/rustfs
 # What CI runs.
 test-ci: fmt-check lint test ztest
 
-# The release's gate (.github/workflows/release.yaml): test-ci without Go,
-# so with SUPER and SUPER_SRC unset the comparisons with Go don't run, and
-# without the ztests, which read Go's tree.
+# Half of the release's gate (.github/workflows/release.yaml): test-ci's
+# fmt, lint and tests without Go's super, so with SUPER unset the
+# comparisons with Go don't run.  The gate's other half runs `make ztest`
+# with Go's super built at port/SUPER_PIN, which the ztests still need to
+# compile their queries.
 test-release: fmt-check lint
-	env -u SUPER -u SUPER_SRC cargo test --workspace
+	env -u SUPER cargo test --workspace
 	cargo test $(PATCH_IANA) --target-dir target
 
 # Time and memory of target/release/super against Go's on the benchmark

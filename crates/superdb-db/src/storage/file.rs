@@ -271,7 +271,7 @@ fn remove_all(path: &Path) -> Result<()> {
         return Ok(());
     }
     // Go refuses a path whose last element is "." (e.g., "a/.").
-    if s == b"." || s.ends_with(b"/.") {
+    if s == b"." || s.ends_with(b"/.") || (cfg!(windows) && s.ends_with(b"\\.")) {
         return Err(Error::other(goerr::path_error(
             "RemoveAll",
             path,
@@ -283,6 +283,24 @@ fn remove_all(path: &Path) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(_) => {}
     }
+    remove_tree(path)
+}
+
+/// The rest of [`remove_all`] on Windows, where Go's os.RemoveAll works
+/// by path (removeall_noat.go) and a directory can't be opened as a file
+/// without backup semantics.
+#[cfg(windows)]
+fn remove_tree(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::other(goerr::path_error("remove", path, &e))),
+    }
+}
+
+/// The rest of [`remove_all`] on Unix: Go's removeall_at.go.
+#[cfg(unix)]
+fn remove_tree(path: &Path) -> Result<()> {
     let (parent, base) = split_path(path);
     match File::open(&parent) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -297,6 +315,7 @@ fn remove_all(path: &Path) -> Result<()> {
     })
 }
 
+#[cfg(unix)]
 /// A failure in [`remove_all_from`]: Go's `*PathError`, whose path is
 /// relative to the directory the removal started in.
 struct RemoveError {
@@ -305,6 +324,7 @@ struct RemoveError {
     err: io::Error,
 }
 
+#[cfg(unix)]
 impl RemoveError {
     fn new(op: &'static str, path: &std::ffi::OsStr, err: io::Error) -> RemoveError {
         RemoveError {
@@ -315,6 +335,7 @@ impl RemoveError {
     }
 }
 
+#[cfg(unix)]
 /// Go's `removeAllFrom`: removes the entry `base` of the directory `dir`,
 /// and if it is a directory, everything in it first.
 fn remove_all_from(dir: &Path, base: &std::ffi::OsStr) -> std::result::Result<(), RemoveError> {
@@ -372,6 +393,7 @@ fn remove_all_from(dir: &Path, base: &std::ffi::OsStr) -> std::result::Result<()
     }
 }
 
+#[cfg(unix)]
 /// Go's `splitPath` (in os): the parent directory and last element of
 /// `path`, ignoring trailing slashes, with "." as the parent of a bare
 /// name.
@@ -397,11 +419,6 @@ fn split_path(path: &Path) -> (PathBuf, std::ffi::OsString) {
 fn os_str(b: &[u8]) -> std::ffi::OsString {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::OsStr::from_bytes(b).to_owned()
-}
-
-#[cfg(not(unix))]
-fn os_str(b: &[u8]) -> std::ffi::OsString {
-    String::from_utf8_lossy(b).into_owned().into()
 }
 
 /// A local file open for reading, whose errors are Go's for its path.
@@ -898,8 +915,6 @@ mod tests {
     }
 
     #[test]
-    // Unix's error texts (Go's on Windows are the system's).
-    #[cfg(unix)]
     fn deletes_as_go() {
         let tmp = tempfile::tempdir().unwrap();
         let fs = FileSystem::new();
@@ -908,10 +923,14 @@ mod tests {
         put(&fs, &uri(&d.join("data/2.bsup")), b"2").unwrap();
         // Go's os.Remove fails on a directory that isn't empty...
         let err = fs.delete(&uri(&d.join("data"))).unwrap_err();
+        // (Unix's error text: Go's on Windows is the system's.)
+        #[cfg(unix)]
         assert_eq!(
             err.to_string(),
             format!("remove {}: directory not empty", d.join("data").display())
         );
+        #[cfg(not(unix))]
+        let _ = err;
         fs.delete(&uri(&d.join("data/1.bsup"))).unwrap();
         fs.delete(&uri(&d.join("data/2.bsup"))).unwrap();
         // ...and removes an empty one.

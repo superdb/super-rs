@@ -12,7 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Seek, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use superdb_sio::{goerr, uri};
@@ -40,7 +40,8 @@ pub struct FileReplacer {
     /// does.
     failed: Option<String>,
     /// Whether close, if the rename is refused (EPERM or EACCES), copies
-    /// the new content into the target in place instead.
+    /// the new content into the target in place instead (on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
     copy_if_denied: bool,
 }
 
@@ -120,7 +121,8 @@ impl FileReplacer {
 
     /// Makes [`close`](FileReplacer::close) copy the new content into the
     /// target in place if the rename is refused with EPERM or EACCES (as
-    /// in a sticky directory), where Go's write in place succeeds.
+    /// in a sticky directory), where Go's write in place succeeds.  Unix
+    /// only: Windows has no sticky directories.
     pub(crate) fn copy_if_rename_denied(&mut self) {
         self.copy_if_denied = true;
     }
@@ -154,10 +156,11 @@ impl FileReplacer {
         drop(self.file.take());
         match std::fs::rename(&tmp, &self.path) {
             Ok(()) => {}
-            Err(e)
-                if self.copy_if_denied
-                    && matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) =>
-            {
+            // (Unix only: Windows refuses a rename for reasons, such as the
+            // target being open, that a write in place doesn't get past,
+            // and the temporary file is closed by now.)
+            #[cfg(unix)]
+            Err(e) if self.copy_if_denied && e.kind() == io::ErrorKind::PermissionDenied => {
                 // Dropping the replacer then removes the temporary file.
                 return self.copy_to_target();
             }
@@ -176,6 +179,7 @@ impl FileReplacer {
 
     /// Writes the temporary file's content into the target in place,
     /// truncating it first, with the errors Go's write in place has.
+    #[cfg(unix)]
     fn copy_to_target(&mut self) -> Result<()> {
         let mut target = OpenOptions::new()
             .write(true)
@@ -191,7 +195,7 @@ impl FileReplacer {
         let path = &self.path;
         let werr = |e: io::Error| Error::other(goerr::path_error("write", path, &e));
         let file = self.file.as_mut().expect("open temporary file");
-        file.seek(io::SeekFrom::Start(0)).map_err(werr)?;
+        io::Seek::seek(file, io::SeekFrom::Start(0)).map_err(werr)?;
         io::copy(file, &mut target).map_err(werr)?;
         Ok(())
     }

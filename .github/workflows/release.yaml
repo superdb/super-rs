@@ -12,13 +12,18 @@
 # from the secrets Go's release used.
 #
 # A run that isn't for a tag is a dry run: it builds, packages and checks
-# everything the same way but signs nothing (unless asked to by hand) and
-# publishes nothing.  Its archives are kept as the run's "release" artifact.
-# Dry runs happen for pull requests that change the release, and by hand
-# (Actions > Release > Run workflow, or `gh workflow run release.yaml --ref
-# <branch>`, once this file is on the default branch).
+# everything the same way but signs nothing and publishes nothing.  Its
+# archives are kept as the run's "release" artifact.  Dry runs happen for
+# pull requests that change the release or what goes into it (the crates
+# and Cargo.lock), and by hand (Actions > Release > Run workflow, or `gh
+# workflow run release.yaml --ref <branch>`, once this file is on the
+# default branch).
 #
-# Nothing is signed or published until the gate (the Linux tests) passes.
+# Only the publish job, which runs only for a tag, sees the signing and
+# publishing secrets: they belong to the "release" environment, which
+# admits only v* tags (and should require a reviewer; see the environment's
+# settings).  Nothing is signed or published until the gate (the Linux
+# tests and the ztests) passes.
 name: Release
 
 on:
@@ -29,12 +34,11 @@ on:
     paths:
       - .github/workflows/release.yaml
       - release/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - port/patches/**
   workflow_dispatch:
-    inputs:
-      sign:
-        description: 'Sign the binaries in this dry run (uses the signing secrets and an SSL.com signing)'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -58,7 +62,6 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       publish: ${{ steps.v.outputs.publish }}
-      sign: ${{ steps.v.outputs.sign }}
     steps:
     - uses: actions/checkout@v5
       with:
@@ -68,12 +71,10 @@ jobs:
         EVENT: ${{ github.event_name }}
         REF_TYPE: ${{ github.ref_type }}
         REF_NAME: ${{ github.ref_name }}
-        SIGN_INPUT: ${{ inputs.sign }}
       run: |
         if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
           version=$REF_NAME
           publish=true
-          sign=true
         else
           version=$(git describe --tags --always)
           case $version in
@@ -81,34 +82,18 @@ jobs:
           *) version=v0.0.0-g$version ;;
           esac
           publish=false
-          sign=${SIGN_INPUT:-false}
         fi
-        echo "version=$version publish=$publish sign=$sign"
+        echo "version=$version publish=$publish"
         {
           echo "version=$version"
           echo "publish=$publish"
-          echo "sign=$sign"
         } >> "$GITHUB_OUTPUT"
 
-    # The repository doesn't commit Cargo.lock, so the dependencies are
-    # resolved once here and every job builds with this lockfile
-    # (--locked), so the six binaries are built from the same versions.
-    - name: Lock the dependencies
-      run: |
-        if [ ! -f Cargo.lock ]; then
-          rustup toolchain install stable --profile minimal
-          cargo +stable generate-lockfile
-        fi
-    - uses: actions/upload-artifact@v4
-      with:
-        name: cargo-lock
-        path: Cargo.lock
-        if-no-files-found: error
-
-  # What `make test-ci` checks, without Go: SUPER and SUPER_SRC are unset,
-  # so the comparisons with Go's super and the ztests (which read Go's
-  # source tree) don't run.  (Go's release ran fmt, vet, the unit tests and
-  # the system and heavy tests the same way, on Linux only.)
+  # The gate is what `make test-ci` checks, in two jobs as test.yaml runs
+  # it.  This one runs `make test-release`: fmt, clippy and the tests,
+  # without Go's super, so the comparisons with Go don't run.  (Go's release
+  # ran fmt, vet, the unit tests and the system and heavy tests the same
+  # way, on Linux only.)
   gate:
     needs: version
     runs-on: ubuntu-24.04
@@ -116,9 +101,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
     - uses: actions/checkout@v5
-    - uses: actions/download-artifact@v5
-      with:
-        name: cargo-lock
     - name: Install Rust
       run: |
         rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -127,6 +109,52 @@ jobs:
       with:
         save-if: false
     - run: make test-release
+
+  # The ztests, as test.yaml's ztest job runs them: they still need Go's
+  # super, built at port/SUPER_PIN, to compile their queries.
+  gate-ztest:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        path: super-rs
+
+    - name: Check out super at the pin
+      run: echo "ref=$(cat super-rs/port/SUPER_PIN)" >> "$GITHUB_OUTPUT"
+      id: super
+
+    - uses: actions/checkout@v5
+      with:
+        repository: superdb/super
+        ref: ${{ steps.super.outputs.ref }}
+        path: super
+        fetch-depth: 0
+
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: super/go.mod
+        cache-dependency-path: super/go.sum
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install stable --profile minimal
+        echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: super-rs
+        key: ztest
+        save-if: false
+
+    - name: Build super
+      run: |
+        make -C super build
+        super/dist/super -version
+
+    - name: Run the ztests
+      working-directory: super-rs
+      run: make ztest SUPER="$GITHUB_WORKSPACE/super/dist/super"
 
   build:
     name: build (${{ matrix.platform }})
@@ -166,9 +194,6 @@ jobs:
         shell: bash
     steps:
     - uses: actions/checkout@v5
-    - uses: actions/download-artifact@v5
-      with:
-        name: cargo-lock
 
     # The Windows Arm image may come without rustup.
     - name: Install Rust
@@ -243,22 +268,16 @@ jobs:
         if-no-files-found: error
         retention-days: 7
 
-  # Signs (for a tag, or by hand), packages and, for a tag, publishes, all
-  # on Linux as Go's goreleaser did.
-  publish:
-    needs: [version, gate, build]
+  # A dry run's packaging: the unsigned binaries, packaged as a release's
+  # are, kept as the run's "release" artifact.
+  package:
+    needs: [version, gate, gate-ztest, build]
+    if: needs.version.outputs.publish != 'true'
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      PUBLISH: ${{ needs.version.outputs.publish }}
-      SIGN: ${{ needs.version.outputs.sign }}
     steps:
     - uses: actions/checkout@v5
-    - uses: actions/download-artifact@v5
-      with:
-        name: cargo-lock
 
     - uses: actions/download-artifact@v5
       with:
@@ -266,13 +285,44 @@ jobs:
         path: bin
         merge-multiple: true
 
-    - name: Restore the binaries' modes
+    - name: Install Rust
       run: |
-        chmod 755 bin/*/super*
-        find bin -type f | sort
+        rustup toolchain install stable --profile minimal
+        echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+
+    - name: Package
+      run: release/package.sh "$VERSION" bin dist
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: release
+        path: |
+          dist
+          notes.md
+        if-no-files-found: error
+
+  # A tag's release: signs, packages and publishes, all on Linux as Go's
+  # goreleaser did.  The signing and publishing secrets are the "release"
+  # environment's, which admits only v* tags, so no other run sees them.
+  publish:
+    needs: [version, gate, gate-ztest, build]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+    - uses: actions/checkout@v5
+
+    - uses: actions/download-artifact@v5
+      with:
+        pattern: bin-*
+        path: bin
+        merge-multiple: true
 
     - name: Install SSL.com CodeSignTool
-      if: env.SIGN == 'true'
       run: |
         curl -sSfL -o /tmp/codesigntool.zip https://www.ssl.com/download/codesigntool-for-linux-and-macos/
         unzip -q /tmp/codesigntool.zip -d /tmp/codesigntool
@@ -283,13 +333,11 @@ jobs:
         sudo chmod +x /usr/local/bin/CodeSignTool
 
     - uses: actions/setup-java@v4
-      if: env.SIGN == 'true'
       with:
         distribution: 'temurin'
         java-version: '17'
 
     - name: Sign the Windows binaries
-      if: env.SIGN == 'true'
       env:
         SSLDOTCOM_USERNAME: ${{ secrets.SSLDOTCOM_USERNAME }}
         SSLDOTCOM_PASSWORD: ${{ secrets.SSLDOTCOM_PASSWORD }}
@@ -298,7 +346,6 @@ jobs:
       run: release/sign-windows.sh bin/windows-*/super.exe
 
     - name: Install quill
-      if: env.SIGN == 'true'
       run: |
         v=0.7.1
         f=quill_${v}_linux_amd64.tar.gz
@@ -309,7 +356,6 @@ jobs:
         sudo mv quill /usr/local/bin/
 
     - name: Sign and notarize the macOS binaries
-      if: env.SIGN == 'true'
       env:
         QUILL_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
         QUILL_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
@@ -323,29 +369,8 @@ jobs:
         rustup toolchain install stable --profile minimal
         echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
 
-    - name: Make acknowledgments.txt
-      run: |
-        cargo fetch --locked
-        python3 release/acknowledgments.py \
-          x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
-          x86_64-apple-darwin aarch64-apple-darwin \
-          x86_64-pc-windows-msvc aarch64-pc-windows-msvc > acknowledgments.new
-        mv acknowledgments.new acknowledgments.txt
-        wc -c acknowledgments.txt
-
     - name: Package
-      run: |
-        python3 release/package.py "$VERSION" bin dist
-        cat dist/super-checksums.txt
-        (cd dist && sha256sum -c super-checksums.txt)
-
-    # Go's release notes began with this line, and the changes were added
-    # by hand.
-    - name: Write the release notes
-      run: |
-        anchor=$(echo "$VERSION" | tr -d .)
-        echo "View [change log](CHANGELOG.md#$anchor)." > notes.md
-        cat notes.md
+      run: release/package.sh "$VERSION" bin dist
 
     - uses: actions/upload-artifact@v4
       with:
@@ -358,7 +383,6 @@ jobs:
     # A repository variable RELEASE_DRAFT=true makes the release a draft, to
     # look over before publishing it by hand.
     - name: Publish the release
-      if: env.PUBLISH == 'true'
       env:
         GH_TOKEN: ${{ secrets.PAT_TOKEN }}
         DRAFT: ${{ vars.RELEASE_DRAFT }}
@@ -370,7 +394,7 @@ jobs:
 
   # A failed tag release, wherever it failed.
   notify:
-    needs: [version, gate, build, publish]
+    needs: [version, gate, gate-ztest, build, publish]
     if: failure() && needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     steps:

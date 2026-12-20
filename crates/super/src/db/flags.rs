@@ -123,12 +123,8 @@ pub(crate) fn init_hint(e: superdb_db::Error, uri: &str) -> String {
     e.to_string()
 }
 
-/// The user's home directory (Go's `os.UserHomeDir`): `$HOME`.
-pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
+/// The user's home directory (Go's `os.UserHomeDir`).
+pub use superdb_sio::home_dir;
 
 /// Go's `commitflags.username`: `$SUPERDB_USER`, else the login name and
 /// host name as `user@host`.

@@ -34,6 +34,7 @@ fn run(go: &Path, tmp: &Path, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(go)
         .args(args)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env_remove("SUPER_DB")
         .output()
         .unwrap();
