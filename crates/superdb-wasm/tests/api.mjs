@@ -147,10 +147,18 @@ function expect(got, want) {
   if (got !== want) throw new Error(`got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`)
 }
 
+// A trap in the module's own microtasks escapes as an uncaught error (and
+// leaves a run pending, which within reports): note it and go on.
+let uncaught = []
+process.on("uncaughtException", (e) => uncaught.push(e.message))
+process.on("unhandledRejection", (e) => uncaught.push(e?.message ?? String(e)))
+
 let failed = 0
 for (const [name, t] of Object.entries(tests)) {
+  uncaught = []
   try {
     await t()
+    if (uncaught.length) throw new Error(`uncaught: ${uncaught.join("; ")}`)
     console.log(`ok   ${name}`)
   } catch (e) {
     failed++
