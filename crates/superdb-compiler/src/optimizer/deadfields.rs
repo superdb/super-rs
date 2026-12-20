@@ -8,6 +8,7 @@ use superdb_dag::{Expr, Op, RecordElem, Seq};
 use super::demand::{self as dm, Demand};
 use super::demand_analysis::DemandTable;
 use super::walk::{OpFn, walk_ops};
+use crate::semantic::functions::is_volatile;
 use crate::semantic::grow;
 
 /// Removes the fields of record expressions in values operators that are
@@ -54,7 +55,7 @@ fn remove_dead_fields_from_expr(e: &mut Expr, downstream: &Demand) -> bool {
         for mut elem in elems {
             if let RecordElem::Field(f) = &mut elem {
                 let d = dm::get_key(downstream, &f.name);
-                if dm::is_none(&d) && !f.value.as_ref().is_some_and(has_put) {
+                if dm::is_none(&d) && !f.value.as_ref().is_some_and(has_volatile_call) {
                     changed = true;
                     continue;
                 }
@@ -70,27 +71,30 @@ fn remove_dead_fields_from_expr(e: &mut Expr, downstream: &Demand) -> bool {
     })
 }
 
-/// Returns true if `e` calls put, whose side effect (changing a table) must
-/// happen whether or not its value is needed.
-pub(super) fn has_put(e: &Expr) -> bool {
+/// Go's `hasVolatileCall`: returns true if `e` calls a volatile function
+/// (see `functions::is_volatile`), which must be called once wherever `e`
+/// is evaluated, whether or not its value is needed (e.g., for put's side
+/// effect), and not called again where its value is used (e.g., so that a
+/// uuid has one value).
+pub(super) fn has_volatile_call(e: &Expr) -> bool {
     let mut e = e.clone();
     let mut found = false;
-    super::walk::walk_expr(&mut e, &mut PutFinder(&mut found));
+    super::walk::walk_expr(&mut e, &mut VolatileFinder(&mut found));
     found
 }
 
-struct PutFinder<'a>(&'a mut bool);
+struct VolatileFinder<'a>(&'a mut bool);
 
-impl super::walk::Visitor for PutFinder<'_> {
+impl super::walk::Visitor for VolatileFinder<'_> {
     fn expr(&mut self, e: &mut Expr) {
         if let Expr::CallExpr(call) = e
-            && call.tag == "put"
+            && is_volatile(&call.tag)
         {
             *self.0 = true;
         }
     }
     fn lambda(&mut self, call: &mut superdb_dag::CallExpr) {
-        if call.tag == "put" {
+        if is_volatile(&call.tag) {
             *self.0 = true;
         }
     }

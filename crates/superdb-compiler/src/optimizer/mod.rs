@@ -890,11 +890,11 @@ fn lift_filter_ops(mut seq: Seq) -> Seq {
                 let Op::FilterOp(f) = &seq[i + 1] else {
                     continue;
                 };
-                // Lifting a filter past a values operator that calls put
-                // would skip or repeat the put.
+                // Lifting a filter past a values operator that calls a
+                // volatile function would skip or repeat the call.
                 if has_this_with_empty_path_op(&seq[i + 1])
                     || has_subquery_with_this_op(&seq[i + 1])
-                    || deadfields::has_put(&y.exprs[0])
+                    || deadfields::has_volatile_call(&y.exprs[0])
                 {
                     continue;
                 }
@@ -966,9 +966,10 @@ fn merge_values_pair(v1: &Op, next: &Op) -> Option<Op> {
     if has_this_with_empty_path_op(next) || has_subquery_with_this_op(next) {
         return None;
     }
-    // Merging a values operator that calls put would drop the put if its
-    // field isn't used or repeat it if it's used more than once.
-    if deadfields::has_put(&v1.exprs[0]) {
+    // Merging a values operator that calls a volatile function would drop
+    // the call if its field isn't used or repeat it if it's used more than
+    // once.
+    if deadfields::has_volatile_call(&v1.exprs[0]) {
         return None;
     }
     let (fields, spread) = record_elems_fields_and_spread(&re1.elems)?;
