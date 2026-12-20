@@ -23,7 +23,7 @@
 # publishing secrets: they belong to the "release" environment, which
 # admits only v* tags (and should require a reviewer; see the environment's
 # settings).  Nothing is signed or published until the gate (the Linux
-# tests and the ztests) passes.
+# tests, the ztests and the book's examples) passes.
 name: Release
 
 on:
@@ -110,8 +110,10 @@ jobs:
         save-if: false
     - run: make test-release
 
-  # The ztests, as test.yaml's ztest job runs them: they still need Go's
-  # super, built at port/SUPER_PIN, to compile their queries.
+  # The ztests and the book's examples, as test.yaml's ztest job runs
+  # them: the ztests still need Go's super, built at port/SUPER_PIN, to
+  # compile their queries, and mdtest go-vets the book's Go examples in
+  # the Go tree checked out there.
   gate-ztest:
     needs: version
     runs-on: ubuntu-24.04
@@ -155,6 +157,13 @@ jobs:
     - name: Run the ztests
       working-directory: super-rs
       run: make ztest SUPER="$GITHUB_WORKSPACE/super/dist/super"
+
+    - name: Run the book examples
+      if: success() || failure()
+      working-directory: super-rs
+      run: make mdtest
+      env:
+        SUPER_SRC: ${{ github.workspace }}/super
 
   build:
     name: build (${{ matrix.platform }})
