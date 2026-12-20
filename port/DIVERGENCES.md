@@ -2541,18 +2541,6 @@ differences.
   `op/nestedloopjoin.rs`; Go's `runtime/op/router.go`, `hashjoin.go`
   and `nestedloopjoin.go`.  Not yet fixed in Go or Rust.
 
-## zeekio: the writer panics on a value that isn't a record (Go bug, fixed in Rust)
-
-- What: `echo 1 | super -i sup -f zeek -` panics in Go with a nil
-  pointer dereference.  Rust fails with `Zeek output encountered
-  non-record value: 1`, as the CSV writer does for its format.
-- Why: Go's Zeek writer passes the value to a flattener that assumes
-  a record.
-- Where: `crates/superdb-sio/src/zeekio/writer.rs`; Go's
-  `sio/zeekio/writer.go`.  The format harness
-  (`crates/superdb-sio/tests/formats.rs`) lists Go's panics as known.
-  Not yet fixed in Go.
-
 ## zeekio: the writer's type error shows a Go struct (Go bug, fixed in Rust)
 
 - What: for a type Zeek can't represent, Go's error formats the type
