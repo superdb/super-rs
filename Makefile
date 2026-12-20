@@ -16,7 +16,7 @@ BINDIR ?= $(HOME)/.cargo/bin
 MDBOOK ?= mdbook
 
 .PHONY: build install install-superust fmt fmt-check lint test test-full \
-	ztest test-ci test-release bench import-tests book markdown-lint clean
+	ztest mdtest test-ci test-release bench import-tests book markdown-lint clean
 
 # Release build of super at target/release/super.
 build:
@@ -60,14 +60,20 @@ test-full: bin/rustfs
 ztest: bin/rustfs
 	SUPER=$(SUPER) cargo xtask ztest --check
 
+# The book examples in book/, run with the Rust super and checked against
+# port/mdtest.pass, mdtest.skip and mdtest.pending.
+mdtest:
+	cargo xtask mdtest --check
+
 # What CI runs.
-test-ci: fmt-check lint test ztest
+test-ci: fmt-check lint test ztest mdtest
 
 # Half of the release's gate (.github/workflows/release.yaml): test-ci's
 # fmt, lint and tests without Go's super, so with SUPER unset the
 # comparisons with Go don't run.  The gate's other half runs `make ztest`
-# with Go's super built at port/SUPER_PIN, which the ztests still need to
-# compile their queries.
+# and `make mdtest` with the Go tree and super at port/SUPER_PIN, which
+# the ztests still need to compile their queries and mdtest to go-vet the
+# book's Go examples (SUPER_SRC).
 test-release: fmt-check lint
 	env -u SUPER cargo test --workspace
 	cargo test $(PATCH_IANA) --target-dir target
