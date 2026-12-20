@@ -28,8 +28,9 @@ function engine(glue) {
   const died = new Promise((_, reject) => (kill = reject))
   died.catch(() => {})
   // dead: the instance can't be used.  unwound: what an import threw
-  // through the instance, which ends it.
-  return { glue, died, kill, dead: false, unwound: undefined }
+  // through the instance, which ends it.  restarted: the error that runs
+  // under way get when another call restarts the module.
+  return { glue, died, kill, dead: false, unwound: undefined, restarted: undefined }
 }
 
 // Called by makeGlue with the imports it gives the instance of engine e:
@@ -44,9 +45,15 @@ function wrapImports(e, imports) {
         try {
           return f.apply(this, args)
         } catch (err) {
-          if (e.unwound === undefined) e.unwound = err
+          if (e.unwound === undefined) {
+            e.unwound = err
+            // The run whose call threw usually fails with err, which
+            // restarts the module and fails the other runs with
+            // e.restarted.  If none does (err was thrown in the middle of
+            // a run's step, which never ends), the runs fail with err.
+            setTimeout(() => e.restarted === undefined && e.kill(err), 0)
+          }
           e.dead = true
-          e.kill(err)
           throw err
         }
       }
@@ -107,11 +114,16 @@ export function run(opts) {
   // A run that was under way when another ended the module fails too.
   return Promise.race([p, e.died]).then(
     (v) => {
-      // An import threw through the instance, and the run went on.
-      if (e.unwound !== undefined) throw crashed(e, e.unwound)
+      // An import threw through the instance in another run's call, and
+      // this one went on.
+      if (e.unwound !== undefined) {
+        crashed(e, e.unwound)
+        throw e.restarted
+      }
       return v
     },
     (err) => {
+      if (err === e.restarted) throw err
       throw crashed(e, e.unwound ?? err)
     },
   )
@@ -131,6 +143,9 @@ function call(f) {
 // live returns the instance to use, making one if the last restart
 // couldn't.
 function live() {
+  // An import threw through the current instance, and the call it threw
+  // in hasn't restarted the module yet.
+  if (current.dead && current.glue !== null) restart(current)
   if (current.glue !== null) return current
   try {
     install()
@@ -142,20 +157,28 @@ function live() {
 
 // Inputs whose reads fail once the instance of e is dead, so that a query
 // still running on it stops reading (the module handles a read's error as
-// it does any other).  An input's other properties are its own.
+// it does any other).  Each is a plain object with the input's name and
+// size (read once, from the input, so getters see it as this) and a read
+// that calls the input's.
 function guardInputs(e, inputs) {
   if (!Array.isArray(inputs)) return inputs
   return inputs.map((input) => {
-    if (input === null || typeof input !== "object" || typeof input.read !== "function") return input
-    const read = input.read
-    return Object.create(input, {
-      read: {
-        value(...args) {
-          if (e.dead) throw new Error(RESTARTED)
-          return read.apply(input, args)
-        },
+    if (input === null || typeof input !== "object") return input
+    let name, size, read
+    try {
+      ;({ name, size, read } = input)
+    } catch {
+      return input
+    }
+    if (typeof read !== "function") return input
+    return {
+      name,
+      size,
+      read(...args) {
+        if (e.dead) throw new Error(RESTARTED)
+        return read.apply(input, args)
       },
-    })
+    }
   })
 }
 
@@ -211,7 +234,10 @@ function restart(e) {
       current = engine(null)
     }
   }
-  e.kill(new Error(RESTARTED))
+  if (e.restarted === undefined) {
+    e.restarted = new Error(RESTARTED)
+    e.kill(e.restarted)
+  }
   return current.glue !== null
     ? "it has restarted, so other queries can run"
     : "it couldn't restart yet, and will try again on the next query"

@@ -544,7 +544,12 @@ fn copy_bytes(b: &Uint8Array, mut out: Vec<u8>) -> Result<Vec<u8>, String> {
         // Grow by at least half, as a Vec would, but fallibly.
         let want = end.max(at.saturating_add(at / 2)) - at;
         if out.try_reserve_exact(want).is_err() {
-            out.try_reserve_exact(n).map_err(|_| too_large("input"))?;
+            // Handled, so not why a later trap happens.
+            alloc::forget_failure();
+            out.try_reserve_exact(n).map_err(|_| {
+                alloc::forget_failure();
+                too_large("input")
+            })?;
         }
     }
     out.resize(end, 0);
@@ -626,7 +631,10 @@ async fn load(f: &JsFile, name: &str) -> Result<(), String> {
     };
     let size = usize::try_from(f.size).map_err(|_| too_large())?;
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(size).map_err(|_| too_large())?;
+    out.try_reserve_exact(size).map_err(|_| {
+        alloc::forget_failure();
+        too_large()
+    })?;
     while out.len() < size {
         let off = out.len();
         let want = (size - off).min(ASYNC_CHUNK as usize);

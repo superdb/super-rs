@@ -342,8 +342,7 @@ const tests = {
   // output longer than V8's longest string) ends the instance too.
   async "an error thrown through the module restarts it"() {
     const { mod } = await fresh()
-    const big = { program: "fn dbl(s, n): (n==0 ? s : dbl(s||s, n-1)) values dbl('x', 20)", input: "1\n".repeat(520), outputFormat: "sup" }
-    const r = await rejection(mod.run(big))
+    const r = await rejection(mod.run(TOO_LONG))
     if (!r.error || !/has restarted/.test(r.error.message)) {
       throw new Error(`first: ${r.error ? `${r.error.constructor.name}: ${r.error.message}` : "no error"}`)
     }
@@ -376,6 +375,80 @@ const tests = {
     await new Promise((res) => setTimeout(res, 300))
     if (reads > at + 1) throw new Error(`${reads - at} reads after the restart`)
   },
+
+  // An input's getters run on the input itself (a getter of a class's
+  // private field fails on any other object).
+  async "inputs with getters"() {
+    const { mod } = await fresh()
+    class Input {
+      #b
+      name = "a.sup"
+      constructor(b) {
+        this.#b = b
+      }
+      get size() {
+        return this.#b.length
+      }
+      read = (off, len) => this.#b.slice(off, off + len)
+    }
+    const b = new TextEncoder().encode("{a:1}")
+    expect(await within(mod.run({ program: "values a", inputs: [new Input(b)], outputFormat: "sup" })), "1\n")
+    mod.setInputs([new Input(b)])
+    expect(await within(mod.run({ useLoaded: true, program: "values a", outputFormat: "sup" })), "1\n")
+  },
+
+  // A call made after an import threw through the module, before the run
+  // it threw in has failed, goes to a new instance.
+  async "a call after an import threw goes to a new instance"() {
+    const { mod } = await fresh()
+    const r = mod.run(TOO_LONG)
+    let settled = false
+    r.then(
+      () => (settled = true),
+      () => (settled = true),
+    )
+    const errors = []
+    let calls = 0
+    await new Promise((done) => {
+      const step = () => {
+        try {
+          mod.parse("values 1")
+        } catch (err) {
+          errors.push(err.message)
+        }
+        if (settled || ++calls > 1e6) done()
+        else queueMicrotask(step)
+      }
+      queueMicrotask(step)
+    })
+    if (errors.length) throw new Error(`parse failed: ${errors[0]}`)
+    const err = (await rejection(r)).error
+    if (!err || !/has restarted/.test(err.message)) throw new Error(`run: ${err?.message}`)
+  },
+
+  // When an import throws through the module, the run it threw in gets its
+  // error, and other runs under way are told the module restarted.
+  async "other runs are told the module restarted"() {
+    const { mod } = await fresh()
+    const size = 64 << 20
+    const slow = {
+      name: "b.json",
+      size,
+      read: (off, len) => new Promise((res) => setTimeout(() => res(new Uint8Array(Math.min(len, size - off)).fill(0x20)), 5)),
+    }
+    const other = mod.run({ program: "count()", inputs: [slow], outputFormat: "sup" })
+    other.catch(() => {})
+    const [a, b] = await Promise.all([rejection(mod.run(TOO_LONG)), rejection(other)])
+    if (!a.error || !/failed \(Cannot create a string/.test(a.error.message)) throw new Error(`the run: ${a.error?.message}`)
+    if (!b.error || !/restarted while this query ran/.test(b.error.message)) throw new Error(`the other: ${b.error?.message}`)
+  },
+}
+
+// A query whose SUP output is longer than V8's longest string.
+const TOO_LONG = {
+  program: "fn dbl(s, n): (n==0 ? s : dbl(s||s, n-1)) values dbl('x', 20)",
+  input: "1\n".repeat(520),
+  outputFormat: "sup",
 }
 
 // A query that overflows the browser's stack.
