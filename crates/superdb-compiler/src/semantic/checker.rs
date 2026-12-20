@@ -1732,7 +1732,10 @@ impl Translator {
     }
 
     pub fn ck_boolean(&mut self, loc: Node, typ: &Type) -> bool {
-        let ok = type_check(typ, &|t| *t == Type::BOOL || *t == Type::NULL);
+        let ok = type_check(typ, &|t| {
+            let t = cu(t);
+            t == Type::BOOL || t == Type::NULL
+        });
         if !ok {
             let s = self.ck_format_type(typ);
             self.ck_error(
