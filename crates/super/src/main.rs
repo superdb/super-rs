@@ -11,6 +11,7 @@ mod alloc;
 mod charm;
 mod cli;
 mod compile;
+mod cpuprofile;
 mod db;
 mod dbserve;
 mod dev;
@@ -61,6 +62,9 @@ fn main() {
         .spawn(move || root::spec().exec(&args))
         .expect("can start the main thread")
         .join();
+    // The profile covers the command, as Go's does, whether or not it
+    // failed.
+    cpuprofile::finish();
     match res {
         Ok(Ok(())) => {}
         Ok(Err(msg)) => {

@@ -31,6 +31,8 @@ heap-stats = []
 alloc-system = []
 alloc-no-thp = ["dep:libmimalloc-sys"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
+# -cpuprofile writes a pprof CPU profile (see src/cpuprofile.rs).
+cpuprofile = ["dep:pprof"]
 
 [dependencies]
 crossbeam-channel = "0.5"
@@ -38,6 +40,7 @@ libc = "0.2"
 # The global allocator and its settings (see alloc.rs).
 libmimalloc-sys = { version = "0.1.49", optional = true, default-features = false, features = ["extended"] }
 mimalloc = { version = "0.1", default-features = false }
+pprof = { version = "0.15", optional = true, default-features = false, features = ["prost-codec"] }
 serde_json = "1"
 tikv-jemallocator = { version = "0.6", optional = true, features = ["background_threads"] }
 superdb = { path = "../superdb" }

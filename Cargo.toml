@@ -10,6 +10,15 @@ repository = "https://github.com/superdb/super-rs"
 [profile.test]
 opt-level = 1
 
+# release with debug info, for profiling (e.g., with -cpuprofile; see
+# crates/super/src/cpuprofile.rs).  Debug info doesn't change the
+# generated code, so it runs as fast as release.  "limited", unlike
+# "line-tables-only", keeps the module paths of inlined functions (e.g.,
+# superdb::bsup::intcomp::words64 instead of words64).
+[profile.profiling]
+inherits = "release"
+debug = "limited"
+
 # chrono's local time zone without CoreFoundation on macOS (P4-11): see
 # port/patches/iana-time-zone/Cargo.toml.
 [patch.crates-io]

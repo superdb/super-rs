@@ -3317,15 +3317,21 @@ lists them as expected differences.
   version as an expected difference, since the two builds' versions
   differ.
 
-## super: the profiling flags do nothing
+## super: the profiling flags do nothing, but -cpuprofile can
 
-- What: the hidden flags `-cpuprofile`, `-memprofile`, and `-trace` are
-  accepted and ignored.  Go writes a pprof CPU profile, a heap profile,
-  and an execution trace to the files they name.
-- Why: Go's profile formats come from its runtime and have no Rust
-  equivalent.  Rust profiling uses external tools (perf, Instruments,
-  samply).  Accepting the flags keeps scripts that pass them working.
-- Where: `crates/super/src/cli/mod.rs` (`Flags`).
+- What: the hidden flags `-memprofile` and `-trace` are accepted and
+  ignored, as is `-cpuprofile` unless super is built with the
+  `cpuprofile` feature (e.g., `cargo build --profile profiling --features
+  cpuprofile -p super`).  Then it writes a pprof CPU profile, as Go's
+  does, sampled by pprof-rs.  Go writes a pprof CPU profile, a heap
+  profile, and an execution trace to the files they name.
+- Why: Go's heap profile and execution trace come from its runtime and
+  have no Rust equivalent.  pprof-rs's CPU profiler costs a few percent
+  and, up front, ~150 MiB (its fixed-size sample table), where Go's costs
+  a percent or two, so it isn't built by default.  Accepting the flags
+  keeps scripts that pass them working.
+- Where: `crates/super/src/cli/mod.rs` (`Flags`) and
+  `crates/super/src/cpuprofile.rs`.
 
 ## super: -aggmem is checked but not enforced
 

@@ -19,7 +19,9 @@ pub fn version() -> &'static str {
 }
 
 /// The flags every command has (Go's `cli.Flags`).  The profiling flags
-/// are hidden and accepted but do nothing yet (port/DIVERGENCES.md).
+/// are hidden.  `-cpuprofile` works when super is built with the
+/// `cpuprofile` feature (see cpuprofile.rs); the others are accepted but
+/// do nothing yet (port/DIVERGENCES.md).
 #[derive(Default)]
 pub struct Flags {
     show_version: Rc<Cell<bool>>,
@@ -55,6 +57,7 @@ impl Flags {
         }
         if err.is_ok() {
             crate::signals::install();
+            err = crate::cpuprofile::start(&self.cpuprofile.borrow());
         }
         err
     }
